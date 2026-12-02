@@ -16,6 +16,7 @@ import path from 'node:path';
 import { changedAfterApproval, readMandate } from './mandate.mjs';
 import { bridgeSetting } from './owner-gate.mjs';
 import { readPause, pauseLine } from './pause.mjs';
+import { pacingDaily } from './pacing.mjs';
 import { parseRunTrailer } from './run-ledger.mjs';
 import { LOCK_STALE_MS, acquireLock } from './state.mjs';
 import { cleanText, hostName, isoAt, nowMs, readJsonl, readRuns, stateDir } from './run-store.mjs';
@@ -499,6 +500,8 @@ function daily({ boards, refused, env, api, now, language }) {
   // orchestrator runs, crashed and skipped runs of this machine in the last 24 hours
   const since = now - DAY_MS;
   const runs = [...readRuns(env).values()].filter((r) => Date.parse(r.finished ?? r.started ?? '') >= since);
+  const pace = pacingDaily(env, since);
+  if (pace) lines.push(`shifts: worked ${pace.shifts}, time ${pace.seconds}s, provider-window delta ${Object.entries(pace.deltas).map(([k, v]) => `${k} ${v >= 0 ? '+' : ''}${v}%`).join(', ') || '-'}, pace stops ${pace.pace_stops}`);
   const orch = new Map();
   for (const r of runs.filter((x) => x.kind === 'orchestrator' && x.outcome !== 'skipped' && x.outcome !== 'started')) orch.set(r.agent, r);
   for (const [agent, r] of orch) lines.push(`${w.orch} ${agent}: ${r.outcome} ${ageText(now - Date.parse(r.finished))} ${w.ago}${r.did?.[0] ? ` - ${short(r.did[0], 70)}` : ''}`);

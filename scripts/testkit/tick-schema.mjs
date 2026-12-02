@@ -36,7 +36,7 @@ function shape(value, where, required, optional, problems) {
 
 export function tickJsonProblems(j) {
   const problems = [];
-  if (!shape(j, 'tick', { agent: isStr, decision: (v) => TICK_DECISIONS.includes(v), limits: isObj, items: Array.isArray, sync: (v) => Array.isArray(v) && v.every(isStr), ...(j?.decision === 'paused' ? { pause: isObj } : {}) }, {}, problems)) return problems; // `pause` exists with the decision paused only (otherwise it is an unknown key)
+  if (!shape(j, 'tick', { agent: isStr, decision: (v) => TICK_DECISIONS.includes(v), limits: isObj, items: Array.isArray, sync: (v) => Array.isArray(v) && v.every(isStr), ...(j?.decision === 'paused' ? { pause: isObj } : {}) }, { shift: isObj, status: isStr }, problems)) return problems; // pacing adds optional shift/status without changing the decision enum
   if (j.decision === 'paused') {
     shape(j.pause, 'tick.pause', { since: strOrNull, by: strOrNull, reason: strOrNull, until: strOrNull }, {}, problems);
     if (j.items.length) problems.push('tick: paused with items');
@@ -44,6 +44,7 @@ export function tickJsonProblems(j) {
     if (j.sync.length) problems.push('tick: paused pulls nothing (sync is empty)');
   }
   shape(j.limits, 'tick.limits', { provider: strOrNull, state: (v) => LIMIT_STATES.includes(v) }, { windows: (v) => Array.isArray(v) && v.length > 0 && v.every(isStr) }, problems);
+  if (j.shift) shape(j.shift, 'tick.shift', { start: isStr, open_until: isStr, end: isStr, state: (v) => ['open', 'closed'].includes(v), reason: strOrNull, ceilings: Array.isArray }, {}, problems);
   if (isObj(j.limits) && 'windows' in j.limits && j.limits.state !== 'reserve') problems.push('tick.limits: windows only with state reserve');
   if (j.decision === 'idle' && j.items.length) problems.push('tick: idle with items');
   if (!['idle', 'paused'].includes(j.decision) && !j.items.length) problems.push(`tick: ${j.decision} without items`);

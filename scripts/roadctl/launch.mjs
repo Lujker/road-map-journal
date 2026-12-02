@@ -63,6 +63,9 @@ export function validateConductor(c) {
     }
     if (c.service.owner_clone !== undefined) absPath(c.service.owner_clone, 'service.owner_clone');
     if (c.service.profile !== undefined && (!(typeof c.service.profile === 'string') || !NAME_RE.test(c.service.profile))) throw new Error('service.profile must name a profile');
+    if (c.service.shift_every !== undefined) span(c.service.shift_every, 'service.shift_every');
+    if (c.service.shift_max !== undefined) span(c.service.shift_max, 'service.shift_max');
+    if (c.service.shift_max !== undefined && c.service.shift_every === undefined) throw new Error('service.shift_max needs service.shift_every');
   }
   if (!obj(c.profiles ?? {})) throw new Error('"profiles" must be an object');
   for (const [name, p] of Object.entries(c.profiles ?? {})) {

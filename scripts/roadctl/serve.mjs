@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { readConductor, serviceDescription } from './launch.mjs';
 import { acquireLock, stateDir } from './state.mjs';
 import { environmentGate, accessOf } from './environment.mjs';
+import { admitPacing } from './pacing.mjs';
 
 const ROADCTL = fileURLToPath(new URL('../roadctl.mjs', import.meta.url));
 const clean = (s) => String(s ?? '').replace(/\s+/g, ' ').slice(0, 200);
@@ -37,18 +38,24 @@ export async function routeSnapshot(snapshot, { profile, describeRoutine, descri
     await supervise(d, board);
     started.push([item.kind, item.project, item.id]);
   }
-  const decisions = (snapshot.items ?? []).filter((i) => i.kind !== 'RUN').slice(0, 3);
+  let decisions = (snapshot.items ?? []).filter((i) => i.kind !== 'RUN').slice(0, 3);
   if (decisions.length) {
     if (await paused()) return { started, paused: true };
-    const board = snapshot.boardDirs?.[decisions[0].project];
+    let board = snapshot.boardDirs?.[decisions[0].project];
     if (!board) throw new Error(`tick gave no board directory for ${decisions[0].project}`);
+    const admitted = [];
     for (const item of decisions) {
       const itemBoard = snapshot.boardDirs?.[item.project];
       if (!itemBoard) throw new Error(`tick gave no board directory for ${item.project}`);
       const error = await checkDecision(item, itemBoard);
+      if (error?.skip) continue;
       if (error) throw new Error(error);
+      admitted.push(item);
     }
-    const d = await describeService(profile, snapshot.prompt, board, decisions);
+    decisions = admitted;
+    if (!decisions.length) return { started, paused: false };
+    board = snapshot.boardDirs[decisions[0].project];
+    const d = await describeService(profile, snapshot.promptFor?.(decisions) ?? snapshot.prompt, board, decisions);
     if (!d) throw new Error('orchestrator launch description was refused');
     await supervise(d, board);
     started.push(...decisions.map((i) => [i.kind, i.project, i.id]));
@@ -167,7 +174,14 @@ async function serveCommand(ctx) {
     if (![0, 4].includes(tick.code) || !tick.snapshot) return tick.code ?? 1;
     let result;
     snapshotBoard = (item) => tick.snapshot.boardDirs[item.project];
-    const checkDecision = (item, board) => item.kind === 'TAKE' ? environmentGate(ctx.api, env, ctx.api.loadBoard(board), { kind: 'task', id: item.id }, profile.agent) : null;
+    const checkDecision = async (item, board) => {
+      const limits = await ctx.api.checkLimits(profile.agent, reg, { env });
+      if (limits.code !== 0) return `limits gate closed before ${item.kind}: ${clean(limits.message)}`;
+      const state = limits.result?.state === 'not-applicable' ? 'not-applicable' : 'allowed';
+      const paced = admitPacing({ items: [item], limits: { provider: limits.provider, state, evaluation: limits.evaluation }, env, record: false });
+      if (!paced.items.length) return { skip: true, reason: paced.status ?? 'shift pacing closed' };
+      return item.kind === 'TAKE' ? environmentGate(ctx.api, env, ctx.api.loadBoard(board), { kind: 'task', id: item.id }, profile.agent) : null;
+    };
     try { result = await routeSnapshot(tick.snapshot, { profile, describeRoutine, describeService, paused, supervise, checkDecision }); }
     catch (e) { ctx.io.err(`roadctl serve: refused: ${clean(e.message)}\n`); return 1; }
     ctx.out(ctx.flags.json ? JSON.stringify(result) : `roadctl serve: started ${result.started.length}${result.paused ? '; paused' : ''}`);

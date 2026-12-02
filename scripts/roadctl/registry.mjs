@@ -27,6 +27,7 @@
 // A function of an `...-after` hook gets `ctx.prior`: what the same module returned from the paired `...-before` call. What the caller does
 // with the values is part of the seam and documented in docs/developing-roadctl.md:
 //   tick-before          { agent, env, filter, items, boardDirs, api } -> { run: { 'project/id': { attempt } }, take: { 'project/id': { env, access } } } extra fields of a RUN item's `routine` and of a TAKE item's `delegate` (P5.23)
+//   tick-admit           { agent, env, filter, items, limits, api } -> { items, shift?, status? } final local admission after limits (P5.39)
 //   tick-ledger          { env, entry }  -> { handled: true } when the module wrote the ticks.jsonl line itself (otherwise roadctl appends it)
 //   routine-done-before  { board, id, as, result, text, flags, env, api } -> { text } replaces the summary, { refuse } refuses the run
 //   routine-done-after   { board, id, as, result, text, flags, env, api, done, prior }  (done is what routineDone returned) -> { print: [lines] } printed after the usual line
@@ -67,7 +68,7 @@ const KIND_RE = /^[A-Z][A-Z_]*$/;
 const EFFECTS = ['read', 'write', 'git'];
 const STRING_FIELDS = ['summary', 'purpose', 'changes', 'exits'];
 const ARRAY_FIELDS = ['usage', 'flags', 'examples'];
-export const HOOK_NAMES = ['tick-before', 'tick-ledger', 'routine-done-before', 'routine-done-after', 'claim-after', 'report-before', 'report-after', 'pause-state', 'routine-reasons', 'routine-last-run', 'tick-items', 'start-admit', 'dep-satisfied', 'routine-on', 'routine-lint', 'approval-basis', 'board-lint', 'routine-show', 'hook-event']; // the last four of P5.28, then routine-on and routine-lint (P5.15), approval-basis and board-lint (P5.33)
+export const HOOK_NAMES = ['tick-before', 'tick-admit', 'tick-ledger', 'routine-done-before', 'routine-done-after', 'claim-after', 'report-before', 'report-after', 'pause-state', 'routine-reasons', 'routine-last-run', 'tick-items', 'start-admit', 'dep-satisfied', 'routine-on', 'routine-lint', 'approval-basis', 'board-lint', 'routine-show', 'hook-event']; // the last four of P5.28, then routine-on and routine-lint (P5.15), approval-basis and board-lint (P5.33)
 
 function fail(mod, msg) {
   throw new Error(`roadctl module ${mod}: ${msg}`);

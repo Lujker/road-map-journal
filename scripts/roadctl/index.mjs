@@ -28,7 +28,8 @@ import milestone from './milestone.mjs';
 import serve from './serve.mjs';
 import course from './course.mjs';
 import project from './project.mjs';
+import pacing from './pacing.mjs';
 
-export const MODULES = [probe, doctor, runLedger, pause, digest, supervise, approvalHash, launch, mandate, ownerGateModule, stats, environment, plan, checkpoint, outcomePolicy, lock, worktree, handoff, limitCheckpoint, orchestrator, ownerQuestions, ruleAcceptance, milestone, serve, course, project];
+export const MODULES = [probe, doctor, runLedger, pause, digest, supervise, approvalHash, launch, mandate, ownerGateModule, stats, environment, plan, checkpoint, outcomePolicy, lock, worktree, handoff, limitCheckpoint, orchestrator, ownerQuestions, ruleAcceptance, milestone, serve, course, project, pacing];
 
 export const buildModuleRegistry = (opts) => ({ ...buildRegistry(MODULES, opts), ownerGate }); // P5.3: main() asks ownerGate before every command

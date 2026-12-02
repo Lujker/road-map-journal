@@ -45,6 +45,21 @@ test('P5.34 a7/a15/a20: coalesced planner triggers make one supervised orchestra
   assert.deepEqual(result.started, [['PLANNER', 'one', 'rolling-planner']]);
 });
 
+test('P5.39: a late pacing stop drops only card work from a mixed REQUEST batch', async () => {
+  const calls = [];
+  const request = { kind: 'REQUEST', project: 'one', id: 'owner-request' };
+  const card = { kind: 'START', project: 'one', id: 'card' };
+  const snapshot = { prompt: 'stale mixed prompt', promptFor: (items) => items.map((i) => i.kind).join(','), boardDirs: { one: '/boards/one' }, items: [request, card] };
+  const result = await routeSnapshot(snapshot, {
+    profile: { agent: 'conductor@host' }, paused: () => false, describeRoutine: () => assert.fail(),
+    checkDecision: (item) => item.kind === 'START' ? { skip: true } : null,
+    describeService: (_profile, stdin, _board, items) => ({ kind: 'orchestrator', stdin, items }), supervise: (d) => calls.push(d),
+  });
+  assert.equal(calls[0].stdin, 'REQUEST');
+  assert.deepEqual(calls[0].items, [request]);
+  assert.deepEqual(result.started, [['REQUEST', 'one', 'owner-request']]);
+});
+
 test('P5.25 a2 CLI: a project symlink cannot escape the service clone before tick', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rc-serve-symlink-'));
   const workspace = path.join(dir, 'service');

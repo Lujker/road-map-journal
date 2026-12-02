@@ -12,6 +12,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { INSTALLED_JSON, declaredVersion, fingerprint, readInstalledJson } from './fingerprint.mjs';
 import { readConductor } from './launch.mjs';
+import { pacingConfig } from './pacing.mjs';
 import { pauseLine, readPause } from './pause.mjs';
 import { hookLogPath } from './state.mjs';
 
@@ -736,6 +737,18 @@ export function checkConductorScheduler(ctx, loaded) {
   return out;
 }
 
+export function checkPacing(ctx) {
+  const cfg = pacingConfig(ctx.env);
+  if (!cfg) return res('shift-pacing', 'skip', 'shift pacing is not configured');
+  const duration = (v) => /^\d+[smhd]$/.test(v ?? '') ? Number(v.slice(0, -1)) * ({ s: 1000, m: 60000, h: 3600000, d: 86400000 }[v.at(-1)]) : 0;
+  const timeouts = Object.values(cfg.conductor.profiles ?? {}).map((p) => duration(p?.attempt?.timeout));
+  for (const b of boardsOf(ctx)) try { timeouts.push(...ctx.api.loadBoard(b.dir).routines.map((r) => duration(r.header.timeout ?? '2h'))); } catch { /* board checks report unreadable boards */ }
+  const longest = Math.max(0, ...timeouts);
+  return cfg.max + longest > cfg.every
+    ? res('shift-pacing', 'warn', `shift_max ${cfg.max_text} plus longest attempt timeout exceeds shift_every ${cfg.every_text}`, 'shorten shift_max or the attempt timeout; an active run is never cut')
+    : res('shift-pacing', 'ok', `shifts every ${cfg.every_text}, open for ${cfg.max_text}`);
+}
+
 export const CHECKS = [
   ['runtime', checkRuntime],
   ['installed-copy', checkInstalledCopy],
@@ -752,5 +765,6 @@ export const CHECKS = [
   ['launch-templates', (ctx, loaded) => checkLaunch(ctx, loaded)],
   ['service-clone', checkServiceClone],
   ['conductor-install', checkConductorScheduler],
+  ['shift-pacing', checkPacing],
   ['boards', (ctx, loaded) => checkBoards(ctx, loaded)],
 ];

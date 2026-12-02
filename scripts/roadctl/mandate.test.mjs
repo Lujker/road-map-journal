@@ -37,6 +37,11 @@ function rig({ requires = MANDATE_REQUIRES, cards = true } = {}) {
   fs.writeFileSync(path.join(board, 'config.json'), JSON.stringify({ board_version: 1, title: 'App', status_map: {}, ...(requires ? { requires } : {}) }));
   const bin = installFakes(path.join(dir, 'bin'));
   const env = { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}`, HOME: dir, USERPROFILE: dir, USER: 'tester', XDG_STATE_HOME: path.join(dir, 'state'), XDG_CACHE_HOME: path.join(dir, 'cache'), XDG_CONFIG_HOME: path.join(dir, 'cfg'), ROADCTL_WORKSPACE: ws, ROADCTL_REGISTRY: NOREG, ROADCTL_DATE: '2026-11-10', ROADCTL_HOST: 'test-host', ...clock(T0) };
+  fs.mkdirSync(path.join(env.XDG_CONFIG_HOME, 'road-map-journal'), { recursive: true });
+  fs.writeFileSync(path.join(env.XDG_CONFIG_HOME, 'road-map-journal', 'conductor.json'), JSON.stringify({ templates: {}, service: { workspace: ws, shift_every: '3h', shift_max: '3h' } }), { mode: 0o600 });
+  fs.mkdirSync(path.join(env.XDG_CACHE_HOME, 'road-map-journal'), { recursive: true });
+  const t0 = Date.parse(T0);
+  fs.writeFileSync(path.join(env.XDG_CACHE_HOME, 'road-map-journal', 'limits.json'), JSON.stringify({ version: 1, providers: { claude: { provider: 'claude', kind: 'subscription', state: 'known', measured_at: new Date(t0).toISOString(), windows: [{ name: 'five_hour', used_percent: 0, resets_at: new Date(t0 + 5 * 3600000).toISOString() }, { name: 'seven_day', used_percent: 0, resets_at: new Date(t0 + 7 * 86400000).toISOString() }], source: 'fixture' } } }));
   delete env.FAKE_MODE;
   delete env.ROADCTL_UNATTENDED;
   delete env.ROADCTL_RUN_ID;
