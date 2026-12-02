@@ -323,6 +323,8 @@ export function checkPlan(plan, { board, mandate, reg = {} }) {
   if (plan.changes !== undefined) {
     if (!Array.isArray(plan.changes)) fileReasons.push({ code: 'active-change', text: 'changes must be a list' });
     else for (const c of plan.changes) {
+      const dependencies = c?.depends_on === undefined ? [] : Array.isArray(c.depends_on) ? c.depends_on : [c.depends_on];
+      if (dependencies.some((x) => typeof x !== 'string' || /[\u0000-\u001f\u007f]/.test(x))) fileReasons.push({ code: 'bad-dependency', text: 'change depends_on entries must be strings without control characters' });
       const card = board.cards.find((x) => x.header.id === c?.id), st = card && statusOf(board, card);
       if (card && replanPolicy({ ...c, status: st }) === 'checkpoint') fileReasons.push({ code: 'active-change', text: `${REASONS['active-change']}: ${clean(c.id, 30)}` });
     }

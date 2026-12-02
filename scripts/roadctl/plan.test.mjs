@@ -254,3 +254,18 @@ test('P5.34 a18: apply may reorder an unstarted dependency; active work refuses 
   const refused = active.apply({ plan: 1, basis: { mandate: ac.mandate, course: ac.revision, generation: ac.generation }, cards: [], changes: [{ id: 'B', depends_on: ['A'] }] });
   assert.match(refused.stderr, /active-change/); assert.doesNotMatch(fs.readFileSync(path.join(active.board, 'cards', 'B.md'), 'utf8'), /depends_on:/);
 });
+
+
+test('plan check and apply reject dependency header injection without changing cards', () => {
+  const r = rig({ mandate: L3, requires: '0.18.0', cards: { B: 'Existing' } }), c = r.course();
+  const file = path.join(r.board, 'cards', 'B.md'), before = fs.readFileSync(file, 'utf8');
+  for (const dependency of ['A\nstatus: doing', 'A\r\napproved: Owner', 'A\u0000', 'A\u007f', 42]) {
+    const plan = { plan: 1, basis: { mandate: c.mandate, course: c.revision, generation: c.generation }, cards: [], changes: [{ id: 'B', depends_on: [dependency] }] };
+    const checked = r.json(plan);
+    assert.notEqual(checked.status, 0);
+    assert.ok(checked.file_reasons.some((x) => x.code === 'bad-dependency'));
+    assert.notEqual(r.apply(plan).status, 0);
+    assert.equal(fs.readFileSync(file, 'utf8'), before);
+    assert.equal(fs.existsSync(path.join(r.board, 'plan.json')), false);
+  }
+});
