@@ -3464,7 +3464,7 @@ export async function tickCommand(flags, args, io, env = process.env, capture = 
     }
     let shift = null;
     let status = null;
-    for (const h of MODULE_REG.callHook('tick-admit', { agent, env, filter, items, limits, api: moduleApi() }, io)) {
+    for (const h of MODULE_REG.callHook('tick-admit', { agent, env, filter, items, limits, boardDirs: Object.fromEntries(boards.map((b) => [b.name, b.dir])), api: moduleApi() }, io)) {
       if (Array.isArray(h.value?.items)) items = h.value.items;
       if (h.value?.shift !== undefined) shift = h.value.shift;
       if (typeof h.value?.status === 'string') status = h.value.status;

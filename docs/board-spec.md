@@ -141,6 +141,8 @@ When the board exceeds `limits.board_bytes`, collapse in this order: `idea` and 
 
 One writer per card at a time. Two agents appending to one Log conflict in git. A `claim` (see Delegation) makes the writer explicit for a delegated card; if parallel writing on one card becomes real, move the Log to its own file with a union merge driver. Parallel work on one goal uses separate cards with `depends_on`, not several delegations on one card.
 
+Portfolio dependencies are a separate graph. Optional `config.json.portfolio_edges` entries connect stable `outcome` or `milestone` nodes only; an internal card id is never a cross-project dependency. Optional `config.json.portfolio` supplies the model-free project class and explicit focus/recovery/commitment facts used by multi-board `tick`; it does not approve work or widen any mandate.
+
 ## Delegation
 
 Any agent (Claude Code, Codex, Hermes) or a script can hand a card, or some of its criteria, to another executor and take the result back. The delegation lives **in the card**; no other store is needed and `roadctl` only automates the edits. One active delegation per card; for parallel work make separate cards and link them with `depends_on`.

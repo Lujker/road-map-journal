@@ -29,8 +29,8 @@ export const PROBLEM_KINDS = ['transient', 'permanent', 'unknown'];
 /** Outcomes of a run that did not finish by itself: they count as attempts when the same routine is offered again. */
 export const BAD_OUTCOMES = new Set(['crashed', 'failed', 'timeout', 'aborted']);
 /** The fields of a run record, in the order `roadctl runs --json` prints them. docs/roadctl.md describes each one. */
-export const RUN_FIELDS = ['run_id', 'kind', 'id', 'project', 'agent', 'model', 'host', 'source', 'started', 'finished', 'duration_s', 'outcome', 'reason', 'attempt', 'roadctl', 'usage', 'did', 'decisions', 'problems', 'needs_owner', 'not_checked', 'writes', 'ref', 'note', 'count', 'deadline', 'owner_answer_ids'];
-const DEFAULTS = { project: null, agent: null, model: null, host: null, source: 'agent', started: null, finished: null, duration_s: null, outcome: 'started', reason: null, attempt: 1, roadctl: null, usage: null, did: [], decisions: [], problems: [], needs_owner: null, not_checked: null, writes: [], ref: null, note: null, count: 1, deadline: null, owner_answer_ids: [] };
+export const RUN_FIELDS = ['run_id', 'kind', 'id', 'project', 'agent', 'model', 'host', 'source', 'started', 'finished', 'duration_s', 'outcome', 'reason', 'attempt', 'roadctl', 'usage', 'did', 'decisions', 'problems', 'needs_owner', 'not_checked', 'writes', 'ref', 'note', 'count', 'deadline', 'owner_answer_ids', 'execution_expected', 'execution_actual', 'execution_reason'];
+const DEFAULTS = { project: null, agent: null, model: null, host: null, source: 'agent', started: null, finished: null, duration_s: null, outcome: 'started', reason: null, attempt: 1, roadctl: null, usage: null, did: [], decisions: [], problems: [], needs_owner: null, not_checked: null, writes: [], ref: null, note: null, count: 1, deadline: null, owner_answer_ids: [], execution_expected: null, execution_actual: null, execution_reason: null };
 
 // ---------------------------------------------------------------- time, names, paths
 
@@ -260,6 +260,11 @@ export function beginRun(env, p) {
   if (!u.ok) return { status: 'unavailable', reason: u.reason };
   const r = withLedgerLock(env, () => {
     const runs = readRuns(env);
+    if (p.portfolio && p.kind === 'task') {
+      const active = [...runs.values()].filter((x) => x.kind === 'task' && x.outcome === 'started' && !isOverdue(x, p.now));
+      if (active.length >= 2) return { status: 'unavailable', reason: 'portfolio global writer slots are full (2/2)' };
+      if (active.some((x) => x.project === p.project)) return { status: 'unavailable', reason: `project ${cleanText(p.project, 60)} already has a writer (1/1)` };
+    }
     const key = runKey(p);
     const open = openRun(runs, key);
     if (open) {
@@ -272,6 +277,7 @@ export function beginRun(env, p) {
     let run_id = p.runId || runIdFor(key, p.anchor, attempt);
     for (let salt = 1; runs.has(run_id); salt++) run_id = runIdFor(key, p.anchor, `${attempt}.${salt}`);
     const rec = { event: 'begin', run_id, kind: p.kind, id: p.id, project: p.project ?? null, agent: p.agent, model: p.model ?? null, host: hostName(env), source: p.source ?? 'agent', started: isoAt(p.now), outcome: 'started', attempt, roadctl: p.version ?? null, deadline: p.deadlineMs ? isoAt(p.deadlineMs) : null };
+    if (p.execution) Object.assign(rec, { execution_expected: p.execution.expected, execution_actual: p.execution.actual, execution_reason: p.execution.reason });
     if (p.cardShift && Number.isFinite(Date.parse(p.cardShift))) rec.card_shift = p.cardShift;
     if (p.ownerAnswerIds?.length) {
       rec.owner_answer_ids = [...p.ownerAnswerIds];

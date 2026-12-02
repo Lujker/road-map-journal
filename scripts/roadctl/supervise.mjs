@@ -24,6 +24,7 @@ import { environmentGate, limitsOf, machineOf, needOf, reachability, selectCandi
 import { pauseLine, readPause } from './pause.mjs';
 import { acquireLock } from './state.mjs';
 import { appendLine, beginRun, cleanText, DEFAULT_TIMEOUT_MS, isoAt, ledgerPaths, nowMs, readRuns, recordSkip, runKey, summaryFields, usable, withLedgerLock } from './run-store.mjs';
+import { executionFingerprint } from './portfolio.mjs';
 
 export const LOG_LIMIT = 1024 * 1024;
 export const LOG_KEEP_MS = 30 * 86400e3;
@@ -485,7 +486,16 @@ async function runLocked(ctx, a, t, bdir, dir, lock, started) {
   const deadlineMs = now + t.timeout;
   // shortcut: beginRun (P5.1) marks an open run of another executor that is past its deadline as crashed and begins ours, so an executor that is still alive can run beside the command; closing it needs a liveness proof for runs nobody supervises, when P5.4 (HOLD) or P5.21 provides one
   const ownerAnswerIds = routineAnswerIds(ctx.flags['owner-answers'], board, t.id, api);
-  const begin = beginRun(env, { kind: t.kind, project: t.project, id: t.id, agent: a.as, model: t.model, source: 'supervisor', anchor: t.anchor, deadlineMs, now, version: api.VERSION, cardShift: t.kind === 'orchestrator' ? env.ROADCTL_CARD_SHIFT : null, ownerAnswerIds });
+  let execution = null;
+  if (auto?.reg) {
+    let provider = null;
+    try { provider = api.resolveTarget(a.as, auto.reg).provider; } catch { /* selection already failed closed above */ }
+    const contract = (model) => ({ agent: a.as, profile: auto.state.profile, provider, model, environment: auto.names?.ROADCTL_ENV ?? board?.cards.find((c) => c.header.id === t.id)?.header.env ?? 'local', access: [], effort: auto.names?.ROADCTL_EFFORT ?? '', timeout_s: Math.round(t.timeout / 1000) });
+    const expected = executionFingerprint(contract(auto.first ? t.model : auto.state.model));
+    const actual = executionFingerprint(contract(t.model));
+    execution = { expected, actual, reason: auto.first ? 'primary' : `approved fallback ${auto.state.strong?.profile ?? auto.state.profile}` };
+  }
+  const begin = beginRun(env, { kind: t.kind, project: t.project, id: t.id, agent: a.as, model: t.model, source: 'supervisor', anchor: t.anchor, deadlineMs, now, version: api.VERSION, cardShift: t.kind === 'orchestrator' ? env.ROADCTL_CARD_SHIFT : null, ownerAnswerIds, portfolio: true, execution });
   if (begin.status === 'unavailable') return { code: EXIT.usage, text: `the run ledger is not available (${begin.reason}); supervise needs it to know whether the command reported a result` };
   // an open run begun by `run begin` or a claim: nothing proves that its executor has stopped, so a second command does not start on top of it
   if (begin.status === 'already') return busyResult(ctx, a, t, `${key} already has an open run (${begin.run.run_id}, begun by ${begin.run.source ?? 'an agent'}); end it with run done, report or routine done, or wait for its deadline ${begin.run.deadline ?? ''}`.trim());

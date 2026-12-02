@@ -7,7 +7,7 @@ const keys = (value, expected, where, out) => {
 
 export function projectSnapshotProblems(value) {
   const out = [];
-  keys(value, ['snapshot', 'project', 'generated', 'cursor', 'course', 'milestone', 'active', 'next', 'graph', 'changes', 'problems', 'decisions', 'autonomy', 'recommendations'], 'snapshot', out);
+  keys(value, ['snapshot', 'project', 'generated', 'cursor', 'course', 'milestone', 'active', 'next', 'selection', 'graph', 'changes', 'problems', 'decisions', 'autonomy', 'recommendations'], 'snapshot', out);
   if (value?.snapshot !== 1) out.push('snapshot version must be 1');
   keys(value?.cursor, ['consumer', 'after', 'next'], 'cursor', out);
   keys(value?.graph, ['nodes', 'edges', 'blocked', 'critical_path'], 'graph', out);

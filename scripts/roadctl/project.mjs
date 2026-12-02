@@ -6,6 +6,7 @@ import { readCourse, previewCourse } from './course.mjs';
 import { boardEvents } from './digest.mjs';
 import { readMandate } from './mandate.mjs';
 import { ownerItems } from './owner-questions.mjs';
+import { selectCard } from './portfolio.mjs';
 
 export const PROJECT_SNAPSHOT_VERSION = 1;
 const sha = (value) => `sha256-v1:${crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex')}`;
@@ -53,6 +54,7 @@ export function projectSnapshot(board, { api, env, consumer = 'session', since }
   const completed = new Set(cards.filter((card) => card.status === 'done').map((card) => card.id));
   const next = cards.filter((card) => card.status === 'ready' && card.depends_on.every((id) => completed.has(id))).slice(0, 10);
   const ms = milestones(board, api), currentMilestone = ms.find((m) => m.header.milestone_done !== 'true') ?? null;
+  const cardChoice = selectCard(cards, currentMilestone ? String(currentMilestone.header.cards ?? '').split(',').map((x) => x.trim()).filter(Boolean) : cards.map((x) => x.id));
   const allEvents = boardEvents(board, env);
   const changes = allEvents.filter((event) => seen ? !seen.has(event.sig) : event.time > Date.parse(after)).map((event) => ({ id: event.sig, at: new Date(event.time).toISOString(), kind: event.kind, target: event.id, outcome: event.outcome, delivered: false }));
   const decisions = ownerItems(board, now, api).filter((item) => ['question', 'decision', 'review', 'approval', 'escalation', 'proposed', 'milestone', 'refused'].includes(item.type));
@@ -70,6 +72,7 @@ export function projectSnapshot(board, { api, env, consumer = 'session', since }
     milestone: currentMilestone ? { id: currentMilestone.header.id, title: currentMilestone.header.title ?? currentMilestone.header.id, cards: String(currentMilestone.header.cards ?? '').split(',').map((x) => x.trim()).filter(Boolean), waiting: currentMilestone.header.milestone_waiting === 'true' } : null,
     active,
     next,
+    selection: { project: projectOf(board), card: cardChoice.selected?.id ?? null, executor: null, explanation: cardChoice.selected ? `current milestone, dependencies satisfied, stable choice ${cardChoice.selected.id}` : 'no ready card in the current milestone; executor is selected only at the start gate' },
     graph: { nodes: cards.length, edges: cards.reduce((n, card) => n + card.depends_on.length, 0), blocked: cards.filter((card) => card.blocked).map((card) => card.id), critical_path: currentMilestone ? String(currentMilestone.header.cards ?? '').split(',').map((x) => x.trim()).filter(Boolean) : [] },
     changes,
     problems,
@@ -81,7 +84,7 @@ export function projectSnapshot(board, { api, env, consumer = 'session', since }
 
 export function projectProjection(snapshot, view) {
   if (!['skill', 'telegram', 'tui'].includes(view)) throw new Error('view must be skill, telegram or tui');
-  return { projection: 1, view, snapshot_version: snapshot.snapshot, project: snapshot.project, cursor: snapshot.cursor, sections: ['course', 'milestone', 'active', 'next', 'graph', 'changes', 'problems', 'decisions', 'autonomy', 'recommendations'] };
+  return { projection: 1, view, snapshot_version: snapshot.snapshot, project: snapshot.project, cursor: snapshot.cursor, sections: ['course', 'milestone', 'active', 'next', 'selection', 'graph', 'changes', 'problems', 'decisions', 'autonomy', 'recommendations'] };
 }
 
 function typedProposal(board, input, api) {
