@@ -38,6 +38,9 @@ const CHECKS = {
   count: (v) => Number.isInteger(v) && v >= 1,
   deadline: isoOrNull,
   owner_answer_ids: strList,
+  execution_expected: (v) => v === null || isObj(v),
+  execution_actual: (v) => v === null || isObj(v),
+  execution_reason: strOrNull,
 };
 
 export function runRecordProblems(r) {

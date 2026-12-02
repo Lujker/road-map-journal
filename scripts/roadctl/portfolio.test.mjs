@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import test from 'node:test';
-import { admitCurrentMilestone, admitPortfolio, approvedExecution, encodeExecutionContract, executionApprovalHash, executionDecision, selectCard, selectProject, validatePortfolioEdges } from './portfolio.mjs';
+import { admitPortfolio, approvedExecution, encodeExecutionContract, executionApprovalHash, executionDecision, selectCard, selectProject, validatePortfolioEdges } from './portfolio.mjs';
 import { beginRun } from './run-store.mjs';
 import { fileURLToPath } from 'node:url';
 import { approvalHash } from './approval-hash.mjs';
@@ -73,13 +73,20 @@ test('P5.56 a2/a3: current milestone, dependencies, downstream/risk tie-break an
   assert.match(validatePortfolioEdges([{ from: { kind: 'card' }, to: { kind: 'card' } }])[0], /not cards/);
 });
 
-test('P5.56 a2: real start gate admits only the deterministic card of the current milestone', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'portfolio-milestone-')), dir = path.join(root, 'milestones'); fs.mkdirSync(dir);
-  fs.writeFileSync(path.join(dir, 'M1.md'), '---\nid: M1\ncards: A, B\n---\n');
-  const wrap = (id, status, depends_on = '') => ({ header: { id, status, depends_on } });
-  const board = { dir: root, config: { status_map: {} }, cards: [wrap('D', 'done'), wrap('A', 'ready'), wrap('B', 'ready', 'D'), wrap('Z', 'ready', 'B')] };
-  assert.deepEqual(admitCurrentMilestone({ board, card: board.cards[2] }), {});
-  assert.match(admitCurrentMilestone({ board, card: board.cards[1] }).reason, /selects B/);
+test('P5.56 a2: normal tick ranks only queue-eligible cards in the current portfolio milestone', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'portfolio-milestone-')), board = path.join(root, 'project', 'board');
+  fs.mkdirSync(path.join(board, 'cards'), { recursive: true }); fs.mkdirSync(path.join(board, 'milestones'));
+  fs.writeFileSync(path.join(board, 'config.json'), JSON.stringify({ portfolio: { class: 'active' }, autonomy: { enabled: true, queue: ['Z', 'A', 'B'] } }));
+  const card = (id, extra = '') => `---\nid: ${id}\ntitle: ${id}\nstatus: ready\napproved: Owner, 2026-12-02, scope=implementation+auto, source=test\n${extra}---\n\n## Goal\nWork\n\n## Acceptance\n- [ ] a1: done\n`;
+  fs.writeFileSync(path.join(board, 'cards', 'A.md'), card('A', 'risk: 1\n'));
+  fs.writeFileSync(path.join(board, 'cards', 'B.md'), card('B', 'risk: 2\n'));
+  fs.writeFileSync(path.join(board, 'cards', 'Z.md'), card('Z'));
+  fs.writeFileSync(path.join(board, 'milestones', 'M1.md'), '---\nid: M1\ncards: A, B\n---\n');
+  const registry = path.join(root, 'registry.json'); fs.writeFileSync(registry, JSON.stringify({ version: 1, providers: { free: { kind: 'api' } }, agents: { 'orch@home': { provider: 'free', roles: ['orchestrator'], budget: true } } }));
+  const env = { ...process.env, HOME: root, XDG_STATE_HOME: path.join(root, 'state'), ROADCTL_REGISTRY: registry };
+  const result = spawnSync(process.execPath, [CLI, 'tick', '--as', 'orch@home', '--board', board, '--no-pull', '--json'], { env, encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.deepEqual(JSON.parse(result.stdout).items.filter((x) => x.kind === 'START').map((x) => x.id), ['B']);
 });
 
 test('P5.56 a6: canonical fingerprint keeps primary, records an approved fallback and rejects drift', () => {

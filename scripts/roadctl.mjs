@@ -59,6 +59,9 @@ try {
 let COURSE = null;
 try { COURSE = await import('./roadctl/course.mjs'); }
 catch (e) { if (e?.code !== 'ERR_MODULE_NOT_FOUND' || e.url !== new URL('./roadctl/course.mjs', import.meta.url).href) throw e; }
+let PORTFOLIO = null;
+try { PORTFOLIO = await import('./roadctl/portfolio.mjs'); }
+catch (e) { if (e?.code !== 'ERR_MODULE_NOT_FOUND' || e.url !== new URL('./roadctl/portfolio.mjs', import.meta.url).href) throw e; }
 
 // seam (P5.28): the state directory and the lock helper live in scripts/roadctl/state.mjs (one definition for the core and the modules).
 // seam (P5.28): lone-copy fallback: a copy of this file without its roadctl/ folder uses the small inline versions below, with the same paths and the same
@@ -755,14 +758,24 @@ function mandateStart(board) {
     const b = approvalBasis(board, c, 'start');
     if (b.ok && !startRefusals(board, c, { id: c.header.id, status: 'ready' }).length) found.push({ id: c.header.id, title: c.header.title, rank: b.rank });
   }
-  return found.sort((a, b) => a.rank - b.rank || naturalCompare(a.id, b.id))[0] ?? null;
+  found.sort((a, b) => a.rank - b.rank || naturalCompare(a.id, b.id));
+  return rankedMilestoneStart(board, found);
+}
+
+/** Preserve legacy queue/mandate order unless a current milestone narrows and ranks the eligible set. */
+function rankedMilestoneStart(board, eligible) {
+  if (!eligible.length) return null;
+  if (!board.config.portfolio || !fs.existsSync(path.join(board.dir, 'milestones'))) return eligible[0];
+  if (!PORTFOLIO) return eligible[0];
+  const selected = PORTFOLIO.boardCardSelection(board, eligible.map((x) => x.id)).selected;
+  return eligible.find((x) => x.id === selected?.id) ?? null;
 }
 
 /** The card `agent` would START on this board now (the first eligible queued card), or null. This is the only source of START items. */
 export function autonomyStart(board, agent, reg = null) {
   const au = autonomyOf(board);
   if (!au.enabled || !autonomyAllows(au, agent, reg)) return null;
-  return autonomyRows(board, au).find((r) => r.eligible) ?? null;
+  return rankedMilestoneStart(board, autonomyRows(board, au).filter((r) => r.eligible));
 }
 
 /** The exact read-only START candidate used by tick and snapshots. */
