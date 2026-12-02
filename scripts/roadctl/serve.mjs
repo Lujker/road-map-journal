@@ -150,6 +150,7 @@ async function serveCommand(ctx) {
       const r = child(['launch', '--routine', item.id, '--json', '--board', board], { env, cwd: service.workspace });
       return r.status === 0 ? json(r) : null;
     };
+    let cardShiftStart;
     const describeService = (_p, stdin, board, decisions) => {
       const paths = decisions.filter((i) => i.kind === 'TAKE').map((i) => {
         const card = ctx.api.loadBoard(snapshotBoard(i)).cards.find((c) => c.header.id === i.id);
@@ -167,6 +168,7 @@ async function serveCommand(ctx) {
       const keep = new Set(['HOME', 'PATH', 'LANG', 'XDG_STATE_HOME', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'ROADCTL_WORKSPACE', 'ROADCTL_REGISTRY', 'ROADCTL_NOW', 'ROADCTL_DATE', 'ROADCTL_HOST', ...(d.env ?? [])]);
       const runEnv = Object.fromEntries(Object.entries(env).filter(([name]) => keep.has(name)));
       runEnv.ROADCTL_UNATTENDED = '1';
+      if (d.kind === 'orchestrator' && cardShiftStart) runEnv.ROADCTL_CARD_SHIFT = cardShiftStart;
       const r = child([...d.supervise_argv, ...d.argv], { env: runEnv, cwd: service.workspace, input: d.stdin });
       if (r.status !== 0) throw new Error(clean(r.stderr || r.stdout || 'supervise refused'));
     };
@@ -180,6 +182,7 @@ async function serveCommand(ctx) {
       const state = limits.result?.state === 'not-applicable' ? 'not-applicable' : 'allowed';
       const paced = admitPacing({ items: [item], limits: { provider: limits.provider, state, evaluation: limits.evaluation }, env, record: false });
       if (!paced.items.length) return { skip: true, reason: paced.status ?? 'shift pacing closed' };
+      if (paced.shift) cardShiftStart = paced.shift.start;
       return item.kind === 'TAKE' ? environmentGate(ctx.api, env, ctx.api.loadBoard(board), { kind: 'task', id: item.id }, profile.agent) : null;
     };
     try { result = await routeSnapshot(tick.snapshot, { profile, describeRoutine, describeService, paused, supervise, checkDecision }); }

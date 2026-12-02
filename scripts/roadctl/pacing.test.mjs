@@ -73,7 +73,14 @@ test('P5.39 a4-a8: actual tick, serve, daily summary and doctor keep stricter ga
     assert.equal(x.status, 0, x.stderr); // its real tick is closed, so nothing can bypass through the normal unattended entry point
     x = r.run(['digest', '--daily', '--all']);
     assert.equal(x.status, 0, x.stderr);
-    assert.match(x.stdout, /shifts: worked 1/);
+    assert.match(x.stdout, /shifts: worked 0, time 0s/);
+    const started = '2026-11-11T12:01:00Z', finished = '2026-11-11T12:04:00Z';
+    const run = { kind: 'orchestrator', id: 'codex@test', started, finished, outcome: 'ok' };
+    const records = [{ ...run, run_id: 'paced', card_shift: '2026-11-11T12:00:00.000Z' }, { ...run, run_id: 'request-only' }];
+    fs.writeFileSync(path.join(r.state, 'road-map-journal', 'runs.jsonl'), records.map(record => JSON.stringify(record)).join('\n'));
+    x = r.run(['digest', '--daily', '--all']);
+    assert.equal(x.status, 0, x.stderr);
+    assert.match(x.stdout, /shifts: worked 1, time 180s/);
     assert.match(x.stdout, /provider-window delta/);
     x = r.run(['doctor']);
     assert.equal(x.status, 0, x.stderr);

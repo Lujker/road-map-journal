@@ -1,6 +1,7 @@
 // Local shift pacing for unattended card work (P5.39).
 import fs from 'node:fs';
 import path from 'node:path';
+import { readRuns, nowMs } from './run-store.mjs';
 import { readConductor } from './launch.mjs';
 import { acquireLock, stateDir } from './state.mjs';
 
@@ -47,12 +48,11 @@ export function admitPacing({ items, limits, env = process.env, record = true })
   try {
     const state = read(env);
     const key = `${limits.provider}/${shift.start}`;
-    const rec = state.shifts[key] ?? { provider: limits.provider, start: shift.start, open_until: shift.open_until, first_work_at: null, last_work_at: null, pace_stops: 0, windows: Object.fromEntries(limits.evaluation.windows.map((w) => [w.name, { start_used: w.used_percent, last_used: w.used_percent, resets_at: w.resets_at, reserve: w.reserve, ceiling: ceilingOf(w, s.start, cfg) }])) };
+    const rec = state.shifts[key] ?? { provider: limits.provider, start: shift.start, open_until: shift.open_until, pace_stops: 0, windows: Object.fromEntries(limits.evaluation.windows.map((w) => [w.name, { start_used: w.used_percent, last_used: w.used_percent, resets_at: w.resets_at, reserve: w.reserve, ceiling: ceilingOf(w, s.start, cfg) }])) };
     for (const w of limits.evaluation.windows) if (rec.windows[w.name]) rec.windows[w.name].last_used = w.used_percent;
     const paced = limits.evaluation.windows.filter((w) => rec.windows[w.name] && w.used_percent >= rec.windows[w.name].ceiling);
     shift.ceilings = Object.entries(rec.windows).map(([name, w]) => ({ name, used_percent: w.last_used, ceiling_percent: w.ceiling, reserve: w.reserve, resets_at: w.resets_at }));
     if (paced.length) { if (record && !rec.pace_stops) rec.pace_stops = 1; shift.state = 'closed'; shift.reason = `pace ceiling reached: ${paced.map((w) => w.name).join(',')}`; }
-    else if (record) { rec.first_work_at ??= iso(now); rec.last_work_at = iso(now); }
     state.shifts[key] = rec;
     for (const k of Object.keys(state.shifts)) if (Date.parse(state.shifts[k].start) < now - 8 * 86400000) delete state.shifts[k];
     if (record) write(env, state);
@@ -61,11 +61,22 @@ export function admitPacing({ items, limits, env = process.env, record = true })
 }
 
 export function pacingDaily(env = process.env, since = Date.now() - 86400000) {
-  const rows = Object.values(read(env).shifts).filter((r) => Date.parse(r.start) >= since && r.first_work_at);
-  if (!rows.length) return null;
+  const rows = Object.values(read(env).shifts).filter((r) => Date.parse(r.start) >= since);
+  const now = nowMs(env);
+  const worked = new Set();
+  let elapsed = 0;
+  for (const run of readRuns(env, { includeCardShift: true }).values()) {
+    if (!run.card_shift) continue;
+    const start = Math.max(since, Date.parse(run.started));
+    const end = Math.min(now, run.finished ? Date.parse(run.finished) : Date.parse(run.deadline));
+    if (!Number.isFinite(end) || !(end >= start)) continue;
+    worked.add(run.card_shift);
+    elapsed += end - start;
+  }
+  if (!rows.length && !worked.size) return null;
   const deltas = {};
   for (const r of rows) for (const [name, w] of Object.entries(r.windows)) deltas[name] = Math.round(((deltas[name] ?? 0) + w.last_used - w.start_used) * 100) / 100;
-  return { shifts: rows.length, seconds: Math.round(rows.reduce((n, r) => n + Math.max(0, (Date.parse(r.last_work_at) - Date.parse(r.first_work_at)) / 1000), 0)), deltas, pace_stops: rows.reduce((n, r) => n + r.pace_stops, 0) };
+  return { shifts: worked.size, seconds: Math.round(elapsed / 1000), deltas, pace_stops: rows.reduce((n, r) => n + r.pace_stops, 0) };
 }
 
 export default { name: 'pacing', hooks: { 'tick-admit': admitPacing } };

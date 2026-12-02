@@ -196,7 +196,7 @@ export function foldRuns(lines) {
 }
 
 /** Run records of both generations, with the live counter of folded skips from ticks.state.json. Map run_id -> record (complete records only). */
-export function readRuns(env = process.env) {
+export function readRuns(env = process.env, { includeCardShift = false } = {}) {
   const p = ledgerPaths(env);
   const folded = foldRuns([...readJsonl(p.runsPrev), ...readJsonl(p.runs)]);
   const state = readState(env);
@@ -207,6 +207,7 @@ export function readRuns(env = process.env) {
   const out = new Map();
   for (const [id, rec] of folded) {
     const n = normalize(rec);
+    if (n && includeCardShift && rec.card_shift) n.card_shift = rec.card_shift;
     if (n) out.set(id, n);
   }
   return out;
@@ -271,6 +272,7 @@ export function beginRun(env, p) {
     let run_id = p.runId || runIdFor(key, p.anchor, attempt);
     for (let salt = 1; runs.has(run_id); salt++) run_id = runIdFor(key, p.anchor, `${attempt}.${salt}`);
     const rec = { event: 'begin', run_id, kind: p.kind, id: p.id, project: p.project ?? null, agent: p.agent, model: p.model ?? null, host: hostName(env), source: p.source ?? 'agent', started: isoAt(p.now), outcome: 'started', attempt, roadctl: p.version ?? null, deadline: p.deadlineMs ? isoAt(p.deadlineMs) : null };
+    if (p.cardShift && Number.isFinite(Date.parse(p.cardShift))) rec.card_shift = p.cardShift;
     if (p.ownerAnswerIds?.length) {
       rec.owner_answer_ids = [...p.ownerAnswerIds];
       if (Buffer.byteLength(JSON.stringify(rec)) >= MAX_LINE) return { status: 'unavailable', reason: 'the run and its answer IDs do not fit in the ledger' };
