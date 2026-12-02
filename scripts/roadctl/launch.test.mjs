@@ -467,3 +467,25 @@ test('P5.7: launch is read only in the help, has complete help and the usage err
   assert.equal(bad.status, 2);
   assert.match(bad.stderr, /roadctl launch --routine ID.*--card ID --profile NAME/);
 });
+
+
+test('automatic start rechecks dependencies changed during environment probing', FAKES_SKIP, withRig((r) => {
+  assert.equal(spawnSync('git', ['init', '-q'], { cwd: r.ws }).status, 0);
+  const cardFile = path.join(r.board, 'cards', fs.readdirSync(path.join(r.board, 'cards')).find((x) => x.startsWith('W-1')));
+  fs.writeFileSync(cardFile, fs.readFileSync(cardFile, 'utf8').replace('status: done', 'status: ready').replace('scope=implementation,', 'scope=implementation+auto,').replace(/depends_on:.*\n/, '').replace('status: ready', 'status: ready\ndepends_on: DEP\nenv: remote'));
+  const dep = path.join(r.board, 'cards', 'DEP.md');
+  fs.writeFileSync(dep, '---\nid: DEP\ntitle: Dependency\nstatus: done\n---\n');
+  fs.writeFileSync(r.env.ROADCTL_REGISTRY, JSON.stringify({ version: 1, agents: { [ME]: { machine: 'home', host: 'claude-code', roles: ['worker'] }, 'owner@local': { host: 'claude-code', roles: ['orchestrator'] } }, environments: { remote: { machine: 'work', placement: 'remote-access', access: [{ from: 'home', ssh: 'fake-host' }] } } }));
+  r.ok(['delegate', CARD, '--to', ME, '--by', 'owner@local', '--board', r.board]);
+  const probe = path.join(r.dir, 'probe.cjs');
+  fs.writeFileSync(probe, `const fs=require('fs'); const p=${JSON.stringify(dep)}; fs.writeFileSync(p,fs.readFileSync(p,'utf8').replace('status: done','status: ready'));`);
+  const bin = installFakes(path.join(r.dir, 'probe-bin'), { extra: { ssh: `exec '${process.execPath}' '${probe}'` } });
+  r.env.PATH = bin + path.delimiter + r.env.PATH;
+  const marker = path.join(r.dir, 'started'), worker = path.join(r.dir, 'worker.cjs');
+  fs.writeFileSync(worker, `require('fs').writeFileSync(${JSON.stringify(marker)},'started')`);
+  r.writeConductor({ version: 1, templates: { 'claude-code': { argv: [process.execPath, worker] } }, profiles: PROFILES });
+  const result = r.roadctl(['supervise', '--card', CARD, '--auto-profile', 'worker', '--board', r.board]);
+  assert.equal(result.status, 4, result.stderr);
+  assert.match(result.stderr + result.stdout, /dependency is no longer satisfied before start/);
+  assert.equal(fs.existsSync(marker), false);
+}));

@@ -479,6 +479,8 @@ async function runLocked(ctx, a, t, bdir, dir, lock, started) {
     const card = current.cards.find((c) => c.header.id === t.id);
     const check = card && api.claimable(current, card, a.as, auto.reg);
     if (!card || check?.reasons?.length) return { code: EXIT.notStarted, text: `the card is no longer startable${check?.reasons?.length ? `: ${check.reasons.join('; ')}` : ''}` };
+    const byId = new Map(current.cards.map((c) => [c.header.id, c]));
+    if (String(card.header.depends_on ?? '').split(/[\s,]+/).filter(Boolean).some((id) => !api.depMet(current, card, id, byId))) return { code: EXIT.notStarted, text: 'a card dependency is no longer satisfied before start' };
   }
   const deadlineMs = now + t.timeout;
   // shortcut: beginRun (P5.1) marks an open run of another executor that is past its deadline as crashed and begins ours, so an executor that is still alive can run beside the command; closing it needs a liveness proof for runs nobody supervises, when P5.4 (HOLD) or P5.21 provides one
