@@ -4,7 +4,7 @@ The project's current development plan, not a promise of delivery dates. Evidenc
 
 ## Current state
 
-**2026-12-02 · Stage 4, continuous execution.** The stage 3 course, rolling planner and project snapshot are complete. The bounded conductor, shift pacing and portfolio selection are on main. The next core deliverables are routine triggers (P5.11), routine policy (P5.57) and liveness reporting (P5.30). Release-candidate and pilot acceptance remain open.
+**2026-12-02 · Stage 4, continuous execution.** The stage 3 course, rolling planner and project snapshot are complete. The bounded conductor, shift pacing and portfolio selection are on main. Before further stage 4 development, hold a design review with the owner covering autonomy boundaries, how the bot runs on the computer, routine tasks, user communication channels and related operational questions. After that review, the next core deliverables are routine triggers (P5.11), routine policy (P5.57) and liveness reporting (P5.30). Release-candidate and pilot acceptance remain open.
 
 The portable skill, documentation in English and Russian, an update script and proposed evaluation scenarios are published. Installation, discovery and explicitly requested skill use were checked on several hosts; automatic activation, behavior on long-running projects and independent user feedback remain open.
 
@@ -156,6 +156,6 @@ P5.37 follows P5.11 when a one-shot check is needed. P5.38 follows a stable pilo
 
 ## Queue
 
-P5.11 is the next core card. P5.30 can run in parallel. P5.57 follows P5.11. Separately, P1.1 collects owner feedback, P5.53 addresses handoffs and log truncation, and P4.6 awaits the owner’s launcher decision. Broader P0.1 evaluation remains deferred.
+The next step is the stage 4 design review with the owner. P5.11 is the first development card after that discussion. P5.30 can run in parallel. P5.57 follows P5.11. Separately, P1.1 collects owner feedback, P5.53 addresses handoffs and log truncation, and P4.6 awaits the owner’s launcher decision. Broader P0.1 evaluation remains deferred.
 
 **Stage 2 history.** Stage 2 was approved by the owner on 2026-11-14 together with acceptance of stages 0–1 (P5.1, P5.5, P5.10, P5.13, P5.14) and 2.0 (P5.28); P5.16, P5.9, line A step P5.2 and line B step P5.15 were accepted on 2026-11-16 (P5.2 criterion on shared attempt limits moved to P5.7); P5.7 (line A) and P5.33 (line B) followed on the same day; P5.3 also; P5.27 also; P5.23 also; P5.6 and the P5.34 early slice also, completing the implementation for stage 2. On 2026-11-27 the owner waived the live L2 scenario (P5.34 a13) and closed stage 2. The 2026-11-14 planning revision and early L2 slice, and the 2026-11-15 revision (always-on comparison), do not start development or authorize model runs.
