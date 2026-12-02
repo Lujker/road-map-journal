@@ -800,12 +800,13 @@ Optional `service.max_starts_per_hour` maps agent names to positive integer limi
 
 **Format.** `conductor.json` is local to a machine, not part of a board: no card, routine or `config.json` key was added, so no board needs a new `requires`. The public `tick --json` contract is unchanged. `VERSION` is 0.7.0 so that a launcher can require a copy that has `routine launch`, `supervise --stdin` and `--model`.
 
-## Plan check (`roadctl plan check`, P5.34 early slice)
+## Rolling plan (`roadctl plan check|apply`, P5.34)
 
-`roadctl plan check FILE [--json]` reads one **proposal file** (JSON) and says what would become of each card. It is read only: no model, no network, no write, no start (hidden from the overview, like `stats`). The same file is meant for a collaborative session (L2), a future planner run on a mandate (L3) and a future request from the channel (P5.36): one format, no second planner. Writing cards from the proposal (`plan apply`) and the planner launcher are not built; milestones can be recorded separately with `roadctl milestone add`; the owner creates the cards with the existing `new` and fills them from the file. A walk-through for the owner: [plan-check-runbook.md](plan-check-runbook.md).
+`roadctl plan check FILE [--json]` is read only: no model, network, write or start. `roadctl plan apply FILE --as AGENT` on a board requiring 0.18.0 validates the whole package again, checks its mandate/course/generation basis and writes cards, milestones and `plan.json` through one recoverable transaction. Repeating the same package is a no-op; another non-conflicting package in the same course generation may replenish the ready buffer. A stale basis, duplicate, invalid last item or conflicting file refuses before publication. A crash leaves a transaction journal which the next apply finishes before doing anything else.
 
 ```text
 { "plan": 1, "source": "collab",                       // collab | mandate | channel (informational)
+  "basis": { "mandate": "sha256-v1:...", "course": "sha256-v1:...", "generation": 3 },
   "cards": [ { "key": "c1", "title": "...", "goal": "...",
                "criteria": [ { "id": "a1", "text": "...", "check": "test: node --test scripts/x.test.mjs" } ],
                "kind": "fix", "size": "S",              // mandate kinds, S | M | L
@@ -813,7 +814,9 @@ Optional `service.max_starts_per_hour` maps agent names to positive integer limi
                "effects": "scripts/ only", "stop_conditions": "stop on a red test",
                "depends_on": ["c0", "P5.2"],            // keys of this file or existing card ids
                "roadmap": "P5.34", "mandate_goal": "G1" } ],   // one of the two is required
-  "milestones": [ { "title": "...", "cards": ["c1"], "meaning": "...", "goal_check": "how the overall goal is checked" } ] }
+  "milestones": [ { "id": "M3", "title": "...", "cards": ["c1"], "meaning": "...", "goal_check": "how the overall goal is checked" } ],
+  "horizon": { "current": ["c1"], "next": ["coarse risk outcome"], "later": ["late outcome"] },
+  "review": { "author_model": "...", "reviewer_model": "...", "result": "pass", "blockers": [], "package_hash": "sha256-v1:..." } }
 ```
 
 A check method is `test`, `command`, `inspect`, `review` or `owner`, then `:` and what is run or looked at. Per card the result is **refused** (a reason from the table), **proposed** (valid, grants nothing) or **in-mandate** (see below). The file is `proposed` as a whole when no card is refused (exit 0), else `refused` (exit 1). `--json` has `cards[]` (`key`, `title`, `result`, `reasons`, `notes`), `file_reasons`, `limit`, `milestones`, `mandate`, `summary` and the table `reasons_table`; the text output ends with the table of the reasons that occurred.
@@ -833,7 +836,9 @@ A check method is `test`, `command`, `inspect`, `review` or `owner`, then `:` an
 
 **What is not a refusal.** A kind or size outside the mandate (`kinds`, `max_size`), no kind or size, an unknown size (it is never turned into S), and a missing, template (`TBD`, `(...)`, `none`) or unknown `env`, `role`, `effects`, `stop_conditions` or check method leave a valid proposal with a note. None of it is ever permission. **Without a mandate, at L1 or L2, or with a mandate that is not approved, was changed after approval or is malformed, no card is better than "proposed"** (the card path stays `approve` by the owner). Only an approved, unchanged L3 or L4 mandate gives "in-mandate", and only for a card whose kind and size are inside it, that links a mandate goal and has a defined environment (the registry is consulted when it describes environments and roles), role, effects, stop conditions and check methods. "In-mandate" is not ready and not taken: the full admission (dependencies done, the budget, the labelled Plan lines) is made at START and `delegate`, and `by_mandate` is written there, never by the check.
 
-**What the check does not judge.** Form and mechanical limits only: it does not know whether a size, an effect or a criterion is true, whether a ROADMAP item exists, or whether `## Forbidden` is respected; that stays with the owner's review and the check afterwards. A milestone is checked for form (its own `goal_check` is required, since closed cards alone do not prove the overall goal); recording it is a separate milestone action; the plan check does not write it.
+**Apply and review.** An in-mandate card becomes `ready`, but gets no `by_mandate`; START performs the current full admission and records it. Other valid cards become `idea` with `proposed: <mandate hash>` and appear in inbox/daily digest. They are discussed with the owner through the grilling interview; planner questions carry both `prompt` and `recommendation`. A milestone package activates only with a fresh independent review by a different known canonical model, result `pass`, and no blockers. Same, unknown or ambiguous models fail closed. Current-horizon cards are detailed; `next` and `later` may stay coarse. Only unstarted cards inside the agreed result may have dependencies reordered automatically; active work needs a checkpoint, history is preserved, and a changed milestone result or critical path stays a proposal.
+
+With `config.json` `planner: {"agent":"AGENT","ready_buffer":2,"every_days":7}`, `tick` emits one `PLANNER` item when the buffer is low or completion/return/dependency/failure/course/milestone/periodic signals are due. Signals coalesce into one item. `serve --once` groups it into one supervised orchestrator run, so the normal pause, limits and machine/hourly locks still apply. ROADMAP and card bodies are serialized as untrusted data in the planner item; roadctl itself never calls a model or the network.
 
 **Size and splitting.** S, M and L are a rubric for the author (S one bounded, clear result; M one goal across components, with a reason it cannot be split; L composite, split before unattended work), not a count of criteria and not a safety class. A simple task stays one card. A big one is split by results that can each be checked, with `depends_on`, without duplicating existing cards and without artificial pieces. Parallel work gets its change boundaries in the Delegation section; there is no file-overlap analysis or scoring. **Size never chooses a model**: the executor comes from the profile, suitability and availability (`roadctl candidates`, P5.23), and `tick` and `delegate` do not choose it.
 
