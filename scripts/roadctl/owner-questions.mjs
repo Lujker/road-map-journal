@@ -342,8 +342,8 @@ export function ownerItems(board, time, api) {
       const scope = (Array.isArray(q.scope) && q.scope.length ? q.scope : areasOfCard(item)).join('+') || 'card';
       items.push({ type: q.state === 'waiting' ? 'question' : 'decision', target: item.header.id, question: q, ...(q.state === 'decided' ? { undoable } : {}), hash: sha(content), confirmation: `${verb} ${item.header.id}/${q.id}: ${item.header.id} "${asLine(item.header.title ?? '')}" scope=${scope} hash=${sha(content).slice(0, 12)}`, quote: q.prompt });
     }
-    if (board.cards.includes(item) && ['review', 'ready', 'proposed'].includes(item.header.status)) {
-      const type = item.header.status === 'proposed' ? 'proposed' : item.header.kind === 'milestone' && item.header.status === 'review' ? 'milestone' : item.header.status === 'review' ? 'review' : (!item.header.approved ? 'approval' : null);
+    if (board.cards.includes(item) && (['review', 'ready', 'proposed'].includes(item.header.status) || item.header.proposed)) {
+      const type = item.header.proposed || item.header.status === 'proposed' ? 'proposed' : item.header.kind === 'milestone' && item.header.status === 'review' ? 'milestone' : item.header.status === 'review' ? 'review' : (!item.header.approved ? 'approval' : null);
       if (type && !deferred(type)) {
         const hash = sha(raw);
         const scope = areasOfCard(item).join('+') || 'card';

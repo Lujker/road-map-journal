@@ -35,6 +35,16 @@ test('P5.25 a1: every RUN is separate and up to three non-RUN decisions share on
   assert.deepEqual(result.started.map((x) => x[2]), ['r1', 'r2', 'c1', 'c2', 'c3']);
 });
 
+test('P5.34 a7/a15/a20: coalesced planner triggers make one supervised orchestrator run', async () => {
+  const calls = [], item = { kind: 'PLANNER', project: 'one', id: 'rolling-planner', reasons: ['ready-buffer', 'periodic', 'course'] };
+  const result = await routeSnapshot({ prompt: 'planner data', boardDirs: { one: '/boards/one' }, items: [item] }, {
+    profile: { agent: 'conductor@host' }, paused: () => false, describeRoutine: () => assert.fail(),
+    describeService: (_profile, stdin) => ({ kind: 'orchestrator', stdin }), supervise: (d) => calls.push(d),
+  });
+  assert.equal(calls.length, 1); assert.equal(calls[0].stdin, 'planner data');
+  assert.deepEqual(result.started, [['PLANNER', 'one', 'rolling-planner']]);
+});
+
 test('P5.25 a2 CLI: a project symlink cannot escape the service clone before tick', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rc-serve-symlink-'));
   const workspace = path.join(dir, 'service');

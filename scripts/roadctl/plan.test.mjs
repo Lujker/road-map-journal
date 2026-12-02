@@ -8,7 +8,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { HASH_KEY, approvalHash } from './approval-hash.mjs';
-import { DEFAULT_MAX_CARDS } from './plan.mjs';
+import { checkPlan, coalescePlannerTriggers, DEFAULT_MAX_CARDS, planPackageHash, replanPolicy } from './plan.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const SELF = path.join(here, '..', 'roadctl.mjs');
@@ -38,7 +38,16 @@ function rig({ mandate, cards = {}, reg, requires = '0.8.0' } = {}) {
   };
   const json = (plan) => { const r = check(plan, ['--json']); return { status: r.status, ...JSON.parse(r.stdout) }; };
   const mandateCheck = () => spawnSync(process.execPath, [SELF, 'mandate', 'check', '--board', board], { cwd: dir, encoding: 'utf8', env });
-  return { check, json, board, mandateCheck };
+  const cli = (args, over = {}) => spawnSync(process.execPath, [SELF, ...args, '--board', board], { cwd: dir, encoding: 'utf8', env: { ...env, ...over } });
+  const course = () => {
+    const f = path.join(dir, 'course-proposal.json'); fs.writeFileSync(f, JSON.stringify({ course: 1, objective: 'ship', added: [], deferred: [] }));
+    const preview = cli(['course', 'preview', f, '--json']); assert.equal(preview.status, 0, preview.stderr);
+    const token = JSON.parse(preview.stdout).confirmation_hash;
+    const confirmed = cli(['course', 'confirm', f, '--hash', token, '--by', 'Owner']); assert.equal(confirmed.status, 0, confirmed.stderr);
+    return JSON.parse(cli(['course', 'show']).stdout).course.current;
+  };
+  const apply = (plan, over = {}) => { const f = path.join(dir, 'apply.json'); fs.writeFileSync(f, JSON.stringify(plan)); return cli(['plan', 'apply', f, '--as', 'planner@home'], over); };
+  return { check, json, board, mandateCheck, cli, course, apply, dir, env };
 }
 const L3 = { text: MANDATE() };
 const codes = (r, i = 0) => r.cards[i].reasons.map((x) => x.code);
@@ -153,4 +162,95 @@ test('P5.34: a mandate with plan_max_cards needs requires 0.11.0, so an older co
   const ok = rig({ mandate: m, requires: '0.11.0' }).mandateCheck();
   assert.doesNotMatch(`${ok.stdout}${ok.stderr}`, /plan_max_cards needs/);
   assert.equal(rig({ mandate: m, requires: '0.11.0' }).json({ plan: 1, cards: [good('c1')] }).cards[0].result, 'in-mandate');
+});
+
+test('P5.34 a2-a6 a16: apply writes ready/proposed cards, basis and milestone; a repeated package is a no-op', () => {
+  const r = rig({ mandate: L3, requires: '0.18.0' }), c = r.course();
+  const plan = { plan: 1, source: 'mandate', basis: { mandate: c.mandate, course: c.revision, generation: c.generation }, cards: [good('P9.1'), good('P9.2', { kind: 'feature', questions: [{ prompt: 'Expand scope?', recommendation: 'Keep it proposed' }] })] };
+  const first = r.apply(plan); assert.equal(first.status, 0, first.stderr);
+  const one = fs.readFileSync(path.join(r.board, 'cards', fs.readdirSync(path.join(r.board, 'cards')).find((x) => x.startsWith('P9.1-'))), 'utf8');
+  const two = fs.readFileSync(path.join(r.board, 'cards', fs.readdirSync(path.join(r.board, 'cards')).find((x) => x.startsWith('P9.2-'))), 'utf8');
+  assert.match(one, /^status: ready$/m); assert.doesNotMatch(one, /by_mandate:/); assert.match(one, new RegExp(`^plan_course: ${c.revision}$`, 'm'));
+  assert.match(two, /^status: idea$/m); assert.match(two, /^proposed: sha256-v1:/m); assert.match(two, /recommendation: Keep it proposed/);
+  const before = fs.readdirSync(path.join(r.board, 'cards')).sort();
+  const again = r.apply(plan); assert.equal(again.status, 0, again.stderr); assert.match(again.stdout, /already applied/); assert.deepEqual(fs.readdirSync(path.join(r.board, 'cards')).sort(), before);
+});
+
+test('P5.34 a2 a5 a10: changed mandate yields only proposed, visible in inbox with grilling questions', () => {
+  const r = rig({ mandate: L3, requires: '0.18.0' }), c = r.course();
+  fs.appendFileSync(path.join(r.board, 'mandate.md'), '\nchanged\n');
+  const plan = { plan: 1, basis: { mandate: c.mandate, course: c.revision, generation: c.generation }, cards: [good('P9.1', { questions: [{ prompt: 'Keep this scope?', recommendation: 'Review it with grilling' }] })] };
+  // The exact content revision is still the package basis, but changed approval removes auto-admission.
+  const current = r.cli(['mandate', 'show', '--json']);
+  plan.basis.mandate = JSON.parse(current.stdout).hash;
+  fs.writeFileSync(path.join(r.board, 'course.json'), fs.readFileSync(path.join(r.board, 'course.json'), 'utf8').replaceAll(c.mandate, plan.basis.mandate));
+  const applied = r.apply(plan); assert.equal(applied.status, 0, applied.stderr);
+  const card = fs.readFileSync(path.join(r.board, 'cards', fs.readdirSync(path.join(r.board, 'cards'))[0]), 'utf8');
+  assert.match(card, /^status: idea$/m); assert.match(card, /^proposed:/m); assert.doesNotMatch(card, /by_mandate:/);
+  const inbox = r.cli(['inbox', '--json']); assert.equal(inbox.status, 0, inbox.stderr);
+  assert.ok(JSON.parse(inbox.stdout).items.some((x) => x.type === 'proposed' && x.target === 'P9.1'));
+});
+
+test('P5.34 a14-a16: stale basis and a late invalid milestone write nothing; interrupted transaction recovers once', () => {
+  const r = rig({ mandate: L3, requires: '0.18.0' }), c = r.course(), basis = { mandate: c.mandate, course: c.revision, generation: c.generation };
+  const stale = r.apply({ plan: 1, basis: { ...basis, generation: basis.generation + 1 }, cards: [good('P9.1')] });
+  assert.equal(stale.status, 2); assert.equal(fs.readdirSync(path.join(r.board, 'cards')).length, 0);
+  const bad = r.apply({ plan: 1, basis, cards: [good('P9.1')], milestones: [{ title: 'M', cards: ['missing'], meaning: 'x', goal_check: 'test' }] });
+  assert.notEqual(bad.status, 0); assert.equal(fs.readdirSync(path.join(r.board, 'cards')).length, 0);
+  const plan = { plan: 1, basis, cards: [good('P9.1'), good('P9.2', { criteria: [{ id: 'a1', text: 'other', check: 'test: x' }] })] };
+  const failed = r.apply(plan, { ROADCTL_TEST_PLAN_FAIL_AFTER: '1' }); assert.notEqual(failed.status, 0);
+  const recovered = r.apply(plan); assert.equal(recovered.status, 0, recovered.stderr);
+  assert.equal(fs.readdirSync(path.join(r.board, 'cards')).filter((x) => /^P9\.[12]-/.test(x)).length, 2);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(r.board, 'plan.json'))).packages.length, 1);
+});
+
+test('P5.34 a19: milestone activation requires a fresh review by another canonical model', () => {
+  const reg = { providers: { p: { models: { sol: ['Sol'], terra: ['Terra'] } } } };
+  const r = rig({ mandate: L3, requires: '0.18.0', reg }), c = r.course();
+  const base = { plan: 1, basis: { mandate: c.mandate, course: c.revision, generation: c.generation }, cards: [good('P9.1', { questions: [{ prompt: 'Review?', recommendation: 'Keep proposed if uncertain' }] })], milestones: [{ id: 'M9', title: 'M', cards: ['P9.1'], meaning: 'ship', goal_check: 'test it' }] };
+  assert.match(r.apply(base).stderr, /independent plan review/);
+  const same = structuredClone(base); same.review = { author_model: 'Sol', reviewer_model: 'Sol', result: 'pass', blockers: [], package_hash: planPackageHash(same) };
+  assert.match(r.apply(same).stderr, /different known canonical models/);
+  const ok = structuredClone(base); ok.review = { author_model: 'Sol', reviewer_model: 'Terra', result: 'pass', blockers: [], package_hash: planPackageHash(ok) };
+  const applied = r.apply(ok); assert.equal(applied.status, 0, applied.stderr); assert.ok(fs.existsSync(path.join(r.board, 'milestones', 'M9.md')));
+});
+
+test('P5.34 a15 a20: every trigger coalesces into one reason set', () => {
+  assert.deepEqual(coalescePlannerTriggers({ ready: 0, ready_buffer: 2, completion: true, return: true, dependency: true, failure: true, course: true, milestone: true, periodic: true }), ['ready-buffer', 'completion', 'return', 'dependency', 'failure', 'course', 'milestone', 'periodic']);
+  assert.deepEqual(coalescePlannerTriggers({ ready: 3, ready_buffer: 2 }), []);
+});
+
+test('P5.34 a7 a15: tick table — empty, busy before/after weekly, and both conditions produce at most one planner item', () => {
+  const agent = 'planner@home', reg = { agents: { [agent]: { host: 'codex', roles: ['orchestrator'] } } };
+  const r = rig({ mandate: L3, requires: '0.18.0', reg }), c = r.course(), config = path.join(r.board, 'config.json');
+  fs.writeFileSync(path.join(path.dirname(r.board), 'ROADMAP.md'), '# Roadmap data\n');
+  const cfg = JSON.parse(fs.readFileSync(config)); cfg.planner = { agent, ready_buffer: 1, every_days: 7 }; fs.writeFileSync(config, JSON.stringify(cfg));
+  const tick = (at) => JSON.parse(r.cli(['tick', '--as', agent, '--no-pull', '--json'], { ROADCTL_NOW: at }).stdout).items.filter((x) => x.kind === 'PLANNER');
+  const empty = tick('2026-11-10T12:00:00Z'); assert.equal(empty.length, 1, 'empty + first periodic coalesce');
+  assert.match(empty[0].data.roadmap, /Roadmap data/); assert.ok(Array.isArray(empty[0].data.cards));
+  fs.writeFileSync(path.join(r.board, 'cards', 'B.md'), CARD('B', 'buffer'));
+  fs.writeFileSync(path.join(r.board, 'plan.json'), JSON.stringify({ version: 1, generation: c.generation, packages: [], last_planner_at: '2026-11-10T10:00:00Z' }));
+  assert.equal(tick('2026-11-11T10:00:00Z').length, 0, 'busy buffer before weekly');
+  assert.equal(tick('2026-11-18T10:00:00Z').length, 1, 'busy buffer after weekly');
+  fs.rmSync(path.join(r.board, 'cards', 'B.md'));
+  assert.equal(tick('2026-11-18T10:00:00Z').length, 1, 'empty and weekly still one');
+});
+
+test('P5.34 a17 a18: horizon permits coarse future outcomes; change boundary is explicit', () => {
+  const board = { config: { status_map: {} }, cards: [] }, plan = { plan: 1, cards: [good('c1')], horizon: { current: ['c1'], next: ['risk found'], later: ['project outcome'] } };
+  assert.equal(checkPlan(plan, { board, mandate: null }).result, 'proposed');
+  assert.equal(checkPlan({ ...plan, horizon: { current: ['missing'], next: [], later: [] } }, { board, mandate: null }).file_reasons[0].code, 'bad-horizon');
+  assert.deepEqual(['ready', 'doing', 'done'].map((status) => replanPolicy({ status })), ['apply', 'checkpoint', 'preserve']);
+  assert.equal(replanPolicy({ status: 'ready', result_changed: true }), 'proposal');
+  assert.equal(replanPolicy({ status: 'ready', critical_path: true }), 'proposal');
+});
+
+test('P5.34 a18: apply may reorder an unstarted dependency; active work refuses until checkpoint', () => {
+  const ready = rig({ mandate: L3, requires: '0.18.0', cards: { B: 'Existing' } }), c = ready.course(), basis = { mandate: c.mandate, course: c.revision, generation: c.generation };
+  const ok = ready.apply({ plan: 1, basis, cards: [], changes: [{ id: 'B', depends_on: ['A'] }] }); assert.equal(ok.status, 0, ok.stderr);
+  assert.match(fs.readFileSync(path.join(ready.board, 'cards', 'B.md'), 'utf8'), /^depends_on: A$/m);
+  const active = rig({ mandate: L3, requires: '0.18.0', cards: { B: 'Existing' } }), ac = active.course();
+  fs.writeFileSync(path.join(active.board, 'cards', 'B.md'), CARD('B', 'Existing').replace('status: ready', 'status: doing'));
+  const refused = active.apply({ plan: 1, basis: { mandate: ac.mandate, course: ac.revision, generation: ac.generation }, cards: [], changes: [{ id: 'B', depends_on: ['A'] }] });
+  assert.match(refused.stderr, /active-change/); assert.doesNotMatch(fs.readFileSync(path.join(active.board, 'cards', 'B.md'), 'utf8'), /depends_on:/);
 });
