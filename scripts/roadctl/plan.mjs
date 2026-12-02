@@ -37,6 +37,7 @@ export const REASONS = {
   'unknown-dependency': 'depends_on names neither an existing card nor a card of this file',
   'dependency-cycle': 'the card is in a dependency cycle (or depends on itself)',
   'bad-milestone': 'a milestone has the wrong form: title, cards (of this file or existing), meaning and goal_check are required',
+  'duplicate-key': 'a card key is repeated in the proposal',
 };
 
 const statusOf = (board, c) => board.config.status_map?.[c.header.status ?? ''] ?? c.header.status ?? '';
@@ -79,6 +80,7 @@ export function checkPlan(plan, { board, mandate, reg = {} }) {
     const reasons = [];
     const notes = [];
     const refuse = (code, extra) => reasons.push({ code, text: extra ? `${REASONS[code]}: ${extra}` : REASONS[code] });
+    if (keys.indexOf(keys[i]) !== i) refuse('duplicate-key', keys[i]);
     if (i >= limit) refuse('over-limit', `${plan.cards.length} cards, limit ${limit}; this one is not recorded`);
     if (!defined(c.goal)) refuse('no-goal');
     const crit = (Array.isArray(c.criteria) ? c.criteria : []).filter((x) => x && typeof x === 'object' && defined(x.text));

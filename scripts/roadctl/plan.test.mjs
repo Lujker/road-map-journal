@@ -43,6 +43,12 @@ function rig({ mandate, cards = {}, reg, requires = '0.8.0' } = {}) {
 const L3 = { text: MANDATE() };
 const codes = (r, i = 0) => r.cards[i].reasons.map((x) => x.code);
 
+test('duplicate proposal keys are refused before dependency resolution', () => {
+  const r = rig({}).json({ plan: 1, cards: [good('c1', { mandate_goal: '' }), good('c1', { title: 'Other', mandate_goal: '' })] });
+  assert.equal(r.status, 1);
+  assert.ok(codes(r, 1).includes('duplicate-key'));
+});
+
 test('P5.34 a1: correct cards are accepted; inside an approved L3 mandate they are in-mandate, exit 0', () => {
   const r = rig({ mandate: L3 }).json({ plan: 1, cards: [good('c1'), good('c2', { depends_on: ['c1'], mandate_goal: 'G1', criteria: [{ id: 'a1', text: 'other', check: 'review: owner reads it' }] })] });
   assert.equal(r.status, 0);
