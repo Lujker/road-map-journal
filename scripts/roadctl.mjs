@@ -765,6 +765,13 @@ export function autonomyStart(board, agent, reg = null) {
   return autonomyRows(board, au).find((r) => r.eligible) ?? null;
 }
 
+/** The exact read-only START candidate used by tick and snapshots. */
+export function startCandidate(board, agent, reg = null) {
+  if (!agent) return null;
+  const queued = autonomyStart(board, agent, reg);
+  return queued ? { ...queued, basis: 'queue' } : (() => { const admitted = mandateStart(board); return admitted ? { ...admitted, basis: 'mandate' } : null; })();
+}
+
 /** Overview and preview for one board: configuration, queue with reasons, auto cards outside the queue, and what each allowed orchestrator would get now. */
 export function autonomyReport(project, board, reg = null) {
   const au = autonomyOf(board);
@@ -3165,12 +3172,8 @@ export function tickItems(project, board, agent, reg = null, as = agent) {
   for (const r of rows) if (['open', 'expired'].includes(r.effective) && takeable.has(r.id) && claimable(board, findCard(board, r.id), as, reg).d) items.push(mk('TAKE', r));
   if (!script) for (const r of rows) if (r.effective === 'reported' && acceptorCheck(r, as, reg).ok) items.push(mk('ACCEPT', r));
   if (allowed) {
-    const start = autonomyStart(board, agent, reg); // nothing starts unattended unless the owner turned autonomy on, queued the card and gave it the auto scope
-    if (start) items.push(mk('START', start, false));
-    else {
-      const m = mandateStart(board); // seam (P5.33): a ready card inside the approved mandate, without approved, auto and the queue
-      if (m) items.push({ ...mk('START', m, false), basis: 'mandate' });
-    }
+    const start = startCandidate(board, agent, reg); // shared read-only eligibility: queue/approval/deps or the allowed mandate path
+    if (start) items.push({ ...mk('START', start, false), ...(start.basis === 'mandate' ? { basis: 'mandate' } : {}) });
     const taken = new Set(items.filter((i) => i.kind === 'TAKE').map((i) => i.id));
     for (const r of rows) if (r.effective === 'expired' && !taken.has(r.id)) items.push({ ...mk('STALE', r), ...(r.claim?.workdir && workdirDirty(r.claim.workdir) ? { workdir_dirty: true } : {}) }); // an expired claim this agent can take is listed as TAKE only; workdir_dirty: its working directory is on this machine and has uncommitted changes
   }
@@ -3465,7 +3468,7 @@ export async function tickCommand(flags, args, io, env = process.env, capture = 
     let shift = null;
     let status = null;
     for (const h of MODULE_REG.callHook('tick-admit', { agent, env, filter, items, limits, boardDirs: Object.fromEntries(boards.map((b) => [b.name, b.dir])), api: moduleApi() }, io)) {
-      if (Array.isArray(h.value?.items)) items = h.value.items;
+      if (Array.isArray(h.value?.items)) { const allowed = new Set(h.value.items.map((i) => `${i.kind}\0${i.project}\0${i.id}`)); items = items.filter((i) => allowed.has(`${i.kind}\0${i.project}\0${i.id}`)); }
       if (h.value?.shift !== undefined) shift = h.value.shift;
       if (typeof h.value?.status === 'string') status = h.value.status;
     }
@@ -4632,7 +4635,7 @@ ROUTINE_SECTIONS.push(...MODULE_REG.routineSections);
 TICK_KINDS.push(...Object.keys(MODULE_REG.tickKinds));
 export const ALL_COMMANDS = { ...COMMANDS, ...MODULE_REG.commands };
 /** The helpers a module may use (modules do not import this file). Extending this list is an edit of the shared file. */
-const moduleApi = () => Object.freeze({ VERSION, findBoard, loadBoard, parseCard, criteriaProblems, readyMilestones, milestoneSummary, milestoneLine, ruleStale, workBasisStale, checkpointWorkBasis, depMet, withRepoLock, repoLockDead, knownBoards, hasBoardSources, loadRegistry, sanitize, today, lint, appendLog,
+const moduleApi = () => Object.freeze({ VERSION, findBoard, loadBoard, parseCard, criteriaProblems, readyMilestones, milestoneSummary, milestoneLine, ruleStale, workBasisStale, checkpointWorkBasis, depMet, startCandidate, withRepoLock, repoLockDead, knownBoards, hasBoardSources, loadRegistry, sanitize, today, lint, appendLog,
   boardRequires, compareVersions, nowMs, delegationInfo, approvalBasis, scopesOf, eligibility, claimable, formatDelegate, leaseExpired, ownerUpdateContext, publishOwnerUpdate, workspaceRoots, userBoardsFile, registryPath, syncContext, syncState, saveBoard, routineRows, providerTable, resolveTarget, splitCommand, hostOfAgent, limitsCachePath, tickLedgerPath, routineDoneWithHooks, checkLimits, reserveFor, evaluateLimits,
   async tickSnapshot(agent, boardDirs, env, io) {
     let snapshot = null;

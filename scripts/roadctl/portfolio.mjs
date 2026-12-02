@@ -17,7 +17,7 @@ export function selectProject(rows, { now = Date.now(), history = {} } = {}) {
   const age = (r) => Math.max(0, Math.floor((now - Date.parse(history[r.project] ?? r.waiting_since ?? new Date(now).toISOString())) / DAY));
   const ranked = eligible.map((r) => ({ ...r, tier: tier(r), age_days: age(r) })).sort((a, b) => a.tier - b.tier || (a.tier >= 3 ? b.age_days - a.age_days : 0) || a.project.localeCompare(b.project, 'en'));
   const selected = ranked[0] ?? null;
-  return { selected, candidates: ranked.map((r) => ({ project: r.project, tier: r.tier, age_days: r.age_days, explanation: `tier ${r.tier}; waiting ${r.age_days}d${r === selected ? '; selected' : ''}` })) };
+  return { selected, candidates: ranked.map((r) => ({ ...r, explanation: `tier ${r.tier}; waiting ${r.age_days}d${r === selected ? '; selected' : ''}` })) };
 }
 
 /** Current milestone only, then downstream-unblocking/risk and stable id. */
@@ -91,13 +91,15 @@ export function boardCardSelection(board) {
   return selectCard(cards, current.cards);
 }
 
-export function portfolioSelection(api, env = process.env) {
+export function portfolioSelection(api, env = process.env, agent = null, currentBoard = null) {
   const now = api.nowMs(env), runs = [...readRuns(env).values()], active = runs.filter((r) => liveTask(r, now));
   const history = Object.fromEntries(runs.filter((r) => r.kind === 'task' && r.started).sort((a, b) => String(a.started).localeCompare(String(b.started))).map((r) => [r.project, r.started]));
-  const rows = api.knownBoards(env).flatMap((b) => {
+  let reg = null; try { reg = api.loadRegistry(env); } catch { /* offline snapshots remain read-only and fail closed */ }
+  const known = api.knownBoards(env), boards = currentBoard && !known.some((b) => path.resolve(b.dir) === path.resolve(currentBoard.dir)) ? [...known, { name: path.basename(currentBoard.project), dir: currentBoard.dir, board: currentBoard }] : known;
+  const rows = boards.flatMap((b) => {
     try {
-      const board = api.loadBoard(b.dir), card = boardCardSelection(board).selected, p = board.config.portfolio ?? {};
-      return [{ project: b.name, card: card?.id ?? null, eligible: Boolean(card) && !active.some((r) => r.project === b.name), class: p.class, owner_focus: p.owner_focus, recovery: p.recovery, commitment: p.commitment, waiting_since: p.waiting_since }];
+      const board = b.board ?? api.loadBoard(b.dir), start = api.startCandidate(board, agent, reg), cards = boardCardSelection(board).candidates, p = board.config.portfolio ?? {}, writer = active.some((r) => r.project === b.name), slots = active.length < 2;
+      return [{ project: b.name, card: start?.id ?? null, cards, eligible: Boolean(start) && slots && !writer, reason: !agent ? 'agent is required to evaluate START permissions' : !start ? 'no eligible queued or mandate START' : !slots ? 'global writer slots are full' : writer ? 'project writer slot is full' : `eligible ${start.basis} START`, class: p.class, owner_focus: p.owner_focus, recovery: p.recovery, commitment: p.commitment, waiting_since: p.waiting_since }];
     } catch { return []; }
   });
   return selectProject(rows, { now, history });

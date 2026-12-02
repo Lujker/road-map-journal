@@ -35,16 +35,16 @@ const bytes = (dir) => fs.readdirSync(dir, { recursive: true, withFileTypes: tru
 
 test('P5.55 a1/a4/a7: strict snapshot is read only and keeps old open items plus requested history', () => {
   const r = rig(), before = bytes(r.dir);
-  const value = r.json(['project', 'snapshot', '--consumer', 'session', '--since', '2020-01-01', '--json']);
+  const value = r.json(['project', 'snapshot', '--agent', 'orchestrator@home', '--consumer', 'session', '--since', '2020-01-01', '--json']);
   assert.deepEqual(projectSnapshotProblems(value), []);
   assert.deepEqual(bytes(r.dir), before, 'status must not write board or consumer state');
   assert.equal(value.course.objective, 'Ship');
   assert.deepEqual(value.active.map((x) => x.id), ['A', 'D']);
   assert.deepEqual(value.next.map((x) => x.id), ['B']);
-  assert.equal(value.selection.project, 'project');
-  assert.equal(value.selection.card, 'B');
-  assert.deepEqual(value.selection.cards, [{ id: 'B', unblocks: 0, risk: 0 }]);
-  assert.deepEqual(value.selection.executor, { state: 'not-checked', chosen: null, explanation: 'live suitability, reliability evidence, reserve and cost/budget gates run immediately before start; snapshot does not guess while offline' });
+  assert.equal(value.selection.project, null, 'a ready card outside queue/mandate is not a START candidate');
+  assert.equal(value.selection.card, null);
+  assert.deepEqual(value.selection.cards, []);
+  assert.deepEqual(value.selection.executor, { state: 'not-checked', chosen: null, explanation: 'live suitability, reliability evidence, reserve and cost/budget gates run immediately before start; snapshot does not probe or guess while offline' });
   assert.ok(value.graph.edges >= 1);
   assert.ok(value.changes.some((x) => x.target === 'A'), 'period history includes the old closed/delivered event');
   assert.ok(value.problems.some((x) => x.key === 'old-risk' && x.severity === 'critical'), 'open critical is independent of cursor age');

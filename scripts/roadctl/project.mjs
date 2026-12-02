@@ -37,7 +37,7 @@ function eventProblems(events) {
   return [...current.values()];
 }
 
-export function projectSnapshot(board, { api, env, consumer = 'session', since } = {}) {
+export function projectSnapshot(board, { api, env, consumer = 'session', since, agent = null } = {}) {
   if (!/^[A-Za-z0-9._-]{1,40}$/.test(consumer)) throw new Error('consumer must be 1-40 letters, digits, dot, underscore or dash');
   let seen = null;
   if (typeof since === 'string' && since.startsWith('events-v1:')) {
@@ -54,7 +54,7 @@ export function projectSnapshot(board, { api, env, consumer = 'session', since }
   const completed = new Set(cards.filter((card) => card.status === 'done').map((card) => card.id));
   const next = cards.filter((card) => card.status === 'ready' && card.depends_on.every((id) => completed.has(id))).slice(0, 10);
   const ms = milestones(board, api), currentMilestone = ms.find((m) => m.header.milestone_done !== 'true') ?? null;
-  const cardChoice = boardCardSelection(board), portfolio = portfolioSelection(api, env);
+  const cardChoice = boardCardSelection(board), portfolio = portfolioSelection(api, env, agent, board);
   const allEvents = boardEvents(board, env);
   const changes = allEvents.filter((event) => seen ? !seen.has(event.sig) : event.time > Date.parse(after)).map((event) => ({ id: event.sig, at: new Date(event.time).toISOString(), kind: event.kind, target: event.id, outcome: event.outcome, delivered: false }));
   const decisions = ownerItems(board, now, api).filter((item) => ['question', 'decision', 'review', 'approval', 'escalation', 'proposed', 'milestone', 'refused'].includes(item.type));
@@ -72,7 +72,7 @@ export function projectSnapshot(board, { api, env, consumer = 'session', since }
     milestone: currentMilestone ? { id: currentMilestone.header.id, title: currentMilestone.header.title ?? currentMilestone.header.id, cards: String(currentMilestone.header.cards ?? '').split(',').map((x) => x.trim()).filter(Boolean), waiting: currentMilestone.header.milestone_waiting === 'true' } : null,
     active,
     next,
-    selection: { project: portfolio.selected?.project ?? projectOf(board), card: portfolio.selected?.card ?? cardChoice.selected?.id ?? null, projects: portfolio.candidates, cards: cardChoice.candidates.map((c) => ({ id: c.id, unblocks: c.unblocks, risk: c.risk })), executor: { state: 'not-checked', chosen: null, explanation: 'live suitability, reliability evidence, reserve and cost/budget gates run immediately before start; snapshot does not guess while offline' }, explanation: portfolio.selected ? portfolio.candidates.find((x) => x.project === portfolio.selected.project)?.explanation : cardChoice.selected ? `current board fallback; current-milestone ranking selected ${cardChoice.selected.id}` : 'no eligible project/card under the portfolio policy' },
+    selection: { project: portfolio.selected?.project ?? null, card: portfolio.selected?.card ?? null, projects: portfolio.candidates, cards: (portfolio.selected?.cards ?? []).map((c) => ({ id: c.id, unblocks: c.unblocks, risk: c.risk, selected: c.id === portfolio.selected?.card })), executor: { state: 'not-checked', chosen: null, explanation: 'live suitability, reliability evidence, reserve and cost/budget gates run immediately before start; snapshot does not probe or guess while offline' }, explanation: portfolio.selected ? `${portfolio.selected.reason}; ${portfolio.candidates.find((x) => x.project === portfolio.selected.project)?.explanation}` : 'no eligible START under queue/approval/dependency/mandate, slot and paused-project gates' },
     graph: { nodes: cards.length, edges: cards.reduce((n, card) => n + card.depends_on.length, 0), blocked: cards.filter((card) => card.blocked).map((card) => card.id), critical_path: currentMilestone ? String(currentMilestone.header.cards ?? '').split(',').map((x) => x.trim()).filter(Boolean) : [] },
     changes,
     problems,
@@ -108,7 +108,7 @@ function command(ctx) {
   const board = api.loadBoard(dir), sub = args[1];
   if (sub === 'snapshot') {
     if (args.length !== 2) throw new Error('usage: roadctl project snapshot [--consumer NAME] [--since ISO_OR_CURSOR] [--view skill|telegram|tui] --json');
-    const snapshot = projectSnapshot(board, { api, env, consumer: flags.consumer, since: flags.since });
+    const snapshot = projectSnapshot(board, { api, env, consumer: flags.consumer, since: flags.since, agent: typeof flags.agent === 'string' ? flags.agent : null });
     out(JSON.stringify(flags.view ? { ...snapshot, projection: projectProjection(snapshot, flags.view) } : snapshot, null, 2));
     return 0;
   }
@@ -121,4 +121,4 @@ function command(ctx) {
   throw new Error('usage: roadctl project snapshot | project propose FILE');
 }
 
-export default { name: 'project', commands: { project: { group: 'Look', effect: 'read', hidden: true, summary: 'canonical project snapshot and typed proposal preview', purpose: 'Read one strict project status model or preview a typed conversational request. Neither command writes, resolves, delivers or confirms anything.', usage: ['roadctl project snapshot --json', 'roadctl project snapshot --consumer telegram --since ISO_OR_CURSOR --view telegram --json', 'roadctl project propose FILE --json'], flags: [['--consumer NAME', 'independent caller cursor name'], ['--since ISO_OR_CURSOR', 'closed and delivered history after this time'], ['--view NAME', 'skill, telegram or tui projection']], examples: ['roadctl project snapshot --consumer session --view skill --json'], changes: 'None. Read only; action gates are separate commands.', exits: '0 success; 2 invalid input', run: command } } };
+export default { name: 'project', commands: { project: { group: 'Look', effect: 'read', hidden: true, summary: 'canonical project snapshot and typed proposal preview', purpose: 'Read one strict project status model or preview a typed conversational request. Neither command writes, resolves, delivers or confirms anything.', usage: ['roadctl project snapshot --agent AGENT --json', 'roadctl project snapshot --agent AGENT --consumer telegram --since ISO_OR_CURSOR --view telegram --json', 'roadctl project propose FILE --json'], flags: [['--agent NAME', 'executor whose START permissions the portfolio snapshot evaluates'], ['--consumer NAME', 'independent caller cursor name'], ['--since ISO_OR_CURSOR', 'closed and delivered history after this time'], ['--view NAME', 'skill, telegram or tui projection']], examples: ['roadctl project snapshot --agent orchestrator@host --consumer session --view skill --json'], changes: 'None. Read only; action gates are separate commands.', exits: '0 success; 2 invalid input', run: command } } };
