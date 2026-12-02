@@ -89,6 +89,7 @@ const refused = (r, re) => { assert.equal(r.status, 1, `exit ${r.status}: ${r.st
 
 test('opt-in supervised escalation binds a checkpoint, spends one measured budget and survives ledger rotation', FAKES_SKIP, withRig((r) => {
   assert.equal(spawnSync('git', ['init', '-q'], { cwd: r.ws }).status, 0);
+  fs.writeFileSync(r.env.ROADCTL_REGISTRY, JSON.stringify({ version: 1, agents: { [ME]: { host: 'claude-code', roles: ['worker'] }, 'owner@local': { host: 'claude-code', roles: ['orchestrator'] } } }));
   const cardFile = path.join(r.board, 'cards', fs.readdirSync(path.join(r.board, 'cards')).find((x) => x.startsWith('W-1')));
   fs.writeFileSync(cardFile, fs.readFileSync(cardFile, 'utf8').replace('status: done', 'status: doing').replace('scope=implementation,', 'scope=implementation+auto,'));
   r.ok(['delegate', CARD, '--to', ME, '--by', 'owner@local', '--board', r.board]);
@@ -104,6 +105,7 @@ test('opt-in supervised escalation binds a checkpoint, spends one measured budge
   const journal = fs.readdirSync(r.state).find((x) => /^escalation-.*\.json$/.test(x));
   const state = JSON.parse(fs.readFileSync(path.join(r.state, journal)));
   assert.equal(state.phase, 'ready'); assert.equal(state.checkpoint.run_id, state.run_id); assert.ok(state.used_s >= 1);
+  assert.deepEqual(state.selection, { chosen: ME, reason: 'first eligible registry candidate' });
   fs.unlinkSync(path.join(r.state, 'runs.jsonl'));
   const conductor = fs.readFileSync(r.file, 'utf8');
   const modified = JSON.parse(conductor); modified.templates['claude-code'].argv.push('--extra'); r.writeConductor(modified);

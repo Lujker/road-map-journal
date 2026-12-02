@@ -20,7 +20,7 @@ import { routineAnswerIds } from './owner-questions.mjs';
 import { cardDescription, readConductor } from './launch.mjs';
 import { escalationFile, readEscalation, writeEscalation, escalationAdmission, conductorDigest, ledgerIsReadable } from './escalation.mjs';
 import { timeoutMs } from './run-ledger.mjs';
-import { environmentGate } from './environment.mjs';
+import { environmentGate, limitsOf, machineOf, needOf, reachability, selectCandidates } from './environment.mjs';
 import { pauseLine, readPause } from './pause.mjs';
 import { acquireLock } from './state.mjs';
 import { appendLine, beginRun, cleanText, DEFAULT_TIMEOUT_MS, isoAt, ledgerPaths, nowMs, readRuns, recordSkip, runKey, summaryFields, usable, withLedgerLock } from './run-store.mjs';
@@ -422,11 +422,24 @@ async function runLocked(ctx, a, t, bdir, dir, lock, started) {
     const profile = ctx.flags['auto-profile'];
     let d;
     let reg = null;
+    let selection = null;
     try {
       reg = api.loadRegistry(env);
       const previous = prior ? [{ run_id: prior.run_id, model: prior.model, outcome: prior.outcome, duration_s: prior.used_s }] : null;
       d = cardDescription({ ...ctx, flags: { ...ctx.flags, card: t.id, profile } }, cond, board, bdir, reg, previous);
     } catch (e) { return { code: EXIT.notStarted, text: e.message }; }
+    if (reg) {
+      const need = needOf(card);
+      selection = await selectCandidates(reg, need, {
+        pool: need.role ? null : [d.agent],
+        reach: async (agent) => need.env ? reachability(reg, machineOf(agent, reg), need.env, { env }) : { state: 'reachable' },
+        limits: limitsOf(api, reg, env),
+      });
+      if (selection.chosen !== d.agent) {
+        const row = selection.candidates.find((x) => x.agent === d.agent);
+        return { code: EXIT.notStarted, text: `profile ${profile} is not the selected P5.23 candidate${row?.reasons?.length ? `: ${row.reasons.join('; ')}` : selection.chosen ? `; selected ${selection.chosen}` : ': no candidate'}` };
+      }
+    }
     const info = api.delegationInfo(card);
     if (info.errors.length || !info.delegate || !api.eligibility(info.delegate, d.agent, reg).ok) return { code: EXIT.notStarted, text: 'the card has no valid delegation to this agent' };
     if (!prior) {
@@ -444,12 +457,12 @@ async function runLocked(ctx, a, t, bdir, dir, lock, started) {
       const strongName = d.escalation?.to;
       const strong = cond.conductor.profiles[strongName];
       if (d.attempt !== 1 || !d.escalation?.offered || !strong || strong.model === d.model || d.card.limit_turns !== null || strong.agent !== d.agent) return { code: EXIT.notStarted, text: 'automatic escalation needs a first attempt, a different-model same-host strong profile and a measurable time limit' };
-      auto = { file, state: { version: 1, phase: 'reserved', profile, model: d.model, agent: d.agent, approval: card.header.approved, delegation_hash: delegationHash, conductor_digest: digest, strong: { profile: strongName, agent: strong.agent, model: strong.model }, limit_s: d.card.limit_s }, first: true };
+      auto = { file, reg, state: { version: 1, phase: 'reserved', profile, model: d.model, agent: d.agent, selection: selection ? { chosen: selection.chosen, reason: 'first eligible registry candidate' } : null, approval: card.header.approved, delegation_hash: delegationHash, conductor_digest: digest, strong: { profile: strongName, agent: strong.agent, model: strong.model }, limit_s: d.card.limit_s }, first: true };
       try { writeEscalation(file, auto.state, { create: true }); } catch { return { code: EXIT.notStarted, text: 'cannot reserve the card escalation state' }; }
     } else {
       const remaining = escalationAdmission(prior, { profile, agent: d.agent, model: d.model });
       if (remaining === null || d.timeout_s > remaining || d.card.limit_s !== prior.limit_s || prior.approval !== card.header.approved || prior.conductor_digest !== digest) return { code: EXIT.notStarted, text: 'the escalation state, approval or conductor configuration does not permit this continuation' };
-      auto = { file, state: { ...prior, phase: 'started-strong' }, first: false };
+      auto = { file, reg, state: { ...prior, phase: 'started-strong' }, first: false };
       try { writeEscalation(file, auto.state); } catch { return { code: EXIT.notStarted, text: 'cannot reserve the continuation' }; }
     }
     const prompt = auto.first ? d.stdin : d.stdin.replace(/^Run roadctl claim .*$/m, 'Continue the existing claimed delegation; do not claim it again.');
@@ -460,6 +473,12 @@ async function runLocked(ctx, a, t, bdir, dir, lock, started) {
   if (unreachable) {
     recordSkip(env, { kind: t.kind, project: t.project, id: t.id, agent: a.as, reason: 'unreachable', now, version: api.VERSION });
     return { code: EXIT.notStarted, text: `skipped: unreachable: ${unreachable}` };
+  }
+  if (auto?.first) {
+    const current = api.loadBoard(bdir);
+    const card = current.cards.find((c) => c.header.id === t.id);
+    const check = card && api.claimable(current, card, a.as, auto.reg);
+    if (!card || check?.reasons?.length) return { code: EXIT.notStarted, text: `the card is no longer startable${check?.reasons?.length ? `: ${check.reasons.join('; ')}` : ''}` };
   }
   const deadlineMs = now + t.timeout;
   // shortcut: beginRun (P5.1) marks an open run of another executor that is past its deadline as crashed and begins ours, so an executor that is still alive can run beside the command; closing it needs a liveness proof for runs nobody supervises, when P5.4 (HOLD) or P5.21 provides one
