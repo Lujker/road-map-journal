@@ -4,6 +4,9 @@ Skill versions follow `metadata.version` in `skills/road-map-journal/SKILL.md`. 
 
 ## Unreleased
 
+- P5.34 adds rolling plan validation and application, with mandate and course checks. P5.55 adds the read-only project snapshot. P5.25 completes bounded escalation and rechecks dependencies before automatic start.
+- P5.56 adds opt-in portfolio selection and approved execution contracts. Queue and mandate eligibility precede milestone ranking. The compatibility and portfolio matrix passed all 283 tests on `505ddf1`, including independent review.
+
 - Repository: P5.39 adds opt-in local shifts and provider-window pacing for unattended card starts. `tick` keeps its decision enum and adds shift/status data when configured; `serve` rechecks the gate, `doctor` checks timeout overlap, and the daily digest reports shared window deltas and pace stops. Configuration and state stay outside git; no board format or VERSION change.
 
 - Repository: roadctl 0.17.0 (P5.54) adds a read-only course proposal preview and owner-confirmed course, with distinct mandate and course hashes and plan generations on opted-in boards. Stale future work is held, active work needs a checkpoint, and undo refuses after a recorded ambiguous external effect. The owner records that boundary; roadctl cannot detect arbitrary effects. Boards using this format require 0.17.0.
