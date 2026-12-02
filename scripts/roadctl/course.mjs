@@ -74,7 +74,7 @@ function proposal(input, board) {
   }
   return { objective: input.objective, added: input.added, deferred: input.deferred };
 }
-function snapshot(board, input, api) {
+export function previewCourse(board, input, api) {
   const p = proposal(input, board);
   const previous = readCourse(board);
   const mandate = readMandate(board, api);
@@ -110,7 +110,7 @@ function command(ctx) {
       if (args.length !== 3) throw new Error('proposal file required');
       const file = path.resolve(args[2]);
       if (fs.statSync(file).size > 1048576) throw new Error('proposal too large');
-      const s = snapshot(board, JSON.parse(fs.readFileSync(file, 'utf8')), api);
+      const s = previewCourse(board, JSON.parse(fs.readFileSync(file, 'utf8')), api);
       if (sub === 'preview') {
         const rollback = s.previous?.ambiguous ? 'Automatic rollback is impossible after a recorded ambiguous external effect.' : 'Undo is available until an ambiguous external effect is recorded.';
         if (flags.json) out(JSON.stringify({ proposal: s.current, agreement: s.agreement, impact: s.impact, confirmation_hash: s.token, rollback, permission: 'The existing mandate remains the authority; this proposal grants no permission.' }, null, 2));

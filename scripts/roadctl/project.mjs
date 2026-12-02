@@ -1,0 +1,114 @@
+// Canonical, read-only project snapshot and typed conversational proposals (P5.55).
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { readCourse, previewCourse } from './course.mjs';
+import { boardEvents } from './digest.mjs';
+import { readMandate } from './mandate.mjs';
+import { ownerItems } from './owner-questions.mjs';
+
+export const PROJECT_SNAPSHOT_VERSION = 1;
+const sha = (value) => `sha256-v1:${crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex')}`;
+const statusOf = (board, card) => board.config.status_map?.[card.header.status] ?? card.header.status;
+const projectOf = (board) => path.basename(board.project);
+const clean = (value, limit = 500) => String(value ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, limit);
+const iso = (value, fallback) => {
+  if (value === undefined) return fallback;
+  const n = Date.parse(value);
+  if (!Number.isFinite(n)) throw new Error('--since needs an ISO date or timestamp');
+  return new Date(n).toISOString();
+};
+
+function milestones(board, api) {
+  const dir = path.join(board.dir, 'milestones');
+  if (!fs.existsSync(dir)) return [];
+  return fs.readdirSync(dir).filter((name) => name.endsWith('.md')).sort().map((name) => api.parseCard(path.join(dir, name))).filter((m) => !m.errors.length);
+}
+
+function eventProblems(events) {
+  const current = new Map();
+  for (const event of events.sort((a, b) => a.time - b.time)) {
+    const prefix = `${event.kind}:${event.id}:`;
+    for (const key of [...current.keys()]) if (key.startsWith(prefix)) current.delete(key);
+    for (const problem of event.fields.problems ?? []) current.set(`${prefix}${problem.key}`, { key: problem.key, severity: problem.kind === 'unknown' ? 'critical' : problem.kind, source: `${event.kind}:${event.id}`, text: problem.text, at: new Date(event.time).toISOString() });
+    if (event.outcome !== 'ok') current.set(`${prefix}outcome`, { key: event.outcome, severity: event.outcome === 'failed' ? 'critical' : 'unknown', source: `${event.kind}:${event.id}`, text: event.outcome, at: new Date(event.time).toISOString() });
+  }
+  return [...current.values()];
+}
+
+export function projectSnapshot(board, { api, env, consumer = 'session', since } = {}) {
+  if (!/^[A-Za-z0-9._-]{1,40}$/.test(consumer)) throw new Error('consumer must be 1-40 letters, digits, dot, underscore or dash');
+  const now = api.nowMs(env), generated = new Date(now).toISOString(), after = iso(since, new Date(now - 2 * 864e5).toISOString());
+  const course = readCourse(board)?.current ?? null;
+  const mandate = readMandate(board, api);
+  const cards = board.cards.map((card) => ({ id: card.header.id, title: card.header.title, status: statusOf(board, card), depends_on: String(card.header.depends_on ?? '').split(',').map((x) => x.trim()).filter(Boolean), blocked: card.header.blocked ?? null, as_of: card.header.as_of ?? null }));
+  const active = cards.filter((card) => ['doing', 'blocked', 'review'].includes(card.status));
+  const completed = new Set(cards.filter((card) => card.status === 'done').map((card) => card.id));
+  const next = cards.filter((card) => card.status === 'ready' && card.depends_on.every((id) => completed.has(id))).slice(0, 10);
+  const ms = milestones(board, api), currentMilestone = ms.find((m) => m.header.milestone_done !== 'true') ?? null;
+  const allEvents = boardEvents(board, env);
+  const changes = allEvents.filter((event) => event.time > Date.parse(after)).map((event) => ({ id: event.sig, at: new Date(event.time).toISOString(), kind: event.kind, target: event.id, outcome: event.outcome, delivered: false }));
+  const decisions = ownerItems(board, now, api).filter((item) => ['question', 'decision', 'review', 'approval', 'escalation', 'proposed', 'milestone', 'refused'].includes(item.type));
+  const problems = eventProblems(allEvents);
+  const recommendations = [];
+  if (decisions.length) recommendations.push({ kind: 'owner-decision', text: `Resolve ${decisions.length} open owner item(s).` });
+  if (problems.length) recommendations.push({ kind: 'problem', text: `Investigate ${problems.length} open problem(s).` });
+  if (!active.length && next.length) recommendations.push({ kind: 'next', text: `Continue with ${next[0].id}.` });
+  return {
+    snapshot: PROJECT_SNAPSHOT_VERSION,
+    project: projectOf(board),
+    generated,
+    cursor: { consumer, after, next: generated },
+    course: course ? { objective: course.objective, revision: course.revision, generation: course.generation, added: course.added, deferred: course.deferred } : null,
+    milestone: currentMilestone ? { id: currentMilestone.header.id, title: currentMilestone.header.title ?? currentMilestone.header.id, cards: String(currentMilestone.header.cards ?? '').split(',').map((x) => x.trim()).filter(Boolean), waiting: currentMilestone.header.milestone_waiting === 'true' } : null,
+    active,
+    next,
+    graph: { nodes: cards.length, edges: cards.reduce((n, card) => n + card.depends_on.length, 0), blocked: cards.filter((card) => card.blocked).map((card) => card.id), critical_path: currentMilestone ? String(currentMilestone.header.cards ?? '').split(',').map((x) => x.trim()).filter(Boolean) : [] },
+    changes,
+    problems,
+    decisions,
+    autonomy: { level: mandate?.level ?? null, state: mandate?.state ?? 'none', enabled: board.config.autonomy?.enabled === true, continuing: active.filter((card) => !card.blocked).map((card) => card.id) },
+    recommendations,
+  };
+}
+
+export function projectProjection(snapshot, view) {
+  if (!['skill', 'telegram', 'tui'].includes(view)) throw new Error('view must be skill, telegram or tui');
+  return { projection: 1, view, snapshot_version: snapshot.snapshot, project: snapshot.project, cursor: snapshot.cursor, sections: ['course', 'milestone', 'active', 'next', 'graph', 'changes', 'problems', 'decisions', 'autonomy', 'recommendations'] };
+}
+
+function typedProposal(board, input, api) {
+  if (!input || typeof input !== 'object' || Array.isArray(input) || input.project !== 1 || typeof input.text !== 'string' || !input.text.trim() || !['status', 'course', 'owner-action', 'plan'].includes(input.action) || !input.payload || typeof input.payload !== 'object' || Array.isArray(input.payload)) throw new Error('proposal needs project: 1, free-text text, action status|course|owner-action|plan and an object payload');
+  let preview, gate;
+  if (input.action === 'status') { preview = { effect: 'read', request: clean(input.text) }; gate = 'roadctl project snapshot'; }
+  else if (input.action === 'course') { const value = previewCourse(board, input.payload, api); preview = { effect: 'course-change', agreement: value.agreement, impact: value.impact, course_confirmation_hash: value.token }; gate = 'roadctl course confirm FILE --hash HASH --by OWNER'; }
+  else if (input.action === 'owner-action') {
+    const item = ownerItems(board, Number.MAX_SAFE_INTEGER, api).find((x) => x.type === input.payload.type && x.target === input.payload.target && x.hash === input.payload.hash);
+    if (!item) throw new Error('owner action is stale or unknown; refresh the snapshot');
+    preview = { effect: 'owner-action', confirmation: item.confirmation, target: item.target, type: item.type, item_hash: item.hash }; gate = 'use the existing owner command and its normal confirmation gate';
+  } else { preview = { effect: 'plan-change', request: clean(input.text), package: input.payload }; gate = 'roadctl plan check FILE, then roadctl plan apply FILE --as AGENT'; }
+  const proposal = { proposal: 1, action: input.action, text: clean(input.text), payload: input.payload, preview, gate };
+  return { ...proposal, confirmation_hash: sha(proposal), applied: false };
+}
+
+function command(ctx) {
+  const { args, flags, api, env, out } = ctx;
+  const dir = api.findBoard(process.cwd(), typeof flags.board === 'string' ? flags.board : undefined, env);
+  if (!dir) throw new Error('no board found');
+  const board = api.loadBoard(dir), sub = args[1];
+  if (sub === 'snapshot') {
+    if (args.length !== 2) throw new Error('usage: roadctl project snapshot [--consumer NAME] [--since ISO] [--view skill|telegram|tui] --json');
+    const snapshot = projectSnapshot(board, { api, env, consumer: flags.consumer, since: flags.since });
+    out(JSON.stringify(flags.view ? { ...snapshot, projection: projectProjection(snapshot, flags.view) } : snapshot, null, 2));
+    return 0;
+  }
+  if (sub === 'propose' && args.length === 3) {
+    const file = path.resolve(args[2]);
+    if (fs.statSync(file).size > 1048576) throw new Error('proposal too large');
+    out(JSON.stringify(typedProposal(board, JSON.parse(fs.readFileSync(file, 'utf8')), api), null, 2));
+    return 0;
+  }
+  throw new Error('usage: roadctl project snapshot | project propose FILE');
+}
+
+export default { name: 'project', commands: { project: { group: 'Look', effect: 'read', hidden: true, summary: 'canonical project snapshot and typed proposal preview', purpose: 'Read one strict project status model or preview a typed conversational request. Neither command writes, resolves, delivers or confirms anything.', usage: ['roadctl project snapshot --json', 'roadctl project snapshot --consumer telegram --since ISO --view telegram --json', 'roadctl project propose FILE --json'], flags: [['--consumer NAME', 'independent caller cursor name'], ['--since ISO', 'closed and delivered history after this time'], ['--view NAME', 'skill, telegram or tui projection']], examples: ['roadctl project snapshot --consumer session --view skill --json'], changes: 'None. Read only; action gates are separate commands.', exits: '0 success; 2 invalid input', run: command } } };

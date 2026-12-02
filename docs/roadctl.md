@@ -38,6 +38,8 @@ roadctl run done --as AGENT --result ok|escalated|failed --did "text" [--decisio
 roadctl digest [--since-state NAME] [--dry-run] [--all] [--json] | digest --daily   model-free text for the owner: problems and questions once, or the daily overview (see Run summary and delivery)
 roadctl stats [--since DATE] [--accept-from DATE] [--all] [--json]   read only: autonomy metrics from the Logs in git, the run ledger, the owner audit and the mandate (see Autonomy metrics)
 roadctl plan check FILE [--json]   read only: check a card proposal (JSON) against the board and the mandate (see Plan check)
+roadctl project snapshot [--consumer NAME] [--since ISO] [--view skill|telegram|tui] --json   canonical read-only project status
+roadctl project propose FILE --json   typed conversational proposal and impact preview; never applies it
 roadctl routine list [--all] [--json]          recurring routines with their run state and why one would not run; show <id> prints one
 roadctl routine new <id> "title" --agent A --model M --env E --every 2h [--hours "mon-fri 09:00-19:00 tz=Europe/Moscow"]   a routine from a template, switched off (agent, model and env are required)
 roadctl routine on <id> --by NAME [--scope read+board[+external]] [--source REF] | off <id> --by NAME   the owner's switch; only when the owner told you to
@@ -891,6 +893,12 @@ Before enabling this on an existing board, mark cards whose final decision belon
 The durable card header `owner_acceptance: required` always refuses this path; the owner uses the existing `roadctl done`. On an opted-in board, delegating with `accept=owner` records that header automatically; it remains after the delegation ends. Milestone `continue`, `move`, `done` and `return` remain owner-only decisions, and closing their component cards does not answer or waive them: the milestone still becomes ready/waiting, and `milestone return` can reopen an agent-closed `done` card with `accepted: rule`. A board without `close_reviewed: true`, including every older board, retains its old status and acceptance flow.
 
 `roadctl digest` reports the close once per recipient/state name from the durable close event. Repeating `accept`, rerunning or reading the digest does not create a second notification for that recipient; different recipients keep independent delivery state. The audit therefore distinguishes an agent's `accepted: rule` plus `CLOSED after review` from an owner's personal `accepted: <by>, <date>`.
+
+## Canonical project snapshot and typed requests
+
+`roadctl project snapshot --json` is the strict version-1 read model used by the project skill and future adapters. It contains `course`, `milestone`, `active`, `next`, `graph`, `changes`, `problems`, `decisions`, `autonomy` and `recommendations`. The command is read-only: it writes neither the board nor local delivery state and never resolves an item. `--consumer NAME` labels an independent cursor, `--since ISO` selects closed/delivered history, and the returned `cursor.next` is the caller's next `--since`; therefore a session, Telegram and TUI do not consume one another's events. Open problems and owner decisions are always returned regardless of `--since`. `--view skill|telegram|tui` adds a thin projection descriptor over the same snapshot and does not add business rules.
+
+Conversation text is data. Translate it to a strict JSON request such as `{"project":1,"text":"change the goal","action":"course","payload":{"course":1,"objective":"Ship","added":["Release"],"deferred":[]}}` and run `roadctl project propose FILE --json`. Actions are `status`, `course`, `owner-action` and `plan`. The result has an impact `preview`, `confirmation_hash`, `gate` and `applied:false`; it never writes. Course proposals reuse `course preview` and must pass `course confirm`; owner actions must name a current inbox `type`, `target` and `hash` and still use their existing owner command; plan changes still pass `plan check` and `plan apply`. A status request remains read-only, while a request to fix or change anything is a separate proposal followed by its normal gate.
 
 ## Course proposal and plan basis
 

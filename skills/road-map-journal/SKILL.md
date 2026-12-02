@@ -18,6 +18,8 @@ Use for requests about a roadmap, development plan, queue, work journal, item st
 
 Identify the project root and read its instructions. Locate existing roadmaps, queues, item notes, and handoff documents; names and locations vary. Read the relevant item, its acceptance criteria, current queue and linked notes. Check the relevant implementation, version-control state if available, and evidence when the request needs a current-state assessment. Do not assume Git, a specific directory layout, or a particular status vocabulary. When roadctl is available, use `roadctl where` to find a board, including one outside the project. If the project has a board, read [Board projects](references/board.md) before editing. For multiple repositories, follow existing links; ask for an inaccessible authoritative location rather than inventing a replacement.
 
+On a compatible board, use `roadctl project snapshot --consumer session --view skill --json` for a status or continue request. It is the canonical read-only model: keep its cursor for this consumer, but never confuse viewing or delivery with resolving an item. Translate a request to change course, plan or an owner-gated item into `roadctl project propose FILE --json`; free text itself performs no write, and the resulting preview names the separate existing gate.
+
 Select the mode implied by the request:
 
 - **Read-only:** Answer from the relevant documents and evidence. Distinguish recorded claims from independently checked facts; make no edits.
