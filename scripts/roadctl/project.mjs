@@ -38,7 +38,14 @@ function eventProblems(events) {
 
 export function projectSnapshot(board, { api, env, consumer = 'session', since } = {}) {
   if (!/^[A-Za-z0-9._-]{1,40}$/.test(consumer)) throw new Error('consumer must be 1-40 letters, digits, dot, underscore or dash');
-  const now = api.nowMs(env), generated = new Date(now).toISOString(), after = iso(since, new Date(now - 2 * 864e5).toISOString());
+  let seen = null;
+  if (typeof since === 'string' && since.startsWith('events-v1:')) {
+    let cursor;
+    try { cursor = JSON.parse(Buffer.from(since.slice(10), 'base64url').toString('utf8')); } catch { throw new Error('invalid event cursor'); }
+    if (!cursor || cursor.board !== path.resolve(board.dir) || cursor.consumer !== consumer || !Array.isArray(cursor.seen) || cursor.seen.some((id) => typeof id !== 'string')) throw new Error('invalid event cursor for this board or consumer');
+    seen = new Set(cursor.seen);
+  }
+  const now = api.nowMs(env), generated = new Date(now).toISOString(), after = seen ? since : iso(since, new Date(now - 2 * 864e5).toISOString());
   const course = readCourse(board)?.current ?? null;
   const mandate = readMandate(board, api);
   const cards = board.cards.map((card) => ({ id: card.header.id, title: card.header.title, status: statusOf(board, card), depends_on: String(card.header.depends_on ?? '').split(',').map((x) => x.trim()).filter(Boolean), blocked: card.header.blocked ?? null, as_of: card.header.as_of ?? null }));
@@ -47,7 +54,7 @@ export function projectSnapshot(board, { api, env, consumer = 'session', since }
   const next = cards.filter((card) => card.status === 'ready' && card.depends_on.every((id) => completed.has(id))).slice(0, 10);
   const ms = milestones(board, api), currentMilestone = ms.find((m) => m.header.milestone_done !== 'true') ?? null;
   const allEvents = boardEvents(board, env);
-  const changes = allEvents.filter((event) => event.time > Date.parse(after)).map((event) => ({ id: event.sig, at: new Date(event.time).toISOString(), kind: event.kind, target: event.id, outcome: event.outcome, delivered: false }));
+  const changes = allEvents.filter((event) => seen ? !seen.has(event.sig) : event.time > Date.parse(after)).map((event) => ({ id: event.sig, at: new Date(event.time).toISOString(), kind: event.kind, target: event.id, outcome: event.outcome, delivered: false }));
   const decisions = ownerItems(board, now, api).filter((item) => ['question', 'decision', 'review', 'approval', 'escalation', 'proposed', 'milestone', 'refused'].includes(item.type));
   const problems = eventProblems(allEvents);
   const recommendations = [];
@@ -58,7 +65,7 @@ export function projectSnapshot(board, { api, env, consumer = 'session', since }
     snapshot: PROJECT_SNAPSHOT_VERSION,
     project: projectOf(board),
     generated,
-    cursor: { consumer, after, next: generated },
+    cursor: { consumer, after, next: `events-v1:${Buffer.from(JSON.stringify({ board: path.resolve(board.dir), consumer, seen: allEvents.map((event) => event.sig) })).toString('base64url')}` },
     course: course ? { objective: course.objective, revision: course.revision, generation: course.generation, added: course.added, deferred: course.deferred } : null,
     milestone: currentMilestone ? { id: currentMilestone.header.id, title: currentMilestone.header.title ?? currentMilestone.header.id, cards: String(currentMilestone.header.cards ?? '').split(',').map((x) => x.trim()).filter(Boolean), waiting: currentMilestone.header.milestone_waiting === 'true' } : null,
     active,
@@ -97,7 +104,7 @@ function command(ctx) {
   if (!dir) throw new Error('no board found');
   const board = api.loadBoard(dir), sub = args[1];
   if (sub === 'snapshot') {
-    if (args.length !== 2) throw new Error('usage: roadctl project snapshot [--consumer NAME] [--since ISO] [--view skill|telegram|tui] --json');
+    if (args.length !== 2) throw new Error('usage: roadctl project snapshot [--consumer NAME] [--since ISO_OR_CURSOR] [--view skill|telegram|tui] --json');
     const snapshot = projectSnapshot(board, { api, env, consumer: flags.consumer, since: flags.since });
     out(JSON.stringify(flags.view ? { ...snapshot, projection: projectProjection(snapshot, flags.view) } : snapshot, null, 2));
     return 0;
@@ -111,4 +118,4 @@ function command(ctx) {
   throw new Error('usage: roadctl project snapshot | project propose FILE');
 }
 
-export default { name: 'project', commands: { project: { group: 'Look', effect: 'read', hidden: true, summary: 'canonical project snapshot and typed proposal preview', purpose: 'Read one strict project status model or preview a typed conversational request. Neither command writes, resolves, delivers or confirms anything.', usage: ['roadctl project snapshot --json', 'roadctl project snapshot --consumer telegram --since ISO --view telegram --json', 'roadctl project propose FILE --json'], flags: [['--consumer NAME', 'independent caller cursor name'], ['--since ISO', 'closed and delivered history after this time'], ['--view NAME', 'skill, telegram or tui projection']], examples: ['roadctl project snapshot --consumer session --view skill --json'], changes: 'None. Read only; action gates are separate commands.', exits: '0 success; 2 invalid input', run: command } } };
+export default { name: 'project', commands: { project: { group: 'Look', effect: 'read', hidden: true, summary: 'canonical project snapshot and typed proposal preview', purpose: 'Read one strict project status model or preview a typed conversational request. Neither command writes, resolves, delivers or confirms anything.', usage: ['roadctl project snapshot --json', 'roadctl project snapshot --consumer telegram --since ISO_OR_CURSOR --view telegram --json', 'roadctl project propose FILE --json'], flags: [['--consumer NAME', 'independent caller cursor name'], ['--since ISO_OR_CURSOR', 'closed and delivered history after this time'], ['--view NAME', 'skill, telegram or tui projection']], examples: ['roadctl project snapshot --consumer session --view skill --json'], changes: 'None. Read only; action gates are separate commands.', exits: '0 success; 2 invalid input', run: command } } };

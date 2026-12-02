@@ -83,3 +83,23 @@ test('P5.55 a6: one fixture produces skill, Telegram and TUI views without chang
   assert.deepEqual(canonical(views[1]), canonical(views[2]));
   assert.ok(views.every((x) => x.projection.sections.join(',') === views[0].projection.sections.join(',')));
 });
+
+
+test('snapshot cursors retain new same-day events and isolate consumers without writes', () => {
+  const r = rig(); r.env.ROADCTL_NOW = String(Date.parse('2026-12-02T18:00:00Z'));
+  const file = path.join(r.board, 'cards', 'A.md');
+  const first = '- 2026-12-02 [worker] REPORT: did: first [run=r-123456789ab1 host=test]';
+  fs.writeFileSync(file, card('A', 'doing', '', first));
+  const one = r.json(['project', 'snapshot', '--consumer', 'session']);
+  assert.equal(one.changes.length, 1);
+  fs.appendFileSync(file, '- 2026-12-02 [worker] REPORT: did: second [run=r-123456789ab2 host=test]\n');
+  const before = bytes(r.dir);
+  const two = r.json(['project', 'snapshot', '--consumer', 'session', '--since', one.cursor.next]);
+  assert.equal(two.changes.length, 1);
+  assert.notEqual(two.changes[0].id, one.changes[0].id);
+  assert.equal(r.json(['project', 'snapshot', '--consumer', 'session', '--since', two.cursor.next]).changes.length, 0);
+  assert.equal(r.json(['project', 'snapshot', '--consumer', 'telegram']).changes.length, 2);
+  assert.notEqual(r.run(['project', 'snapshot', '--consumer', 'telegram', '--since', one.cursor.next]).status, 0);
+  assert.notEqual(r.run(['project', 'snapshot', '--since', 'events-v1:invalid']).status, 0);
+  assert.deepEqual(bytes(r.dir), before);
+});
