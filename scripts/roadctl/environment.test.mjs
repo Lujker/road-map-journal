@@ -164,6 +164,7 @@ test('P5.23 a8: candidates table: main, then reserve; refusals: tool, data, unre
   let r = await selectCandidates(reg2(), need, { reach: reach(), limits: lim() });
   assert.equal(r.chosen, ME);
   assert.deepEqual(r.candidates.map((c) => c.rank), ['main', 'reserve']);
+  assert.deepEqual(r.candidates[0].selection, ['suitability passed', 'reliability confirmed by fit.worker', 'reserve passed', 'cost has no comparable price evidence; owner order is retained']);
   r = await selectCandidates(reg2(), { ...need, needs: ['other-tool'] }, { reach: reach(), limits: lim() });
   assert.equal(r.chosen, null);
   assert.match(r.candidates[0].reasons.join(), /missing tool other-tool/);
@@ -173,6 +174,7 @@ test('P5.23 a8: candidates table: main, then reserve; refusals: tool, data, unre
   assert.match(r.candidates[0].reasons.join(), /unavailable: ssh failed/);
   r = await selectCandidates(reg2(), need, { reach: reach(), limits: lim({ [ME]: { verdict: 'reserve', message: '5h 90%' } }) });
   assert.match(r.candidates[0].reasons.join(), /reserve reached/);
+  assert.equal(r.candidates[0].selection.at(-1), 'reserve refused');
   assert.equal(r.chosen, 'codex@home-wsl');
   r = await selectCandidates(reg2(), need, { reach: reach(), limits: lim({ [ME]: { verdict: 'unknown', message: 'no data' }, 'codex@home-wsl': { verdict: 'unknown', message: 'no data' } }) });
   assert.equal(r.chosen, null);

@@ -32,14 +32,8 @@ export function validatePortfolioEdges(edges = []) {
   return edges.flatMap((e, i) => ['outcome', 'milestone'].includes(e?.from?.kind) && ['outcome', 'milestone'].includes(e?.to?.kind) ? [] : [`portfolio_edges[${i}] must connect outcome or milestone nodes, not cards`]);
 }
 
-/** Suitability is already represented by eligible; reliability, reserve, then cost are explicit tie-breaks. */
-export function selectExecutor(rows) {
-  const eligible = rows.filter((r) => r.eligible && r.reserve !== false && Number(r.remaining_budget ?? 1) > 0);
-  return eligible.sort((a, b) => Number(b.reliability ?? 0) - Number(a.reliability ?? 0) || Number(b.reserve ?? 0) - Number(a.reserve ?? 0) || Number(a.cost ?? Infinity) - Number(b.cost ?? Infinity) || a.agent.localeCompare(b.agent, 'en'))[0] ?? null;
-}
-
 export function executionFingerprint(x) {
-  const canonical = { agent: clean(x.agent), profile: clean(x.profile), provider: clean(x.provider), model: clean(x.model), environment: clean(x.environment), access: [...(x.access ?? [])].sort(), effort: clean(x.effort), timeout_s: Number(x.timeout_s) };
+  const canonical = { agent: clean(x.agent), profile: clean(x.profile), provider: clean(x.provider), model: clean(x.model), environment: clean(x.environment), access: [...(x.access ?? [])].sort(), tools: [...(x.tools ?? [])].sort(), effort: clean(x.effort), timeout_s: Number(x.timeout_s), limits: x.limits ?? null };
   return { canonical, fingerprint: hash(canonical) };
 }
 
@@ -50,17 +44,30 @@ export function executionDecision(expected, actual, fallbacks = []) {
   return fallback ? { allowed: true, expected: e, actual: a, reason: fallback.reason, fallback: true } : { allowed: false, expected: e, actual: a, reason: 'execution fingerprint changed; owner confirmation required' };
 }
 
+export const encodeExecutionContract = (contract) => Buffer.from(JSON.stringify(contract)).toString('base64url');
+export const executionApprovalHash = (primary, fallbacks = []) => hash({ primary, fallbacks });
+export function approvedExecution(card) {
+  try {
+    const primary = JSON.parse(Buffer.from(card.header.execution_contract, 'base64url').toString('utf8'));
+    const fallbacks = card.header.execution_fallbacks ? JSON.parse(Buffer.from(card.header.execution_fallbacks, 'base64url').toString('utf8')) : [];
+    const digest = executionApprovalHash(primary, fallbacks);
+    if (!/^\S+ at=\d{4}-\d{2}-\d{2} hash=sha256-v1:[0-9a-f]{64}$/.test(card.header.execution_approval ?? '') || !String(card.header.execution_approval).endsWith(`hash=${digest}`)) return { ok: false, reason: 'execution contract is not explicitly approved for this exact content' };
+    return { ok: true, primary, fallbacks, digest };
+  } catch { return { ok: false, reason: 'execution contract is missing or malformed' }; }
+}
+
 export function admitPortfolio({ items, env = process.env, boardDirs = {} }) {
   const starts = items.filter((i) => i.kind === 'START');
-  if (starts.length < 2) return { items };
+  if (!starts.length) return { items };
   const now = env.ROADCTL_NOW ? Date.parse(env.ROADCTL_NOW) : Date.now();
-  const active = [...readRuns(env).values()].filter((r) => liveTask(r, now));
+  const runs = [...readRuns(env).values()], active = runs.filter((r) => liveTask(r, now));
+  const history = Object.fromEntries(runs.filter((r) => r.kind === 'task' && r.started).sort((a, b) => String(a.started).localeCompare(String(b.started))).map((r) => [r.project, r.started]));
   const rows = starts.map((i) => {
     let p = {};
     try { p = JSON.parse(fs.readFileSync(path.join(boardDirs[i.project], 'config.json'), 'utf8')).portfolio ?? {}; } catch { /* old boards keep stable project-name order */ }
     return { project: i.project, eligible: !active.some((r) => r.project === i.project), class: p.class, owner_focus: p.owner_focus, recovery: p.recovery, commitment: p.commitment, waiting_since: p.waiting_since };
   });
-  const choice = selectProject(rows, { now }).selected;
+  const choice = selectProject(rows, { now, history }).selected;
   const available = Math.max(0, 2 - active.length);
   const admitted = available && choice ? starts.find((i) => i.project === choice.project) : null;
   return { items: items.filter((i) => i.kind !== 'START' || i === admitted), status: admitted ? `portfolio selected ${admitted.project}/${admitted.id}; global ${active.length}/2, writer ${admitted.project} 0/1` : `portfolio start refused; global ${active.length}/2 or project writer busy` };
@@ -70,19 +77,35 @@ export function boardLint({ board }) {
   return { findings: validatePortfolioEdges(board.config.portfolio_edges).map((text) => ({ level: 'error', text })) };
 }
 
-export function admitCurrentMilestone({ board, card }) {
+export function boardCardSelection(board) {
   const dir = path.join(board.dir, 'milestones');
-  if (!fs.existsSync(dir)) return {};
+  if (!fs.existsSync(dir)) return selectCard(board.cards.map((c) => ({ id: c.header.id, status: board.config.status_map?.[c.header.status] ?? c.header.status, depends_on: String(c.header.depends_on ?? '').split(',').map((x) => x.trim()).filter(Boolean), risk: Number(c.header.risk ?? 0), unblocks: board.cards.filter((x) => String(x.header.depends_on ?? '').split(',').map((v) => v.trim()).includes(c.header.id)).length })), board.cards.map((c) => c.header.id));
   const current = fs.readdirSync(dir).filter((x) => x.endsWith('.md')).sort().map((name) => {
     const text = fs.readFileSync(path.join(dir, name), 'utf8');
     const header = text.split('---')[1] ?? '';
     const value = (key) => new RegExp(`^${key}:\\s*(.*)$`, 'm').exec(header)?.[1]?.trim();
     return { done: value('milestone_done') === 'true', cards: String(value('cards') ?? '').split(',').map((x) => x.trim()).filter(Boolean) };
   }).find((x) => !x.done);
-  if (!current) return { admit: false, reason: 'no current unfinished milestone' };
+  if (!current) return { selected: null, candidates: [] };
   const cards = board.cards.map((c) => ({ id: c.header.id, status: board.config.status_map?.[c.header.status] ?? c.header.status, depends_on: String(c.header.depends_on ?? '').split(',').map((x) => x.trim()).filter(Boolean), risk: Number(c.header.risk ?? 0), unblocks: board.cards.filter((x) => String(x.header.depends_on ?? '').split(',').map((v) => v.trim()).includes(c.header.id)).length }));
-  const selected = selectCard(cards, current.cards).selected;
+  return selectCard(cards, current.cards);
+}
+
+export function portfolioSelection(api, env = process.env) {
+  const now = api.nowMs(env), runs = [...readRuns(env).values()], active = runs.filter((r) => liveTask(r, now));
+  const history = Object.fromEntries(runs.filter((r) => r.kind === 'task' && r.started).sort((a, b) => String(a.started).localeCompare(String(b.started))).map((r) => [r.project, r.started]));
+  const rows = api.knownBoards(env).flatMap((b) => {
+    try {
+      const board = api.loadBoard(b.dir), card = boardCardSelection(board).selected, p = board.config.portfolio ?? {};
+      return [{ project: b.name, card: card?.id ?? null, eligible: Boolean(card) && !active.some((r) => r.project === b.name), class: p.class, owner_focus: p.owner_focus, recovery: p.recovery, commitment: p.commitment, waiting_since: p.waiting_since }];
+    } catch { return []; }
+  });
+  return selectProject(rows, { now, history });
+}
+
+export function admitCurrentMilestone({ board, card }) {
+  const selected = boardCardSelection(board).selected;
   return selected?.id === card.header.id ? {} : { admit: false, reason: selected ? `current milestone selects ${selected.id} before this card` : 'no ready card in the current milestone' };
 }
 
-export default { name: 'portfolio', hooks: { 'tick-admit': admitPortfolio, 'start-admit': admitCurrentMilestone, 'board-lint': boardLint } };
+export default { name: 'portfolio', headerKeys: ['execution_contract', 'execution_fallbacks', 'execution_approval'], hooks: { 'tick-admit': admitPortfolio, 'start-admit': admitCurrentMilestone, 'board-lint': boardLint } };

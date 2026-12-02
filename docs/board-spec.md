@@ -143,6 +143,8 @@ One writer per card at a time. Two agents appending to one Log conflict in git. 
 
 Portfolio dependencies are a separate graph. Optional `config.json.portfolio_edges` entries connect stable `outcome` or `milestone` nodes only; an internal card id is never a cross-project dependency. Optional `config.json.portfolio` supplies the model-free project class and explicit focus/recovery/commitment facts used by multi-board `tick`; it does not approve work or widen any mandate.
 
+When `config.json.portfolio.execution_contracts` is true, an automatically supervised card also needs `execution_contract`, optional `execution_fallbacks` (base64url JSON), and `execution_approval` binding their exact hash. They are an explicit owner-approved resource contract, not permission to work; ordinary `approved`, mandate, delegation and start gates still apply.
+
 ## Delegation
 
 Any agent (Claude Code, Codex, Hermes) or a script can hand a card, or some of its criteria, to another executor and take the result back. The delegation lives **in the card**; no other store is needed and `roadctl` only automates the edits. One active delegation per card; for parallel work make separate cards and link them with `depends_on`.

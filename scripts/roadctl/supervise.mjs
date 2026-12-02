@@ -24,7 +24,7 @@ import { environmentGate, limitsOf, machineOf, needOf, reachability, selectCandi
 import { pauseLine, readPause } from './pause.mjs';
 import { acquireLock } from './state.mjs';
 import { appendLine, beginRun, cleanText, DEFAULT_TIMEOUT_MS, isoAt, ledgerPaths, nowMs, readRuns, recordSkip, runKey, summaryFields, usable, withLedgerLock } from './run-store.mjs';
-import { executionFingerprint } from './portfolio.mjs';
+import { approvedExecution, executionDecision } from './portfolio.mjs';
 
 export const LOG_LIMIT = 1024 * 1024;
 export const LOG_KEEP_MS = 30 * 86400e3;
@@ -441,6 +441,19 @@ async function runLocked(ctx, a, t, bdir, dir, lock, started) {
         return { code: EXIT.notStarted, text: `profile ${profile} is not the selected P5.23 candidate${row?.reasons?.length ? `: ${row.reasons.join('; ')}` : selection.chosen ? `; selected ${selection.chosen}` : ': no candidate'}` };
       }
     }
+    let execution = null;
+    if (board.config.portfolio?.execution_contracts === true) {
+      const approval = approvedExecution(card);
+      if (!approval.ok) return { code: EXIT.notStarted, text: approval.reason };
+      const row = selection?.candidates.find((x) => x.agent === d.agent);
+      let provider = null;
+      try { provider = api.resolveTarget(d.agent, reg).provider; } catch { /* candidate gate reports unknown providers */ }
+      const profileSettings = cond.conductor.profiles[profile] ?? {};
+      const actual = { agent: d.agent, profile, provider, model: d.model, environment: card.header.env ?? 'local', access: row?.path ? [JSON.stringify(row.path)] : [], tools: [...new Set([...(reg?.agents?.[d.agent]?.tools ?? []), ...(row?.path?.mcp_declared ?? [])])], effort: profileSettings.effort ?? '', timeout_s: d.timeout_s, limits: row ? { state: row.limits ?? 'unknown', provider: row.provider ?? provider, closed_until: row.closed_until ?? null } : null };
+      const decision = executionDecision(approval.primary, actual, approval.fallbacks);
+      if (!decision.allowed) return { code: EXIT.notStarted, text: decision.reason };
+      execution = { expected: decision.expected, actual: decision.actual, reason: decision.reason, approval: approval.digest };
+    }
     const info = api.delegationInfo(card);
     if (info.errors.length || !info.delegate || !api.eligibility(info.delegate, d.agent, reg).ok) return { code: EXIT.notStarted, text: 'the card has no valid delegation to this agent' };
     if (!prior) {
@@ -458,12 +471,13 @@ async function runLocked(ctx, a, t, bdir, dir, lock, started) {
       const strongName = d.escalation?.to;
       const strong = cond.conductor.profiles[strongName];
       if (d.attempt !== 1 || !d.escalation?.offered || !strong || strong.model === d.model || d.card.limit_turns !== null || strong.agent !== d.agent) return { code: EXIT.notStarted, text: 'automatic escalation needs a first attempt, a different-model same-host strong profile and a measurable time limit' };
-      auto = { file, reg, state: { version: 1, phase: 'reserved', profile, model: d.model, agent: d.agent, selection: selection ? { chosen: selection.chosen, reason: 'first eligible registry candidate' } : null, approval: card.header.approved, delegation_hash: delegationHash, conductor_digest: digest, strong: { profile: strongName, agent: strong.agent, model: strong.model }, limit_s: d.card.limit_s }, first: true };
+      auto = { file, reg, execution, state: { version: 1, phase: 'reserved', profile, model: d.model, agent: d.agent, selection: selection ? { chosen: selection.chosen, reason: 'first eligible registry candidate' } : null, approval: card.header.approved, delegation_hash: delegationHash, conductor_digest: digest, execution_approval: execution?.approval ?? null, strong: { profile: strongName, agent: strong.agent, model: strong.model }, limit_s: d.card.limit_s }, first: true };
       try { writeEscalation(file, auto.state, { create: true }); } catch { return { code: EXIT.notStarted, text: 'cannot reserve the card escalation state' }; }
     } else {
       const remaining = escalationAdmission(prior, { profile, agent: d.agent, model: d.model });
       if (remaining === null || d.timeout_s > remaining || d.card.limit_s !== prior.limit_s || prior.approval !== card.header.approved || prior.conductor_digest !== digest) return { code: EXIT.notStarted, text: 'the escalation state, approval or conductor configuration does not permit this continuation' };
-      auto = { file, reg, state: { ...prior, phase: 'started-strong' }, first: false };
+      if ((prior.execution_approval ?? null) !== (execution?.approval ?? null)) return { code: EXIT.notStarted, text: 'the approved execution contract changed; fresh owner confirmation is required' };
+      auto = { file, reg, execution, state: { ...prior, phase: 'started-strong' }, first: false };
       try { writeEscalation(file, auto.state); } catch { return { code: EXIT.notStarted, text: 'cannot reserve the continuation' }; }
     }
     const prompt = auto.first ? d.stdin : d.stdin.replace(/^Run roadctl claim .*$/m, 'Continue the existing claimed delegation; do not claim it again.');
@@ -486,15 +500,7 @@ async function runLocked(ctx, a, t, bdir, dir, lock, started) {
   const deadlineMs = now + t.timeout;
   // shortcut: beginRun (P5.1) marks an open run of another executor that is past its deadline as crashed and begins ours, so an executor that is still alive can run beside the command; closing it needs a liveness proof for runs nobody supervises, when P5.4 (HOLD) or P5.21 provides one
   const ownerAnswerIds = routineAnswerIds(ctx.flags['owner-answers'], board, t.id, api);
-  let execution = null;
-  if (auto?.reg) {
-    let provider = null;
-    try { provider = api.resolveTarget(a.as, auto.reg).provider; } catch { /* selection already failed closed above */ }
-    const contract = (model) => ({ agent: a.as, profile: auto.state.profile, provider, model, environment: auto.names?.ROADCTL_ENV ?? board?.cards.find((c) => c.header.id === t.id)?.header.env ?? 'local', access: [], effort: auto.names?.ROADCTL_EFFORT ?? '', timeout_s: Math.round(t.timeout / 1000) });
-    const expected = executionFingerprint(contract(auto.first ? t.model : auto.state.model));
-    const actual = executionFingerprint(contract(t.model));
-    execution = { expected, actual, reason: auto.first ? 'primary' : `approved fallback ${auto.state.strong?.profile ?? auto.state.profile}` };
-  }
+  const execution = auto?.execution ?? null;
   const begin = beginRun(env, { kind: t.kind, project: t.project, id: t.id, agent: a.as, model: t.model, source: 'supervisor', anchor: t.anchor, deadlineMs, now, version: api.VERSION, cardShift: t.kind === 'orchestrator' ? env.ROADCTL_CARD_SHIFT : null, ownerAnswerIds, portfolio: true, execution });
   if (begin.status === 'unavailable') return { code: EXIT.usage, text: `the run ledger is not available (${begin.reason}); supervise needs it to know whether the command reported a result` };
   // an open run begun by `run begin` or a claim: nothing proves that its executor has stopped, so a second command does not start on top of it

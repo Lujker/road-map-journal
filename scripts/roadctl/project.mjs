@@ -6,7 +6,7 @@ import { readCourse, previewCourse } from './course.mjs';
 import { boardEvents } from './digest.mjs';
 import { readMandate } from './mandate.mjs';
 import { ownerItems } from './owner-questions.mjs';
-import { selectCard } from './portfolio.mjs';
+import { boardCardSelection, portfolioSelection } from './portfolio.mjs';
 
 export const PROJECT_SNAPSHOT_VERSION = 1;
 const sha = (value) => `sha256-v1:${crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex')}`;
@@ -54,7 +54,7 @@ export function projectSnapshot(board, { api, env, consumer = 'session', since }
   const completed = new Set(cards.filter((card) => card.status === 'done').map((card) => card.id));
   const next = cards.filter((card) => card.status === 'ready' && card.depends_on.every((id) => completed.has(id))).slice(0, 10);
   const ms = milestones(board, api), currentMilestone = ms.find((m) => m.header.milestone_done !== 'true') ?? null;
-  const cardChoice = selectCard(cards, currentMilestone ? String(currentMilestone.header.cards ?? '').split(',').map((x) => x.trim()).filter(Boolean) : cards.map((x) => x.id));
+  const cardChoice = boardCardSelection(board), portfolio = portfolioSelection(api, env);
   const allEvents = boardEvents(board, env);
   const changes = allEvents.filter((event) => seen ? !seen.has(event.sig) : event.time > Date.parse(after)).map((event) => ({ id: event.sig, at: new Date(event.time).toISOString(), kind: event.kind, target: event.id, outcome: event.outcome, delivered: false }));
   const decisions = ownerItems(board, now, api).filter((item) => ['question', 'decision', 'review', 'approval', 'escalation', 'proposed', 'milestone', 'refused'].includes(item.type));
@@ -72,7 +72,7 @@ export function projectSnapshot(board, { api, env, consumer = 'session', since }
     milestone: currentMilestone ? { id: currentMilestone.header.id, title: currentMilestone.header.title ?? currentMilestone.header.id, cards: String(currentMilestone.header.cards ?? '').split(',').map((x) => x.trim()).filter(Boolean), waiting: currentMilestone.header.milestone_waiting === 'true' } : null,
     active,
     next,
-    selection: { project: projectOf(board), card: cardChoice.selected?.id ?? null, executor: null, explanation: cardChoice.selected ? `current milestone, dependencies satisfied, stable choice ${cardChoice.selected.id}` : 'no ready card in the current milestone; executor is selected only at the start gate' },
+    selection: { project: portfolio.selected?.project ?? projectOf(board), card: portfolio.selected?.card ?? cardChoice.selected?.id ?? null, projects: portfolio.candidates, cards: cardChoice.candidates.map((c) => ({ id: c.id, unblocks: c.unblocks, risk: c.risk })), executor: { state: 'not-checked', chosen: null, explanation: 'live suitability, reliability evidence, reserve and cost/budget gates run immediately before start; snapshot does not guess while offline' }, explanation: portfolio.selected ? portfolio.candidates.find((x) => x.project === portfolio.selected.project)?.explanation : cardChoice.selected ? `current board fallback; current-milestone ranking selected ${cardChoice.selected.id}` : 'no eligible project/card under the portfolio policy' },
     graph: { nodes: cards.length, edges: cards.reduce((n, card) => n + card.depends_on.length, 0), blocked: cards.filter((card) => card.blocked).map((card) => card.id), critical_path: currentMilestone ? String(currentMilestone.header.cards ?? '').split(',').map((x) => x.trim()).filter(Boolean) : [] },
     changes,
     problems,

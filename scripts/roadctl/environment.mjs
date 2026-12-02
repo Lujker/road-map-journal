@@ -124,7 +124,7 @@ export async function selectCandidates(reg, need, { reach, limits, pool: given =
   for (const [i, name] of pool.entries()) {
     const a = agents[name];
     const reasons = [];
-    const row = { agent: name, order: i + 1, rank: Array.isArray(listed) ? (i === 0 ? 'main' : 'reserve') : 'any', eligible: false, reasons };
+    const row = { agent: name, order: i + 1, rank: Array.isArray(listed) ? (i === 0 ? 'main' : 'reserve') : 'any', eligible: false, reasons, selection: [] };
     rows.push(row);
     if (!a) { reasons.push('not in the registry'); continue; }
     if (a.host === 'script' || /^(cron|script):/.test(name)) reasons.push('a script is not an executor of tasks');
@@ -139,7 +139,8 @@ export async function selectCandidates(reg, need, { reach, limits, pool: given =
       if (t.startsWith('data:')) { if (!a.data?.includes(t.slice(5))) reasons.push(`no access to data ${t.slice(5)}`); }
       else if (!a.tools?.includes(t) && !p?.mcp?.includes(t)) reasons.push(`missing tool ${t}`); // ssh to the machine is not the MCP server
     }
-    if (reasons.length) continue;
+    if (reasons.length) { row.selection.push('suitability refused'); continue; }
+    row.selection.push('suitability passed', need.role ? `reliability confirmed by fit.${need.role}` : 'reliability has no documented role evidence; owner order is retained');
     if (p) {
       const r = await reach(name);
       if (r.state !== 'reachable') { reasons.push(`unavailable: ${r.why}`); continue; }
@@ -151,6 +152,8 @@ export async function selectCandidates(reg, need, { reach, limits, pool: given =
     if (l.verdict === 'reserve') reasons.push(`limits: reserve reached (${l.message})`);
     else if (l.verdict === 'unknown') reasons.push(`limits unknown (${l.message}): no guess is made`);
     else if (l.api && !a.budget) reasons.push('a paid API with no agreed budget (agents.<name>.budget)');
+    row.selection.push(reasons.length ? 'reserve refused' : 'reserve passed');
+    if (!reasons.length) row.selection.push(l.api ? 'cost passed: paid API has an agreed budget' : 'cost has no comparable price evidence; owner order is retained');
     row.eligible = !reasons.length;
   }
   const chosen = rows.find((r) => r.eligible)?.agent ?? null;

@@ -41,6 +41,10 @@ test('P5.55 a1/a4/a7: strict snapshot is read only and keeps old open items plus
   assert.equal(value.course.objective, 'Ship');
   assert.deepEqual(value.active.map((x) => x.id), ['A', 'D']);
   assert.deepEqual(value.next.map((x) => x.id), ['B']);
+  assert.equal(value.selection.project, 'project');
+  assert.equal(value.selection.card, 'B');
+  assert.deepEqual(value.selection.cards, [{ id: 'B', unblocks: 0, risk: 0 }]);
+  assert.deepEqual(value.selection.executor, { state: 'not-checked', chosen: null, explanation: 'live suitability, reliability evidence, reserve and cost/budget gates run immediately before start; snapshot does not guess while offline' });
   assert.ok(value.graph.edges >= 1);
   assert.ok(value.changes.some((x) => x.target === 'A'), 'period history includes the old closed/delivered event');
   assert.ok(value.problems.some((x) => x.key === 'old-risk' && x.severity === 'critical'), 'open critical is independent of cursor age');
