@@ -8,6 +8,8 @@ Delegation is opt-in: follow the owner's applicable instructions and the environ
 
 For a clear choice, consider suitability and relevant recorded experience, and before starting make the agent, model, assignment, reason for the choice and intended verification visible. Do not invent experience or claim a model selection the environment cannot control. If the choice is materially ambiguous, ask the owner; simple work may be done directly when the applicable policy permits it.
 
+Before each spawn call, announce in commentary: “Starting [agent], model [name], for [assignment]. Choice: [reason]. Verification: [check].” For an inherited model, name the known parent model; if unknown, say “model unknown, inherited” before starting. Confirm actual availability, model and permissions when the environment reports them.
+
 When the owner changes an executor, stop the affected work within the environment's capabilities, preserve its results and state for the replacement, and verify whether an in-flight action finished before repeating it. Report any work that could not be stopped. Unaffected assignments continue; do not discard their results.
 
 ## Give a card
