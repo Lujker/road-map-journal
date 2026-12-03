@@ -20,6 +20,7 @@ Read this when work spans several items, agents or sessions, has a budget, or th
 
 - Keep concise checkpoints at handoffs, decisions, verified results, blockers and pauses, including what remains and how to resume.
 - Distinguish a status request from a pause or stop. Verify uncertain in-flight actions before repeating them.
+- **Session wrap-up:** Start no new tasks. Reach a safe checkpoint now; do not require the current feature to be finished. Stop active helpers as needed and reconcile in-flight work. Update all affected existing records: cards and the separate project journal if maintained; reconcile Handoff, status and summaries. Record verified results, actual status, remaining work and the condition for resuming; do not claim readiness or acceptance without evidence or create a redundant journal duplicating the card log. Synchronize only authorized project records to the agreed remote and verify they are present there; do not push source code or others' changes without authorization. If synchronization fails, distinguish local from remotely verified records. Check existing state before retrying so repeating wrap-up does not duplicate records or actions. An explicit immediate stop takes priority: stop as directed and report unsaved or unknown state.
 
 ## Budgets
 
