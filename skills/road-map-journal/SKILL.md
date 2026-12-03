@@ -1,6 +1,6 @@
 ---
 name: road-map-journal
-description: "Use when working with a project's roadmap, development plan, queue, work journal or item status: asking what is next, continuing or resuming planned work, recording a decision, updating an item, or reconciling status with evidence. Follows the project's own conventions. Triggers include «дорожная карта», «что дальше по плану?», «продолжай разработку по плану», «запиши решение», «обнови статус пункта», «давай составим список агентов и исполнителей», «отдай F8 в автономную работу», «оставь это мне», «заведи регулярную задачу»."
+description: "Use when working with a project's roadmap, development plan, queue, work journal or item status: asking what is next, continuing or resuming planned work, recording a decision, updating an item, reconciling status with evidence, or wrapping up a project session. Follows the project's own conventions. Triggers include «дорожная карта», «что дальше по плану?», «продолжай разработку по плану», «запиши решение», «обнови статус пункта», «давай составим список агентов и исполнителей», «отдай F8 в автономную работу», «оставь это мне», «заведи регулярную задачу», «завершаемся», «останавливаемся»."
 license: MIT
 metadata:
   version: "0.4.2"
@@ -13,6 +13,8 @@ Maintain a useful current plan and a traceable record of decisions without impos
 ## When to use
 
 Use for requests about a roadmap, development plan, queue, work journal, item status, or continuing planned work. Examples include “what is next on the roadmap?”, “continue the agreed item”, «дорожная карта», «план разработки», «дневник разработки», «что дальше по плану?» and «продолжай разработку по плану». Determine the requested scope from context; a status question is read-only.
+
+For a request to wrap up the current session, including «завершаемся», «останавливаемся» and obvious typos in context, follow [Long-running work](references/long-running.md#checkpoints-pause-and-stop). A quotation or a request to stop one action alone is not a session wrap-up.
 
 ## Discover first
 
