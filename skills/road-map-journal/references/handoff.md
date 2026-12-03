@@ -2,6 +2,14 @@
 
 For a coordinator that gives cards to other agents and for an agent that takes or reviews one. Works the same for a harness (Claude Code, Codex, pi) and for an orchestrator (a chat bot, a scheduler). Needs a board project with a `roadctl` that has `handoff`, `lock` and `worktree` (P5.41); without it write the same things by hand.
 
+## Choosing and changing an executor
+
+Delegation is opt-in: follow the owner's applicable instructions and the environment's permissions; this skill does not enable it. Apply an enabled policy to ordinary project requests in chat as well as cards when its scope covers them. Resolve global, project and card settings per field: a more specific value overrides that field only, while unspecified fields inherit. A direct owner instruction takes effect immediately in its stated scope; it does not silently change other fields or scopes. Higher-priority environment restrictions still apply.
+
+For a clear choice, consider suitability and relevant recorded experience, and before starting make the agent, model, assignment, reason for the choice and intended verification visible. Do not invent experience or claim a model selection the environment cannot control. If the choice is materially ambiguous, ask the owner; simple work may be done directly when the applicable policy permits it.
+
+When the owner changes an executor, stop the affected work within the environment's capabilities, preserve its results and state for the replacement, and verify whether an in-flight action finished before repeating it. Report any work that could not be stopped. Unaffected assignments continue; do not discard their results.
+
 ## Give a card
 
 1. The card has an `approved` record, criteria with ids (`a1`, `a2`) and, ideally, a `Checks` line in its Delegation section with the test command.
