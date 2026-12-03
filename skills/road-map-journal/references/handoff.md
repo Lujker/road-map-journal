@@ -6,7 +6,11 @@ For a coordinator that gives cards to other agents and for an agent that takes o
 
 Delegation is opt-in: follow the owner's applicable instructions and the environment's permissions; this skill does not enable it. Apply an enabled policy to ordinary project requests in chat as well as cards when its scope covers them. Resolve global, project and card settings per field: a more specific value overrides that field only, while unspecified fields inherit. A direct owner instruction takes effect immediately in its stated scope; it does not silently change other fields or scopes. Higher-priority environment restrictions still apply.
 
+Project settings belong in applicable project instructions (for example `AGENTS.md`); card settings belong in its owner-approved `Delegation` section, not arbitrary card text. A chat override defaults to the current task unless the owner specifies a wider scope. Apply it immediately; when the owner explicitly requests persistence, record it in the appropriate authorized project or card instructions for that scope, following their editing and approval rules. Do not silently turn a task instruction into a lasting default.
+
 For a clear choice, consider suitability and relevant recorded experience, and before starting make the agent, model, assignment, reason for the choice and intended verification visible. Do not invent experience or claim a model selection the environment cannot control. If the choice is materially ambiguous, ask the owner; simple work may be done directly when the applicable policy permits it.
+
+When the launch path uses `roadctl candidates`, its refusals remain effective: a previous selection does not bypass current eligibility or budget checks.
 
 Before each spawn call, announce in commentary: “Starting [agent], model [name], for [assignment]. Choice: [reason]. Verification: [check].” For an inherited model, name the known parent model; if unknown, say “model unknown, inherited” before starting. Confirm actual availability, model and permissions when the environment reports them.
 
