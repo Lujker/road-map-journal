@@ -148,6 +148,14 @@ Planning revision (2026-11-26, owner agreed after a grilling interview; document
 - **P6.1 — Portfolio control-center TUI.** IDEA.
 - **P6.2 — Hermes desktop interface.** IDEA.
 
+Channel conversation check (2026-12-09, P5.36/P6.1): local Codex CLI and DSH headless both resumed a two-turn conversation by native session ID across separate processes. Plan a shared conversation binding for Telegram and TUI, serialized replies, explicit handoff between harnesses, and a separate confirmed roadctl request for background work. Short two-turn headless checks also resumed Claude Code and Pi sessions. These checks cover conversation recall; adapter acceptance still needs end-to-end trials. Assess Antigravity as a candidate, with live verification subject to access. Verify channel delivery, access boundaries and conversation-profile cost end to end before claiming support.
+
+Session lifecycle (P5.36/P5.62): start scheduled reviews from changes since the previous review. Keep related turns together during active work and record a short handoff at a work boundary. On return, use a fresh session when the handoff suffices; reserve compaction for continuing work that still needs substantial history.
+
+Local continuity trial (P5.36): Codex and DSH recovered the updated owner decision under resume, fresh and hybrid inputs. Validate the board revision on channel changes, render exact references from stored records and replay completed replies without model calls. A lean DSH trial with ~19k tokens of synthetic history and confirmed cache misses reduced median uncached input from 19,078 to 606 with a sufficient board handoff. Plan profile-aware routing before each call and validate natural idle intervals, incomplete handoffs and other harnesses before setting thresholds.
+
+Real-dialogue handoff trial (P5.36): retrieval restored metric labels lost in a short handoff, but a summary misattributed a suggested threshold to the owner. Preserve decision status, author and source, verify disputed claims against the original turn, and include handoff generation in cost comparisons.
+
 ### Delivery stages (2026-12-08)
 
 | Stage | State | Deliverables |
