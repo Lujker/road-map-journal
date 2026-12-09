@@ -156,7 +156,7 @@ Local continuity trial (P5.36): Codex and DSH recovered the updated owner decisi
 
 Real-dialogue handoff trial (P5.36): retrieval restored metric labels lost in a short handoff, but a summary misattributed a suggested threshold to the owner. Preserve decision status, author and source, verify disputed claims against the original turn, and include handoff generation in cost comparisons.
 
-### Delivery stages (2026-12-08)
+### Delivery stages (2026-12-09)
 
 | Stage | State | Deliverables |
 |---|---|---|
@@ -165,8 +165,9 @@ Real-dialogue handoff trial (P5.36): retrieval restored metric labels lost in a 
 | 4 · Foundations for always on | Open work | P5.11 triggers, P5.30 status, P5.53 handoff records and P5.60 machine settings. |
 | 4 · User workflows | Open | P5.61 takeover after status, handoff and machine settings. P5.57 routine policy after triggers. P5.62 reviews after policy and machine settings. P5.63 joins both paths. |
 | Release candidate | Open | P5.31 includes P5.63 plus the existing 48-hour L3 rollout, rollback and acceptance criteria. |
-| Pilot | Open | P5.18 follows the RC and retains the seven-day pilot on two machines. |
-| Later interfaces | Optional | TUI P6.1 and Telegram P5.26 follow the pilot. Channel actions P5.32 and requests P5.36 follow their adapter dependencies. Evaluate MCP separately under P6.3. |
+| Pilot preparation | Open | P5.64 delivers a minimal owner Telegram chat and terminal chat after P5.63, in parallel with the core RC. Verify a real Codex conversation, a confirmed DSH assignment and cross-channel follow-up before pilot entry. |
+| Pilot | Open | P5.18 starts after both P5.31 and P5.64. During the seven-day pilot on two machines, the owner assigns work in Telegram, continues in the TUI and checks the result and delivery. |
+| Later interfaces | Optional | The full portfolio TUI P6.1 and expanded Telegram adapter P5.26 build on the pilot chat after P5.18. Channel actions P5.32 and requests P5.36 follow their adapter dependencies. Evaluate MCP separately under P6.3. |
 
 P5.37 follows P5.11 when a one-shot check is needed. P5.38 follows a stable pilot. P5.19, macOS and native Windows installers, and starting a model on the environment's machine from the service are deferred until after the RC. Unattended external writes remain deferred until the pilot ends and P5.57 admits an Act contract.
 
