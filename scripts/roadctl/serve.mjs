@@ -102,6 +102,14 @@ export const serviceBoards = (workspace) => {
   return boards.sort();
 };
 
+export function machineWindow(service, api, env) {
+  if (service.hours === undefined) return { open: true, hours: null };
+  if (typeof service.hours !== 'string' || !service.hours.trim()) throw new Error('service.hours must be a non-empty hours window');
+  const parsed = api.parseHours(service.hours, { overnight: true });
+  if (parsed.error) throw new Error(`service.hours: ${parsed.error}`);
+  return { open: api.withinHours(service.hours, api.nowMs(env), { overnight: true }), hours: service.hours };
+}
+
 function machineCommand(ctx) {
   if (!['preview', 'projects'].includes(ctx.args[1]) || (ctx.args[1] === 'preview' && ctx.args.length !== 2)) throw new Error('usage: roadctl machine preview [--json] | machine projects [NAME ...]');
   const cond = readConductor(ctx.env);
@@ -124,24 +132,26 @@ function machineCommand(ctx) {
       return 0;
     } finally { lock.release(); }
   }
+  const window = machineWindow(service, ctx.api, ctx.env);
   const projects = serviceBoards(service.workspace).map((dir) => {
     const board = ctx.api.loadBoard(dir), autonomy = ctx.api.autonomyOf(board);
     const project = path.basename(path.dirname(dir));
     const selected = service.projects === undefined || service.projects.includes(project);
     const cards = ctx.api.autonomyRows(board, autonomy).map((row) => {
-      const waiting = [...(!selected ? ['project excluded'] : []), ...(!autonomy.enabled ? ['autonomy off'] : []), ...(autonomy.agents.length && !autonomy.agents.includes(profile.agent) ? ['agent not allowed'] : []), ...row.reasons];
+      const waiting = [...(!window.open ? ['outside machine hours'] : []), ...(!selected ? ['project excluded'] : []), ...(!autonomy.enabled ? ['autonomy off'] : []), ...(autonomy.agents.length && !autonomy.agents.includes(profile.agent) ? ['agent not allowed'] : []), ...row.reasons];
       return { ...row, state: waiting.length ? 'waiting' : 'available', waiting };
     });
     const routines = ctx.api.routineRows(board, ctx.api.nowMs(ctx.env), ctx.env).map((row) => {
-      const waiting = [...(!selected ? ['project excluded'] : []), ...row.reasons, ...(!row.due ? ['not due'] : [])];
+      const waiting = [...(!window.open ? ['outside machine hours'] : []), ...(!selected ? ['project excluded'] : []), ...row.reasons, ...(!row.due ? ['not due'] : [])];
       return { ...row, state: waiting.length ? 'waiting' : 'available', waiting };
     });
     return { project, selected, autonomy: { enabled: autonomy.enabled, agents: autonomy.agents }, cards, routines };
   });
-  const result = { profile: service.profile, agent: profile.agent, model: profile.model, projects, not_checked: ['executor role', 'limits', 'environment', 'pause'] };
+  const result = { profile: service.profile, agent: profile.agent, model: profile.model, window, projects, not_checked: ['executor role', 'limits', 'environment', 'pause'] };
   if (ctx.flags.json) ctx.out(JSON.stringify(result));
   else {
     ctx.out(`profile ${result.profile} | agent ${result.agent} | model ${result.model}`);
+    ctx.out(`machine hours: ${window.hours ?? 'unrestricted'} | ${window.open ? 'open' : 'closed'}`);
     for (const p of projects) {
       const label = (r) => `${r.state}${r.waiting.length ? `: ${r.waiting.join('; ')}` : ''}`;
       ctx.out(`${p.project} | ${p.selected ? 'selected' : 'excluded'} | autonomy ${p.autonomy.enabled ? 'on' : 'off'} | agents ${p.autonomy.agents.join(', ') || 'any'}\n  cards: ${p.cards.map((c) => `${c.id} (${label(c)})`).join(', ') || '(none)'}\n  routines: ${p.routines.map((r) => `${r.id} (${label(r)}) [${r.agent}/${r.model}]`).join(', ') || '(none)'}`);
@@ -163,6 +173,8 @@ async function serveCommand(ctx) {
     const profile = cond.conductor.profiles?.[service.profile];
     if (!profile) { ctx.io.err(`roadctl serve: refused: no profile ${clean(service.profile)} in conductor.json\n`); return 1; }
     const env = { ...ctx.env, ROADCTL_WORKSPACE: service.workspace };
+    const window = () => machineWindow(service, ctx.api, env);
+    if (!window().open) { ctx.io.err('roadctl serve: outside machine hours\n'); return 6; }
     let reg = null;
     try { reg = ctx.api.loadRegistry(env); } catch { /* launch will fail closed if only a host template exists */ }
     const serviceRoot = fs.realpathSync(service.workspace);
@@ -191,6 +203,7 @@ async function serveCommand(ctx) {
       if (state.state === 'ok' && state.ahead && !offlineRoots.has(rootOf(f.board)) && !boards.some(b => rootOf(b) === rootOf(f.board) && ctx.api.syncState(ctx.api.loadBoard(b)).pending)) { ctx.io.err(`roadctl serve: sync refused: ${clean(f.message)}\n`); return 1; }
     }
     const paused = () => {
+      if (!window().open) return true;
       const r = child(['pause', 'status', '--json'], { env, cwd: service.workspace });
       const j = json(r);
       return r.status !== 0 || !j || j.paused === true; // a broken guard is a stop, not permission
@@ -213,6 +226,7 @@ async function serveCommand(ctx) {
     const supervise = async (d) => {
       const limits = await ctx.api.checkLimits(d.agent, reg, { env });
       if (limits.code !== 0) throw new Error(`limits gate closed before ${d.kind}: ${clean(limits.message)}`);
+      if (!window().open) throw new Error('outside machine hours');
       if (!reserveHourlyStart(env, d.agent, service.max_starts_per_hour?.[d.agent])) throw new Error(`hourly start limit reached for ${d.agent}`);
       const keep = new Set(['HOME', 'PATH', 'LANG', 'XDG_STATE_HOME', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'ROADCTL_WORKSPACE', 'ROADCTL_REGISTRY', 'ROADCTL_NOW', 'ROADCTL_DATE', 'ROADCTL_HOST', ...(d.env ?? [])]);
       const runEnv = Object.fromEntries(Object.entries(env).filter(([name]) => keep.has(name)));

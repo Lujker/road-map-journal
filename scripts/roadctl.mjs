@@ -3595,7 +3595,7 @@ const HOURS_USAGE = 'hours must be like "mon-fri 09:00-19:00", "daily 08:00-23:0
  * The window starts at the first time (included) and ends at the second (excluded, 24:00 allowed) on the same day; it never crosses midnight.
  * Without tz the local time of the machine that runs roadctl counts.
  */
-export function parseHours(s) {
+export function parseHours(s, { overnight = false } = {}) {
   const m = String(s ?? '').trim().replace(/\s+/g, ' ').match(/^(\S+) (\d{2}):(\d{2})-(\d{2}):(\d{2})(?: tz=(\S+))?$/);
   if (!m) return { error: HOURS_USAGE };
   const days = new Set();
@@ -3617,7 +3617,7 @@ export function parseHours(s) {
   const start = t(m[2], m[3]);
   const end = t(m[4], m[5]);
   if (Number(m[2]) > 23 || Number(m[3]) > 59 || Number(m[5]) > 59 || end > 24 * 60) return { error: 'hours: times are 00:00 to 23:59 (24:00 only as the end)' };
-  if (start >= end) return { error: 'hours: the end must be later than the start (a window does not cross midnight)' };
+  if (start === end || (start > end && !overnight)) return { error: 'hours: the end must be later than the start (a window does not cross midnight)' };
   const tz = m[6] ?? null;
   if (tz) {
     try {
@@ -3640,11 +3640,12 @@ function clockIn(ms, tz) {
 }
 
 /** Is `ms` inside the routine's hours? True when there are none (or they do not parse: lint reports that). */
-export function withinHours(hours, ms = nowMs()) {
+export function withinHours(hours, ms = nowMs(), { overnight = false } = {}) {
   if (!String(hours ?? '').trim()) return true;
-  const h = parseHours(hours);
+  const h = parseHours(hours, { overnight });
   if (h.error) return true;
   const c = clockIn(ms, h.tz);
+  if (h.start > h.end) return (h.days.has(c.day) && c.min >= h.start) || (h.days.has((c.day + 6) % 7) && c.min < h.end);
   return h.days.has(c.day) && c.min >= h.start && c.min < h.end;
 }
 
@@ -4800,7 +4801,7 @@ ROUTINE_SECTIONS.push(...MODULE_REG.routineSections);
 TICK_KINDS.push(...Object.keys(MODULE_REG.tickKinds));
 export const ALL_COMMANDS = { ...COMMANDS, ...MODULE_REG.commands };
 /** The helpers a module may use (modules do not import this file). Extending this list is an edit of the shared file. */
-const moduleApi = () => Object.freeze({ VERSION, findBoard, loadBoard, parseCard, criteriaProblems, readyMilestones, milestoneSummary, milestoneLine, ruleStale, workBasisStale, checkpointWorkBasis, depMet, startCandidate, autonomyOf, autonomyRows, withRepoLock, repoLockDead, knownBoards, hasBoardSources, loadRegistry, sanitize, today, lint, appendLog,
+const moduleApi = () => Object.freeze({ VERSION, findBoard, loadBoard, parseCard, parseHours, withinHours, criteriaProblems, readyMilestones, milestoneSummary, milestoneLine, ruleStale, workBasisStale, checkpointWorkBasis, depMet, startCandidate, autonomyOf, autonomyRows, withRepoLock, repoLockDead, knownBoards, hasBoardSources, loadRegistry, sanitize, today, lint, appendLog,
   boardRequires, compareVersions, nowMs, delegationInfo, approvalBasis, scopesOf, eligibility, claimable, formatDelegate, leaseExpired, ownerUpdateContext, publishOwnerUpdate, workspaceRoots, userBoardsFile, registryPath, syncContext, syncState, saveBoard, routineRows, providerTable, resolveTarget, splitCommand, hostOfAgent, limitsCachePath, tickLedgerPath, routineDoneWithHooks, checkLimits, reserveFor, evaluateLimits,
   async tickSnapshot(agent, boardDirs, env, io) {
     let snapshot = null;

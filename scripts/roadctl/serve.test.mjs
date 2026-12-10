@@ -15,6 +15,28 @@ const scripts = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const ROADCTL = path.join(scripts, 'roadctl.mjs');
 const EXAMPLE = path.join(scripts, '..', 'examples', 'board-example', 'board');
 
+test('P5.60 a2: machine window crosses midnight and a wake after closing waits', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rc-window-'));
+  try {
+    const workspace = path.join(dir, 'workspace'), config = path.join(dir, 'config', 'road-map-journal');
+    fs.cpSync(EXAMPLE, path.join(workspace, 'projects', 'one', 'board'), { recursive: true });
+    fs.mkdirSync(config, { recursive: true });
+    fs.writeFileSync(path.join(config, 'conductor.json'), JSON.stringify({ templates: { 'worker@test': { argv: ['true'] } }, profiles: { service: { agent: 'worker@test', model: 'fake', attempt: { timeout: '1m' } } }, service: { workspace, profile: 'service', hours: 'mon 22:00-02:00 tz=UTC' } }), { mode: 0o600 });
+    const env = { ...process.env, HOME: dir, XDG_CONFIG_HOME: path.join(dir, 'config'), XDG_STATE_HOME: path.join(dir, 'state'), ROADCTL_REGISTRY: path.join(dir, 'missing') };
+    const cli = (at, ...args) => spawnSync(process.execPath, [ROADCTL, ...args], { cwd: dir, env: { ...env, ROADCTL_NOW: at }, encoding: 'utf8' });
+    for (const [at, open] of [['2026-11-09T21:59:00Z', false], ['2026-11-09T22:00:00Z', true], ['2026-11-10T01:59:00Z', true], ['2026-11-10T02:00:00Z', false], ['2026-11-11T01:00:00Z', false]]) {
+      const r = cli(at, 'machine', 'preview', '--json'); assert.equal(r.status, 0, r.stderr); assert.equal(JSON.parse(r.stdout).window.open, open, at);
+    }
+    const wake = cli('2026-11-10T03:00:00Z', 'serve', '--once');
+    assert.equal(wake.status, 6); assert.match(wake.stderr, /outside machine hours/);
+    let open = true; const started = [];
+    const result = await routeSnapshot({ boardDirs: { one: '/board' }, items: [{ kind: 'RUN', project: 'one', id: 'first' }, { kind: 'RUN', project: 'one', id: 'second' }] }, {
+      paused: () => !open, describeRoutine: (item) => item, supervise: (item) => { started.push(item.id); open = false; },
+    });
+    assert.deepEqual(started, ['first']); assert.equal(result.paused, true);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('P5.60: machine preview reads two project queues and routines from isolated configuration', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rc-machine-'));
   try {
