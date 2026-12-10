@@ -6,8 +6,9 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { approvalHash } from './approval-hash.mjs';
-import { recordSkip } from './run-store.mjs';
+import { recordSkip, beginRun, noteRun } from './run-store.mjs';
 import { projectSnapshotProblems } from '../testkit/project-schema.mjs';
+import { installFakes, isProbe, readCalls } from '../testkit/fakes.mjs';
 
 const cli = fileURLToPath(new URL('../roadctl.mjs', import.meta.url));
 const mandate = '---\nmandate: 1\nlevel: L3\nkinds: fix\nmax_size: M\nbudget: cards_per_day=2, runs_per_week=2\n---\n\n## Goals\n- G1 (priority 1): work\n';
@@ -119,10 +120,75 @@ test('P5.55 a5/a7: free text only creates typed previews and reuses course and o
 
 test('P5.55 a6: one fixture produces skill, Telegram and TUI views without changing the snapshot', () => {
   const r = rig(), views = ['skill', 'telegram', 'tui'].map((view) => r.json(['project', 'snapshot', '--consumer', view, '--since', '2020-01-01', '--view', view, '--json']));
-  const canonical = (value) => { const copy = structuredClone(value); delete copy.projection; delete copy.generated; copy.cursor.consumer = 'consumer'; delete copy.cursor.next; return copy; };
+  const canonical = (value) => { const copy = structuredClone(value); delete copy.projection; delete copy.generated; copy.cursor.consumer = 'consumer'; copy.liveness.delivery.consumer = 'consumer'; delete copy.cursor.next; return copy; };
   assert.deepEqual(canonical(views[0]), canonical(views[1]));
   assert.deepEqual(canonical(views[1]), canonical(views[2]));
   assert.ok(views.every((x) => x.projection.sections.join(',') === views[0].projection.sections.join(',')));
+});
+
+test('P5.30: due obligations and consumer receipts do not change conductor health or open problems', () => {
+  const r = rig(); r.env.ROADCTL_NOW = '2026-12-02T18:00:00Z';
+  fs.mkdirSync(path.join(r.board, 'routines'));
+  fs.writeFileSync(path.join(r.board, 'routines', 'watch.md'), '---\nid: watch\ntitle: Watch\nevery: 1h\nenabled: true\nagent: worker@home\nmodel: fake\nenv: local\nlast_run: 2026-12-02T10:00:00Z\n---\n\n## Goal\nWatch\n');
+  fs.writeFileSync(path.join(r.board, 'cards', 'A.md'), card('A', 'doing', '', '- 2026-12-02 [worker] REPORT: did: checked | problem: unknown: disk: still open [run=r-123456789abc host=test]'));
+  const before = r.json(['project', 'snapshot', '--consumer', 'session']);
+  assert.ok(before.liveness.overdue_obligations.some(x => x.id === 'watch'));
+  assert.equal(before.liveness.delivery.pending.length, 1);
+  r.good(['digest', '--since-state', 'session']);
+  const after = r.json(['project', 'snapshot', '--consumer', 'session']);
+  const other = r.json(['project', 'snapshot', '--consumer', 'telegram']);
+  assert.equal(after.liveness.delivery.pending.length, 0);
+  assert.equal(other.liveness.delivery.pending.length, 1);
+  assert.deepEqual(after.liveness.health, before.liveness.health);
+  assert.deepEqual(after.problems, before.problems);
+  assert.match(r.good(['digest', '--daily', '--since-state', 'telegram']).stdout, /due obligations 1.*unprinted events for telegram 1/);
+});
+
+test('P5.30: an empty journal without a bridge still has a liveness line', () => {
+  const r = rig(); r.env.ROADCTL_NOW = '2026-12-02T18:00:00Z';
+  fs.writeFileSync(path.join(r.board, 'cards', 'A.md'), card('A', 'doing'));
+  const snapshot = r.json(['project', 'snapshot', '--consumer', 'session']);
+  assert.deepEqual(snapshot.liveness.health, { first: null, last: null, turns_24h: 0 });
+  assert.deepEqual(snapshot.liveness.delivery.pending, []);
+  assert.match(r.good(['digest', '--daily']).stdout, /conductor: last turn unknown, turns in 24h 0/);
+});
+
+test('P5.30: status identifies an active run and its last recorded contact', () => {
+  const r = rig(); r.env.ROADCTL_NOW = '2026-12-02T18:00:00Z';
+  const start = Date.parse('2026-12-02T17:00:00Z');
+  const run = beginRun(r.env, { kind: 'task', project: 'project', id: 'A', agent: 'worker@home', model: 'test-model', source: 'supervisor', now: start, version: 'test', execution: { expected: { model: 'assigned-model' }, actual: { model: 'test-model' }, reason: 'assigned work' } });
+  assert.equal(run.status, 'begun');
+  assert.equal(noteRun(r.env, run.run.run_id, 'still working', start + 30 * 60000), true);
+  const snapshot = r.json(['project', 'snapshot']);
+  assert.ok(snapshot.active.some(x => x.id === 'A'));
+  assert.equal(snapshot.execution.action, 'task:A');
+  assert.equal(snapshot.execution.reason, 'assigned work');
+  assert.equal(snapshot.execution.assigned.model, 'assigned-model');
+  assert.equal(snapshot.execution.actual.model, 'test-model');
+  assert.equal(snapshot.execution.last_contact, '2026-12-02T17:30:00Z');
+  assert.equal(snapshot.execution.age_seconds, 1800);
+  assert.equal(snapshot.execution.source, 'local run ledger');
+});
+
+test('P5.30: all projects read cached status; explicit check probes without starting a task', { skip: process.platform === 'win32' }, () => {
+  const r = rig(); r.env.ROADCTL_NOW = '2026-12-02T18:00:00Z';
+  const workspace = path.join(r.dir, 'workspace');
+  for (const name of ['one', 'two']) fs.cpSync(r.board, path.join(workspace, 'projects', name, 'board'), { recursive: true });
+  const registry = path.join(r.dir, 'registry.json');
+  fs.writeFileSync(registry, JSON.stringify({ version: 1, roles: {}, agents: { 'codex@test': { host: 'codex', roles: ['worker'] } } }));
+  const bin = installFakes(path.join(r.dir, 'bin')), log = path.join(r.dir, 'calls');
+  Object.assign(r.env, { ROADCTL_WORKSPACE: workspace, ROADCTL_REGISTRY: registry, XDG_CACHE_HOME: path.join(r.dir, 'cache'), PATH: `${bin}${path.delimiter}${process.env.PATH}`, FAKE_LOG: log, FAKE_5H: '20' });
+  const before = r.json(['project', 'snapshot', '--all', '--agent', 'codex@test']);
+  assert.deepEqual(before.map(x => x.project).sort(), ['one', 'two']);
+  assert.equal(readCalls(log).length, 0);
+  const checked = r.json(['project', 'snapshot', '--all', '--agent', 'codex@test', '--check']);
+  assert.equal(checked[0].check.code, 0);
+  const calls = readCalls(log);
+  assert.equal(calls.filter(isProbe).length, 1);
+  assert.ok(calls.every(c => c.event || isProbe(c)), 'only the limits probe may run');
+  assert.ok(checked[0].execution.limits.codex);
+  r.json(['project', 'snapshot', '--all', '--agent', 'codex@test']);
+  assert.equal(readCalls(log).filter(isProbe).length, 1, 'ordinary status does not probe');
 });
 
 
