@@ -7,11 +7,36 @@ import { conductorPath, readConductor, serviceDescription } from './launch.mjs';
 import { acquireLock, stateDir } from './state.mjs';
 import { environmentGate, accessOf } from './environment.mjs';
 import { admitPacing } from './pacing.mjs';
+import { nowMs } from './run-store.mjs';
 
 const ROADCTL = fileURLToPath(new URL('../roadctl.mjs', import.meta.url));
 const clean = (s) => String(s ?? '').replace(/\s+/g, ' ').slice(0, 200);
 
 export const serveLockPath = (env = process.env) => path.join(stateDir(env), 'serve.lock');
+export function serveLiveness(env = process.env, now = nowMs(env)) {
+  const file = path.join(stateDir(env), 'serve-turns.json');
+  let turns;
+  try { turns = JSON.parse(fs.readFileSync(file, 'utf8')); }
+  catch (e) { if (e.code === 'ENOENT') return { first: null, last: null, turns_24h: 0 }; throw e; }
+  const first = Array.isArray(turns) ? turns[0] : turns?.first;
+  turns = Array.isArray(turns) ? turns : turns?.turns;
+  if (!Array.isArray(turns) || turns.some(t => !Number.isFinite(t))) throw new Error('invalid serve turn history');
+  const past = turns.filter(t => t <= now);
+  return { first: Number.isFinite(first) && first <= now ? new Date(first).toISOString() : null, last: past.length ? new Date(past.reduce((a, b) => Math.max(a, b))).toISOString() : null, turns_24h: past.filter(t => t > now - 86400000).length };
+}
+function recordTurn(env) {
+  const now = nowMs(env), file = path.join(stateDir(env), 'serve-turns.json');
+  let turns = [];
+  try { turns = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+  const first = (Array.isArray(turns) ? turns[0] : turns?.first) ?? now;
+  turns = Array.isArray(turns) ? turns : turns?.turns;
+  if (!Array.isArray(turns) || turns.some(t => !Number.isFinite(t))) throw new Error('invalid serve turn history');
+  turns = [...turns.filter(t => t > now - 86400000 && t <= now), now];
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  try { fs.writeFileSync(tmp, JSON.stringify({ first, turns }), { mode: 0o600 }); fs.renameSync(tmp, file); }
+  finally { fs.rmSync(tmp, { force: true }); }
+}
 export function acquireServeLock(env = process.env) {
   const isStale = (file) => {
     try {
@@ -250,6 +275,7 @@ async function serveCommand(ctx) {
     };
     try { result = await routeSnapshot(tick.snapshot, { profile, describeRoutine, describeService, paused, supervise, checkDecision }); }
     catch (e) { ctx.io.err(`roadctl serve: refused: ${clean(e.message)}\n`); return 1; }
+    recordTurn(env);
     ctx.out(ctx.flags.json ? JSON.stringify(result) : `roadctl serve: started ${result.started.length}${result.paused ? '; paused' : ''}`);
     return result.paused ? 6 : 0;
   } finally { lock.release(); }

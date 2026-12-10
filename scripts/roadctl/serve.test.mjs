@@ -187,6 +187,17 @@ test('P5.25 a1/a2 CLI: an idle real tick is a successful serve turn and leaves n
   const r = spawnSync(process.execPath, [ROADCTL, 'serve', '--once', '--json'], { cwd: workspace, env, encoding: 'utf8' });
   assert.equal(r.status, 0, r.stderr + r.stdout);
   assert.deepEqual(JSON.parse(r.stdout), { started: [], paused: false });
+  const runAt = (at) => spawnSync(process.execPath, [ROADCTL, 'serve', '--once'], { cwd: workspace, env: { ...env, ...clock(at) }, encoding: 'utf8' });
+  assert.equal(runAt('2026-11-27T09:59:00Z').status, 0);
+  assert.equal(runAt('2026-11-27T10:01:00Z').status, 0);
+  assert.deepEqual(serve.serveLiveness({ ...env, ...clock('2026-11-27T10:01:00Z') }), { first: '2026-11-26T10:00:00.000Z', last: '2026-11-27T10:01:00.000Z', turns_24h: 2 });
+  const doctorAt = (at) => {
+    const result = spawnSync(process.execPath, [ROADCTL, 'doctor', '--json', '--liveness-max-age', '2h'], { cwd: workspace, env: { ...env, ...clock(at) }, encoding: 'utf8' });
+    return JSON.parse(result.stdout).checks.find(c => c.id === 'conductor-liveness');
+  };
+  const fresh = doctorAt('2026-11-27T11:00:00Z');
+  assert.equal(fresh.status, 'ok', fresh.detail);
+  assert.equal(doctorAt('2026-11-27T13:00:00Z').status, 'warn');
   assert.equal(fs.existsSync(serveLockPath(env)), false);
   fs.rmSync(dir, { recursive: true, force: true });
 });

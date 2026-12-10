@@ -3,10 +3,13 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { readCourse, previewCourse } from './course.mjs';
-import { boardEvents } from './digest.mjs';
+import { boardEvents, pendingDelivery, loadBoards } from './digest.mjs';
 import { readMandate } from './mandate.mjs';
 import { ownerItems } from './owner-questions.mjs';
 import { boardCardSelection, portfolioSelection } from './portfolio.mjs';
+import { serveLiveness } from './serve.mjs';
+import { readRuns, readJsonl, ledgerPaths, hostName } from './run-store.mjs';
+import { readConductor } from './launch.mjs';
 
 export const PROJECT_SNAPSHOT_VERSION = 1;
 const sha = (value) => `sha256-v1:${crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex')}`;
@@ -60,7 +63,19 @@ export function projectSnapshot(board, { api, env, consumer = 'session', since, 
   const decisions = ownerItems(board, now, api).filter((item) => ['question', 'decision', 'review', 'approval', 'escalation', 'proposed', 'milestone', 'refused'].includes(item.type));
   const problems = eventProblems(allEvents);
   const recommendations = [];
-  const routines = api.routineRows(board, now, env, { diagnostics }).filter((row) => row.diagnostic);
+  const rows = api.routineRows(board, now, env, { diagnostics });
+  const routines = rows.filter((row) => row.diagnostic);
+  const overdue = rows.filter(row => row.enabled && row.due).map(row => ({ id: row.id, next_due: row.diagnostic?.next_due ?? null, reasons: row.reasons }));
+  const delivery = pendingDelivery(allEvents, env, consumer);
+  const allRuns = [...readRuns(env).values()];
+  const runs = allRuns.filter(run => run.project === projectOf(board)).sort((a, b) => Number(b.outcome === 'started') - Number(a.outcome === 'started') || String(b.finished ?? b.started ?? '').localeCompare(String(a.finished ?? a.started ?? '')));
+  const run = runs[0] ?? allRuns.filter(r => r.kind === 'orchestrator').sort((a, b) => String(b.finished ?? b.started ?? '').localeCompare(String(a.finished ?? a.started ?? '')))[0] ?? null;
+  const cond = readConductor(env), service = cond.conductor?.service, profile = cond.conductor?.profiles?.[service?.profile];
+  let limits = null;
+  try { limits = JSON.parse(fs.readFileSync(api.limitsCachePath(env), 'utf8')).providers ?? null; } catch { /* unavailable is distinct from an open limit */ }
+  const files = ledgerPaths(env);
+  const contacts = run ? [...readJsonl(files.runsPrev), ...readJsonl(files.runs)].filter(line => line.run_id === run.run_id && line.event === 'note' && Number.isFinite(Date.parse(line.noted))).map(line => line.noted) : [];
+  const timestamp = [run?.finished, run?.started, ...contacts].filter(x => x && Number.isFinite(Date.parse(x))).sort().at(-1) ?? null;
   if (decisions.length) recommendations.push({ kind: 'owner-decision', text: `Resolve ${decisions.length} open owner item(s).` });
   if (problems.length) recommendations.push({ kind: 'problem', text: `Investigate ${problems.length} open problem(s).` });
   if (!active.length && next.length) recommendations.push({ kind: 'next', text: `Continue with ${next[0].id}.` });
@@ -68,6 +83,8 @@ export function projectSnapshot(board, { api, env, consumer = 'session', since, 
     snapshot: PROJECT_SNAPSHOT_VERSION,
     project: projectOf(board),
     generated,
+    liveness: { health: serveLiveness(env, now), overdue_obligations: overdue, delivery: { consumer, pending: delivery, meaning: 'not yet printed by digest; no external acknowledgement' } },
+    execution: { action: run ? `${run.kind}:${run.id}` : null, reason: run?.reason ?? run?.execution_reason ?? null, machine: run?.host ?? null, local_machine: hostName(env), assigned: run?.execution_expected ?? (run?.kind === 'orchestrator' && profile ? { agent: profile.agent, model: profile.model } : null), actual: run ? { agent: run.agent, model: run.model, contract: run.execution_actual ?? null } : null, limits, source: run ? 'local run ledger' : 'unavailable', observed_at: timestamp, age_seconds: timestamp ? Math.max(0, Math.floor((now - Date.parse(timestamp)) / 1000)) : null, last_contact: timestamp, first_turn: serveLiveness(env, now).first },
     cursor: { consumer, after, next: `events-v1:${Buffer.from(JSON.stringify({ board: path.resolve(board.dir), consumer, seen: allEvents.map((event) => event.sig) })).toString('base64url')}` },
     course: course ? { objective: course.objective, revision: course.revision, generation: course.generation, added: course.added, deferred: course.deferred } : null,
     milestone: currentMilestone ? { id: currentMilestone.header.id, title: currentMilestone.header.title ?? currentMilestone.header.id, cards: String(currentMilestone.header.cards ?? '').split(',').map((x) => x.trim()).filter(Boolean), waiting: currentMilestone.header.milestone_waiting === 'true' } : null,
@@ -86,7 +103,7 @@ export function projectSnapshot(board, { api, env, consumer = 'session', since, 
 
 export function projectProjection(snapshot, view) {
   if (!['skill', 'telegram', 'tui'].includes(view)) throw new Error('view must be skill, telegram or tui');
-  return { projection: 1, view, snapshot_version: snapshot.snapshot, project: snapshot.project, cursor: snapshot.cursor, sections: ['course', 'milestone', 'active', 'next', 'selection', 'graph', 'changes', 'problems', 'decisions', 'autonomy', 'recommendations'] };
+  return { projection: 1, view, snapshot_version: snapshot.snapshot, project: snapshot.project, cursor: snapshot.cursor, sections: ['liveness', 'execution', 'course', 'milestone', 'active', 'next', 'selection', 'graph', 'changes', 'problems', 'decisions', 'autonomy', 'recommendations'] };
 }
 
 function typedProposal(board, input, api) {
@@ -103,15 +120,27 @@ function typedProposal(board, input, api) {
   return { ...proposal, confirmation_hash: sha(proposal), applied: false };
 }
 
-function command(ctx) {
+async function command(ctx) {
   const { args, flags, api, env, out } = ctx;
-  const dir = api.findBoard(process.cwd(), typeof flags.board === 'string' ? flags.board : undefined, env);
-  if (!dir) throw new Error('no board found');
-  const board = api.loadBoard(dir), sub = args[1];
+  const sub = args[1];
+  const dir = flags.all && sub === 'snapshot' ? null : api.findBoard(process.cwd(), typeof flags.board === 'string' ? flags.board : undefined, env);
+  if (!dir && !(flags.all && sub === 'snapshot')) throw new Error('no board found');
+  if (flags.all && typeof flags.since === 'string' && flags.since.startsWith('events-v1:')) throw new Error('a cursor belongs to one board; query it without --all');
+  const boards = flags.all && sub === 'snapshot' ? loadBoards(flags, env, api, (message) => ctx.io.err(`${message}\n`)) : [api.loadBoard(dir)];
+  const board = boards[0];
   if (sub === 'snapshot') {
     if (args.length !== 2) throw new Error('usage: roadctl project snapshot [--consumer NAME] [--since ISO_OR_CURSOR] [--view skill|telegram|tui] --json');
-    const snapshot = projectSnapshot(board, { api, env, consumer: flags.consumer, since: flags.since, agent: typeof flags.agent === 'string' ? flags.agent : null, diagnostics: flags.diagnostics === true });
-    out(JSON.stringify(flags.view ? { ...snapshot, projection: projectProjection(snapshot, flags.view) } : snapshot, null, 2));
+    let check = null;
+    if (flags.check) {
+      if (typeof flags.agent !== 'string') throw new Error('project snapshot --check needs --agent NAME');
+      const result = await api.checkLimits(flags.agent, api.loadRegistry(env), { fresh: true, env });
+      check = { agent: flags.agent, code: result.code, message: result.message ?? null, at: new Date(api.nowMs(env)).toISOString() };
+    }
+    const snapshots = boards.map((b) => {
+      const snapshot = projectSnapshot(b, { api, env, consumer: flags.consumer, since: flags.since, agent: typeof flags.agent === 'string' ? flags.agent : null, diagnostics: flags.diagnostics === true });
+      return { ...snapshot, ...(flags.view ? { projection: projectProjection(snapshot, flags.view) } : {}), ...(check ? { check } : {}) };
+    });
+    out(JSON.stringify(flags.all ? snapshots : snapshots[0], null, 2));
     return 0;
   }
   if (sub === 'propose' && args.length === 3) {
@@ -123,4 +152,4 @@ function command(ctx) {
   throw new Error('usage: roadctl project snapshot | project propose FILE');
 }
 
-export default { name: 'project', commands: { project: { group: 'Look', effect: 'read', hidden: true, summary: 'canonical project snapshot and typed proposal preview', purpose: 'Read one strict project status model or preview a typed conversational request. Neither command writes, resolves, delivers or confirms anything.', usage: ['roadctl project snapshot --agent AGENT --json', 'roadctl project snapshot --agent AGENT --consumer telegram --since ISO_OR_CURSOR --view telegram --json', 'roadctl project propose FILE --json'], flags: [['--diagnostics', 'include trigger timing for every-only routines'], ['--agent NAME', 'executor whose START permissions the portfolio snapshot evaluates'], ['--consumer NAME', 'independent caller cursor name'], ['--since ISO_OR_CURSOR', 'closed and delivered history after this time'], ['--view NAME', 'skill, telegram or tui projection']], examples: ['roadctl project snapshot --agent orchestrator@host --consumer session --view skill --json'], changes: 'None. Read only; action gates are separate commands.', exits: '0 success; 2 invalid input', run: command } } };
+export default { name: 'project', commands: { project: { group: 'Look', effect: 'read', hidden: true, summary: 'canonical project snapshot and typed proposal preview', purpose: 'Read project status or preview a typed request. --check explicitly refreshes the named agent limits without starting a task.', usage: ['roadctl project snapshot [--all] [--agent AGENT --check] --json', 'roadctl project snapshot --agent AGENT --consumer telegram --since ISO_OR_CURSOR --view telegram --json', 'roadctl project propose FILE --json'], flags: [['--all', 'read all known project boards'], ['--check', 'refresh the named agent limits, without starting tasks'], ['--diagnostics', 'include trigger timing for every-only routines'], ['--agent NAME', 'executor whose START permissions the portfolio snapshot evaluates'], ['--consumer NAME', 'independent caller cursor name'], ['--since ISO_OR_CURSOR', 'closed and delivered history after this time'], ['--view NAME', 'skill, telegram or tui projection']], examples: ['roadctl project snapshot --agent orchestrator@host --consumer session --view skill --json'], changes: 'Only --check may update the local limits cache; action gates are separate commands.', exits: '0 success; 2 invalid input', run: command } } };
