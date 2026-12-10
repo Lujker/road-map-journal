@@ -3748,6 +3748,16 @@ function skippedSince(board, r, lastRun, env) {
   return best && (!lastRun || Date.parse(best) > Date.parse(lastRun)) ? best : null;
 }
 
+const manualDueFile = (board, id, env) => path.join(tickStateDir(env), 'routine-due', `${crypto.createHash('sha256').update(JSON.stringify([fs.realpathSync(board.dir), id])).digest('hex')}.json`);
+
+function manualDue(board, id, lastRun, env) {
+  // shortcut: a request during a run is consumed by that run's result; retain it when run-start tracking is added.
+  try {
+    const state = JSON.parse(fs.readFileSync(manualDueFile(board, id, env), 'utf8'));
+    return state.v === 1 && state.last_run === (lastRun ?? null);
+  } catch { return false; }
+}
+
 export function routineRows(board, ms = nowMs(), env = process.env) {
   const sw = autonomyOf(board).routines;
   const count = new Map();
@@ -3780,6 +3790,7 @@ export function routineRows(board, ms = nowMs(), env = process.env) {
     if (h.once_at && ISO_RE.test(h.once_at) && Number.isFinite(Date.parse(h.once_at))) {
       due ||= ms >= Date.parse(h.once_at) && (!lastRun || (ISO_RE.test(lastRun) && Date.parse(lastRun) < Date.parse(h.once_at)));
     }
+    due ||= manualDue(board, h.id, lastRun, env);
     const extra = moduleRoutineReasons(board, r, ms, env, { id: h.id ?? null, agent: h.agent ?? null, model: h.model ?? null, env: h.env ?? null, enabled, approved: scopesOf(h.approved), due }, reasons); // seam (P5.28): after the core reasons
     for (const x of extra) reasons.push(x.text);
     return { ...(extra.length ? { module_reasons: extra } : {}), id: h.id ?? null, title: h.title ?? '', enabled, every: h.every ?? null, ...(h.hours ? { hours: h.hours } : {}), agent: h.agent ?? null, model: h.model ?? null, env: h.env ?? null, approved: scopesOf(h.approved), last_run: lastRun ?? null, ...(skippedAt ? { skipped_at: skippedAt } : {}), last_result: h.last_result ?? null, due, run_now: reasons.length === 0 && due, reasons, file: `routines/${r.name}` };
@@ -4047,7 +4058,7 @@ export function showRoutine(board, id, { log = 5 } = {}) {
 /** The board switch: `roadctl autonomy routines on|off`. */
 export const setRoutinesSwitch = (board, on) => writeAutonomy(board, { routines: on });
 
-const ROUTINE_USAGE = 'usage: roadctl routine list [--all] [--json] | show <id> [--json] | new <id> "title" --agent A --model M --env E --every 2h [--hours "mon-fri 09:00-19:00"] | on <id> --by NAME [--scope read+board[+external]] [--source REF] | off <id> --by NAME | launch <id> [--json] | done <id> --as AGENT --result ok|escalated|failed "summary" | observe <id> --as AGENT [--confirm-after N] [--heartbeat DUR] (reads {"problems":[{"key":"...","text":"..."}],"did":"..."} on stdin) | resume <id> --by NAME';
+const ROUTINE_USAGE = 'usage: roadctl routine list [--all] [--json] | show <id> [--json] | due <id> | new <id> "title" --agent A --model M --env E --every 2h [--hours "mon-fri 09:00-19:00"] | on <id> --by NAME [--scope read+board[+external]] [--source REF] | off <id> --by NAME | launch <id> [--json] | done <id> --as AGENT --result ok|escalated|failed "summary" | observe <id> --as AGENT [--confirm-after N] [--heartbeat DUR] (reads {"problems":[{"key":"...","text":"..."}],"did":"..."} on stdin) | resume <id> --by NAME';
 
 /**
  * The whole of `routine done` including the module hooks (routine-done-before may refuse or replace the text, routine-done-after sees the result).
@@ -4227,6 +4238,21 @@ export function routineCommand(flags, args, io, env = process.env) {
     if (!args[2]) throw new Error(ROUTINE_USAGE);
     const r = showRoutine(one(), args[2]);
     out(flags.json ? JSON.stringify(r.json, null, 2) : r.text);
+    return 0;
+  }
+  if (sub === 'due') {
+    if (!args[2]) throw new Error('usage: roadctl routine due <id>');
+    const board = one();
+    const r = findRoutine(board, args[2]);
+    if (board.routines.filter((x) => x.header.id === r.header.id).length !== 1) throw new Error('duplicate routine id');
+    const file = manualDueFile(board, r.header.id, env);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    try {
+      fs.writeFileSync(tmp, JSON.stringify({ v: 1, last_run: localLastRun(board, r.header.id, r.header.last_run, env) ?? null }), { mode: 0o600 });
+      fs.renameSync(tmp, file);
+    } finally { fs.rmSync(tmp, { force: true }); }
+    out(`${args[2]}: due on this machine; ordinary gates still apply`);
     return 0;
   }
   if (sub === 'new') {

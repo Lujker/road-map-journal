@@ -2862,6 +2862,24 @@ test('one-shot wake through tick coalesces with every after completion', LSKIP, 
   assert.equal(t.run(ME, [], { ROADCTL_NOW: '2026-11-11T12:00:00Z', FAKE_U5: '0.9' }).status, 1);
 });
 
+test('routine due wakes tick without clearing HOLD', LSKIP, () => {
+  const t = tenv();
+  routineOn(t);
+  assert.equal(t.bcli(['routine', 'done', 'mr-status', '--as', ME, '--result', 'ok', 'checked'], { ROADCTL_NOW: '2026-11-11T09:00:00Z' }).status, 0);
+  const time = { ROADCTL_NOW: '2026-11-11T09:30:00Z' };
+  assert.equal(t.run(ME, [], time).status, 4);
+  redit(t.c.board, 'mr-status', (s) => s.replace('enabled: true', 'enabled: true\nhold: unknown outcome'));
+  assert.equal(t.bcli(['routine', 'due', 'mr-status'], time).status, 0);
+  assert.equal(t.run(ME, [], time).status, 4);
+  assert.match(fs.readFileSync(rfile(t.c.board), 'utf8'), /hold: unknown outcome/);
+  redit(t.c.board, 'mr-status', (s) => s.replace('\nhold: unknown outcome', ''));
+  const tick = t.run(ME, ['--json'], time);
+  assert.equal(tick.status, 0, tick.stderr);
+  assert.equal(JSON.parse(tick.stdout).items.filter((x) => x.kind === 'RUN').length, 1);
+  assert.equal(t.bcli(['routine', 'done', 'mr-status', '--as', ME, '--result', 'ok', 'checked'], time).status, 0);
+  assert.equal(t.run(ME, [], { ROADCTL_NOW: '2026-11-11T09:31:00Z' }).status, 4);
+});
+
 test('routine new: a template switched off and not approved; agent, model and env are required (exit 2, nothing written); bad values and a repeated id are refused', LSKIP, () => {
   const t = tenv();
   const r = rnew(t);
