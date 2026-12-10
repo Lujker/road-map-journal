@@ -54,6 +54,11 @@ test('routine diagnostics agree across next, show, list and project snapshot', (
   assert.deepEqual(r.json(['routine', 'show', 'legacy', '--diagnostics', '--json']).state.diagnostic, legacy.diagnostic);
   assert.deepEqual(r.json(['routine', 'next', '--diagnostics', '--json']).find((x) => x.id === 'legacy').diagnostic, legacy.diagnostic);
   assert.deepEqual(r.json(['project', 'snapshot', '--diagnostics', '--json']).routines.find((x) => x.id === 'legacy').diagnostic, legacy.diagnostic);
+  r.good(['pause', '--by', 'Owner', '--reason', 'maintenance']);
+  for (const row of [r.json(['routine', 'list', '--json']).find((x) => x.id === 'watch'), r.json(['routine', 'next', '--json']).find((x) => x.id === 'watch'), r.json(['routine', 'show', 'watch', '--json']).state, r.json(['project', 'snapshot', '--json']).routines.find((x) => x.id === 'watch')]) {
+    assert.ok(row.diagnostic.refusals.includes('paused: maintenance'));
+    assert.deepEqual(row.diagnostic.not_checked, ['limits', 'environment']);
+  }
 });
 
 test('P5.55 a1/a4/a7: strict snapshot is read only and keeps old open items plus requested history', () => {

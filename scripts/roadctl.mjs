@@ -3846,6 +3846,11 @@ export function routineRows(board, ms = nowMs(), env = process.env, { diagnostic
     const diagnostic = { triggers, next_due: times.length ? new Date(Math.min(...times)).toISOString() : null, coalescing: 'one check; signals during a run request one recheck', ...(calendar ? { calendar } : {}) };
     const extra = moduleRoutineReasons(board, r, ms, env, { id: h.id ?? null, agent: h.agent ?? null, model: h.model ?? null, env: h.env ?? null, enabled, approved: scopesOf(h.approved), due }, reasons); // seam (P5.28): after the core reasons
     for (const x of extra) reasons.push(x.text);
+    if (diagnostics || h.calendar || h.once_at || h.observe_from || manual) {
+      const paused = machinePause(env);
+      diagnostic.refusals = [...reasons, ...(paused ? [`paused: ${paused.paused.reason ?? 'no reason given'}`] : [])];
+      diagnostic.not_checked = ['limits', 'environment'];
+    }
     return { ...(extra.length ? { module_reasons: extra } : {}), id: h.id ?? null, title: h.title ?? '', enabled, every: h.every ?? null, ...(h.calendar ? { calendar: h.calendar } : {}), ...(h.hours ? { hours: h.hours } : {}), agent: h.agent ?? null, model: h.model ?? null, env: h.env ?? null, approved: scopesOf(h.approved), last_run: lastRun ?? null, ...(skippedAt ? { skipped_at: skippedAt } : {}), last_result: h.last_result ?? null, due, run_now: reasons.length === 0 && due, reasons, file: `routines/${r.name}`, ...((diagnostics || h.calendar || h.once_at || h.observe_from || manual) ? { diagnostic } : {}) };
   });
 }
@@ -3857,7 +3862,7 @@ export function routineCounts(rows) {
 export function formatRoutineRow(r, prefix = '') {
   const last = (r.last_run ? `${sanitize(r.last_run, 25)} ${sanitize(r.last_result ?? '-', 10)}` : 'never run') + (r.skipped_at ? ` (skipped ${sanitize(r.skipped_at, 25)})` : '');
   const why = r.reasons.length ? ` | would not run: ${sanitize(r.reasons.join('; '), 160)}` : r.due ? ' | would run now' : '';
-  return `${prefix}[${sanitize(r.id ?? '?', 40)}] ${r.enabled ? 'on' : 'off'}${r.every ? ` | every ${sanitize(r.every, 10)}` : r.calendar ? '' : ' | every ?'}${r.calendar ? ` | calendar ${sanitize(r.calendar, 100)}` : ''}${r.hours ? ` | hours ${sanitize(r.hours, 60)}` : ''} | agent ${sanitize(r.agent ?? '-', 60)} | model ${sanitize(r.model ?? '-', 40)} | env ${sanitize(r.env ?? '-', 40)} | ${last} | ${r.due ? 'due' : 'not due'}${why}${r.diagnostic ? ` | triggers ${r.diagnostic.triggers.join(', ')} | next due ${r.diagnostic.next_due ?? '-'} | coalescing: ${r.diagnostic.coalescing}` : ''} | ${sanitize(r.title, 70)}`;
+  return `${prefix}[${sanitize(r.id ?? '?', 40)}] ${r.enabled ? 'on' : 'off'}${r.every ? ` | every ${sanitize(r.every, 10)}` : r.calendar ? '' : ' | every ?'}${r.calendar ? ` | calendar ${sanitize(r.calendar, 100)}` : ''}${r.hours ? ` | hours ${sanitize(r.hours, 60)}` : ''} | agent ${sanitize(r.agent ?? '-', 60)} | model ${sanitize(r.model ?? '-', 40)} | env ${sanitize(r.env ?? '-', 40)} | ${last} | ${r.due ? 'due' : 'not due'}${why}${r.diagnostic ? ` | triggers ${r.diagnostic.triggers.join(', ')} | next due ${r.diagnostic.next_due ?? '-'} | coalescing: ${r.diagnostic.coalescing} | refusals: ${r.diagnostic.refusals.join('; ') || 'none known'} | not checked: ${r.diagnostic.not_checked.join(', ')}` : ''} | ${sanitize(r.title, 70)}`;
 }
 
 /** RUN items of tick: routines that may run now and whose agent is exactly `agent`. */
@@ -4100,7 +4105,7 @@ export function showRoutine(board, id, { log = 5, diagnostics = false } = {}) {
   const row = routineRows(board, nowMs(), process.env, { diagnostics }).find((x) => x.file === `routines/${r.name}`);
   const o = [`# ${r.header.id ?? '?'} — ${r.header.title ?? ''}`, ...Object.entries(r.header).filter(([k]) => k !== 'id' && k !== 'title').map(([k, v]) => `${k}: ${v}`), ''];
   o.push(`state: ${row.reasons.length ? `would not run: ${row.reasons.join('; ')}` : 'allowed to run'} | ${row.due ? 'due' : 'not due'}`);
-  if (row.diagnostic) o.push(`triggers: ${row.diagnostic.triggers.join(', ')} | next due: ${row.diagnostic.next_due ?? '-'} | coalescing: ${row.diagnostic.coalescing}`);
+  if (row.diagnostic) o.push(`triggers: ${row.diagnostic.triggers.join(', ')} | next due: ${row.diagnostic.next_due ?? '-'} | coalescing: ${row.diagnostic.coalescing} | refusals: ${row.diagnostic.refusals.join('; ') || 'none known'} | not checked: ${row.diagnostic.not_checked.join(', ')}`);
   const extra = MODULE_REG.callHook('routine-show', { board, routine: { file: `routines/${r.name}`, header: { ...r.header } }, env: process.env, api: moduleApi() }).flatMap((h) => (Array.isArray(h.value?.lines) ? h.value.lines.filter((l) => typeof l === 'string').map((l) => sanitize(l, 200)) : [])); // seam (P5.23): the environment and the way to it
   o.push(...extra, '');
   for (const s of ['Goal', 'Steps', 'May write', 'Escalate']) if (r.sections[s]) o.push(`## ${s}`, r.sections[s].trim(), '');
