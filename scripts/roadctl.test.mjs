@@ -1300,6 +1300,13 @@ test('P5.61: takeover accepts only after supervised writer stops and result is a
     await done;
     assert.equal(fs.readFileSync(result, 'utf8'), 'final');
     const stopped = out(run(p.b, ['takeover', 'show']));
+    const otherCard = path.join(p.bd(p.b), 'cards', 'W-5-filtr-sklad.md');
+    const otherOriginal = fs.readFileSync(otherCard, 'utf8');
+    fs.writeFileSync(otherCard, otherOriginal.replace('status: ready', 'status: doing').replace('state=open', 'state=claimed').replace(/^delegate: (.*)$/m, '$&\nclaim: other@host at=2026-11-10T10:00:00Z until=2026-11-10T12:00:00Z'));
+    g(p.b, 'add', '--', otherCard); g(p.b, 'commit', '-qm', 'other active writer'); g(p.b, 'push', '-q');
+    assert.equal(run(p.b, ['takeover', 'accept', '--as', 'owner', '--hash', stopped.hash]).status, 1, 'another claimed writer prevents acceptance');
+    fs.writeFileSync(otherCard, otherOriginal);
+    g(p.b, 'add', '--', otherCard); g(p.b, 'commit', '-qm', 'other writer reconciled'); g(p.b, 'push', '-q');
     fs.renameSync(result, `${result}.hidden`);
     assert.equal(run(p.b, ['takeover', 'accept', '--as', 'owner', '--hash', stopped.hash]).status, 1);
     assert.equal(out(run(p.b, ['takeover', 'show'])).state, 'requested');

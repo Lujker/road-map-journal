@@ -100,6 +100,7 @@ export default {
             const cp = previous.value.checkpoint, card = cp && current.cards.find((c) => c.header.id === cp.card), claim = card && api.delegationInfo(card).claim;
             const proof = previous.value.stop_proof;
             if (previous.value.to !== flags.as || !cp || !claim || claim.agent !== cp.agent || claim.at !== cp.claim_at || claim.workdir !== cp.workdir || proof?.run !== cp.run || proof.nonce !== previous.value.nonce) { out('writer has not confirmed stopping or assignment changed'); return 1; }
+            if (current.cards.some((c) => c.header.id !== cp.card && api.delegationInfo(c).delegate?.state === 'claimed')) { out('another claimed writer has not confirmed stopping'); return 1; }
             try { if (digestFile(cp.file) !== proof.digest) throw new Error(); } catch { out('the final result is unavailable or changed'); return 1; }
             const prepared = api.ownerUpdateContext(current, file);
             fs.writeFileSync(file, JSON.stringify({ ...previous.value, state: 'accepted', result_digest: proof.digest }) + '\n');
