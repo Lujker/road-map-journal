@@ -33,6 +33,22 @@ function rig() {
 
 const bytes = (dir) => fs.readdirSync(dir, { recursive: true, withFileTypes: true }).filter((x) => x.isFile()).map((x) => { const file = path.join(x.parentPath ?? x.path, x.name); return [path.relative(dir, file), fs.readFileSync(file, 'utf8')]; }).sort();
 
+test('routine diagnostics agree across next, show, list and project snapshot', () => {
+  const r = rig();
+  r.env.ROADCTL_NOW = '2026-12-02T08:00:00Z';
+  fs.mkdirSync(path.join(r.board, 'routines'));
+  fs.writeFileSync(path.join(r.board, 'routines', 'watch.md'), '---\nid: watch\ntitle: Watch\nevery: 2h\nonce_at: 2026-12-02T09:00:00Z\nobserve_from: source\nenabled: false\nagent: worker@home\nmodel: none\nenv: local\nlast_run: 2026-12-02T07:00:00Z\n---\n\n## Goal\nWatch\n');
+  const list = r.json(['routine', 'list', '--json'])[0];
+  const next = r.json(['routine', 'next', '--json'])[0];
+  const show = r.json(['routine', 'show', 'watch', '--json']).state;
+  const snap = r.json(['project', 'snapshot', '--json']).routines[0];
+  assert.deepEqual(list.diagnostic.triggers, ['interval', 'one-shot', 'observation']);
+  assert.equal(list.diagnostic.next_due, '2026-12-02T09:00:00.000Z');
+  assert.match(list.diagnostic.coalescing, /one check/);
+  assert.ok(list.reasons.includes('disabled'));
+  for (const row of [next, show, snap]) { assert.deepEqual(row.diagnostic, list.diagnostic); assert.deepEqual(row.reasons, list.reasons); }
+});
+
 test('P5.55 a1/a4/a7: strict snapshot is read only and keeps old open items plus requested history', () => {
   const r = rig(), before = bytes(r.dir);
   const value = r.json(['project', 'snapshot', '--agent', 'orchestrator@home', '--consumer', 'session', '--since', '2020-01-01', '--json']);
@@ -90,7 +106,7 @@ test('P5.55 a6: one fixture produces skill, Telegram and TUI views without chang
 
 
 test('snapshot cursors retain new same-day events and isolate consumers without writes', () => {
-  const r = rig(); r.env.ROADCTL_NOW = String(Date.parse('2026-12-02T18:00:00Z'));
+  const r = rig(); r.env.ROADCTL_NOW = '2026-12-02T18:00:00Z';
   const file = path.join(r.board, 'cards', 'A.md');
   const first = '- 2026-12-02 [worker] REPORT: did: first [run=r-123456789ab1 host=test]';
   fs.writeFileSync(file, card('A', 'doing', '', first));

@@ -60,6 +60,7 @@ export function projectSnapshot(board, { api, env, consumer = 'session', since, 
   const decisions = ownerItems(board, now, api).filter((item) => ['question', 'decision', 'review', 'approval', 'escalation', 'proposed', 'milestone', 'refused'].includes(item.type));
   const problems = eventProblems(allEvents);
   const recommendations = [];
+  const routines = api.routineRows(board, now, env).filter((row) => row.diagnostic);
   if (decisions.length) recommendations.push({ kind: 'owner-decision', text: `Resolve ${decisions.length} open owner item(s).` });
   if (problems.length) recommendations.push({ kind: 'problem', text: `Investigate ${problems.length} open problem(s).` });
   if (!active.length && next.length) recommendations.push({ kind: 'next', text: `Continue with ${next[0].id}.` });
@@ -78,6 +79,7 @@ export function projectSnapshot(board, { api, env, consumer = 'session', since, 
     problems,
     decisions,
     autonomy: { level: mandate?.level ?? null, state: mandate?.state ?? 'none', enabled: board.config.autonomy?.enabled === true, continuing: active.filter((card) => !card.blocked).map((card) => card.id) },
+    ...(routines.length ? { routines } : {}),
     recommendations,
   };
 }

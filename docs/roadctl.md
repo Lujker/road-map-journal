@@ -41,6 +41,7 @@ roadctl plan check FILE [--json]   read only: check a card proposal (JSON) again
 roadctl project snapshot [--consumer NAME] [--since ISO] [--view skill|telegram|tui] --json   canonical read-only project status
 roadctl project propose FILE --json   typed conversational proposal and impact preview; never applies it
 roadctl routine list [--all] [--json]          recurring routines with their run state and why one would not run; show <id> prints one
+roadctl routine next [--all] [--json]          routine timing, triggers and reasons a check cannot run
 roadctl routine due <id>                       request a check on this machine; ordinary gates still apply
 roadctl routine new <id> "title" --agent A --model M --env E --every 2h [--hours "mon-fri 09:00-19:00 tz=Europe/Moscow"]   a routine from a template, switched off (agent, model and env are required)
 roadctl routine on <id> --by NAME [--scope read+board[+external]] [--source REF] | off <id> --by NAME   the owner's switch; only when the owner told you to
