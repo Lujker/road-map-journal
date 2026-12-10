@@ -1311,6 +1311,10 @@ test('P5.61: takeover accepts only after supervised writer stops and result is a
     const assigned = out(run(p.b, ['takeover', 'show']));
     assert.equal(assigned.to, 'owner', 'manual assignment survives a new CLI invocation');
     const queueBefore = out(run(p.b, ['brief', '--json'])).autonomy.queue;
+    g(p.b, 'remote', 'set-url', 'origin', path.join(p.base, 'unreachable.git'));
+    assert.equal(run(p.b, ['takeover', 'return', '--card', 'W-3', '--as', 'owner', '--hash', assigned.hash]).status, 1);
+    assert.match(out(run(p.b, ['show', 'W-3', '--json'])).header.delegate, /state=claimed/, 'offline return leaves the claim intact');
+    g(p.b, 'remote', 'set-url', 'origin', p.server);
     const returned = run(p.b, ['takeover', 'return', '--card', 'W-3', '--as', 'owner', '--hash', assigned.hash]);
     assert.equal(returned.status, 0, returned.stderr + returned.stdout);
     const changed = g(p.b, 'show', '--format=', '--name-only', 'HEAD').split('\n').filter(Boolean).sort();

@@ -45,7 +45,7 @@ export default {
       summary: 'request or cancel a project takeover',
       purpose: 'A request blocks new development but does not confirm that an active writer has stopped. Use the current hash to cancel or change its recipient.',
       usage: ['roadctl takeover show --board DIR', 'roadctl takeover request --to AGENT --by NAME --board DIR', 'roadctl takeover change --to AGENT --by NAME --hash HASH --board DIR', 'roadctl takeover cancel --by NAME --hash HASH --board DIR', 'roadctl takeover checkpoint --card ID --as AGENT --hash HASH --file FILE --did TEXT --not-checked TEXT --note TEXT', 'roadctl takeover accept --as AGENT --hash HASH', 'roadctl takeover return (--card ID | --stage) --as AGENT --hash HASH'],
-      flags: [['--to AGENT', 'receiving session'], ['--by NAME', 'requester'], ['--hash HASH', 'hash from takeover show'], ['--card ID', 'claimed card'], ['--as AGENT', 'writer or receiving session'], ['--file FILE', 'result file in the claimed workdir'], ['--did TEXT', 'completed work'], ['--not-checked TEXT', 'checks and their state'], ['--note TEXT', 'unfinished operations']],
+      flags: [['--to AGENT', 'receiving session'], ['--by NAME', 'requester'], ['--hash HASH', 'hash from takeover show'], ['--card ID', 'claimed card'], ['--stage', 'return the stage rather than one card'], ['--as AGENT', 'writer or receiving session'], ['--file FILE', 'result file in the claimed workdir'], ['--did TEXT', 'completed work'], ['--not-checked TEXT', 'checks and their state'], ['--note TEXT', 'unfinished operations']],
       examples: ['roadctl takeover show --board ./board'],
       changes: 'Writes takeover.json in the board; publishes that file when possible.',
       exits: '0 success; 1 pending locally or refused; 2 invalid input',

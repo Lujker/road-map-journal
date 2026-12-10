@@ -24,6 +24,8 @@ When the owner changes an executor, stop the affected work within the environmen
 
 ## Work a card
 
+For a project takeover, use `roadctl takeover show` to read the current request and hash. A supervised writer records `takeover checkpoint` from its claimed workdir; the receiving session accepts only after the supervisor publishes stop proof and the result path is accessible. `takeover return --card` keeps the project takeover gate; `--stage` removes that gate without changing the queue or independent local pause. See `roadctl help takeover` and the project's CLI documentation. This flow currently supports one supervised writer and does not transfer working files.
+
 - Work in your own worktree and branch: `roadctl worktree add <id>`. Never in the main checkout, never in the worktree of another card.
 - Work under your own name (`ROADCTL_AS` or `--as`) and claim with the worktree: `roadctl claim <id> --as <you> --workdir <worktree>`. Without the claim and its workdir the limit checkpoint cannot bind to your card.
 - Run tests only through the shared lock: `roadctl lock -- <test command>`. Two runs of one project never overlap.
