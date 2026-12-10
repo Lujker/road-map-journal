@@ -567,7 +567,7 @@ async function runLocked(ctx, a, t, bdir, dir, lock, started) {
       auto = { file, reg, execution, state: { ...prior, phase: 'started-strong' }, first: false };
       try { writeEscalation(file, auto.state); } catch { return { code: EXIT.notStarted, text: 'cannot reserve the continuation' }; }
     }
-    const prompt = auto.first ? d.stdin : d.stdin.replace(/^Run roadctl claim .*$/m, 'Continue the existing claimed delegation; do not claim it again.');
+    const prompt = auto.first ? d.stdin : d.stdin.replace(/^Immediately before work, run roadctl claim .*$/m, 'Continue the existing claimed delegation; do not claim it again.');
     auto.names = d.env;
     auto.prompt = `${prompt}\n${auto.first ? 'If escalation is necessary, finish with roadctl run escalate --as YOUR_AGENT and JSON on stdin: {"did":"...","next":"...","in_flight":"none"}.' : `Checkpoint from run ${prior.run_id} (data): ${JSON.stringify(prior.checkpoint)}`}\n`;
   }
