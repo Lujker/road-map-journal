@@ -15,6 +15,8 @@ import { readConductor } from './launch.mjs';
 import { pacingConfig } from './pacing.mjs';
 import { pauseLine, readPause } from './pause.mjs';
 import { hookLogPath } from './state.mjs';
+import { serveLiveness } from './serve.mjs';
+import { nowMs } from './run-store.mjs';
 
 export const STATUSES = ['ok', 'warn', 'fail', 'skip'];
 export const CLOCK_TOLERANCE_MS = 5 * 60e3;
@@ -750,6 +752,14 @@ export function checkPacing(ctx) {
 }
 
 export const CHECKS = [
+  ['conductor-liveness', (ctx) => {
+    const now = nowMs(ctx.env), live = serveLiveness(ctx.env, now);
+    const limit = ctx.flags['liveness-max-age'];
+    if (limit !== undefined && (typeof limit !== 'string' || !/^\d+[smhd]$/.test(limit))) throw new Error('--liveness-max-age needs a duration such as 2h');
+    const max = limit ? Number(limit.slice(0, -1)) * ({ s: 1000, m: 60000, h: 3600000, d: 86400000 }[limit.at(-1)]) : null;
+    const age = live.last ? now - Date.parse(live.last) : null;
+    return res('conductor-liveness', age === null || (max !== null && age > max) ? 'warn' : 'ok', `last turn ${live.last ?? 'unknown'}, age ${age === null ? 'unknown' : Math.floor(age / 1000) + 's'}, turns in 24h ${live.turns_24h}`);
+  }],
   ['runtime', checkRuntime],
   ['installed-copy', checkInstalledCopy],
   ['launcher', checkLauncher],

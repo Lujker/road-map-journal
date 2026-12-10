@@ -12,6 +12,7 @@
 import crypto from 'node:crypto';
 import { ownerItems } from './owner-questions.mjs';
 import fs from 'node:fs';
+import { serveLiveness } from './serve.mjs';
 import path from 'node:path';
 import { changedAfterApproval, readMandate } from './mandate.mjs';
 import { bridgeSetting } from './owner-gate.mjs';
@@ -445,6 +446,8 @@ function unpublishedOf(api, boards, ev, cache, host, now) {
 function daily({ boards, refused, env, api, now, language }) {
   const w = dailyWords(language);
   const lines = [];
+  const live = serveLiveness(env, now);
+  lines.push(`conductor: last turn ${live.last ?? 'unknown'}, turns in 24h ${live.turns_24h}`);
   const rowsJson = [];
   for (const [project, why] of refused) lines.push(`requires: ${project}: ${why}`);
   const pause = readPause(stateDir(env), now); // P5.5: a paused machine starts nothing, so every routine is "late" for a reason the owner set himself

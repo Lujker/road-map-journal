@@ -7,7 +7,7 @@ const keys = (value, expected, where, out) => {
 
 export function projectSnapshotProblems(value) {
   const out = [];
-  keys(value, ['snapshot', 'project', 'generated', 'cursor', 'course', 'milestone', 'active', 'next', 'selection', 'graph', 'changes', 'problems', 'decisions', 'autonomy', 'recommendations', ...(Object.hasOwn(value ?? {}, 'routines') ? ['routines'] : [])], 'snapshot', out);
+  keys(value, ['snapshot', 'project', 'generated', 'liveness', 'cursor', 'course', 'milestone', 'active', 'next', 'selection', 'graph', 'changes', 'problems', 'decisions', 'autonomy', 'recommendations', ...(Object.hasOwn(value ?? {}, 'routines') ? ['routines'] : [])], 'snapshot', out);
   if (value?.routines !== undefined && !Array.isArray(value.routines)) out.push('routines must be a list');
   if (value?.snapshot !== 1) out.push('snapshot version must be 1');
   keys(value?.cursor, ['consumer', 'after', 'next'], 'cursor', out);

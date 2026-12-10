@@ -7,6 +7,7 @@ import { boardEvents } from './digest.mjs';
 import { readMandate } from './mandate.mjs';
 import { ownerItems } from './owner-questions.mjs';
 import { boardCardSelection, portfolioSelection } from './portfolio.mjs';
+import { serveLiveness } from './serve.mjs';
 
 export const PROJECT_SNAPSHOT_VERSION = 1;
 const sha = (value) => `sha256-v1:${crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex')}`;
@@ -68,6 +69,7 @@ export function projectSnapshot(board, { api, env, consumer = 'session', since, 
     snapshot: PROJECT_SNAPSHOT_VERSION,
     project: projectOf(board),
     generated,
+    liveness: serveLiveness(env, now),
     cursor: { consumer, after, next: `events-v1:${Buffer.from(JSON.stringify({ board: path.resolve(board.dir), consumer, seen: allEvents.map((event) => event.sig) })).toString('base64url')}` },
     course: course ? { objective: course.objective, revision: course.revision, generation: course.generation, added: course.added, deferred: course.deferred } : null,
     milestone: currentMilestone ? { id: currentMilestone.header.id, title: currentMilestone.header.title ?? currentMilestone.header.id, cards: String(currentMilestone.header.cards ?? '').split(',').map((x) => x.trim()).filter(Boolean), waiting: currentMilestone.header.milestone_waiting === 'true' } : null,
@@ -86,7 +88,7 @@ export function projectSnapshot(board, { api, env, consumer = 'session', since, 
 
 export function projectProjection(snapshot, view) {
   if (!['skill', 'telegram', 'tui'].includes(view)) throw new Error('view must be skill, telegram or tui');
-  return { projection: 1, view, snapshot_version: snapshot.snapshot, project: snapshot.project, cursor: snapshot.cursor, sections: ['course', 'milestone', 'active', 'next', 'selection', 'graph', 'changes', 'problems', 'decisions', 'autonomy', 'recommendations'] };
+  return { projection: 1, view, snapshot_version: snapshot.snapshot, project: snapshot.project, cursor: snapshot.cursor, sections: ['liveness', 'course', 'milestone', 'active', 'next', 'selection', 'graph', 'changes', 'problems', 'decisions', 'autonomy', 'recommendations'] };
 }
 
 function typedProposal(board, input, api) {

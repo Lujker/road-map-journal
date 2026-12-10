@@ -13,17 +13,21 @@ const ROADCTL = fileURLToPath(new URL('../roadctl.mjs', import.meta.url));
 const clean = (s) => String(s ?? '').replace(/\s+/g, ' ').slice(0, 200);
 
 export const serveLockPath = (env = process.env) => path.join(stateDir(env), 'serve.lock');
-export function serveTurns(env = process.env, now = nowMs(env)) {
+export function serveLiveness(env = process.env, now = nowMs(env)) {
   const file = path.join(stateDir(env), 'serve-turns.json');
   let turns;
   try { turns = JSON.parse(fs.readFileSync(file, 'utf8')); }
-  catch (e) { if (e.code === 'ENOENT') return []; throw e; }
+  catch (e) { if (e.code === 'ENOENT') return { last: null, turns_24h: 0 }; throw e; }
   if (!Array.isArray(turns) || turns.some(t => !Number.isFinite(t))) throw new Error('invalid serve turn history');
-  return turns.filter(t => t > now - 86400000 && t <= now);
+  const past = turns.filter(t => t <= now);
+  return { last: past.length ? new Date(Math.max(...past)).toISOString() : null, turns_24h: past.filter(t => t > now - 86400000).length };
 }
 function recordTurn(env) {
   const now = nowMs(env), file = path.join(stateDir(env), 'serve-turns.json');
-  const turns = [...serveTurns(env, now), now];
+  let turns = [];
+  try { turns = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+  if (!Array.isArray(turns) || turns.some(t => !Number.isFinite(t))) throw new Error('invalid serve turn history');
+  turns = [...turns.filter(t => t > now - 86400000 && t <= now), now];
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.tmp`;
   try { fs.writeFileSync(tmp, JSON.stringify(turns), { mode: 0o600 }); fs.renameSync(tmp, file); }
