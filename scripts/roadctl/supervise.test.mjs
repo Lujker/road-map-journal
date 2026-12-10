@@ -222,6 +222,8 @@ test('P5.4 a3/a7: a timeout holds the routine (last_reason timeout); an external
   assert.equal(e.status, EXIT.failed);
   assert.match(r.routineText('mr-ext'), /^last_reason: failed$/m);
   assert.match(r.routineText('mr-ext'), /^hold: external run without a result$/m, 'a started external run without a result is never retried');
+  r.ok(['routine', 'due', 'mr-ext', '--board', r.board]);
+  assert.doesNotMatch(r.roadctl(['tick', '--as', ME, '--routine', 'mr-ext', '--no-pull']).stdout, /^RUN /m, 'manual due cannot retry an unknown external result');
 }));
 
 test('P5.2 a14: ROADCTL_RUN_ID reaches the command (the fake claude sees it); native Windows is refused with an explanation', NEEDS, withRig(async (r) => {
