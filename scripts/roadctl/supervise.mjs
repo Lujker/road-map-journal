@@ -485,7 +485,12 @@ async function runLocked(ctx, a, t, bdir, dir, lock, started) {
   const side = lock.file + SIDE;
   if (!reconcileOrphans(ctx, bdir, dir, t, a.as, now)) { const text = `the record of an earlier run that died could not be saved (the ledger or supervise.state.json is not writable); nothing starts (${key})`; return { code: EXIT.failed, text, unsavedStop: text }; }
   fs.rmSync(side, { force: true });
-  const board = bdir ? api.loadBoard(bdir) : null; // the board is read again: it may have changed since `tick`
+  let board = bdir ? api.loadBoard(bdir) : null; // the board is read again: it may have changed since `tick`
+  if (board && ctx.flags['auto-profile']) {
+    const pulled = api.pullBoard(board);
+    if (!['pulled', 'up-to-date'].includes(pulled.status)) return { code: EXIT.notStarted, text: `cannot confirm the shared assignment: ${pulled.message}` };
+    board = api.loadBoard(bdir);
+  }
   const refuse = recheck(ctx, t, board, dir, now);
   if (refuse) return refuse;
   let auto = null;
@@ -550,7 +555,7 @@ async function runLocked(ctx, a, t, bdir, dir, lock, started) {
     const { state: delegateState, ...delegation } = info.delegate;
     const delegationHash = crypto.createHash('sha256').update(JSON.stringify(delegation)).digest('hex');
     if (!prior && (delegateState !== 'open' || info.claim)) return { code: EXIT.notStarted, text: 'the initial delegation is not open' };
-    if (prior && (delegateState !== 'claimed' || !info.claim || info.claim.agent !== d.agent || api.leaseExpired(info.claim, now) || prior.delegation_hash !== delegationHash)) return { code: EXIT.notStarted, text: 'the original delegation or claim is no longer valid' };
+    if (prior && (delegateState !== 'claimed' || !info.claim || info.claim.agent !== d.agent || info.claim.at !== prior.claim?.at || info.claim.workdir !== prior.claim?.workdir || api.leaseExpired(info.claim, now) || prior.delegation_hash !== delegationHash)) return { code: EXIT.notStarted, text: 'the original delegation or claim is no longer valid' };
     if (a.as !== d.agent) return { code: EXIT.notStarted, text: 'the agent differs from the launch description' };
     a.argv = d.argv; a.model = d.model; a.timeout = d.timeout_s * 1000;
     t.model = d.model; t.timeout = a.timeout;
@@ -559,13 +564,11 @@ async function runLocked(ctx, a, t, bdir, dir, lock, started) {
       const strong = cond.conductor.profiles[strongName];
       if (d.attempt !== 1 || !d.escalation?.offered || !strong || strong.model === d.model || d.card.limit_turns !== null || strong.agent !== d.agent) return { code: EXIT.notStarted, text: 'automatic escalation needs a first attempt, a different-model same-host strong profile and a measurable time limit' };
       auto = { file, reg, execution, state: { version: 1, phase: 'reserved', profile, model: d.model, agent: d.agent, selection: selection ? { chosen: selection.chosen, reason: 'first eligible registry candidate' } : null, approval: card.header.approved, delegation_hash: delegationHash, conductor_digest: digest, execution_approval: execution?.approval ?? null, strong: { profile: strongName, agent: strong.agent, model: strong.model }, limit_s: d.card.limit_s }, first: true };
-      try { writeEscalation(file, auto.state, { create: true }); } catch { return { code: EXIT.notStarted, text: 'cannot reserve the card escalation state' }; }
     } else {
       const remaining = escalationAdmission(prior, { profile, agent: d.agent, model: d.model });
       if (remaining === null || d.timeout_s > remaining || d.card.limit_s !== prior.limit_s || prior.approval !== card.header.approved || prior.conductor_digest !== digest) return { code: EXIT.notStarted, text: 'the escalation state, approval or conductor configuration does not permit this continuation' };
       if ((prior.execution_approval ?? null) !== (execution?.approval ?? null)) return { code: EXIT.notStarted, text: 'the approved execution contract changed; fresh owner confirmation is required' };
       auto = { file, reg, execution, state: { ...prior, phase: 'started-strong' }, first: false };
-      try { writeEscalation(file, auto.state); } catch { return { code: EXIT.notStarted, text: 'cannot reserve the continuation' }; }
     }
     const prompt = d.stdin.replace(/^Immediately before work, run roadctl claim .*$/m, 'The supervisor claimed this delegation; continue within its approved scope.');
     auto.names = d.env;
@@ -579,6 +582,7 @@ async function runLocked(ctx, a, t, bdir, dir, lock, started) {
   if (t.kind === 'task' && (!auto || auto.first) && board && api.delegationInfo(board.cards.find((c) => c.header.id === t.id)).present) {
     const claim = api.claimCard(board, t.id, { as: a.as, workdir: process.cwd(), registry: api.loadRegistry(env), exclusive: true });
     if (claim.status !== 'claimed') return { code: EXIT.notStarted, text: `exclusive claim required before start: ${claim.message}` };
+    if (auto?.first) auto.state.claim = { at: claim.claim.at, workdir: claim.claim.workdir };
   }
   if (auto?.first) {
     const current = api.loadBoard(bdir);
@@ -587,6 +591,9 @@ async function runLocked(ctx, a, t, bdir, dir, lock, started) {
     if (!claim || claim.agent !== a.as || claim.workdir !== process.cwd() || api.leaseExpired(claim, nowMs(env))) return { code: EXIT.notStarted, text: 'the exclusive claim is no longer valid for this session' };
     const byId = new Map(current.cards.map((c) => [c.header.id, c]));
     if (String(card.header.depends_on ?? '').split(/[\s,]+/).filter(Boolean).some((id) => !api.depMet(current, card, id, byId))) return { code: EXIT.notStarted, text: 'a card dependency is no longer satisfied before start' };
+  }
+  if (auto) {
+    try { writeEscalation(auto.file, auto.state, { create: auto.first }); } catch { return { code: EXIT.notStarted, text: 'cannot reserve the card escalation state' }; }
   }
   const deadlineMs = now + t.timeout;
   // shortcut: beginRun (P5.1) marks an open run of another executor that is past its deadline as crashed and begins ours, so an executor that is still alive can run beside the command; closing it needs a liveness proof for runs nobody supervises, when P5.4 (HOLD) or P5.21 provides one
