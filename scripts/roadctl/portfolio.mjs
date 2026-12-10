@@ -58,7 +58,13 @@ export function approvedExecution(card) {
   } catch { return { ok: false, reason: 'execution contract is missing or malformed' }; }
 }
 
-export function admitPortfolio({ items, agent = null, env = process.env, boardDirs = {} }) {
+function assignedExecutor(board, id) {
+  if (board?.config?.portfolio?.execution_contracts !== true) return null;
+  const approval = approvedExecution(board.cards.find((card) => card.header.id === id));
+  return approval.ok && typeof approval.primary.agent === 'string' ? approval.primary.agent : null;
+}
+
+export function admitPortfolio({ items, agent = null, env = process.env, boardDirs = {}, api = null }) {
   const starts = items.filter((i) => i.kind === 'START');
   if (!starts.length) return { items };
   const now = env.ROADCTL_NOW ? Date.parse(env.ROADCTL_NOW) : Date.now();
@@ -79,8 +85,10 @@ export function admitPortfolio({ items, agent = null, env = process.env, boardDi
   const admitted = available && plan.selected ? managed.find(({ item }) => item.project === plan.selected.project)?.item : null;
   const managedItems = new Set(managed.map(({ item }) => item));
   const who = plan.selected?.agent ? ` for ${plan.selected.agent}` : '';
+  let assigned = null;
+  try { if (admitted && api) assigned = assignedExecutor(api.loadBoard(boardDirs[admitted.project]), admitted.id); } catch { /* a missing board never invents an executor */ }
   const status = admitted
-    ? `portfolio selected ${admitted.project}/${admitted.id}${who}; global ${active.length}/${max}, writer ${admitted.project} 0/1`
+    ? `portfolio selected ${admitted.project}/${admitted.id}${who}${assigned ? `; assigned executor ${assigned}` : ''}; global ${active.length}/${max}, writer ${admitted.project} 0/1`
     : `portfolio start waits; ${!available ? `global writer slots are full (${active.length}/${max})` : rows[0]?.reason ?? 'no eligible START'}`;
   return { items: items.filter((i) => !managedItems.has(i) || i === admitted), status };
 }
@@ -112,7 +120,7 @@ export function portfolioSelection(api, env = process.env, agent = null, current
   const rows = boards.flatMap((b) => {
     try {
       const board = b.board ?? api.loadBoard(b.dir), start = api.startCandidate(board, agent, reg), cards = boardCardSelection(board).candidates, p = board.config.portfolio ?? {}, writer = active.some((r) => r.project === b.name), slots = active.length < capacity(env);
-      return [{ project: b.name, agent: agent ?? null, card: start?.id ?? null, cards, eligible: Boolean(start) && slots && !writer, reason: !agent ? 'agent is required to evaluate START permissions' : !start ? 'no eligible queued or mandate START' : !slots ? 'global writer slots are full' : writer ? 'project writer slot is full' : `eligible ${start.basis} START`, class: p.class, owner_focus: p.owner_focus, recovery: p.recovery, commitment: p.commitment, waiting_since: p.waiting_since }];
+      return [{ project: b.name, agent: agent ?? null, assigned_executor: start ? assignedExecutor(board, start.id) : null, card: start?.id ?? null, cards, eligible: Boolean(start) && slots && !writer, reason: !agent ? 'agent is required to evaluate START permissions' : !start ? 'no eligible queued or mandate START' : !slots ? 'global writer slots are full' : writer ? 'project writer slot is full' : `eligible ${start.basis} START`, class: p.class, owner_focus: p.owner_focus, recovery: p.recovery, commitment: p.commitment, waiting_since: p.waiting_since }];
     } catch { return []; }
   });
   return selectProject(rows, { now, history });

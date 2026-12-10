@@ -192,20 +192,30 @@ test('P5.56: automatic start refuses a registry fingerprint changed after explic
   assert.equal(result.status, 4, result.stderr);
   assert.match(result.stderr, /execution fingerprint changed; owner confirmation required/);
   assert.equal(fs.existsSync(marker), false);
+  fs.writeFileSync(r.env.ROADCTL_REGISTRY, JSON.stringify({ version: 1, agents: { 'owner@local': { host: 'claude-code', roles: ['orchestrator'] } }, providers: { claude: { kind: 'api' } } }));
+  const unavailable = r.roadctl(['supervise', '--card', CARD, '--auto-profile', 'worker', '--board', r.board]);
+  assert.equal(unavailable.status, 4, unavailable.stderr); assert.match(unavailable.stderr, /not in the registry/);
+  assert.equal(fs.existsSync(marker), false, 'no unapproved replacement starts');
 }));
 
 test('P5.56: an explicitly approved fallback starts and the ledger records expected, actual and reason', FAKES_SKIP, withRig((r) => {
   assert.equal(spawnSync('git', ['init', '-q'], { cwd: r.ws }).status, 0);
   const cardFile = path.join(r.board, 'cards', fs.readdirSync(path.join(r.board, 'cards')).find((x) => x.startsWith('W-1'))), config = path.join(r.board, 'config.json');
-  fs.writeFileSync(config, JSON.stringify({ ...JSON.parse(fs.readFileSync(config, 'utf8')), portfolio: { execution_contracts: true } }));
+  fs.writeFileSync(config, JSON.stringify({ ...JSON.parse(fs.readFileSync(config, 'utf8')), portfolio: { execution_contracts: true }, autonomy: { enabled: true, queue: [CARD] } }));
   const base = { agent: ME, profile: 'worker', provider: 'claude', model: 'model-a', environment: 'local', access: [], effort: '', timeout_s: 1800, limits: { state: 'allowed', provider: 'claude', closed_until: null } };
   const primary = { ...base, tools: [] }, actual = { ...base, tools: ['approved-tool'] }, fallbacks = [{ contract: actual, reason: 'approved tool profile' }];
   const headers = `execution_contract: ${encodeExecutionContract(primary)}\nexecution_fallbacks: ${encodeExecutionContract(fallbacks)}\nexecution_approval: Owner at=2026-12-02 hash=${executionApprovalHash(primary, fallbacks)}\n`;
-  fs.writeFileSync(cardFile, fs.readFileSync(cardFile, 'utf8').replace('status: done', 'status: doing').replace('scope=implementation,', 'scope=implementation+auto,').replace(/^---\n/, `---\n${headers}`));
-  fs.writeFileSync(r.env.ROADCTL_REGISTRY, JSON.stringify({ version: 1, agents: { [ME]: { host: 'claude-code', provider: 'claude', roles: ['worker'], tools: ['approved-tool'], budget: true }, 'owner@local': { host: 'claude-code', roles: ['orchestrator'] } }, providers: { claude: { kind: 'api' } } }));
+  fs.writeFileSync(cardFile, fs.readFileSync(cardFile, 'utf8').replace('status: done', 'status: ready').replace('scope=implementation,', 'scope=implementation+auto,').replace(/^---\n/, `---\n${headers}`));
+  fs.writeFileSync(r.env.ROADCTL_REGISTRY, JSON.stringify({ version: 1, agents: { [ME]: { host: 'claude-code', provider: 'claude', roles: ['worker'], tools: ['approved-tool'], budget: true }, 'owner@local': { host: 'claude-code', provider: 'claude', roles: ['orchestrator'], budget: true } }, providers: { claude: { kind: 'api' } } }));
+  r.writeConductor({ version: 1, templates: { 'claude-code': { argv: ['true'] } }, profiles: PROFILES, service: { workspace: r.ws, profile: 'worker', max_heavy: 2 } });
+  const tick = r.roadctl(['tick', '--as', 'owner@local', '--no-pull', '--json', '--board', r.board]);
+  assert.equal(tick.status, 0, tick.stderr + tick.stdout); assert.match(JSON.parse(tick.stdout).status, /for owner@local; assigned executor claude-code@home-wsl/);
+  const snapshot = r.roadctl(['project', 'snapshot', '--agent', 'owner@local', '--json', '--board', r.board]);
+  assert.equal(snapshot.status, 0, snapshot.stderr); const chosen = JSON.parse(snapshot.stdout).selection.projects.find((p) => p.project === 'my-app');
+  assert.equal(chosen.agent, 'owner@local'); assert.equal(chosen.assigned_executor, ME);
   r.ok(['delegate', CARD, '--to', ME, '--by', 'owner@local', '--board', r.board]);
   const marker = path.join(r.dir, 'started'), worker = path.join(r.dir, 'worker.cjs'); fs.writeFileSync(worker, `require('fs').writeFileSync(${JSON.stringify(marker)},'started')`);
-  r.writeConductor({ version: 1, templates: { 'claude-code': { argv: [process.execPath, worker] } }, profiles: PROFILES });
+  r.writeConductor({ version: 1, templates: { 'claude-code': { argv: [process.execPath, worker] } }, profiles: PROFILES, service: { workspace: r.ws, profile: 'worker', max_heavy: 2 } });
   const result = r.roadctl(['supervise', '--card', CARD, '--auto-profile', 'worker', '--board', r.board]);
   assert.equal(result.status, 1, result.stderr); assert.ok(fs.existsSync(marker));
   const run = JSON.parse(r.ok(['runs', '--json']).stdout).find((x) => x.id === CARD);
@@ -213,6 +223,7 @@ test('P5.56: an explicitly approved fallback starts and the ledger records expec
   assert.equal(run.execution_expected.canonical.tools.length, 0);
   assert.deepEqual(run.execution_actual.canonical.tools, ['approved-tool']);
   assert.equal(run.execution_actual.canonical.provider, 'claude'); assert.equal(run.execution_actual.canonical.model, 'model-a');
+  assert.equal(run.agent, ME, 'the selected card actually runs with its approved executor');
 }));
 
 test('automatic continuation rejects a manual supervised run after the first attempt', FAKES_SKIP, withRig((r) => {
