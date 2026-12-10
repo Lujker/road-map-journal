@@ -1275,7 +1275,7 @@ test('P5.61: stale takeover commands cannot cancel a newer recipient', () => {
 
 test('P5.61: takeover accepts only after supervised writer stops and result is accessible', async () => {
   const p = pair(), env = { ROADCTL_REGISTRY: NOREG, ROADCTL_NOW: T0, XDG_STATE_HOME: path.join(p.base, 'state-a') };
-  const run = (w, args, extra = {}) => p.run(w, args, '', { ...env, ...extra });
+  const run = (w, args, extra = {}) => p.run(w, args, '', { ...env, XDG_STATE_HOME: path.join(p.base, `state-${path.basename(w)}`), ...extra });
   assert.equal(run(p.a, ['delegate', 'W-3', '--to', 'worker', '--by', ME]).status, 0);
   assert.equal(run(p.a, ['save']).status, 0);
   assert.equal(run(p.b, ['pull']).status, 0);
@@ -1297,6 +1297,10 @@ test('P5.61: takeover accepts only after supervised writer stops and result is a
     await done;
     assert.equal(fs.readFileSync(result, 'utf8'), 'final');
     const stopped = out(run(p.b, ['takeover', 'show']));
+    fs.renameSync(result, `${result}.hidden`);
+    assert.equal(run(p.b, ['takeover', 'accept', '--as', 'owner', '--hash', stopped.hash]).status, 1);
+    assert.equal(out(run(p.b, ['takeover', 'show'])).state, 'requested');
+    fs.renameSync(`${result}.hidden`, result);
     const accepted = run(p.b, ['takeover', 'accept', '--as', 'owner', '--hash', stopped.hash]);
     assert.equal(accepted.status, 0, accepted.stderr + accepted.stdout);
     assert.equal(fs.readFileSync(result, 'utf8'), 'final');

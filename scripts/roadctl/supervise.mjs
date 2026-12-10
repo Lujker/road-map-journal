@@ -762,7 +762,7 @@ async function runLocked(ctx, a, t, bdir, dir, lock, started) {
     for (let i = 0; i < 20 && groupAlive(pgid); i++) await sleep(50);
     const finished = readRuns(env).get(run_id);
     if (!groupAlive(pgid) && finished?.source === 'supervisor' && finished.outcome !== 'started' && !lost.length) {
-      try { recordTakeoverStop(api.loadBoard(bdir), dir, run_id, env); } catch { lost.push('takeover stop proof could not be saved'); }
+      try { recordTakeoverStop(api.loadBoard(bdir), run_id, env, api); } catch { lost.push('takeover stop proof could not be saved'); }
     }
   }
   if (!penalized) updateState(env, dir, (s) => { if (!s[key]?.stopped) delete s[key]; }); // a run that got to its end clears the count of orphans (a failed clear only leaves the old, stricter state)

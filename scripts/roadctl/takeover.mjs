@@ -18,13 +18,21 @@ const read = (board) => {
 export const takeoverPending = (board) => {
   try { return ['requested', 'accepted'].includes(read(board)?.value.state); } catch { return true; }
 };
-const proofFile = (dir, run) => path.join(dir, `takeover-stop-${run}.json`);
 const digestFile = (file) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
-export function recordTakeoverStop(board, dir, run, env) {
-  const request = read(board)?.value, cp = request?.checkpoint;
-  if (request?.state !== 'requested' || cp?.run !== run || cp.host !== hostName(env)) return;
-  const proof = { run, nonce: request.nonce, digest: digestFile(cp.file) };
-  fs.writeFileSync(proofFile(dir, run), JSON.stringify(proof), { flag: 'wx', mode: 0o600 });
+export function recordTakeoverStop(board, run, env, api) {
+  if (read(board)?.value.checkpoint?.run !== run) return;
+  return api.withRepoLock(board, () => {
+    const pulled = api.pullBoard(board);
+    if (!['pulled', 'up-to-date'].includes(pulled.status)) throw new Error('cannot verify takeover request');
+    const current = api.loadBoard(board.dir), previous = read(current), request = previous?.value, cp = request?.checkpoint;
+    const card = cp && current.cards.find((c) => c.header.id === cp.card), claim = card && api.delegationInfo(card).claim;
+    if (request?.state !== 'requested' || cp?.run !== run || cp.host !== hostName(env) || !claim || claim.agent !== cp.agent || claim.at !== cp.claim_at || claim.workdir !== cp.workdir) return;
+    const prepared = api.ownerUpdateContext(current, fileOf(current));
+    const proof = { run, nonce: request.nonce, digest: digestFile(cp.file) };
+    fs.writeFileSync(fileOf(current), JSON.stringify({ ...request, stop_proof: proof }) + '\n');
+    const published = api.publishOwnerUpdate(prepared, 'confirm takeover stop', cp.card);
+    if (published !== 'published') throw new Error(`stop proof ${published}`);
+  });
 }
 const name = (s) => typeof s === 'string' && /^[A-Za-z0-9@._-]{1,100}$/.test(s);
 
@@ -73,9 +81,8 @@ export default {
           }
           if (op === 'accept') {
             const cp = previous.value.checkpoint, card = cp && current.cards.find((c) => c.header.id === cp.card), claim = card && api.delegationInfo(card).claim;
-            let proof;
-            try { if (/^[A-Za-z0-9._-]+$/.test(cp?.run ?? '')) proof = JSON.parse(fs.readFileSync(proofFile(path.dirname(api.tickLedgerPath(process.env)), cp.run), 'utf8')); } catch { /* no proof */ }
-            if (previous.value.to !== flags.as || !cp || cp.host !== hostName(process.env) || !claim || claim.agent !== cp.agent || claim.at !== cp.claim_at || claim.workdir !== cp.workdir || proof?.run !== cp.run || proof.nonce !== previous.value.nonce) { out('writer has not confirmed stopping or assignment changed'); return 1; }
+            const proof = previous.value.stop_proof;
+            if (previous.value.to !== flags.as || !cp || !claim || claim.agent !== cp.agent || claim.at !== cp.claim_at || claim.workdir !== cp.workdir || proof?.run !== cp.run || proof.nonce !== previous.value.nonce) { out('writer has not confirmed stopping or assignment changed'); return 1; }
             try { if (digestFile(cp.file) !== proof.digest) throw new Error(); } catch { out('the final result is unavailable or changed'); return 1; }
             const prepared = api.ownerUpdateContext(current, file);
             fs.writeFileSync(file, JSON.stringify({ ...previous.value, state: 'accepted', result_digest: proof.digest }) + '\n');
