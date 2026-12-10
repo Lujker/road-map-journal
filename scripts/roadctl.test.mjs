@@ -1337,6 +1337,8 @@ const liveTakeover = (recipientChanged, directStage = false, offlinePush = false
   assert.equal(run(p.a, ['save']).status, 0);
   assert.equal(run(p.b, ['pull']).status, 0);
   const result = path.join(p.a, 'unfinished.txt'), ready = path.join(p.base, 'ready'), release = path.join(p.base, 'release');
+  const staged = path.join(p.a, 'staged-work.txt');
+  fs.writeFileSync(staged, 'staged work'); g(p.a, 'add', '--', staged);
   const writer = `const fs=require('fs'); fs.writeFileSync(${JSON.stringify(result)},'partial'); fs.writeFileSync(${JSON.stringify(ready)},'ready'); const t=setInterval(()=>{if(fs.existsSync(${JSON.stringify(release)})){clearInterval(t);fs.writeFileSync(${JSON.stringify(result)},'final');}},20);`;
   const child = spawn(process.execPath, [SELF, 'supervise', '--card', 'W-3', '--as', CODEX, '--board', p.bd(p.a), '--', process.execPath, '-e', writer], { cwd: p.a, env: { ...process.env, ...env }, stdio: 'ignore' });
   const done = new Promise((resolve) => child.on('close', resolve));
@@ -1397,6 +1399,9 @@ const liveTakeover = (recipientChanged, directStage = false, offlinePush = false
     assert.equal(run(p.b, ['takeover', 'accept', '--as', 'owner', '--hash', stopped.hash]).status, 0);
     assert.equal(fs.readFileSync(result, 'utf8'), 'final');
     assert.equal(g(p.server, 'ls-tree', '-r', '--name-only', 'main').includes('unfinished.txt'), false);
+    assert.equal(fs.readFileSync(staged, 'utf8'), 'staged work');
+    assert.match(g(p.a, 'status', '--porcelain', '--', staged), /^A\s+staged-work\.txt$/);
+    assert.equal(g(p.server, 'ls-tree', '-r', '--name-only', 'main').includes('staged-work.txt'), false);
     const assigned = out(run(p.b, ['takeover', 'show']));
     assert.equal(assigned.to, 'owner', 'manual assignment survives a new CLI invocation');
     const queueBefore = out(run(p.b, ['brief', '--json'])).autonomy.queue;
