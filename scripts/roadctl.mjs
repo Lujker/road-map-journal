@@ -3827,7 +3827,7 @@ export function routineRows(board, ms = nowMs(), env = process.env) {
     const wakeOrigin = manual ? (() => { try { return JSON.parse(fs.readFileSync(manualDueFile(board, h.id, env), 'utf8')).origin; } catch { return null; } })() : null;
     const triggers = ['interval', ...(h.once_at ? ['one-shot'] : []), ...(h.observe_from ? ['observation'] : []), ...(manual && wakeOrigin !== 'observation' ? ['manual'] : [])];
     const times = [];
-    if (!every.error && (!base || ISO_RE.test(base))) times.push(base ? Date.parse(base) + every.ms : ms);
+    if (!every.error && (!base || (ISO_RE.test(base) && Number.isFinite(Date.parse(base))))) times.push(base ? Date.parse(base) + every.ms : ms);
     if (h.once_at && ISO_RE.test(h.once_at) && Number.isFinite(Date.parse(h.once_at)) && (!lastRun || Date.parse(lastRun) < Date.parse(h.once_at))) times.push(Date.parse(h.once_at));
     if (manual) times.push(ms);
     const diagnostic = { triggers, next_due: times.length ? new Date(Math.min(...times)).toISOString() : null, coalescing: 'one check; signals during a run request one recheck' };

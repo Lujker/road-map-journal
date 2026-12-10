@@ -2824,6 +2824,8 @@ test('routines: parseEvery and the due rule (no last_run is due; due exactly at 
   const rows = rc.routineRows(rc.loadBoard(path.join(root, 'board')), Date.parse('2026-11-11T10:00:00Z'));
   assert.deepEqual(rows.map((r) => [r.id, r.due]), [['after', true], ['before', false], ['exact', true], ['never', true]]);
   assert.equal(b.routines.length, 0, 'a board loaded before the files existed has none');
+  mk('bad-date', 'last_run: 2026-99-99T08:00:00Z\n');
+  assert.equal(rc.routineRows(rc.loadBoard(path.join(root, 'board')), Date.parse('2026-11-11T10:00:00Z')).find((r) => r.id === 'bad-date').due, false);
 });
 
 test('one-shot wake is due at its time and still obeys routine gates', () => {
