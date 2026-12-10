@@ -3,14 +3,23 @@
 // No clock of the machine: every `now` and `last_run` is an argument, and the machine-local path runs in a child process with TZ set,
 // the way the `hours` tests do. Run: node --test scripts/roadctl/calendar.test.mjs
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import * as rc from '../roadctl.mjs';
 import calendarModule, { CALENDAR_KEY, CALENDAR_MAX_DAYS, calendarNext, calendarSignal, calendarSlotOn, calendarSlotsIn, parseCalendar } from './calendar.mjs';
 import { buildRegistry } from './registry.mjs';
 
 const MOD = fileURLToPath(new URL('./calendar.mjs', import.meta.url));
+const SELF = fileURLToPath(new URL('../roadctl.mjs', import.meta.url));
+const HERE = path.dirname(MOD);
+const EXAMPLE_BOARD = path.join(HERE, '..', '..', 'examples', 'board-example', 'board');
+const NOREG = path.join(os.tmpdir(), 'rc-cal-noreg', 'registry.json');
+const ME = 'claude-code@home-wsl';
+const NOW = '2026-11-11T10:00:00Z';
 const T = (iso) => Date.parse(iso);
 const T0IS = '2026-11-09T16:00:00Z';
 const daysOf = (s) => [...parseCalendar(s).days].sort((a, b) => a - b);
@@ -119,3 +128,77 @@ test('P5.11 a5: the module is connectable — the registry takes it as a roadctl
   assert.ok(one.routineKeys.has('calendar'), 'index.mjs adds the module and lint knows the calendar key of a routine header');
   assert.throws(() => buildRegistry([calendarModule, calendarModule], {}), /duplicate module name/, 'a second registration stops roadctl instead of changing old behaviour');
 });
+
+// ---- P5.11 rollout: the new routine keys are a format change. VERSION 0.19.0, `requires` protects old copies, and the two CLIs agree on legacy and new boards (docs/developing-roadctl.md, the checklist for a format change).
+
+/** A real 0.18.0 copy (the tree before the trigger keys): git archive of the pre-integration commit, its own modules folder included. */
+function oldRoadctl() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rc-cal-old-'));
+  const tar = execFileSync('git', ['archive', 'b5395ce', 'scripts'], { cwd: path.join(HERE, '..', '..'), maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] });
+  execFileSync('tar', ['-x', '-C', dir], { input: tar, stdio: ['pipe', 'ignore', 'ignore'] });
+  return path.join(dir, 'scripts', 'roadctl.mjs');
+}
+
+/** A throwaway workspace with one board (the example board) whose config carries `requires` when given, and one routine with the given trigger keys, approved with `routine on` (so an approved_hash is on the board, the way a real approval writes it). A `model: none` routine asks no limits gate, so no fake executors are needed. */
+function rolloutRig({ requires = null, keys = 'every: 2h\n' } = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rc-cal-roll-'));
+  const ws = path.join(root, 'agent-workspace');
+  const board = path.join(ws, 'projects', 'my-app', 'board');
+  fs.cpSync(EXAMPLE_BOARD, board, { recursive: true });
+  const cfg = path.join(board, 'config.json');
+  const config = { ...JSON.parse(fs.readFileSync(cfg, 'utf8')), autonomy: { enabled: true, routines: true, agents: ['any'], queue: [] } };
+  if (requires) config.requires = requires;
+  fs.writeFileSync(cfg, JSON.stringify(config));
+  fs.mkdirSync(path.join(board, 'routines'));
+  fs.writeFileSync(path.join(board, 'routines', 'cal.md'), `---\nid: cal\ntitle: Calendar\n${keys}enabled: false\nagent: ${ME}\nmodel: none\nenv: Work-notebook-wsl\n---\n\n## Goal\nx\n`);
+  const env = { PATH: process.env.PATH, XDG_CACHE_HOME: path.join(root, 'cache'), XDG_STATE_HOME: path.join(root, 'state'), HOME: root, ROADCTL_REGISTRY: NOREG, ROADCTL_WORKSPACE: ws, ROADCTL_NOW: NOW };
+  const run = (bin, args) => spawnSync(process.execPath, [bin, ...args], { cwd: ws, encoding: 'utf8', env });
+  const rig = { root, board, run, newRun: (args) => run(SELF, args) };
+  const on = rig.newRun(['routine', 'on', 'cal', '--by', 'Lujker', '--source', 'chat', '--board', board]);
+  if (on.status !== 0) throw new Error(`routine on failed: ${on.stderr}`);
+  return rig;
+}
+
+test('P5.11 rollout: VERSION 0.19.0 and the requires matrix — an older copy refuses the board, this copy reads it, a board without requires is never refused', () => {
+  assert.equal(rc.VERSION, '0.19.0', 'the trigger keys are a format change, so the version moved');
+  assert.match(rc.boardRequires({ requires: '0.19.0' }, '0.18.0'), /board requires roadctl 0\.19\.0 or newer; this is 0\.18\.0/);
+  assert.equal(rc.boardRequires({ requires: '0.19.0' }), null, 'a copy with the keys reads the board');
+  assert.equal(rc.boardRequires({}, '0.18.0'), null, 'a board without requires is unchanged for every copy');
+});
+
+test('P5.11 rollout: the old 0.18.0 CLI and the new one agree on a legacy board, and the old copy fails safe on the new keys, refused outright once requires is raised', (t) => {
+  let old;
+  try {
+    old = oldRoadctl();
+  } catch {
+    return t.skip('the checkout does not carry the git history of b5395ce');
+  }
+  assert.match(rolloutRig().run(old, ['version']).stdout, /0\.18\.0/, 'it is the old copy');
+  // Legacy board (only `every`, no requires): both copies offer the same RUN.
+  const legacy = rolloutRig();
+  assert.match(legacy.run(old, ['tick', '--as', ME, '--no-pull']).stdout, /^RUN my-app\/cal/m, 'the old copy offers the legacy routine');
+  assert.match(legacy.newRun(['tick', '--as', ME, '--no-pull']).stdout, /^RUN my-app\/cal/m, 'the new copy offers it too');
+  // New-format board without requires: the old copy never runs the calendar-only routine and says why; the new one offers it.
+  const modern = rolloutRig({ keys: 'calendar: daily 09:00 tz=UTC\n' });
+  assert.match(modern.run(old, ['routine', 'list', '--board', modern.board]).stdout, /invalid: missing every/, 'the old copy reads the routine as invalid, never silently');
+  assert.doesNotMatch(modern.run(old, ['tick', '--as', ME, '--no-pull']).stdout, /^RUN /m);
+  assert.match(modern.newRun(['tick', '--as', ME, '--no-pull']).stdout, /^RUN my-app\/cal/m, 'the new copy offers the calendar routine');
+  // The same board with requires 0.19.0: the old copy refuses the whole board with one line, the new copy still offers the RUN.
+  const raised = rolloutRig({ requires: '0.19.0', keys: 'calendar: daily 09:00 tz=UTC\n' });
+  const refused = raised.run(old, ['tick', '--as', ME, '--no-pull']).stdout;
+  assert.doesNotMatch(refused, /^RUN /m);
+  assert.match(refused, /requires: my-app: board requires roadctl 0\.19\.0 or newer; this is 0\.18\.0/);
+  assert.match(raised.newRun(['tick', '--as', ME, '--no-pull']).stdout, /^RUN my-app\/cal/m);
+});
+
+test('P5.11 rollout: a 0.19.0 copy without its roadctl/ folder refuses a board that requires 0.19.0, naming the calendar module', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rc-cal-lone-'));
+  const lone = path.join(dir, 'roadctl.mjs');
+  fs.copyFileSync(SELF, lone); // no roadctl/ folder: no modules
+  const { run } = rolloutRig({ requires: '0.19.0', keys: 'calendar: daily 09:00 tz=UTC\n' });
+  const out = run(lone, ['tick', '--as', ME, '--no-pull']).stdout;
+  assert.doesNotMatch(out, /^RUN /m);
+  assert.match(out, /requires: my-app: board requires the module \w[\w-]* \(roadctl 0\.\d+\.0, scripts\/roadctl\/\), which this copy does not have/, 'the whole-board refusal names the first module the lone copy misses (calendar is in that list, after the older ones)');
+});
+
+
