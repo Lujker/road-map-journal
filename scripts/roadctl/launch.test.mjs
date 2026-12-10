@@ -192,6 +192,11 @@ test('P5.61: automatic start refuses a claim won by another clone', FAKES_SKIP, 
   const marker = path.join(r.dir, 'started'), stub = path.join(r.dir, 'worker.cjs');
   fs.writeFileSync(stub, `require('fs').appendFileSync(${JSON.stringify(marker)},'started\\n')`);
   r.writeConductor({ version: 1, templates: { 'claude-code': { argv: [process.execPath, stub] } }, profiles: PROFILES });
+  assert.equal(spawnSync('git', ['remote', 'set-url', 'origin', path.join(r.dir, 'missing.git')], { cwd: r.ws }).status, 0);
+  const offline = r.roadctl(['supervise', '--card', CARD, '--auto-profile', 'worker', '--board', r.board]);
+  assert.equal(offline.status, 4, offline.stderr + offline.stdout);
+  assert.equal(fs.existsSync(marker), false);
+  assert.equal(spawnSync('git', ['remote', 'set-url', 'origin', remote], { cwd: r.ws }).status, 0);
   const result = r.roadctl(['supervise', '--card', CARD, '--auto-profile', 'worker', '--board', r.board]);
   assert.equal(result.status, 4, result.stderr + result.stdout);
   assert.equal(fs.existsSync(marker), false);
