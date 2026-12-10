@@ -95,6 +95,7 @@ test('P5.11 a5: a window wider than the coalescing cap says so; the obligation i
 test('P5.11 a5: inputs that cannot be read give { error, due: false } — lint and the caller can name them', () => {
   assert.ok(calendarSignal('nonsense', { lastRun: null, now: T0IS }).error && calendarSignal('nonsense', { lastRun: null, now: T0IS }).due === false);
   assert.match(calendarSignal('daily 09:00', { lastRun: '2026-11-09', now: T0IS }).error, /last_run/);
+  assert.match(calendarSignal('daily 09:00', { lastRun: '2026-99-99T09:00:00Z', now: T0IS }).error, /last_run/);
   assert.match(calendarSignal('daily 09:00', { lastRun: null, now: 'soon' }).error, /now/);
   assert.deepEqual(calendarSignal('daily 09:00', { lastRun: '2026-11-09T09:00Z', now: T0IS }).missed, 0, 'the shape of last_run, with and without seconds');
 });

@@ -62,6 +62,9 @@ catch (e) { if (e?.code !== 'ERR_MODULE_NOT_FOUND' || e.url !== new URL('./roadc
 let PORTFOLIO = null;
 try { PORTFOLIO = await import('./roadctl/portfolio.mjs'); }
 catch (e) { if (e?.code !== 'ERR_MODULE_NOT_FOUND' || e.url !== new URL('./roadctl/portfolio.mjs', import.meta.url).href) throw e; }
+let CALENDAR = null;
+try { CALENDAR = await import('./roadctl/calendar.mjs'); }
+catch (e) { if (e?.code !== 'ERR_MODULE_NOT_FOUND' || e.url !== new URL('./roadctl/calendar.mjs', import.meta.url).href) throw e; }
 
 // seam (P5.28): the state directory and the lock helper live in scripts/roadctl/state.mjs (one definition for the core and the modules).
 // seam (P5.28): lone-copy fallback: a copy of this file without its roadctl/ folder uses the small inline versions below, with the same paths and the same
@@ -3688,13 +3691,18 @@ function routineFindings(r) {
   const add = (level, rule, msg) => f.push({ level, rule, msg });
   for (const e of r.errors) add('error', 25, e);
   for (const w of r.warnings) add('warning', 11, w);
-  for (const k of ['id', 'title', 'every', 'enabled']) if (!h[k]) add('error', 25, `missing ${k}`);
+  for (const k of ['id', 'title', 'enabled']) if (!h[k]) add('error', 25, `missing ${k}`);
+  if (!h.every && !h.calendar) add('error', 25, 'missing every');
   if (h.id && !ID_RE.test(h.id)) add('error', 25, `bad id ${sanitize(h.id, 30)} (letters, digits, . _ -)`);
   if (h.every) {
     const e = parseEvery(h.every);
     if (e.error) add('error', 25, e.error);
   }
   if ('once_at' in h && (!ISO_RE.test(h.once_at) || !Number.isFinite(Date.parse(h.once_at)))) add('error', 25, 'once_at must be an ISO-8601 UTC time');
+  if ('calendar' in h) {
+    const parsed = CALENDAR?.parseCalendar(h.calendar);
+    if (!parsed || parsed.error) add('error', 25, parsed?.error ?? 'calendar module unavailable');
+  }
   if ('observe_from' in h && !ID_RE.test(h.observe_from)) add('error', 25, 'observe_from must be a routine id');
   if ('hours' in h) {
     const e = parseHours(h.hours);
@@ -3822,18 +3830,23 @@ export function routineRows(board, ms = nowMs(), env = process.env, { diagnostic
     if (h.once_at && ISO_RE.test(h.once_at) && Number.isFinite(Date.parse(h.once_at))) {
       due ||= ms >= Date.parse(h.once_at) && (!lastRun || (ISO_RE.test(lastRun) && Date.parse(lastRun) < Date.parse(h.once_at)));
     }
+    const calendar = h.calendar && CALENDAR ? CALENDAR.calendarSignal(h.calendar, { lastRun: base, now: ms }) : null;
+    if (calendar?.error) reasons.push(`invalid calendar: ${calendar.error}`);
+    if (calendar?.due) due = true;
     const manual = manualDue(board, h.id, lastRun, env);
     due ||= manual;
     const wakeOrigin = manual ? (() => { try { return JSON.parse(fs.readFileSync(manualDueFile(board, h.id, env), 'utf8')).origin; } catch { return null; } })() : null;
-    const triggers = ['interval', ...(h.once_at ? ['one-shot'] : []), ...(h.observe_from ? ['observation'] : []), ...(manual && wakeOrigin !== 'observation' ? ['manual'] : [])];
+    const triggers = [...(h.every ? ['interval'] : []), ...(h.calendar ? ['calendar'] : []), ...(h.once_at ? ['one-shot'] : []), ...(h.observe_from ? ['observation'] : []), ...(manual && wakeOrigin !== 'observation' ? ['manual'] : [])];
     const times = [];
     if (!every.error && (!base || (ISO_RE.test(base) && Number.isFinite(Date.parse(base))))) times.push(base ? Date.parse(base) + every.ms : ms);
     if (h.once_at && ISO_RE.test(h.once_at) && Number.isFinite(Date.parse(h.once_at)) && (!lastRun || Date.parse(lastRun) < Date.parse(h.once_at))) times.push(Date.parse(h.once_at));
+    if (calendar?.next_due_at) times.push(Date.parse(calendar.next_due_at));
+    if (calendar?.due) times.push(ms);
     if (manual) times.push(ms);
-    const diagnostic = { triggers, next_due: times.length ? new Date(Math.min(...times)).toISOString() : null, coalescing: 'one check; signals during a run request one recheck' };
+    const diagnostic = { triggers, next_due: times.length ? new Date(Math.min(...times)).toISOString() : null, coalescing: 'one check; signals during a run request one recheck', ...(calendar ? { calendar } : {}) };
     const extra = moduleRoutineReasons(board, r, ms, env, { id: h.id ?? null, agent: h.agent ?? null, model: h.model ?? null, env: h.env ?? null, enabled, approved: scopesOf(h.approved), due }, reasons); // seam (P5.28): after the core reasons
     for (const x of extra) reasons.push(x.text);
-    return { ...(extra.length ? { module_reasons: extra } : {}), id: h.id ?? null, title: h.title ?? '', enabled, every: h.every ?? null, ...(h.hours ? { hours: h.hours } : {}), agent: h.agent ?? null, model: h.model ?? null, env: h.env ?? null, approved: scopesOf(h.approved), last_run: lastRun ?? null, ...(skippedAt ? { skipped_at: skippedAt } : {}), last_result: h.last_result ?? null, due, run_now: reasons.length === 0 && due, reasons, file: `routines/${r.name}`, ...((diagnostics || h.once_at || h.observe_from || manual) ? { diagnostic } : {}) };
+    return { ...(extra.length ? { module_reasons: extra } : {}), id: h.id ?? null, title: h.title ?? '', enabled, every: h.every ?? null, ...(h.calendar ? { calendar: h.calendar } : {}), ...(h.hours ? { hours: h.hours } : {}), agent: h.agent ?? null, model: h.model ?? null, env: h.env ?? null, approved: scopesOf(h.approved), last_run: lastRun ?? null, ...(skippedAt ? { skipped_at: skippedAt } : {}), last_result: h.last_result ?? null, due, run_now: reasons.length === 0 && due, reasons, file: `routines/${r.name}`, ...((diagnostics || h.calendar || h.once_at || h.observe_from || manual) ? { diagnostic } : {}) };
   });
 }
 
@@ -3844,7 +3857,7 @@ export function routineCounts(rows) {
 export function formatRoutineRow(r, prefix = '') {
   const last = (r.last_run ? `${sanitize(r.last_run, 25)} ${sanitize(r.last_result ?? '-', 10)}` : 'never run') + (r.skipped_at ? ` (skipped ${sanitize(r.skipped_at, 25)})` : '');
   const why = r.reasons.length ? ` | would not run: ${sanitize(r.reasons.join('; '), 160)}` : r.due ? ' | would run now' : '';
-  return `${prefix}[${sanitize(r.id ?? '?', 40)}] ${r.enabled ? 'on' : 'off'} | every ${sanitize(r.every ?? '?', 10)}${r.hours ? ` | hours ${sanitize(r.hours, 60)}` : ''} | agent ${sanitize(r.agent ?? '-', 60)} | model ${sanitize(r.model ?? '-', 40)} | env ${sanitize(r.env ?? '-', 40)} | ${last} | ${r.due ? 'due' : 'not due'}${why}${r.diagnostic ? ` | triggers ${r.diagnostic.triggers.join(', ')} | next due ${r.diagnostic.next_due ?? '-'} | coalescing: ${r.diagnostic.coalescing}` : ''} | ${sanitize(r.title, 70)}`;
+  return `${prefix}[${sanitize(r.id ?? '?', 40)}] ${r.enabled ? 'on' : 'off'}${r.every ? ` | every ${sanitize(r.every, 10)}` : r.calendar ? '' : ' | every ?'}${r.calendar ? ` | calendar ${sanitize(r.calendar, 100)}` : ''}${r.hours ? ` | hours ${sanitize(r.hours, 60)}` : ''} | agent ${sanitize(r.agent ?? '-', 60)} | model ${sanitize(r.model ?? '-', 40)} | env ${sanitize(r.env ?? '-', 40)} | ${last} | ${r.due ? 'due' : 'not due'}${why}${r.diagnostic ? ` | triggers ${r.diagnostic.triggers.join(', ')} | next due ${r.diagnostic.next_due ?? '-'} | coalescing: ${r.diagnostic.coalescing}` : ''} | ${sanitize(r.title, 70)}`;
 }
 
 /** RUN items of tick: routines that may run now and whose agent is exactly `agent`. */
@@ -3880,8 +3893,7 @@ function insertRoutineLog(t, entry) {
 const ROUTINE_TEMPLATE = (x) => `---
 id: ${x.id}
 title: ${x.title}
-every: ${x.every}
-${x.hours ? `hours: ${x.hours}\n` : ''}enabled: false
+${x.every ? `every: ${x.every}\n` : ''}${x.calendar ? `calendar: ${x.calendar}\n` : ''}${x.hours ? `hours: ${x.hours}\n` : ''}enabled: false
 agent: ${x.agent}
 model: ${x.model}
 env: ${x.env}
@@ -3905,17 +3917,17 @@ env: ${x.env}
 `;
 
 /** `roadctl routine new`: a routine file from the template, switched off and not approved. agent, model and env are required; they are the owner's choice. */
-export function newRoutine(board, id, title, { agent, model, env, every, hours }) {
+export function newRoutine(board, id, title, { agent, model, env, every, calendar, hours }) {
   if (!id || !ID_RE.test(id)) throw new Error('bad id (letters, digits, . _ -)');
   if (!String(title ?? '').trim()) throw new Error('usage: roadctl routine new <id> "title" --agent A --model M --env E --every 2h');
-  const miss = [['--agent', agent], ['--model', model], ['--env', env], ['--every', every]].filter(([, v]) => typeof v !== 'string' || !v || v.startsWith('--')).map(([k]) => k);
+  const miss = [['--agent', agent], ['--model', model], ['--env', env], ...(!calendar ? [['--every', every]] : [])].filter(([, v]) => typeof v !== 'string' || !v || v.startsWith('--')).map(([k]) => k);
   if (miss.length) throw new Error(`routine new needs ${miss.join(', ')}: the agent, the model and the environment are chosen by the owner when the routine is created (ask, never guess); a routine without them never runs`);
   const e = checkAgent(agent, '--agent');
   if (e) throw new Error(e);
   if (!MODEL_RE.test(model)) throw new Error('--model must be a model name like claude-haiku-5-5');
   if (!ENV_RE.test(env)) throw new Error('--env must be an environment or machine name without spaces, like Work-notebook-wsl');
-  const ev = parseEvery(every);
-  if (ev.error) throw new Error(`--every: ${ev.error}`);
+  if (every !== undefined) { const ev = parseEvery(every); if (ev.error) throw new Error(`--every: ${ev.error}`); }
+  if (calendar !== undefined) { const parsed = CALENDAR?.parseCalendar(calendar); if (!parsed || parsed.error) throw new Error(`--calendar: ${parsed?.error ?? 'calendar module unavailable'}`); }
   if (hours !== undefined) {
     const hv = parseHours(hours);
     if (hv.error) throw new Error(`--hours: ${hv.error}`);
@@ -3924,7 +3936,7 @@ export function newRoutine(board, id, title, { agent, model, env, every, hours }
   if ((board.routines ?? []).some((r) => r.header.id === id)) throw new Error(`routine ${id} already exists`);
   fs.mkdirSync(dir, { recursive: true });
   const file = path.join(dir, `${id}.md`);
-  fs.writeFileSync(file, ROUTINE_TEMPLATE({ id, title: sanitize(title, 120), every, hours: hours === undefined ? undefined : hours.trim().replace(/\s+/g, ' '), agent, model, env }), { flag: 'wx' });
+  fs.writeFileSync(file, ROUTINE_TEMPLATE({ id, title: sanitize(title, 120), every, calendar, hours: hours === undefined ? undefined : hours.trim().replace(/\s+/g, ' '), agent, model, env }), { flag: 'wx' });
   return file;
 }
 
@@ -3938,8 +3950,8 @@ export function setRoutineEnabled(board, id, on, { by, scope, source, date = tod
   if (on) {
     const miss = ['agent', 'model', 'env'].filter((k) => !h[k]);
     if (miss.length) return refuse(`${id} has no ${miss.join(', ')}: a routine without agent, model and environment never runs; the owner names them (ask, never guess) and they are set in the header`);
-    const every = parseEvery(h.every);
-    if (every.error) return refuse(`${id}: ${every.error}`);
+    if (h.every || !h.calendar) { const every = parseEvery(h.every); if (every.error) return refuse(`${id}: ${every.error}`); }
+    if (h.calendar) { const parsed = CALENDAR?.parseCalendar(h.calendar); if (!parsed || parsed.error) return refuse(`${id}: ${parsed?.error ?? 'calendar module unavailable'}`); }
     if (board.routines.filter((x) => x.header.id === id).length > 1) return refuse(`${id} is a duplicate routine id; run roadctl lint`);
     const given = typeof scope === 'string' && scope && !scope.startsWith('--');
     const have = scopesOf(h.approved);
@@ -4312,7 +4324,7 @@ export function routineCommand(flags, args, io, env = process.env) {
   if (sub === 'new') {
     if (!args[2]) throw new Error(ROUTINE_USAGE);
     const board = one();
-    const file = newRoutine(board, args[2], args[3] ?? '', { agent: str('agent'), model: str('model'), env: str('env'), every: str('every'), hours: Object.hasOwn(flags, 'hours') ? (str('hours') ?? '') : undefined });
+    const file = newRoutine(board, args[2], args[3] ?? '', { agent: str('agent'), model: str('model'), env: str('env'), every: str('every'), calendar: Object.hasOwn(flags, 'calendar') ? (str('calendar') ?? '') : undefined, hours: Object.hasOwn(flags, 'hours') ? (str('hours') ?? '') : undefined });
     out(file);
     io.err(`routine ${args[2]} created, switched off and not approved. Fill in Goal, Steps, May write and Escalate; the owner turns it on with roadctl routine on ${args[2]} --by NAME --source REF (and the board switch with roadctl autonomy routines on --by NAME). Not committed: run roadctl save\n`);
     return 0;
@@ -4582,7 +4594,7 @@ export const COMMANDS = {
     group: 'Delegate', effect: 'git', owner: { sub: ['on', 'off', 'resume', 'promote'] }, summary: 'recurring routines (list, show, launch read; new, on, off, resume write; done, observe git)',
     purpose: 'Recurring, mostly mechanical project tasks (collect merge request, issue or message state, watch servers) in board/routines/<id>.md. Each has an executor the owner names when creating it: agent, model and env are REQUIRED; a routine without any of them never runs. A routine runs only when the board switch autonomy.routines is on (roadctl autonomy routines on), the routine is enabled, approved, due (no last_run, or now is at least last_run + every) and inside its optional hours window (header hours: days and times, local time or tz=ZONE; outside it list says "outside hours"); roadctl tick --as AGENT then offers it as RUN to that agent only. After K consecutive failed runs (or a started external run without a result, or an aborted run) the routine is HOLD: tick offers no RUN until the owner runs roadctl routine resume (P5.4). list shows every routine with its run state and why it would not run now (--all: every board); show prints one routine. new creates a routine from a template, switched off and not approved. on and off are the owner\'s switch: on records the approval (default scope read+board, --source required) and, on a board that requires roadctl 0.6.0, a hash of the routine\'s content (approved_hash): a routine edited afterwards (Steps, agent, every, scope, ...) is "changed after approval" and does not run until the owner runs on again (notify, enabled, last_* and the Log are outside the hash); on refuses without agent, model and env; only when the owner told you to. resume clears a HOLD and the failure counter; only the owner. done is for the routine\'s own agent: sets last_run and last_result, appends a Log line (up to 1500 characters, the last 50 lines are kept) and commits and pushes ONLY that file, like report (offline it stays local; a conflict is applied again on the server file). The routine text is the owner\'s instruction within the approved scope (default: read external systems, write the board); hand over with roadctl delegate or a question for the owner, as its Escalate section says. observe is the model-free close for a watchdog script (agent of the `script` role, `model: none`): it reads JSON facts on stdin, records the run through the same publish path as done, and hands the problem keys to digest (one message per key; the snapshot observe.state.json is local machine state).',
     usage: ['roadctl routine list [--all] [--json]', 'roadctl routine next [--all] [--json]', 'roadctl routine show <id> [--json]', 'roadctl routine due <id>', 'roadctl routine new <id> "title" --agent A --model M --env E --every 2h [--hours "mon-fri 09:00-19:00 tz=Europe/Moscow"]', 'roadctl routine on <id> --by NAME [--scope read+board[+external]] [--source REF]   (only when the owner told you to)', 'roadctl routine off <id> --by NAME   (only when the owner told you to)', 'roadctl routine launch <id> [--json]   (read only: the argv, stdin and timeout to start the agent; docs/roadctl.md, Launch description)', 'roadctl routine done <id> --as AGENT --result ok|escalated|failed "summary" [--json]', 'roadctl routine observe <id> --as AGENT [--confirm-after N] [--heartbeat DUR] [--json]   (stdin: {"problems":[{"key":"...","text":"..."}],"did":"..."}; the model-free watchdog run; a problem is confirmed, and one is gone, after N observations in a row, default 1)', 'roadctl routine resume <id> --by NAME   (only when the owner told you to; lifts a HOLD and clears the failure counter)'],
-    flags: [ALL('list routines of'), ['--diagnostics', 'include trigger timing for every-only routines'], ['--agent A / --model M / --env E', 'new: the executor (an agent name like claude-code@work-notebook, a model like claude-haiku-5-5, an environment like Work-notebook-wsl); all three are required, ask the owner, never guess'], ['--confirm-after N / --heartbeat DUR', 'observe: a problem is published, and one is gone, after N observations in a row (default 1); an unchanged set is not a board commit until the committed last_run is older than DUR (default: every run is a commit)'], ['--every SPAN', 'new: how often it is due: 30m, 2h, 1d (at least 5m)'], ['--hours H', 'new: the time window in which it may run: DAYS HH:MM-HH:MM[ tz=ZONE], for example "mon-fri 09:00-19:00" or "daily 08:00-23:00 tz=Europe/Moscow" (default: any time; local time of this machine without tz)'], ['--by NAME', 'on, off, resume: the owner who decided'], ['--scope S', 'on: read+board (default) or read+board+external'], ['--source REF', 'on: where the owner said so (required when no approval is recorded yet)'], ['--as AGENT', 'done, observe: the routine\'s own agent'], ['--result R', 'done: ok, escalated or failed'], J],
+    flags: [ALL('list routines of'), ['--diagnostics', 'include trigger timing for every-only routines'], ['--agent A / --model M / --env E', 'new: the executor (an agent name like claude-code@work-notebook, a model like claude-haiku-5-5, an environment like Work-notebook-wsl); all three are required, ask the owner, never guess'], ['--confirm-after N / --heartbeat DUR', 'observe: a problem is published, and one is gone, after N observations in a row (default 1); an unchanged set is not a board commit until the committed last_run is older than DUR (default: every run is a commit)'], ['--every SPAN', 'new: how often it is due: 30m, 2h, 1d (at least 5m)'], ['--calendar SPEC', 'new: local calendar slots, optionally with tz=ZONE; may replace --every'], ['--hours H', 'new: the time window in which it may run: DAYS HH:MM-HH:MM[ tz=ZONE], for example "mon-fri 09:00-19:00" or "daily 08:00-23:00 tz=Europe/Moscow" (default: any time; local time of this machine without tz)'], ['--by NAME', 'on, off, resume: the owner who decided'], ['--scope S', 'on: read+board (default) or read+board+external'], ['--source REF', 'on: where the owner said so (required when no approval is recorded yet)'], ['--as AGENT', 'done, observe: the routine\'s own agent'], ['--result R', 'done: ok, escalated or failed'], J],
     examples: ['roadctl routine list', 'roadctl routine new mr-status "Collect MR and issue status" --agent claude-code@work-notebook --model claude-haiku-5-5 --env Work-notebook-wsl --every 2h', 'roadctl routine on mr-status --by Lujker --source "chat 2026-11-12"', 'roadctl routine done mr-status --as claude-code@work-notebook --result ok "3 cards updated, nothing to hand over"', 'roadctl routine resume mr-status --by Lujker'],
     changes: 'list, show, launch: nothing. new: creates board/routines/<id>.md. on, off, resume: the enabled (and approved), or the hold and fails headers, and one Log line of that routine file (not committed: run roadctl save). done and observe: the last_run, last_result (and last_reason, fails, hold) headers and one Log line of that file, then a git commit and push of that file only (needs the network; offline keeps the commit local); observe also keeps observe.state.json in the machine state directory.', exits: '0 ok (done: recorded or recorded-local; observe: the same); 1 refused (on: missing agent, model or env; done, observe: not the routine\'s agent) or failed; 2 usage error, missing agent/model/env on new, unknown routine or no board found',
   },
@@ -4805,7 +4817,7 @@ export function helpFor(name) {
 function parse(argv) {
   const o = { _: [], flags: {} };
   const withValue = new Set(['--claude-home', '--helper', '--workspace', '--host', '--codex-home', '--hermes-home', '--board', '--date', '--log', '--commits', '--author', '--commit', '--by', '--scope', '--source', '--status', '--node', '--to', '--for', '--as', '--criteria', '--accept', '--lease', '--provider', '--confirm', '--project', '--agents', '--at', '--agent', '--model', '--env', '--every', '--result', '--run', '--workdir', '--hours', '--routine', '--kinds', '--confirm-after', '--heartbeat']);
-  withValue.add('--reason').add('--until'); // seam (P5.5): `roadctl pause --reason TEXT --until SPAN`
+  withValue.add('--reason').add('--until').add('--calendar'); // seam (P5.5): `roadctl pause --reason TEXT --until SPAN`
   for (const f of ['--file', '--wait', '--tests', '--repo', '--base', '--branch', '--dir', '--note']) withValue.add(f); // P5.41 B: lock, handoff, worktree
   withValue.add('--cwd'); // P5.43: `roadctl limit-checkpoint --cwd DIR`
   withValue.add('--cards').add('--why'); // P5.35: milestone add and move

@@ -154,7 +154,7 @@ export function calendarNext(spec, fromMs) {
   return slots.length ? slots[0] : null;
 }
 
-const toMs = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : typeof v === 'string' && ISO_RE.test(v) ? Date.parse(v) : null);
+const toMs = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : typeof v === 'string' && ISO_RE.test(v) && Number.isFinite(Date.parse(v)) ? Date.parse(v) : null);
 const isoAt = (t) => new Date(t).toISOString().replace(/\.\d{3}Z$/, 'Z');
 
 /** The calendar signal of one routine: does a slot make the obligation due now, and what would `routine next` say about it.

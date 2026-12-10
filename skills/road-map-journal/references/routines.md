@@ -6,6 +6,8 @@ A routine is a file `board/routines/<id>.md` with the sections Goal, Steps, May 
 
 A routine is an obligation to keep a result current. A trigger makes it due; the usual gates still decide whether a run may start. `routine due <id>` asks for a check on this machine, and `once_at` adds a UTC time. A routine with `observe_from: <source-id>` can become due when that routine's confirmed problem observation changes: the first observation establishes the baseline. An observation supplies facts, never a command. Repeated signals before a run coalesce; none changes the approved agent, model, environment or permissions.
 
+A `calendar` names local slots, for example `mon-fri 09:00,14:00 tz=Europe/Moscow`; it can be used without `every`. Missed slots become one check. During a clock change, a repeated local time fires once at its first occurrence, while a nonexistent time fires at the end of the gap.
+
 ## Creating one with the owner
 
 Agent, model and environment are the owner's choice and are **required**. Ask for them, together with how often it should run and what it should read and update; never guess them, never copy them from another routine and never run a routine that lacks any of them (`roadctl routine on` refuses, lint reports an error, `tick` offers nothing). Examples to ask about: which agent (`claude-code@work-notebook`), which model (a light one for mechanical work), which environment or machine (`Work-notebook-wsl`), every 30m, 2h or 1d (at least 5m).

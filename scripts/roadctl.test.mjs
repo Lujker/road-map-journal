@@ -2895,6 +2895,46 @@ test('three missed intervals are one routine run', LSKIP, () => {
   assert.equal(t.run(ME, [], { ROADCTL_NOW: '2026-11-11T14:01:00Z' }).status, 4);
 });
 
+test('calendar-only routine goes through tick at a DST gap and obeys gates', LSKIP, () => {
+  const t = tenv();
+  assert.equal(t.bcli(['routine', 'new', 'cal', 'Calendar', '--agent', ME, '--model', RMODEL, '--env', RENV, '--calendar', 'daily 02:30 tz=Europe/Berlin']).status, 0);
+  assert.notEqual(t.bcli(['routine', 'new', 'bad', 'Calendar', '--agent', ME, '--model', RMODEL, '--env', RENV, '--calendar', 'not a calendar']).status, 0);
+  assert.equal(t.bcli(['routine', 'on', 'cal', '--by', 'Lujker', '--source', 'chat']).status, 0);
+  assert.equal(t.bcli(['autonomy', 'routines', 'on', '--by', 'Lujker']).status, 0);
+  assert.equal(t.bcli(['routine', 'done', 'cal', '--as', ME, '--result', 'ok', 'checked'], { ROADCTL_NOW: '2026-03-29T00:00:00Z' }).status, 0);
+  assert.equal(t.run(ME, ['--routine', 'cal'], { ROADCTL_NOW: '2026-03-29T00:59:59Z' }).status, 4);
+  const at = { ROADCTL_NOW: '2026-03-29T01:00:00Z' };
+  const tick = t.run(ME, ['--routine', 'cal', '--json'], at);
+  assert.equal(tick.status, 0, tick.stderr);
+  const result = JSON.parse(tick.stdout);
+  assert.equal(result.items.length, 1);
+  assert.equal(result.items[0].routine.every, null);
+  assert.deepEqual(tickJsonProblems(result), []);
+  const row = JSON.parse(t.bcli(['routine', 'show', 'cal', '--json'], at).stdout).state;
+  assert.equal(row.diagnostic.calendar.missed, 1);
+  assert.equal(row.diagnostic.calendar.next_due_at, '2026-03-30T00:30:00Z');
+  redit(t.c.board, 'cal', (s) => s.replace('enabled: true', 'enabled: true\nhold: unknown outcome'));
+  assert.equal(t.run(ME, ['--routine', 'cal'], at).status, 4);
+  redit(t.c.board, 'cal', (s) => s.replace('\nhold: unknown outcome', ''));
+  assert.equal(t.bcli(['routine', 'done', 'cal', '--as', ME, '--result', 'ok', 'checked'], at).status, 0);
+  assert.equal(t.run(ME, ['--routine', 'cal'], { ROADCTL_NOW: '2026-03-29T01:01:00Z' }).status, 4);
+});
+
+test('calendar and every independently make the same routine due', LSKIP, () => {
+  const t = tenv();
+  assert.equal(t.bcli(['routine', 'new', 'cal', 'Calendar', '--agent', ME, '--model', RMODEL, '--env', RENV, '--every', '2h', '--calendar', 'daily 09:00 tz=UTC']).status, 0);
+  assert.equal(t.bcli(['routine', 'on', 'cal', '--by', 'Lujker', '--source', 'chat']).status, 0);
+  assert.equal(t.bcli(['autonomy', 'routines', 'on', '--by', 'Lujker']).status, 0);
+  const done = (time) => t.bcli(['routine', 'done', 'cal', '--as', ME, '--result', 'ok', 'checked'], { ROADCTL_NOW: time });
+  const tick = (time) => t.run(ME, ['--routine', 'cal', '--json'], { ROADCTL_NOW: time });
+  assert.equal(done('2026-11-11T08:00:00Z').status, 0);
+  assert.equal(tick('2026-11-11T08:59:00Z').status, 4);
+  assert.equal(tick('2026-11-11T09:00:00Z').status, 0, 'calendar before interval');
+  assert.equal(done('2026-11-11T09:00:00Z').status, 0);
+  assert.equal(tick('2026-11-11T10:59:00Z').status, 4);
+  assert.equal(tick('2026-11-11T11:00:00Z').status, 0, 'interval before next calendar slot');
+});
+
 test('routine due during a run requests one recheck after its result', LSKIP, () => {
   const t = tenv();
   routineOn(t);
