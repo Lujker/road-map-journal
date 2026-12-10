@@ -54,6 +54,7 @@ export function validateConductor(c) {
   if (c.service !== undefined) { // P5.29 a3: where the service works; read by doctor only
     if (!obj(c.service)) throw new Error('"service" must be an object');
     absPath(c.service.workspace, 'service.workspace');
+    if (c.service.global_pause_file !== undefined) absPath(c.service.global_pause_file, 'service.global_pause_file');
     if (c.service.require_ac !== undefined && typeof c.service.require_ac !== 'boolean') throw new Error('service.require_ac must be true or false');
     if (c.service.projects !== undefined && (!Array.isArray(c.service.projects) || c.service.projects.some((p) => typeof p !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(p)) || new Set(c.service.projects).size !== c.service.projects.length)) throw new Error('service.projects must be a list of unique project names');
     if (c.service.max_starts_per_hour !== undefined) {

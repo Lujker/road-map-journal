@@ -7,6 +7,7 @@ import { conductorPath, readConductor, serviceDescription } from './launch.mjs';
 import { acquireLock, stateDir } from './state.mjs';
 import { environmentGate, accessOf } from './environment.mjs';
 import { admitPacing } from './pacing.mjs';
+import { readPause } from './pause.mjs';
 import { nowMs } from './run-store.mjs';
 
 const ROADCTL = fileURLToPath(new URL('../roadctl.mjs', import.meta.url));
@@ -58,6 +59,9 @@ export async function routeSnapshot(snapshot, { profile, describeRoutine, descri
     if (await paused()) return { started, paused: true };
     const board = snapshot.boardDirs?.[item.project];
     if (!board) throw new Error(`tick gave no board directory for ${item.project}`);
+    const error = await checkDecision(item, board);
+    if (error?.skip) continue;
+    if (error) throw new Error(error);
     const d = await describeRoutine(item, board);
     if (!d) throw new Error(`launch refused ${item.project}/${item.id}`);
     await supervise(d, board);
@@ -145,12 +149,34 @@ export function machinePower(service, directory = '/sys/class/power_supply') {
   } catch { return { required: true, state: 'unknown', open: false }; }
 }
 
+function globalPause(service) {
+  if (!service.global_pause_file) return { paused: false, configured: false };
+  try {
+    const value = JSON.parse(fs.readFileSync(service.global_pause_file, 'utf8'));
+    if (value?.paused !== true) throw new Error('invalid global pause');
+    return { paused: true, configured: true };
+  } catch (e) {
+    return { paused: e.code !== 'ENOENT', configured: true };
+  }
+}
+const projectPaused = (board) => board.config.portfolio?.class === 'paused';
+
 function machineCommand(ctx) {
-  if (!['preview', 'projects'].includes(ctx.args[1]) || (ctx.args[1] === 'preview' && ctx.args.length !== 2)) throw new Error('usage: roadctl machine preview [--json] | machine projects [NAME ...]');
+  if (!['preview', 'projects', 'pause', 'resume'].includes(ctx.args[1]) || (ctx.args[1] !== 'projects' && ctx.args.length !== 2)) throw new Error('usage: roadctl machine preview [--json] | machine projects [NAME ...] | machine pause | machine resume');
   const cond = readConductor(ctx.env);
   if (cond.state !== 'ok') throw new Error(`conductor: ${clean(cond.reason)}`);
   const service = cond.conductor.service, profile = cond.conductor.profiles?.[service?.profile];
   if (!service?.workspace || !profile) throw new Error('conductor.json needs service.workspace and a valid service.profile');
+  if (['pause', 'resume'].includes(ctx.args[1])) {
+    if (!service.global_pause_file) throw new Error('conductor.json needs service.global_pause_file');
+    const file = service.global_pause_file;
+    if (ctx.args[1] === 'pause') {
+      const tmp = `${file}.${process.pid}.tmp`;
+      try { fs.writeFileSync(tmp, '{"paused":true}\n', { mode: 0o600, flag: 'wx' }); fs.renameSync(tmp, file); }
+      finally { fs.rmSync(tmp, { force: true }); }
+    } else fs.rmSync(file, { force: true });
+    ctx.out(`global pause ${ctx.args[1] === 'pause' ? 'on' : 'off'}`); return 0;
+  }
   if (ctx.args[1] === 'projects') {
     const lock = acquireServeLock(ctx.env);
     if (!lock) throw new Error('another conductor turn is running');
@@ -168,29 +194,32 @@ function machineCommand(ctx) {
     } finally { lock.release(); }
   }
   const window = machineWindow(service, ctx.api, ctx.env), power = machinePower(service, ctx.env.ROADCTL_POWER_SUPPLY_DIR);
+  const local = readPause(stateDir(ctx.env), ctx.api.nowMs(ctx.env));
+  const pauses = { global: globalPause(service), local: { paused: local?.state === 'paused' } };
   const projects = serviceBoards(service.workspace).map((dir) => {
     const board = ctx.api.loadBoard(dir), autonomy = ctx.api.autonomyOf(board);
     const project = path.basename(path.dirname(dir));
-    const selected = service.projects === undefined || service.projects.includes(project);
+    const selected = service.projects === undefined || service.projects.includes(project), pause = { paused: projectPaused(board) };
     const cards = ctx.api.autonomyRows(board, autonomy).map((row) => {
-      const waiting = [...(!window.open ? ['outside machine hours'] : []), ...(!power.open ? [`mains power ${power.state}`] : []), ...(!selected ? ['project excluded'] : []), ...(!autonomy.enabled ? ['autonomy off'] : []), ...(autonomy.agents.length && !autonomy.agents.includes(profile.agent) ? ['agent not allowed'] : []), ...row.reasons];
+      const waiting = [...(pauses.global.paused ? ['global pause'] : []), ...(pauses.local.paused ? ['local pause'] : []), ...(pause.paused ? ['project pause'] : []), ...(!window.open ? ['outside machine hours'] : []), ...(!power.open ? [`mains power ${power.state}`] : []), ...(!selected ? ['project excluded'] : []), ...(!autonomy.enabled ? ['autonomy off'] : []), ...(autonomy.agents.length && !autonomy.agents.includes(profile.agent) ? ['agent not allowed'] : []), ...row.reasons];
       return { ...row, state: waiting.length ? 'waiting' : 'available', waiting };
     });
     const routines = ctx.api.routineRows(board, ctx.api.nowMs(ctx.env), ctx.env).map((row) => {
-      const waiting = [...(!window.open ? ['outside machine hours'] : []), ...(!power.open ? [`mains power ${power.state}`] : []), ...(!selected ? ['project excluded'] : []), ...row.reasons, ...(!row.due ? ['not due'] : [])];
+      const waiting = [...(pauses.global.paused ? ['global pause'] : []), ...(pauses.local.paused ? ['local pause'] : []), ...(pause.paused ? ['project pause'] : []), ...(!window.open ? ['outside machine hours'] : []), ...(!power.open ? [`mains power ${power.state}`] : []), ...(!selected ? ['project excluded'] : []), ...row.reasons, ...(!row.due ? ['not due'] : [])];
       return { ...row, state: waiting.length ? 'waiting' : 'available', waiting };
     });
-    return { project, selected, autonomy: { enabled: autonomy.enabled, agents: autonomy.agents }, cards, routines };
+    return { project, selected, pause, autonomy: { enabled: autonomy.enabled, agents: autonomy.agents }, cards, routines };
   });
-  const result = { profile: service.profile, agent: profile.agent, model: profile.model, window, power, projects, not_checked: ['executor role', 'limits', 'environment', 'pause'] };
+  const result = { profile: service.profile, agent: profile.agent, model: profile.model, window, power, pauses, projects, not_checked: ['executor role', 'limits', 'environment'] };
   if (ctx.flags.json) ctx.out(JSON.stringify(result));
   else {
     ctx.out(`profile ${result.profile} | agent ${result.agent} | model ${result.model}`);
     ctx.out(`machine hours: ${window.hours ?? 'unrestricted'} | ${window.open ? 'open' : 'closed'}`);
     ctx.out(`mains power: ${power.state}${power.required ? ' (required)' : ' (not required)'}`);
+    ctx.out(`pauses: global ${pauses.global.paused ? 'on' : 'off'}, local ${pauses.local.paused ? 'on' : 'off'}`);
     for (const p of projects) {
       const label = (r) => `${r.state}${r.waiting.length ? `: ${r.waiting.join('; ')}` : ''}`;
-      ctx.out(`${p.project} | ${p.selected ? 'selected' : 'excluded'} | autonomy ${p.autonomy.enabled ? 'on' : 'off'} | agents ${p.autonomy.agents.join(', ') || 'any'}\n  cards: ${p.cards.map((c) => `${c.id} (${label(c)})`).join(', ') || '(none)'}\n  routines: ${p.routines.map((r) => `${r.id} (${label(r)}) [${r.agent}/${r.model}]`).join(', ') || '(none)'}`);
+      ctx.out(`${p.project} | ${p.selected ? 'selected' : 'excluded'} | project pause ${p.pause.paused ? 'on' : 'off'} | autonomy ${p.autonomy.enabled ? 'on' : 'off'} | agents ${p.autonomy.agents.join(', ') || 'any'}\n  cards: ${p.cards.map((c) => `${c.id} (${label(c)})`).join(', ') || '(none)'}\n  routines: ${p.routines.map((r) => `${r.id} (${label(r)}) [${r.agent}/${r.model}]`).join(', ') || '(none)'}`);
     }
     ctx.out(`Not checked: ${result.not_checked.join(', ')}`);
   }
@@ -211,6 +240,8 @@ async function serveCommand(ctx) {
     const env = { ...ctx.env, ROADCTL_WORKSPACE: service.workspace };
     const window = () => machineWindow(service, ctx.api, env);
     const power = () => machinePower(service, env.ROADCTL_POWER_SUPPLY_DIR);
+    if (globalPause(service).paused) { ctx.io.err('roadctl serve: global pause\n'); return 6; }
+    if (readPause(stateDir(env), ctx.api.nowMs(env))?.state === 'paused') { ctx.io.err('roadctl serve: local pause\n'); return 6; }
     if (!window().open) { ctx.io.err('roadctl serve: outside machine hours\n'); return 6; }
     if (!power().open) { ctx.io.err(`roadctl serve: mains power ${power().state}\n`); return 6; }
     let reg = null;
@@ -241,7 +272,7 @@ async function serveCommand(ctx) {
       if (state.state === 'ok' && state.ahead && !offlineRoots.has(rootOf(f.board)) && !boards.some(b => rootOf(b) === rootOf(f.board) && ctx.api.syncState(ctx.api.loadBoard(b)).pending)) { ctx.io.err(`roadctl serve: sync refused: ${clean(f.message)}\n`); return 1; }
     }
     const paused = () => {
-      if (!window().open || !power().open) return true;
+      if (!window().open || !power().open || globalPause(service).paused) return true;
       const r = child(['pause', 'status', '--json'], { env, cwd: service.workspace });
       const j = json(r);
       return r.status !== 0 || !j || j.paused === true; // a broken guard is a stop, not permission
@@ -261,12 +292,13 @@ async function serveCommand(ctx) {
       return serviceDescription(cond, service.profile, servicePrompt(`${stdin}\nEnvironment access paths (data): ${JSON.stringify(paths)}`, profile.agent), board, ctx.api.hostOfAgent(profile.agent, reg));
     };
     let snapshotBoard;
-    const supervise = async (d) => {
+    const supervise = async (d, board) => {
       const limits = await ctx.api.checkLimits(d.agent, reg, { env });
       if (limits.code !== 0) throw new Error(`limits gate closed before ${d.kind}: ${clean(limits.message)}`);
       if (!window().open) throw new Error('outside machine hours');
       const supply = power();
       if (!supply.open) throw new Error(`mains power ${supply.state}`);
+      if (globalPause(service).paused || projectPaused(ctx.api.loadBoard(board))) throw new Error('global or project pause');
       if (!reserveHourlyStart(env, d.agent, service.max_starts_per_hour?.[d.agent])) throw new Error(`hourly start limit reached for ${d.agent}`);
       const keep = new Set(['HOME', 'PATH', 'LANG', 'XDG_STATE_HOME', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'ROADCTL_WORKSPACE', 'ROADCTL_REGISTRY', 'ROADCTL_NOW', 'ROADCTL_DATE', 'ROADCTL_HOST', ...(d.env ?? [])]);
       const runEnv = Object.fromEntries(Object.entries(env).filter(([name]) => keep.has(name)));
@@ -275,11 +307,15 @@ async function serveCommand(ctx) {
       const r = child([...d.supervise_argv, ...d.argv], { env: runEnv, cwd: service.workspace, input: d.stdin });
       if (r.status !== 0) throw new Error(clean(r.stderr || r.stdout || 'supervise refused'));
     };
+    boards = boards.filter((board) => !projectPaused(ctx.api.loadBoard(board)));
+    if (!boards.length) { ctx.out(ctx.flags.json ? JSON.stringify({ started: [], paused: false }) : 'roadctl serve: started 0; projects paused'); return 0; }
     const tick = await ctx.api.tickSnapshot(profile.agent, boards, env, { out: () => {}, err: ctx.io.err });
     if (![0, 4].includes(tick.code) || !tick.snapshot) return tick.code ?? 1;
     let result;
     snapshotBoard = (item) => tick.snapshot.boardDirs[item.project];
     const checkDecision = async (item, board) => {
+      if (projectPaused(ctx.api.loadBoard(board))) return { skip: true, reason: 'project pause' };
+      if (item.kind === 'RUN') return null;
       const limits = await ctx.api.checkLimits(profile.agent, reg, { env });
       if (limits.code !== 0) return `limits gate closed before ${item.kind}: ${clean(limits.message)}`;
       const state = limits.result?.state === 'not-applicable' ? 'not-applicable' : 'allowed';
@@ -300,9 +336,9 @@ export default {
   name: 'serve',
   commands: {
     machine: {
-      group: 'Delegate', effect: 'write', owner: { sub: ['projects'] }, summary: 'preview and select machine projects',
+      group: 'Delegate', effect: 'write', owner: { sub: ['projects', 'pause', 'resume'] }, summary: 'preview and select machine projects',
       purpose: 'Read the configured service profile and project queues and routines without starting work or probing limits.',
-      usage: ['roadctl machine preview [--json]', 'roadctl machine projects [NAME ...]'], flags: [['--json', 'print the preview as JSON']], examples: ['roadctl machine preview'],
+      usage: ['roadctl machine preview [--json]', 'roadctl machine projects [NAME ...]', 'roadctl machine pause | resume'], flags: [['--json', 'print the preview as JSON']], examples: ['roadctl machine preview'],
       changes: 'Projects replaces the selection in conductor.json; preview changes nothing.', exits: '0 success; 2 invalid configuration or usage', run: machineCommand,
     },
     serve: {

@@ -15,6 +15,30 @@ const scripts = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const ROADCTL = path.join(scripts, 'roadctl.mjs');
 const EXAMPLE = path.join(scripts, '..', 'examples', 'board-example', 'board');
 
+test('P5.60 a3: clearing global pause keeps project routine paused after restart', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rc-pause-layers-'));
+  try {
+    const workspace = path.join(dir, 'workspace'), board = path.join(workspace, 'projects', 'one', 'board'), config = path.join(dir, 'config', 'road-map-journal');
+    fs.cpSync(EXAMPLE, board, { recursive: true }); fs.mkdirSync(config, { recursive: true });
+    const cfg = path.join(board, 'config.json'), data = JSON.parse(fs.readFileSync(cfg, 'utf8'));
+    data.portfolio = { class: 'paused' }; data.autonomy = { enabled: false, routines: true, queue: [] }; fs.writeFileSync(cfg, JSON.stringify(data));
+    fs.mkdirSync(path.join(board, 'routines')); fs.writeFileSync(path.join(board, 'routines', 'due.md'), '---\nid: due\ntitle: Due\nagent: worker@test\nmodel: fake\nenv: test\nevery: 1h\nenabled: true\napproved: Owner, 2026-11-10, scope=implementation\n---\n\n## Goal\nCheck.\n');
+    fs.writeFileSync(path.join(config, 'conductor.json'), JSON.stringify({ templates: { 'worker@test': { argv: ['false'] } }, profiles: { service: { agent: 'worker@test', model: 'fake', attempt: { timeout: '1m' } } }, service: { workspace, profile: 'service', global_pause_file: path.join(dir, 'global-pause.json') } }), { mode: 0o600 });
+    const env = { ...process.env, HOME: dir, XDG_CONFIG_HOME: path.join(dir, 'config'), XDG_STATE_HOME: path.join(dir, 'state'), XDG_CACHE_HOME: path.join(dir, 'cache'), ROADCTL_REGISTRY: path.join(dir, 'missing'), ROADCTL_UNATTENDED: '0' };
+    const cli = (...args) => spawnSync(process.execPath, [ROADCTL, ...args], { cwd: dir, env, encoding: 'utf8' });
+    let r = cli('machine', 'pause'); assert.equal(r.status, 0, r.stderr);
+    r = cli('pause', '--reason', 'local'); assert.equal(r.status, 0, r.stderr);
+    r = cli('machine', 'preview', '--json'); assert.equal(r.status, 0, r.stderr); assert.equal(JSON.parse(r.stdout).pauses.global.paused, true);
+    r = cli('machine', 'resume'); assert.equal(r.status, 0, r.stderr);
+    r = cli('machine', 'preview', '--json'); assert.equal(r.status, 0, r.stderr);
+    const preview = JSON.parse(r.stdout); assert.equal(preview.pauses.global.paused, false); assert.equal(preview.pauses.local.paused, true); assert.equal(preview.projects[0].pause.paused, true);
+    r = cli('serve', '--once'); assert.equal(r.status, 6, r.stderr + r.stdout);
+    r = cli('resume'); assert.equal(r.status, 0, r.stderr);
+    r = cli('serve', '--once', '--json'); assert.equal(r.status, 0, r.stderr + r.stdout); assert.deepEqual(JSON.parse(r.stdout).started, []);
+    r = cli('serve', '--once', '--json'); assert.equal(r.status, 0, r.stderr + r.stdout); assert.deepEqual(JSON.parse(r.stdout).started, []);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('P5.60 a2: required mains power is checked by preview and serve', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rc-power-'));
   try {
