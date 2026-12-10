@@ -3,11 +3,13 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { readRuns } from './run-store.mjs';
+import { isOverdue, readRuns } from './run-store.mjs';
+import { readConductor } from './launch.mjs';
 
 const DAY = 86400000;
-const liveTask = (r, now) => r.kind === 'task' && r.outcome === 'started' && (!r.deadline || Date.parse(r.deadline) > now);
+const liveTask = (r, now) => r.kind === 'task' && r.outcome === 'started' && !isOverdue(r, now);
 const clean = (x) => String(x ?? '').replace(/[^A-Za-z0-9._:@/-]/g, '').slice(0, 100);
+const capacity = (env) => { const c = readConductor(env); return c.state === 'ok' ? (c.conductor.service?.max_heavy ?? 1) : 1; };
 const hash = (x) => `sha256-v1:${crypto.createHash('sha256').update(JSON.stringify(x)).digest('hex')}`;
 
 /** Owner focus, recovery and commitments are strict tiers. Aging only rotates ordinary work. */
@@ -72,10 +74,10 @@ export function admitPortfolio({ items, env = process.env, boardDirs = {} }) {
     return { project: i.project, eligible: !active.some((r) => r.project === i.project), class: p.class, owner_focus: p.owner_focus, recovery: p.recovery, commitment: p.commitment, waiting_since: p.waiting_since };
   });
   const choice = selectProject(rows, { now, history }).selected;
-  const available = Math.max(0, 2 - active.length);
+  const max = capacity(env), available = Math.max(0, max - active.length);
   const admitted = available && choice ? managed.find(({ item }) => item.project === choice.project)?.item : null;
   const managedItems = new Set(managed.map(({ item }) => item));
-  return { items: items.filter((i) => !managedItems.has(i) || i === admitted), status: admitted ? `portfolio selected ${admitted.project}/${admitted.id}; global ${active.length}/2, writer ${admitted.project} 0/1` : `portfolio start refused; global ${active.length}/2 or project writer busy` };
+  return { items: items.filter((i) => !managedItems.has(i) || i === admitted), status: admitted ? `portfolio selected ${admitted.project}/${admitted.id}; global ${active.length}/${max}, writer ${admitted.project} 0/1` : `portfolio start refused; global ${active.length}/${max} or project writer busy` };
 }
 
 export function boardLint({ board }) {
@@ -104,7 +106,7 @@ export function portfolioSelection(api, env = process.env, agent = null, current
   const known = api.knownBoards(env), boards = currentBoard && !known.some((b) => path.resolve(b.dir) === path.resolve(currentBoard.dir)) ? [...known, { name: path.basename(currentBoard.project), dir: currentBoard.dir, board: currentBoard }] : known;
   const rows = boards.flatMap((b) => {
     try {
-      const board = b.board ?? api.loadBoard(b.dir), start = api.startCandidate(board, agent, reg), cards = boardCardSelection(board).candidates, p = board.config.portfolio ?? {}, writer = active.some((r) => r.project === b.name), slots = active.length < 2;
+      const board = b.board ?? api.loadBoard(b.dir), start = api.startCandidate(board, agent, reg), cards = boardCardSelection(board).candidates, p = board.config.portfolio ?? {}, writer = active.some((r) => r.project === b.name), slots = active.length < capacity(env);
       return [{ project: b.name, card: start?.id ?? null, cards, eligible: Boolean(start) && slots && !writer, reason: !agent ? 'agent is required to evaluate START permissions' : !start ? 'no eligible queued or mandate START' : !slots ? 'global writer slots are full' : writer ? 'project writer slot is full' : `eligible ${start.basis} START`, class: p.class, owner_focus: p.owner_focus, recovery: p.recovery, commitment: p.commitment, waiting_since: p.waiting_since }];
     } catch { return []; }
   });

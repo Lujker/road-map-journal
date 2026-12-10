@@ -260,9 +260,23 @@ export function beginRun(env, p) {
   if (!u.ok) return { status: 'unavailable', reason: u.reason };
   const r = withLedgerLock(env, () => {
     const runs = readRuns(env);
+    if (p.heavy) {
+      const dir = path.dirname(ledgerPaths(env).lock), marker = path.join(dir, `heavy-wait-${process.pid}`);
+      const waiting = fs.readdirSync(dir).filter((name) => /^heavy-wait-\d+$/.test(name)).filter((name) => {
+        const pid = Number(name.slice('heavy-wait-'.length));
+        try { process.kill(pid, 0); return true; } catch (e) { if (e.code !== 'ESRCH') return true; fs.rmSync(path.join(dir, name), { force: true }); return false; }
+      });
+      const active = [...runs.values()].filter((x) => x.source === 'supervisor' && x.outcome === 'started' && x.model !== 'none');
+      if (active.length >= p.maxHeavy || (!p.manual && waiting.length)) {
+        if (p.manual) fs.writeFileSync(marker, '', { mode: 0o600 });
+        return { status: 'unavailable', reason: p.manual ? 'waiting for heavy slot' : 'heavy slot busy or manual work waiting' };
+      }
+      if (p.manual) fs.rmSync(marker, { force: true });
+    }
     if (p.portfolio && p.kind === 'task') {
       const active = [...runs.values()].filter((x) => x.kind === 'task' && x.outcome === 'started' && !isOverdue(x, p.now));
-      if (active.length >= 2) return { status: 'unavailable', reason: 'portfolio global writer slots are full (2/2)' };
+      const max = p.maxHeavy ?? 2;
+      if (active.length >= max) return { status: 'unavailable', reason: `portfolio global writer slots are full (${active.length}/${max})` };
       if (active.some((x) => x.project === p.project)) return { status: 'unavailable', reason: `project ${cleanText(p.project, 60)} already has a writer (1/1)` };
     }
     const key = runKey(p);

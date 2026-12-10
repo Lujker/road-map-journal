@@ -28,6 +28,46 @@ const NEEDS = FAKES_SKIP;
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 const wait = async (fn, ms = 8000) => { const end = wallClock() + ms; let v = fn(); while (!v && wallClock() < end) { await new Promise((r) => setTimeout(r, 25)); v = fn(); } return v; }; // real time: a process
 
+test('P5.60 a4: two processes cannot take the default last heavy slot', NEEDS, async () => {
+  const r = rig();
+  try {
+    const marker = path.join(r.dir, 'first-started'), second = path.join(r.dir, 'second-started');
+    const run = (agent, file) => ['supervise', '--orchestrator', '--as', agent, '--', process.execPath, '-e', `require('fs').writeFileSync(${JSON.stringify(file)}, 'started'); setTimeout(() => {}, 1500)`];
+    const first = r.start(run('first@test', marker), { ROADCTL_UNATTENDED: '1' });
+    assert.ok(await wait(() => fs.existsSync(marker)));
+    const other = r.start(run('second@test', second), { ROADCTL_UNATTENDED: '1' });
+    const result = await other.done;
+    assert.equal(fs.existsSync(second), false, 'the second heavy process must not start while the slot is occupied');
+    assert.notEqual(result.code, 0);
+    await first.done;
+  } finally { r.cleanup(); }
+});
+
+test('P5.60 a4: configured two slots, manual waiter wins, and released slot is reusable', NEEDS, async () => {
+  const r = rig();
+  try {
+    const config = path.join(r.dir, 'config', 'road-map-journal'); fs.mkdirSync(config, { recursive: true });
+    fs.writeFileSync(path.join(config, 'conductor.json'), JSON.stringify({ templates: {}, service: { workspace: r.ws, max_heavy: 2 } }), { mode: 0o600 });
+    const file = (name) => path.join(r.dir, name);
+    const run = (agent) => ['supervise', '--orchestrator', '--as', `${agent}@test`, '--', process.execPath, '-e', `require('fs').writeFileSync(${JSON.stringify(file(`${agent}.started`))}, 'started'); let t=setInterval(() => { if(require('fs').existsSync(${JSON.stringify(file(`${agent}.release`))})) { clearInterval(t); } }, 25)`];
+    const auto = { ROADCTL_UNATTENDED: '1' };
+    const a = r.start(run('a'), auto), b = r.start(run('b'), auto);
+    assert.ok(await wait(() => fs.existsSync(file('a.started')) && fs.existsSync(file('b.started'))));
+    const manual = r.start(run('manual'));
+    assert.ok(await wait(() => fs.existsSync(path.join(r.state, `heavy-wait-${manual.child.pid}`))));
+    const blocked = await r.start(run('blocked'), auto).done;
+    assert.notEqual(blocked.code, 0); assert.equal(fs.existsSync(file('blocked.started')), false);
+    fs.writeFileSync(file('a.release'), ''); await a.done;
+    assert.ok(await wait(() => fs.existsSync(file('manual.started'))));
+    const stillBlocked = await r.start(run('other'), auto).done;
+    assert.notEqual(stillBlocked.code, 0); assert.equal(fs.existsSync(file('other.started')), false);
+    fs.writeFileSync(file('manual.release'), ''); await manual.done;
+    const after = r.start(run('after'), auto); assert.ok(await wait(() => fs.existsSync(file('after.started'))));
+    fs.writeFileSync(file('after.release'), ''); fs.writeFileSync(file('b.release'), '');
+    await Promise.all([after.done, b.done]);
+  } finally { r.cleanup(); }
+});
+
 /** A workspace with the example board, fakes on PATH, short real-time knobs, and a way to run roadctl (sync or async) with everything in a temp dir. */
 function rig({ self = SELF } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rc-sup-'));
@@ -114,6 +154,8 @@ test('P5.2 a7/a18: bounded private run log, tail, footer and retention', () => {
 // ---------------------------------------------------------------- a1, a17: one run per key
 
 test('P5.2 a1: a second supervise of the same routine is busy (5) and recorded as skipped: busy; another routine runs', NEEDS, withRig(async (r) => {
+  const config = path.join(r.dir, 'config', 'road-map-journal'); fs.mkdirSync(config, { recursive: true });
+  fs.writeFileSync(path.join(config, 'conductor.json'), JSON.stringify({ templates: {}, service: { workspace: r.ws, max_heavy: 2 } }), { mode: 0o600 });
   r.routine('mr-a');
   r.routine('mr-b');
   const pid = path.join(r.dir, 'a.pid');
@@ -154,6 +196,8 @@ test('observation wake cannot start a second run while recipient lock is held', 
 }));
 
 test('P5.2 a17: --card and --orchestrator have their own keys: two runs of one card, or of one agent\'s orchestrator, do not overlap', NEEDS, withRig(async (r) => {
+  const config = path.join(r.dir, 'config', 'road-map-journal'); fs.mkdirSync(config, { recursive: true });
+  fs.writeFileSync(path.join(config, 'conductor.json'), JSON.stringify({ templates: {}, service: { workspace: r.ws, max_heavy: 3 } }), { mode: 0o600 });
   const cardId = fs.readdirSync(path.join(r.board, 'cards')).map((n) => /^id: (\S+)/m.exec(fs.readFileSync(path.join(r.board, 'cards', n), 'utf8'))?.[1]).find(Boolean);
   const card = (cmd, id = cardId) => ['supervise', '--card', id, '--as', ME, '--board', r.board, '--', ...cmd];
   const orch = (cmd, as = ME) => ['supervise', '--orchestrator', '--as', as, '--board', r.board, '--', ...cmd];

@@ -22,6 +22,7 @@ import { escalationFile, readEscalation, writeEscalation, escalationAdmission, c
 import { timeoutMs } from './run-ledger.mjs';
 import { environmentGate, limitsOf, machineOf, needOf, reachability, selectCandidates } from './environment.mjs';
 import { pauseLine, readPause } from './pause.mjs';
+import { unattended } from './owner-gate.mjs';
 import { acquireLock } from './state.mjs';
 import { appendLine, beginRun, cleanText, DEFAULT_TIMEOUT_MS, isoAt, ledgerPaths, nowMs, readRuns, recordSkip, runKey, summaryFields, usable, withLedgerLock } from './run-store.mjs';
 import { approvedExecution, executionDecision } from './portfolio.mjs';
@@ -501,7 +502,22 @@ async function runLocked(ctx, a, t, bdir, dir, lock, started) {
   // shortcut: beginRun (P5.1) marks an open run of another executor that is past its deadline as crashed and begins ours, so an executor that is still alive can run beside the command; closing it needs a liveness proof for runs nobody supervises, when P5.4 (HOLD) or P5.21 provides one
   const ownerAnswerIds = routineAnswerIds(ctx.flags['owner-answers'], board, t.id, api);
   const execution = auto?.execution ?? null;
-  const begin = beginRun(env, { kind: t.kind, project: t.project, id: t.id, agent: a.as, model: t.model, source: 'supervisor', anchor: t.anchor, deadlineMs, now, version: api.VERSION, cardShift: t.kind === 'orchestrator' ? env.ROADCTL_CARD_SHIFT : null, ownerAnswerIds, portfolio: true, execution });
+  const config = readConductor(env);
+  if (config.state !== 'ok' && config.state !== 'missing') return { code: EXIT.notStarted, text: config.reason };
+  const manual = !unattended(env) && !ctx.flags['auto-profile'];
+  const heavy = t.model !== 'none';
+  const params = { kind: t.kind, project: t.project, id: t.id, agent: a.as, model: t.model, source: 'supervisor', anchor: t.anchor, deadlineMs, now, version: api.VERSION, cardShift: t.kind === 'orchestrator' ? env.ROADCTL_CARD_SHIFT : null, ownerAnswerIds, portfolio: true, execution, heavy, manual, maxHeavy: config.conductor?.service?.max_heavy ?? 1 };
+  let begin;
+  try {
+    const end = Date.now() + t.timeout;
+    do {
+      const refused = recheck(ctx, t, bdir ? api.loadBoard(bdir) : null, dir, nowMs(env));
+      if (refused) return refused;
+      begin = beginRun(env, params);
+      if (begin.reason !== 'waiting for heavy slot') break;
+      await sleep(100);
+    } while (Date.now() < end);
+  } finally { fs.rmSync(path.join(dir, `heavy-wait-${process.pid}`), { force: true }); }
   if (begin.status === 'unavailable') return { code: EXIT.usage, text: `the run ledger is not available (${begin.reason}); supervise needs it to know whether the command reported a result` };
   // an open run begun by `run begin` or a claim: nothing proves that its executor has stopped, so a second command does not start on top of it
   if (begin.status === 'already') return busyResult(ctx, a, t, `${key} already has an open run (${begin.run.run_id}, begun by ${begin.run.source ?? 'an agent'}); end it with run done, report or routine done, or wait for its deadline ${begin.run.deadline ?? ''}`.trim());
