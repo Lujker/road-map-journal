@@ -167,12 +167,9 @@ test('P5.11 rollout: VERSION 0.19.0 and the requires matrix — an older copy re
 });
 
 test('P5.11 rollout: the old 0.18.0 CLI and the new one agree on a legacy board, and the old copy fails safe on the new keys, refused outright once requires is raised', (t) => {
-  let old;
-  try {
-    old = oldRoadctl();
-  } catch {
-    return t.skip('the checkout does not carry the git history of b5395ce');
-  }
+  const history = spawnSync('git', ['cat-file', '-e', 'b5395ce^{commit}'], { cwd: path.join(HERE, '..', '..'), stdio: 'ignore' });
+  if (history.error?.code === 'ENOENT' || history.status !== 0) return t.skip('the checkout does not carry the git history of b5395ce');
+  const old = oldRoadctl();
   assert.match(rolloutRig().run(old, ['version']).stdout, /0\.18\.0/, 'it is the old copy');
   // Legacy board (only `every`, no requires): both copies offer the same RUN.
   const legacy = rolloutRig();
