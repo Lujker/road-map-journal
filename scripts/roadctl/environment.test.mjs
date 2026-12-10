@@ -36,7 +36,7 @@ function rig(registry = REG) {
   const log = path.join(dir, 'calls.jsonl');
   const env = { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}`, HOME: dir, USERPROFILE: dir, XDG_STATE_HOME: path.join(dir, 'state'), XDG_CACHE_HOME: path.join(dir, 'cache'), XDG_CONFIG_HOME: path.join(dir, 'config'), ROADCTL_WORKSPACE: ws, ROADCTL_REGISTRY: reg, ROADCTL_DATE: '2026-11-10', ...clock(T0), FAKE_LOG: log };
   delete env.FAKE_MODE;
-  const run = (args, over = {}) => spawnSync(process.execPath, [SELF, ...args], { cwd: ws, encoding: 'utf8', env: { ...env, ...over } });
+  const run = (args, over = {}, input = '') => spawnSync(process.execPath, [SELF, ...args], { cwd: ws, input, encoding: 'utf8', env: { ...env, ...over } });
   const ok = (args) => { const r = run(args); assert.equal(r.status, 0, `${args.join(' ')}: ${r.stderr}${r.stdout}`); return r; };
   const routine = (id, envName, agent = ME) => {
     ok(['routine', 'new', id, `Routine ${id}`, '--agent', agent, '--model', 'haiku', '--env', envName, '--every', '2h', '--board', board]);
@@ -114,6 +114,31 @@ test('P5.23 a6: env check says unreachable when ssh fails; supervise records ski
   assert.equal(JSON.parse(r.run(['runs', '--json', '-n', '10']).stdout || '[]').filter((x) => x.outcome === 'skipped' && x.reason === 'unreachable').length >= 1, true);
   assert.equal(sup(later(242)).status, 1, 'a term after that the environment is reachable: the command runs (it reports no result, so: failed)');
   assert.equal(fs.existsSync(marker), true);
+}));
+
+test('observation wake cannot bypass recipient approval, environment or reserve', FAKES_SKIP, withRig((r) => {
+  r.routine('source', 'laptop');
+  r.routine('target', 'Work-notebook');
+  const file = path.join(r.board, 'routines', 'target.md');
+  fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('every: 2h', 'every: 2h\nobserve_from: source'));
+  r.ok(['routine', 'on', 'target', '--by', 'Owner', '--source', 'chat', '--board', r.board]);
+  r.ok(['routine', 'done', 'target', '--as', ME, '--result', 'ok', 'baseline', '--board', r.board]);
+  const obs = (input) => r.run(['routine', 'observe', 'source', '--as', ME, '--board', r.board], {}, JSON.stringify(input));
+  assert.equal(obs({ problems: [] }).status, 0);
+  assert.equal(obs({ problems: [{ key: 'change', text: 'changed' }] }).status, 0);
+  const marker = path.join(r.dir, 'started');
+  const sup = (over = {}) => r.run(['supervise', '--routine', 'target', '--as', ME, '--board', r.board, '--', 'sh', '-c', `touch '${marker}'`], over);
+  const original = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file, original.replace(/^approved: .*\n/m, ''));
+  assert.equal(sup().status, 4);
+  assert.equal(fs.existsSync(marker), false);
+  fs.writeFileSync(file, original);
+  assert.equal(sup({ FAKE_SSH_MODE: 'crash' }).status, 4);
+  assert.equal(fs.existsSync(marker), false);
+  const tick = r.run(['tick', '--as', ME, '--routine', 'target', '--no-pull', '--json'], { FAKE_U5: '0.9', XDG_CACHE_HOME: path.join(r.dir, 'reserve-cache') });
+  assert.equal(tick.status, 1, tick.stderr + tick.stdout);
+  assert.equal(JSON.parse(tick.stdout).decision, 'blocked-reserve');
+  assert.equal(fs.existsSync(marker), false);
 }));
 
 // ---------------------------------------------------------------- candidates

@@ -130,6 +130,26 @@ test('P5.2 a1: a second supervise of the same routine is busy (5) and recorded a
   await first.done;
 }));
 
+test('observation wake cannot start a second run while recipient lock is held', NEEDS, withRig(async (r) => {
+  r.routine('source');
+  r.routine('target');
+  const file = path.join(r.board, 'routines', 'target.md');
+  fs.writeFileSync(file, r.routineText('target').replace('every: 2h', 'every: 2h\nobserve_from: source'));
+  r.ok(['routine', 'on', 'target', '--by', 'Owner', '--source', 'chat', '--board', r.board]);
+  const obs = (input) => r.roadctl(['routine', 'observe', 'source', '--as', ME, '--board', r.board], {}, JSON.stringify(input));
+  assert.equal(obs({ problems: [] }).status, 0);
+  const pid = path.join(r.dir, 'active.pid');
+  const first = r.start(r.sup('target', r.sleeper(pid)));
+  assert.ok(await wait(() => r.sidecars().length === 1 && fs.existsSync(pid)));
+  assert.equal(obs({ problems: [{ key: 'change', text: 'changed' }] }).status, 0);
+  const marker = path.join(r.dir, 'second-started');
+  assert.equal(r.roadctl(r.sup('target', ['sh', '-c', `touch '${marker}'`])).status, EXIT.busy);
+  assert.equal(fs.existsSync(marker), false);
+  assert.doesNotMatch(r.roadctl(['tick', '--as', ME, '--routine', 'target', '--no-pull']).stdout, /^RUN /m);
+  process.kill(-sidecarOf(r).pgid, 'SIGKILL');
+  await first.done;
+}));
+
 test('P5.2 a17: --card and --orchestrator have their own keys: two runs of one card, or of one agent\'s orchestrator, do not overlap', NEEDS, withRig(async (r) => {
   const cardId = fs.readdirSync(path.join(r.board, 'cards')).map((n) => /^id: (\S+)/m.exec(fs.readFileSync(path.join(r.board, 'cards', n), 'utf8'))?.[1]).find(Boolean);
   const card = (cmd, id = cardId) => ['supervise', '--card', id, '--as', ME, '--board', r.board, '--', ...cmd];
