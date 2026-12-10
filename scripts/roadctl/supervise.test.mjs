@@ -258,6 +258,8 @@ test('P5.4 a3/a7: a timeout holds the routine (last_reason timeout); an external
   const held = r.routineText('mr-ext');
   assert.equal(r.roadctl(['routine', 'run-now', 'mr-ext', '--board', r.board]).status, 4);
   assert.equal(r.routineText('mr-ext'), held, 'run-now does not change HOLD, approval, agent or model');
+  r.ok(['routine', 'resume', 'mr-ext', '--by', 'Owner', '--board', r.board]);
+  assert.match(r.roadctl(['tick', '--as', ME, '--routine', 'mr-ext', '--no-pull']).stdout, /^RUN /m, 'owner resume resolves the hold and permits the pending check');
 }));
 
 test('a manual wake does not retry an unknown external result on an older board', NEEDS, withRig(async (r) => {
