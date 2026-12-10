@@ -7,11 +7,28 @@ import { readConductor, serviceDescription } from './launch.mjs';
 import { acquireLock, stateDir } from './state.mjs';
 import { environmentGate, accessOf } from './environment.mjs';
 import { admitPacing } from './pacing.mjs';
+import { nowMs } from './run-store.mjs';
 
 const ROADCTL = fileURLToPath(new URL('../roadctl.mjs', import.meta.url));
 const clean = (s) => String(s ?? '').replace(/\s+/g, ' ').slice(0, 200);
 
 export const serveLockPath = (env = process.env) => path.join(stateDir(env), 'serve.lock');
+export function serveTurns(env = process.env, now = nowMs(env)) {
+  const file = path.join(stateDir(env), 'serve-turns.json');
+  let turns;
+  try { turns = JSON.parse(fs.readFileSync(file, 'utf8')); }
+  catch (e) { if (e.code === 'ENOENT') return []; throw e; }
+  if (!Array.isArray(turns) || turns.some(t => !Number.isFinite(t))) throw new Error('invalid serve turn history');
+  return turns.filter(t => t > now - 86400000 && t <= now);
+}
+function recordTurn(env) {
+  const now = nowMs(env), file = path.join(stateDir(env), 'serve-turns.json');
+  const turns = [...serveTurns(env, now), now];
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  try { fs.writeFileSync(tmp, JSON.stringify(turns), { mode: 0o600 }); fs.renameSync(tmp, file); }
+  finally { fs.rmSync(tmp, { force: true }); }
+}
 export function acquireServeLock(env = process.env) {
   const isStale = (file) => {
     try {
@@ -174,6 +191,7 @@ async function serveCommand(ctx) {
     };
     const tick = await ctx.api.tickSnapshot(profile.agent, boards, env, { out: () => {}, err: ctx.io.err });
     if (![0, 4].includes(tick.code) || !tick.snapshot) return tick.code ?? 1;
+    recordTurn(env);
     let result;
     snapshotBoard = (item) => tick.snapshot.boardDirs[item.project];
     const checkDecision = async (item, board) => {
