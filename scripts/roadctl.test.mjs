@@ -2825,6 +2825,22 @@ test('routines: parseEvery and the due rule (no last_run is due; due exactly at 
   assert.equal(b.routines.length, 0, 'a board loaded before the files existed has none');
 });
 
+test('one-shot wake is due at its time and still obeys routine gates', () => {
+  const root = project();
+  const dir = path.join(root, 'board', 'routines');
+  fs.mkdirSync(dir);
+  const file = path.join(dir, 'once.md');
+  const write = (enabled, at = '2026-11-11T09:00:00Z') => fs.writeFileSync(file, `---\nid: once\ntitle: t\nevery: 2h\nonce_at: ${at}\nenabled: ${enabled}\nagent: ${ME}\nmodel: ${RMODEL}\nenv: ${RENV}\napproved: Lujker, 2026-11-11, scope=read+board, source=chat\nlast_run: 2026-11-11T08:30:00Z\n---\n\n## Goal\nx\n`);
+  const row = (time) => rc.routineRows(rc.loadBoard(path.join(root, 'board')), Date.parse(time))[0];
+  write('false');
+  assert.equal(row('2026-11-11T08:59:59Z').due, false);
+  assert.equal(row('2026-11-11T09:00:00Z').due, true);
+  assert.equal(row('2026-11-11T09:00:00Z').run_now, false);
+  assert.ok(row('2026-11-11T09:00:00Z').reasons.includes('disabled'));
+  write('true', 'invalid');
+  assert.match(row('2026-11-11T09:00:00Z').reasons.join(' '), /invalid:.*once_at/);
+});
+
 test('routine new: a template switched off and not approved; agent, model and env are required (exit 2, nothing written); bad values and a repeated id are refused', LSKIP, () => {
   const t = tenv();
   const r = rnew(t);

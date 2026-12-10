@@ -3567,7 +3567,7 @@ export function boardsCommand(flags, args, io, env = process.env) {
 export const ROUTINE_RESULTS = ['ok', 'escalated', 'failed']; // last_result never grows (P5.4 a5): the detail lives in last_reason
 export const ROUTINE_SCOPES = ['read', 'board', 'external'];
 export const HOLD_AFTER = 3; // P5.4: K consecutive `failed` runs hold the routine until `routine resume`
-const ROUTINE_KEYS = new Set(['id', 'title', 'every', 'hours', 'enabled', 'agent', 'model', 'env', 'approved', 'last_run', 'last_result', 'last_reason', 'fails', 'hold', 'hold_id', 'timeout', 'notify']); // notify (0.5.0, P5.13): problems|always|never; timeout (0.3.0, P5.1): after this long an unfinished run counts as crashed; last_reason/fails/hold (0.12.0, P5.4): the outcome detail, the consecutive-failure counter and the hold
+const ROUTINE_KEYS = new Set(['id', 'title', 'every', 'once_at', 'hours', 'enabled', 'agent', 'model', 'env', 'approved', 'last_run', 'last_result', 'last_reason', 'fails', 'hold', 'hold_id', 'timeout', 'notify']); // notify (0.5.0, P5.13): problems|always|never; timeout (0.3.0, P5.1): after this long an unfinished run counts as crashed; last_reason/fails/hold (0.12.0, P5.4): the outcome detail, the consecutive-failure counter and the hold
 const ROUTINE_SECTIONS = ['Goal', 'Steps', 'May write', 'Escalate', 'Log'];
 const MODEL_RE = /^[A-Za-z0-9][\w.:[\]-]*$/;
 const ENV_RE = /^[A-Za-z0-9][\w.:@-]*$/;
@@ -3694,6 +3694,7 @@ function routineFindings(r) {
     const e = parseEvery(h.every);
     if (e.error) add('error', 25, e.error);
   }
+  if ('once_at' in h && (!ISO_RE.test(h.once_at) || !Number.isFinite(Date.parse(h.once_at)))) add('error', 25, 'once_at must be an ISO-8601 UTC time');
   if ('hours' in h) {
     const e = parseHours(h.hours);
     if (e.error) add('error', 25, e.error);
@@ -3775,6 +3776,9 @@ export function routineRows(board, ms = nowMs(), env = process.env) {
     if (!every.error) {
       if (!base) due = true;
       else if (ISO_RE.test(base)) due = ms >= Date.parse(base) + every.ms;
+    }
+    if (h.once_at && ISO_RE.test(h.once_at) && Number.isFinite(Date.parse(h.once_at))) {
+      due ||= ms >= Date.parse(h.once_at) && (!lastRun || (ISO_RE.test(lastRun) && Date.parse(lastRun) < Date.parse(h.once_at)));
     }
     const extra = moduleRoutineReasons(board, r, ms, env, { id: h.id ?? null, agent: h.agent ?? null, model: h.model ?? null, env: h.env ?? null, enabled, approved: scopesOf(h.approved), due }, reasons); // seam (P5.28): after the core reasons
     for (const x of extra) reasons.push(x.text);
