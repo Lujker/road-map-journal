@@ -1273,7 +1273,7 @@ test('P5.61: stale takeover commands cannot cancel a newer recipient', () => {
   assert.ok(!fs.existsSync(path.join(p.bd(p.b), 'pause.json')));
 });
 
-test('P5.61: takeover accepts only after supervised writer stops and result is accessible', async () => {
+const liveTakeover = (recipientChanged) => async () => {
   const p = pair(), env = { ROADCTL_REGISTRY: NOREG, ROADCTL_NOW: T0, XDG_STATE_HOME: path.join(p.base, 'state-a') };
   const run = (w, args, extra = {}) => p.run(w, args, '', { ...env, XDG_STATE_HOME: path.join(p.base, `state-${path.basename(w)}`), ...extra });
   const standby = path.join(p.bd(p.a), 'cards', 'W-5-filtr-sklad.md');
@@ -1296,9 +1296,23 @@ test('P5.61: takeover accepts only after supervised writer stops and result is a
     const waiting = out(run(p.b, ['takeover', 'show']));
     assert.equal(run(p.b, ['takeover', 'accept', '--as', 'owner', '--hash', waiting.hash]).status, 1);
     assert.equal(out(run(p.b, ['takeover', 'show'])).state, 'requested');
+    g(p.a, 'remote', 'set-url', 'origin', path.join(p.base, 'unreachable-writer.git'));
     fs.writeFileSync(release, 'continue');
     await done;
     assert.equal(fs.readFileSync(result, 'utf8'), 'final');
+    assert.equal(run(p.b, ['takeover', 'accept', '--as', 'owner', '--hash', waiting.hash]).status, 1, 'offline stop is not yet shared');
+    if (recipientChanged) {
+      assert.equal(run(p.b, ['takeover', 'change', '--to', 'new-owner', '--by', 'owner', '--hash', waiting.hash]).status, 0);
+      const current = out(run(p.b, ['takeover', 'show']));
+      g(p.a, 'remote', 'set-url', 'origin', p.server);
+      assert.equal(run(p.a, ['takeover', 'reconcile', '--as', CODEX, '--hash', waiting.hash]).status, 1);
+      const after = out(run(p.b, ['takeover', 'show']));
+      assert.equal(after.to, 'new-owner'); assert.equal(after.hash, current.hash); assert.equal(after.stop_proof, undefined);
+      return;
+    }
+    g(p.a, 'remote', 'set-url', 'origin', p.server);
+    const reconciled = run(p.a, ['takeover', 'reconcile', '--as', CODEX, '--hash', waiting.hash]);
+    assert.equal(reconciled.status, 0, reconciled.stdout + reconciled.stderr);
     const stopped = out(run(p.b, ['takeover', 'show']));
     const otherCard = path.join(p.bd(p.b), 'cards', 'W-5-filtr-sklad.md');
     const otherOriginal = fs.readFileSync(otherCard, 'utf8');
@@ -1354,7 +1368,9 @@ test('P5.61: takeover accepts only after supervised writer stops and result is a
   } finally {
     if (child.exitCode === null) { child.kill('SIGTERM'); await done; }
   }
-});
+};
+test('P5.61: takeover accepts only after supervised writer stops and result is accessible', liveTakeover(false));
+test('P5.61: delayed stop proof cannot affect a changed recipient', liveTakeover(true));
 
 test('P5.61: return refuses a newer claim without changing either board file', () => {
   const p = pair(), env = { ROADCTL_REGISTRY: NOREG, ROADCTL_NOW: T0 };
