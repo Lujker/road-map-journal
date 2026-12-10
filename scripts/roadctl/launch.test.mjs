@@ -88,6 +88,25 @@ const withRig = (opts, fn) => async () => {
 const json = (r) => { assert.equal(r.status, 0, r.stderr + r.stdout); return JSON.parse(r.stdout); };
 const refused = (r, re) => { assert.equal(r.status, 1, `exit ${r.status}: ${r.stderr}${r.stdout}`); assert.match(r.stderr, re); assert.equal(r.stdout, ''); };
 
+test('run-now uses the approved routine identity and local launch template', FAKES_SKIP, withRig((r) => {
+  r.routine();
+  const file = path.join(r.board, 'routines', 'mr-status.md');
+  const before = fs.readFileSync(file, 'utf8');
+  const marker = path.join(r.dir, 'started');
+  const stub = path.join(r.dir, 'routine.cjs');
+  fs.writeFileSync(stub, `const fs=require('fs'),cp=require('child_process'); fs.writeFileSync(${JSON.stringify(marker)},process.argv[2]); const r=cp.spawnSync(process.execPath,[${JSON.stringify(SELF)},'routine','done','mr-status','--as',${JSON.stringify(ME)},'--result','ok','checked','--board',${JSON.stringify(r.board)}],{env:process.env}); process.exit(r.status);`);
+  r.writeConductor({ version: 1, templates: { 'claude-code': { argv: [process.execPath, stub, '{model}'] } }, profiles: {} });
+  const blocked = r.roadctl(['routine', 'run-now', 'mr-status', '--board', r.board], { FAKE_U5: '0.9', XDG_CACHE_HOME: path.join(r.dir, 'reserve-cache') });
+  assert.equal(blocked.status, 1, blocked.stderr + blocked.stdout);
+  assert.equal(fs.existsSync(marker), false);
+  assert.equal(fs.readFileSync(file, 'utf8'), before);
+  const result = r.roadctl(['routine', 'run-now', 'mr-status', '--board', r.board]);
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.equal(fs.readFileSync(marker, 'utf8'), 'haiku');
+  const after = fs.readFileSync(file, 'utf8');
+  for (const key of ['agent', 'model', 'env', 'approved', 'approved_hash']) assert.equal(after.match(new RegExp(`^${key}: .*`, 'm'))?.[0], before.match(new RegExp(`^${key}: .*`, 'm'))?.[0], key);
+}));
+
 test('opt-in supervised escalation binds a checkpoint, spends one measured budget and survives ledger rotation', FAKES_SKIP, withRig((r) => {
   assert.equal(spawnSync('git', ['init', '-q'], { cwd: r.ws }).status, 0);
   fs.writeFileSync(r.env.ROADCTL_REGISTRY, JSON.stringify({ version: 1, agents: { [ME]: { host: 'claude-code', roles: ['worker'] }, 'owner@local': { host: 'claude-code', roles: ['orchestrator'] } } }));

@@ -6,6 +6,8 @@ A routine is a file `board/routines/<id>.md` with the sections Goal, Steps, May 
 
 A routine is an obligation to keep a result current. A trigger makes it due; the usual gates still decide whether a run may start. `routine due <id>` asks for a check on this machine, and `once_at` adds a UTC time. A routine with `observe_from: <source-id>` can become due when that routine's confirmed problem observation changes: the first observation establishes the baseline. An observation supplies facts, never a command. Repeated signals before a run coalesce; none changes the approved agent, model, environment or permissions.
 
+`roadctl routine run-now <id>` requests and attempts a check immediately through tick, the local launch template and supervise. It leaves HOLD, limits and all other gates in force and uses the routine's own approved identity and scope.
+
 A `calendar` names local slots, for example `mon-fri 09:00,14:00 tz=Europe/Moscow`; it can be used without `every`. Missed slots become one check. During a clock change, a repeated local time fires once at its first occurrence, while a nonexistent time fires at the end of the gap.
 
 ## Creating one with the owner

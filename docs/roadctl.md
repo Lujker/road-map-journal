@@ -43,6 +43,7 @@ roadctl project propose FILE --json   typed conversational proposal and impact p
 roadctl routine list [--all] [--json]          recurring routines with their run state and why one would not run; show <id> prints one
 roadctl routine next [--all] [--json]          routine timing, triggers and reasons a check cannot run
 roadctl routine due <id>                       request a check on this machine; ordinary gates still apply
+roadctl routine run-now <id>                   request and synchronously run one check through tick, launch and supervise
 roadctl routine new <id> "title" --agent A --model M --env E --every 2h [--hours "mon-fri 09:00-19:00 tz=Europe/Moscow"]   a routine from a template, switched off (agent, model and env are required)
 roadctl routine on <id> --by NAME [--scope read+board[+external]] [--source REF] | off <id> --by NAME   the owner's switch; only when the owner told you to
 roadctl routine launch <id> [--json]   read only: the argv, stdin, environment names and timeout that start the routine's agent, from the routine and the local launch template (see Launch description)
@@ -474,6 +475,8 @@ The shipped example: [`examples/routines/watchdog.md`](../examples/routines/watc
 `calendar: mon-fri 09:00,14:00 tz=Europe/Moscow` sets local slots; `routine new` accepts `--calendar` with or without `--every`. Each elapsed slot since the last run or a limits/unreachable skip makes one check due, with missed slots coalesced. At a repeated DST wall time only the first occurrence fires; a nonexistent wall time fires at the end of the gap. Diagnostics show the next slot and the count of missed slots, capped to the last 370 days.
 
 Use `--diagnostics` with `routine list`, `routine next`, `routine show` or `project snapshot` to include trigger and timing details for an every-only routine; its default output stays unchanged.
+
+`routine run-now ID` requests a local check and attempts it immediately through the ordinary tick, limits, local launch template and supervisor. It uses the routine's agent, model, environment and approved scope; HOLD, pause, reserve, an unreachable environment or a live run still stop it. A refused attempt leaves the request due for a later eligible check.
 
 **Looking.** `roadctl routine list [--all] [--json]` prints, per routine: id, on/off, every, agent, model, env, last run and result, `due` or `not due`, and why it would not run now (`missing model`, `not approved`, `disabled`, `board switch off`, `outside hours`, `duplicate id`, `invalid: ...`); `--all` covers every board. While the machine is paused the output starts with the `PAUSED ...` line (`--json`: a `pause` object in every row), because nothing starts here whatever `due` says. `roadctl routine show <id>` adds the header and the Goal, Steps, May write and Escalate text, which is data for whoever runs the routine. `roadctl autonomy` lists the routines with their run state under the card queue, `brief` and `status` have one line (`ROUTINES switch on | 2 routine(s), 1 on, due now 1`) only when routines exist, and `BOARD.md` has a short `Routines` section with static facts only (no last run, so a run never makes it out of date).
 

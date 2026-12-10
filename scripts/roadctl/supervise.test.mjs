@@ -254,6 +254,9 @@ test('P5.4 a3/a7: a timeout holds the routine (last_reason timeout); an external
   assert.doesNotMatch(r.roadctl(['tick', '--as', ME, '--routine', 'mr-ext', '--no-pull']).stdout, /^RUN /m, 'observation cannot retry an unknown external result');
   r.ok(['routine', 'due', 'mr-ext', '--board', r.board]);
   assert.doesNotMatch(r.roadctl(['tick', '--as', ME, '--routine', 'mr-ext', '--no-pull']).stdout, /^RUN /m, 'manual due cannot retry an unknown external result');
+  const held = r.routineText('mr-ext');
+  assert.equal(r.roadctl(['routine', 'run-now', 'mr-ext', '--board', r.board]).status, 4);
+  assert.equal(r.routineText('mr-ext'), held, 'run-now does not change HOLD, approval, agent or model');
 }));
 
 test('P5.2 a14: ROADCTL_RUN_ID reaches the command (the fake claude sees it); native Windows is refused with an explanation', NEEDS, withRig(async (r) => {

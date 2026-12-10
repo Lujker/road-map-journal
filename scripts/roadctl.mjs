@@ -48,7 +48,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 let dependencyBasis, ruleContent, ruleDependencySatisfied;
 try {
@@ -4275,7 +4275,7 @@ export function routineObserve(board, id, { as, input, env = process.env, io = {
 }
 
 /** `roadctl routine ...`. Needs its own board lookup because `list --all` covers every board. */
-export function routineCommand(flags, args, io, env = process.env) {
+export async function routineCommand(flags, args, io, env = process.env) {
   const out = (s) => io.out(`${s}\n`);
   const sub = args[1] ?? 'list';
   const one = () => {
@@ -4320,6 +4320,41 @@ export function routineCommand(flags, args, io, env = process.env) {
     requestRoutineDue(board, r, env);
     out(`${args[2]}: due on this machine; ordinary gates still apply`);
     return 0;
+  }
+  if (sub === 'run-now') {
+    if (!args[2]) throw new Error('usage: roadctl routine run-now <id>');
+    const board = one();
+    const r = findRoutine(board, args[2]);
+    if (board.routines.filter((x) => x.header.id === r.header.id).length !== 1) throw new Error('duplicate routine id');
+    requestRoutineDue(board, r, env);
+    let tick;
+    const tickIo = { out: () => {}, err: io.err };
+    const code = await tickCommand({ as: r.header.agent, routine: r.header.id, 'no-pull': true, _boardDirs: [board.dir] }, ['tick'], tickIo, env, (value) => { tick = value; });
+    if (code !== 0 || !tick?.items.some((item) => item.kind === 'RUN' && item.id === r.header.id)) {
+      io.err(`roadctl routine run-now: not started (${tick?.decision ?? 'blocked'})\n`);
+      return code || 4;
+    }
+    const launch = MODULE_REG.commands.launch;
+    if (!launch) throw new Error('launch module unavailable');
+    let json = '';
+    const launchIo = { out: (s) => { json += s; }, err: io.err };
+    const launchCode = launch.run({ flags: { routine: r.header.id, board: board.dir, json: true }, args: ['launch'], rest: [], io: launchIo, out: (s) => { json += `${s}\n`; }, env, api: moduleApi(), modules: MODULE_REG.modules });
+    if (launchCode !== 0) return launchCode;
+    const d = JSON.parse(json);
+    const item = tick.items.find((candidate) => candidate.kind === 'RUN' && candidate.id === r.header.id);
+    const current = findRoutine(loadBoard(board.dir), r.header.id).header;
+    if (d.agent !== r.header.agent || d.model !== r.header.model || d.reasons?.length || current.env !== item.routine.env || current.approved !== r.header.approved) throw new Error('routine changed or is no longer allowed');
+    const limits = await checkLimits(d.agent, loadRegistry(env), { env });
+    if (limits.code !== 0) { io.err(`roadctl routine run-now: ${limits.message}\n`); return limits.code; }
+    if (limits.provider !== tick.limits.provider) throw new Error('provider changed since tick');
+    const keep = new Set(['HOME', 'PATH', 'LANG', 'XDG_STATE_HOME', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'ROADCTL_WORKSPACE', 'ROADCTL_REGISTRY', 'ROADCTL_NOW', 'ROADCTL_DATE', 'ROADCTL_HOST', ...(d.env ?? [])]);
+    const runEnv = Object.fromEntries(Object.entries(env).filter(([name]) => keep.has(name)));
+    runEnv.ROADCTL_UNATTENDED = '1';
+    const result = spawnSync(process.execPath, [fileURLToPath(import.meta.url), ...d.supervise_argv, ...d.argv], { input: d.stdin, encoding: 'utf8', env: runEnv });
+    if (result.stdout) io.out(result.stdout);
+    if (result.stderr) io.err(result.stderr);
+    if (result.error) throw result.error;
+    return result.status ?? 1;
   }
   if (sub === 'new') {
     if (!args[2]) throw new Error(ROUTINE_USAGE);
@@ -4593,7 +4628,7 @@ export const COMMANDS = {
   routine: {
     group: 'Delegate', effect: 'git', owner: { sub: ['on', 'off', 'resume', 'promote'] }, summary: 'recurring routines (list, show, launch read; new, on, off, resume write; done, observe git)',
     purpose: 'Recurring, mostly mechanical project tasks (collect merge request, issue or message state, watch servers) in board/routines/<id>.md. Each has an executor the owner names when creating it: agent, model and env are REQUIRED; a routine without any of them never runs. A routine runs only when the board switch autonomy.routines is on (roadctl autonomy routines on), the routine is enabled, approved, due (no last_run, or now is at least last_run + every) and inside its optional hours window (header hours: days and times, local time or tz=ZONE; outside it list says "outside hours"); roadctl tick --as AGENT then offers it as RUN to that agent only. After K consecutive failed runs (or a started external run without a result, or an aborted run) the routine is HOLD: tick offers no RUN until the owner runs roadctl routine resume (P5.4). list shows every routine with its run state and why it would not run now (--all: every board); show prints one routine. new creates a routine from a template, switched off and not approved. on and off are the owner\'s switch: on records the approval (default scope read+board, --source required) and, on a board that requires roadctl 0.6.0, a hash of the routine\'s content (approved_hash): a routine edited afterwards (Steps, agent, every, scope, ...) is "changed after approval" and does not run until the owner runs on again (notify, enabled, last_* and the Log are outside the hash); on refuses without agent, model and env; only when the owner told you to. resume clears a HOLD and the failure counter; only the owner. done is for the routine\'s own agent: sets last_run and last_result, appends a Log line (up to 1500 characters, the last 50 lines are kept) and commits and pushes ONLY that file, like report (offline it stays local; a conflict is applied again on the server file). The routine text is the owner\'s instruction within the approved scope (default: read external systems, write the board); hand over with roadctl delegate or a question for the owner, as its Escalate section says. observe is the model-free close for a watchdog script (agent of the `script` role, `model: none`): it reads JSON facts on stdin, records the run through the same publish path as done, and hands the problem keys to digest (one message per key; the snapshot observe.state.json is local machine state).',
-    usage: ['roadctl routine list [--all] [--json]', 'roadctl routine next [--all] [--json]', 'roadctl routine show <id> [--json]', 'roadctl routine due <id>', 'roadctl routine new <id> "title" --agent A --model M --env E --every 2h [--hours "mon-fri 09:00-19:00 tz=Europe/Moscow"]', 'roadctl routine on <id> --by NAME [--scope read+board[+external]] [--source REF]   (only when the owner told you to)', 'roadctl routine off <id> --by NAME   (only when the owner told you to)', 'roadctl routine launch <id> [--json]   (read only: the argv, stdin and timeout to start the agent; docs/roadctl.md, Launch description)', 'roadctl routine done <id> --as AGENT --result ok|escalated|failed "summary" [--json]', 'roadctl routine observe <id> --as AGENT [--confirm-after N] [--heartbeat DUR] [--json]   (stdin: {"problems":[{"key":"...","text":"..."}],"did":"..."}; the model-free watchdog run; a problem is confirmed, and one is gone, after N observations in a row, default 1)', 'roadctl routine resume <id> --by NAME   (only when the owner told you to; lifts a HOLD and clears the failure counter)'],
+    usage: ['roadctl routine list [--all] [--json]', 'roadctl routine next [--all] [--json]', 'roadctl routine show <id> [--json]', 'roadctl routine due <id>', 'roadctl routine run-now <id>', 'roadctl routine new <id> "title" --agent A --model M --env E --every 2h [--hours "mon-fri 09:00-19:00 tz=Europe/Moscow"]', 'roadctl routine on <id> --by NAME [--scope read+board[+external]] [--source REF]   (only when the owner told you to)', 'roadctl routine off <id> --by NAME   (only when the owner told you to)', 'roadctl routine launch <id> [--json]   (read only: the argv, stdin and timeout to start the agent; docs/roadctl.md, Launch description)', 'roadctl routine done <id> --as AGENT --result ok|escalated|failed "summary" [--json]', 'roadctl routine observe <id> --as AGENT [--confirm-after N] [--heartbeat DUR] [--json]   (stdin: {"problems":[{"key":"...","text":"..."}],"did":"..."}; the model-free watchdog run; a problem is confirmed, and one is gone, after N observations in a row, default 1)', 'roadctl routine resume <id> --by NAME   (only when the owner told you to; lifts a HOLD and clears the failure counter)'],
     flags: [ALL('list routines of'), ['--diagnostics', 'include trigger timing for every-only routines'], ['--agent A / --model M / --env E', 'new: the executor (an agent name like claude-code@work-notebook, a model like claude-haiku-5-5, an environment like Work-notebook-wsl); all three are required, ask the owner, never guess'], ['--confirm-after N / --heartbeat DUR', 'observe: a problem is published, and one is gone, after N observations in a row (default 1); an unchanged set is not a board commit until the committed last_run is older than DUR (default: every run is a commit)'], ['--every SPAN', 'new: how often it is due: 30m, 2h, 1d (at least 5m)'], ['--calendar SPEC', 'new: local calendar slots, optionally with tz=ZONE; may replace --every'], ['--hours H', 'new: the time window in which it may run: DAYS HH:MM-HH:MM[ tz=ZONE], for example "mon-fri 09:00-19:00" or "daily 08:00-23:00 tz=Europe/Moscow" (default: any time; local time of this machine without tz)'], ['--by NAME', 'on, off, resume: the owner who decided'], ['--scope S', 'on: read+board (default) or read+board+external'], ['--source REF', 'on: where the owner said so (required when no approval is recorded yet)'], ['--as AGENT', 'done, observe: the routine\'s own agent'], ['--result R', 'done: ok, escalated or failed'], J],
     examples: ['roadctl routine list', 'roadctl routine new mr-status "Collect MR and issue status" --agent claude-code@work-notebook --model claude-haiku-5-5 --env Work-notebook-wsl --every 2h', 'roadctl routine on mr-status --by Lujker --source "chat 2026-11-12"', 'roadctl routine done mr-status --as claude-code@work-notebook --result ok "3 cards updated, nothing to hand over"', 'roadctl routine resume mr-status --by Lujker'],
     changes: 'list, show, launch: nothing. new: creates board/routines/<id>.md. on, off, resume: the enabled (and approved), or the hold and fails headers, and one Log line of that routine file (not committed: run roadctl save). done and observe: the last_run, last_result (and last_reason, fails, hold) headers and one Log line of that file, then a git commit and push of that file only (needs the network; offline keeps the commit local); observe also keeps observe.state.json in the machine state directory.', exits: '0 ok (done: recorded or recorded-local; observe: the same); 1 refused (on: missing agent, model or env; done, observe: not the routine\'s agent) or failed; 2 usage error, missing agent/model/env on new, unknown routine or no board found',
