@@ -3781,7 +3781,10 @@ function manualDue(board, id, lastRun, env) {
     if (state.v === 1 && state.during_run) {
       const runs = manualRuns(board, id, env);
       const i = runs.findIndex((r) => r.run_id === state.during_run);
-      return i >= 0 && !runs.slice(i + 1).some((r) => r.started);
+      if (i >= 0) return !runs.slice(i + 1).some((r) => r.started);
+      const log = findRoutine(board, id).log.filter((entry) => entry.text.startsWith('RUN '));
+      const index = log.findIndex((entry) => entry.text.includes(`[run=${state.during_run} `) || entry.text.includes(`[run=${state.during_run}]`));
+      return index >= 0 && index === log.length - 1;
     }
     return state.v === 1 && state.last_run === (lastRun ?? null);
   } catch { return false; }

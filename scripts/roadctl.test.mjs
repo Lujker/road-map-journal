@@ -2901,7 +2901,11 @@ test('pending recheck survives two ledger rotations', LSKIP, () => {
   routineOn(t);
   assert.equal(t.bcli(['run', 'begin', 'mr-status', '--as', ME], { ROADCTL_NOW: '2026-11-11T09:00:00Z' }).status, 0);
   assert.equal(t.bcli(['routine', 'due', 'mr-status'], { ROADCTL_NOW: '2026-11-11T09:01:00Z' }).status, 0);
+  const pendingDir = path.join(t.sb.state, 'road-map-journal', 'routine-due');
+  const pendingFile = path.join(pendingDir, fs.readdirSync(pendingDir).find((f) => f.endsWith('.json')));
+  const beforeResult = fs.readFileSync(pendingFile);
   assert.equal(t.bcli(['routine', 'done', 'mr-status', '--as', ME, '--result', 'ok', 'checked'], { ROADCTL_NOW: '2026-11-11T09:02:00Z' }).status, 0);
+  fs.writeFileSync(pendingFile, beforeResult); // result was recorded, but the process died before updating the signal
   const ledger = path.join(t.sb.state, 'road-map-journal', 'runs.jsonl');
   assert.equal(rotateIfLarge(ledger, 0), true);
   fs.writeFileSync(ledger, '{}\n');
