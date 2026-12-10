@@ -1,3 +1,4 @@
+import { takeoverPending } from './takeover.mjs';
 // Run supervisor (P5.2): `roadctl supervise (--routine ID | --card ID | --orchestrator) --as AGENT [--timeout 30m] [--detach] -- COMMAND...`.
 // One run of a command at a time per key (a routine of a project, a card of a project, the orchestrator of an agent), for the WHOLE run:
 //   - the lock is a file of the machine state directory taken with the shared helper (state.mjs `acquireLock`), content = the pid of the supervisor,
@@ -330,6 +331,7 @@ function recheck(ctx, t, board, dir, now) {
   if (s?.stopped) return { code: EXIT.notStarted, text: `stopped on this machine ${s.reason ?? `after ${s.n} runs in a row without a written result`} (${key}); look at roadctl runs, then roadctl supervise <the same selector> --as AGENT --reset` };
   if (s?.until && now < Date.parse(s.until)) return { code: EXIT.notStarted, text: `backing off until ${s.until} after a run whose result could not be written (${key})` };
   if (!board) return null;
+  if (t.kind === 'task' && takeoverPending(board)) return { code: EXIT.notStarted, text: 'project takeover requested; development cannot start' };
   const needs = api.boardRequires(board.config);
   if (needs) return { code: EXIT.notStarted, text: needs };
   if (t.kind === 'routine') {
@@ -488,7 +490,7 @@ async function runLocked(ctx, a, t, bdir, dir, lock, started) {
   let board = bdir ? api.loadBoard(bdir) : null; // the board is read again: it may have changed since `tick`
   const localBoard = Boolean(board && ['no-git', 'no-remote'].includes(api.syncState(board).state));
   const localAuto = Boolean(localBoard && ctx.flags['auto-profile']);
-  if (board && ctx.flags['auto-profile'] && !localAuto) {
+  if (board && t.kind === 'task' && !localBoard) {
     const pulled = api.pullBoard(board);
     if (!['pulled', 'up-to-date'].includes(pulled.status)) return { code: EXIT.notStarted, text: `cannot confirm the shared assignment: ${pulled.message}` };
     board = api.loadBoard(bdir);

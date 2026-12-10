@@ -44,6 +44,7 @@
 // Global: --board <dir>, --project NAME, --date YYYY-MM-DD, --json (lint). Exit codes: 0 ok, 1 findings/refusal, 2 usage/error, 3 limits unknown (limits --check only).
 
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { takeoverPending } from './roadctl/takeover.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -1852,6 +1853,7 @@ export function parseLease(s = '2h') {
 
 /** Look at the delegation of a card and say whether `as` (an executor, a profile or `orchestrator/profile`) may claim it now. */
 function claimable(board, c, as, reg) {
+  if (takeoverPending(board)) return { reasons: ['project takeover requested'] };
   const info = delegationInfo(c);
   if (!info.present) return { reasons: ['the card has no delegation'] };
   if (info.errors.length) return { reasons: [`the delegation is malformed (${info.errors[0]}); run roadctl lint`] };

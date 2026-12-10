@@ -1228,6 +1228,30 @@ test('tasks --all covers every board of the workspace', () => {
 
 // the claim race and offline behavior against a local bare repository with two clones
 
+test('P5.61: takeover request blocks development but leaves a light routine', () => {
+  const p = pair(), env = { ROADCTL_REGISTRY: NOREG, ROADCTL_NOW: T0, XDG_STATE_HOME: path.join(p.base, 'state') };
+  const run = (w, args) => p.run(w, args, '', env);
+  const cfg = path.join(p.bd(p.a), 'config.json');
+  fs.writeFileSync(cfg, JSON.stringify({ ...JSON.parse(fs.readFileSync(cfg, 'utf8')), requires: '0.6.0' }));
+  for (const args of [['delegate', 'W-3', '--to', 'worker', '--by', ME], ['routine', 'new', 'watch', 'Watch', '--agent', CODEX, '--model', 'none', '--env', 'local', '--every', '2h'], ['routine', 'on', 'watch', '--by', 'Owner', '--source', 'test'], ['autonomy', 'routines', 'on', '--by', 'Owner'], ['save']]) {
+    const r = run(p.a, args); assert.equal(r.status, 0, r.stderr + r.stdout);
+  }
+  assert.equal(run(p.b, ['pull']).status, 0);
+  assert.ok(rc.tickItems('my-app', rc.loadBoard(p.bd(p.a)), CODEX).some((i) => i.kind === 'TAKE'));
+  const request = run(p.b, ['takeover', 'request', '--to', 'owner', '--by', 'owner']);
+  assert.equal(request.status, 0, request.stdout + request.stderr);
+  const marker = path.join(p.base, 'writer');
+  const start = cli(p.a, ['supervise', '--card', 'W-3', '--as', CODEX, '--board', p.bd(p.a), '--', process.execPath, '-e', `require('fs').writeFileSync(${JSON.stringify(marker)},'started')`], '', env);
+  assert.equal(start.status, 4, start.stderr + start.stdout);
+  assert.equal(fs.existsSync(marker), false);
+  const items = rc.tickItems('my-app', rc.loadBoard(p.bd(p.a)), CODEX);
+  assert.ok(!items.some((i) => ['TAKE', 'START'].includes(i.kind)));
+  assert.ok(items.some((i) => i.kind === 'RUN' && i.id === 'watch'));
+  const routineMarker = path.join(p.base, 'routine');
+  cli(p.a, ['supervise', '--routine', 'watch', '--as', CODEX, '--board', p.bd(p.a), '--', process.execPath, '-e', `require('fs').writeFileSync(${JSON.stringify(routineMarker)},'ran')`], '', env);
+  assert.equal(fs.readFileSync(routineMarker, 'utf8'), 'ran');
+});
+
 test('P5.61: two clones with the same agent start only one writer', async () => {
   const p = pair();
   const env = { ROADCTL_REGISTRY: NOREG, ROADCTL_NOW: T0 };
