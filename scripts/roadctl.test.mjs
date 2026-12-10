@@ -2872,7 +2872,9 @@ test('routine due wakes tick without clearing HOLD', LSKIP, () => {
   const time = { ROADCTL_NOW: '2026-11-11T09:30:00Z' };
   assert.equal(t.run(ME, [], time).status, 4);
   redit(t.c.board, 'mr-status', (s) => s.replace('enabled: true', 'enabled: true\nhold: unknown outcome'));
+  const held = fs.readFileSync(rfile(t.c.board), 'utf8');
   assert.equal(t.bcli(['routine', 'due', 'mr-status'], time).status, 0);
+  assert.equal(fs.readFileSync(rfile(t.c.board), 'utf8'), held, 'manual due changes no approval, identity or HOLD');
   assert.equal(t.run(ME, [], time).status, 4);
   assert.match(fs.readFileSync(rfile(t.c.board), 'utf8'), /hold: unknown outcome/);
   redit(t.c.board, 'mr-status', (s) => s.replace('\nhold: unknown outcome', ''));
