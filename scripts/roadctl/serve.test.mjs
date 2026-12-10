@@ -33,6 +33,13 @@ test('P5.60 a3: clearing global pause keeps project routine paused after restart
     r = cli('machine', 'preview', '--json'); assert.equal(r.status, 0, r.stderr);
     const preview = JSON.parse(r.stdout); assert.equal(preview.pauses.global.paused, false); assert.equal(preview.pauses.local.paused, true); assert.equal(preview.projects[0].pause.paused, true);
     r = cli('serve', '--once'); assert.equal(r.status, 6, r.stderr + r.stdout);
+    const marker = path.join(dir, 'manual');
+    const manual = `require('fs').writeFileSync(${JSON.stringify(marker)}, 'done'); require('child_process').spawnSync(process.execPath, [${JSON.stringify(ROADCTL)}, 'run', 'done', '--as', 'worker@test', '--result', 'ok', '--did', 'manual'], {env:process.env})`;
+    r = cli('supervise', '--orchestrator', '--as', 'worker@test', '--while-paused', '--', process.execPath, '-e', manual);
+    assert.equal(r.status, 0, r.stderr + r.stdout); assert.equal(fs.readFileSync(marker, 'utf8'), 'done');
+    r = spawnSync(process.execPath, [ROADCTL, 'supervise', '--orchestrator', '--as', 'worker@test', '--while-paused', '--', 'true'], { cwd: dir, env: { ...env, ROADCTL_UNATTENDED: '1' }, encoding: 'utf8' }); assert.notEqual(r.status, 0); assert.match(r.stderr, /unattended/);
+    r = cli('pause', 'status', '--json'); assert.equal(JSON.parse(r.stdout).paused, true);
+    r = cli('serve', '--once'); assert.equal(r.status, 6);
     r = cli('resume'); assert.equal(r.status, 0, r.stderr);
     r = cli('serve', '--once', '--json'); assert.equal(r.status, 0, r.stderr + r.stdout); assert.deepEqual(JSON.parse(r.stdout).started, []);
     r = cli('serve', '--once', '--json'); assert.equal(r.status, 0, r.stderr + r.stdout); assert.deepEqual(JSON.parse(r.stdout).started, []);
