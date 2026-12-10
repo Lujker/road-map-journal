@@ -1252,6 +1252,27 @@ test('P5.61: takeover request blocks development but leaves a light routine', ()
   assert.equal(fs.readFileSync(routineMarker, 'utf8'), 'ran');
 });
 
+test('P5.61: stale takeover commands cannot cancel a newer recipient', () => {
+  const p = pair(), env = { ROADCTL_REGISTRY: NOREG, ROADCTL_NOW: T0 };
+  const run = (w, args) => p.run(w, args, '', env);
+  assert.equal(run(p.a, ['delegate', 'W-3', '--to', 'worker', '--by', ME]).status, 0);
+  assert.equal(run(p.a, ['save']).status, 0);
+  assert.equal(run(p.a, ['takeover', 'request', '--to', 'first', '--by', 'owner']).status, 0);
+  assert.equal(run(p.b, ['pull']).status, 0);
+  const old = out(run(p.b, ['takeover', 'show'])).hash;
+  assert.equal(run(p.a, ['takeover', 'request', '--to', 'first', '--by', 'owner']).status, 0);
+  assert.equal(run(p.a, ['takeover', 'change', '--to', 'second', '--by', 'owner', '--hash', old]).status, 0);
+  assert.equal(run(p.b, ['takeover', 'cancel', '--by', 'owner', '--hash', old]).status, 1);
+  assert.equal(run(p.b, ['takeover', 'change', '--to', 'third', '--by', 'owner', '--hash', old]).status, 1);
+  const current = out(run(p.b, ['takeover', 'show']));
+  assert.equal(current.to, 'second');
+  assert.ok(!rc.tickItems('my-app', rc.loadBoard(p.bd(p.b)), CODEX).some((i) => i.kind === 'TAKE'));
+  assert.equal(run(p.b, ['takeover', 'cancel', '--by', 'owner', '--hash', current.hash]).status, 0);
+  assert.ok(rc.tickItems('my-app', rc.loadBoard(p.bd(p.b)), CODEX).some((i) => i.kind === 'TAKE'));
+  assert.equal(out(run(p.a, ['takeover', 'show'])).state, 'cancelled');
+  assert.ok(!fs.existsSync(path.join(p.bd(p.b), 'pause.json')));
+});
+
 test('P5.61: two clones with the same agent start only one writer', async () => {
   const p = pair();
   const env = { ROADCTL_REGISTRY: NOREG, ROADCTL_NOW: T0 };
