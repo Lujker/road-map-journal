@@ -92,6 +92,8 @@ test('run-now uses the approved routine identity and local launch template', FAK
   r.routine();
   const file = path.join(r.board, 'routines', 'mr-status.md');
   const before = fs.readFileSync(file, 'utf8');
+  const provider = () => JSON.parse(r.ok(['limits', '--check', ME, '--json']).stdout).provider;
+  assert.equal(provider(), 'claude');
   const marker = path.join(r.dir, 'started');
   const stub = path.join(r.dir, 'routine.cjs');
   fs.writeFileSync(stub, `const fs=require('fs'),cp=require('child_process'); fs.writeFileSync(${JSON.stringify(marker)},process.argv[2]); const r=cp.spawnSync(process.execPath,[${JSON.stringify(SELF)},'routine','done','mr-status','--as',${JSON.stringify(ME)},'--result','ok','checked','--board',${JSON.stringify(r.board)}],{env:process.env}); process.exit(r.status);`);
@@ -104,6 +106,7 @@ test('run-now uses the approved routine identity and local launch template', FAK
   assert.equal(result.status, 0, result.stderr + result.stdout);
   assert.equal(fs.readFileSync(marker, 'utf8'), 'haiku');
   const after = fs.readFileSync(file, 'utf8');
+  assert.equal(provider(), 'claude');
   for (const key of ['agent', 'model', 'env', 'approved', 'approved_hash']) assert.equal(after.match(new RegExp(`^${key}: .*`, 'm'))?.[0], before.match(new RegExp(`^${key}: .*`, 'm'))?.[0], key);
 }));
 
