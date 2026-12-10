@@ -110,6 +110,20 @@ test('run-now uses the approved routine identity and local launch template', FAK
   for (const key of ['agent', 'model', 'env', 'approved', 'approved_hash']) assert.equal(after.match(new RegExp(`^${key}: .*`, 'm'))?.[0], before.match(new RegExp(`^${key}: .*`, 'm'))?.[0], key);
 }));
 
+test('run-now supports a model-free script routine without a provider probe', FAKES_SKIP, withRig((r) => {
+  const agent = 'cron:watch@home-wsl';
+  fs.writeFileSync(r.env.ROADCTL_REGISTRY, JSON.stringify({ version: 1, roles: {}, agents: { [agent]: { host: 'script', roles: [] } } }));
+  r.ok(['routine', 'new', 'watch', 'Watch', '--agent', agent, '--model', 'none', '--env', 'laptop', '--every', '2h', '--board', r.board]);
+  r.ok(['routine', 'on', 'watch', '--by', 'Owner', '--source', 'chat', '--board', r.board]);
+  r.ok(['autonomy', 'routines', 'on', '--by', 'Owner', '--board', r.board]);
+  const stub = path.join(r.dir, 'watch.cjs');
+  fs.writeFileSync(stub, `const cp=require('child_process'); const r=cp.spawnSync(process.execPath,[${JSON.stringify(SELF)},'routine','done','watch','--as',${JSON.stringify(agent)},'--result','ok','checked','--board',${JSON.stringify(r.board)}],{env:process.env}); process.exit(r.status);`);
+  r.writeConductor({ version: 1, templates: { [agent]: { argv: [process.execPath, stub] } }, profiles: {} });
+  const result = r.roadctl(['routine', 'run-now', 'watch', '--board', r.board]);
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.equal(readCalls(r.log, 'claude').length, 0);
+}));
+
 test('opt-in supervised escalation binds a checkpoint, spends one measured budget and survives ledger rotation', FAKES_SKIP, withRig((r) => {
   assert.equal(spawnSync('git', ['init', '-q'], { cwd: r.ws }).status, 0);
   fs.writeFileSync(r.env.ROADCTL_REGISTRY, JSON.stringify({ version: 1, agents: { [ME]: { host: 'claude-code', roles: ['worker'] }, 'owner@local': { host: 'claude-code', roles: ['orchestrator'] } } }));

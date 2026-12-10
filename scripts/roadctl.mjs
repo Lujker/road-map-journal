@@ -4261,10 +4261,14 @@ export function routineObserve(board, id, { as, input, env = process.env, io = {
   const quiet = heartbeatMs !== null && state.routines[skey]?.sig === sig && r.header.last_result === 'ok' && Number.isFinite(gitRun) && nowMs() - gitRun < heartbeatMs;
   const res = routineDoneWithHooks(board, id, { as, result: 'ok', text: did, flags: { did: [did], problem: fields.map((p) => `unknown: ${p.key}: ${sanitizeText(p.text, 160)}`) }, env, io, quiet });
   if (['recorded', 'recorded-local'].includes(res.r.status)) {
-    if (state.routines[skey]?.sig !== undefined && state.routines[skey].sig !== sig) {
-      for (const target of board.routines.filter((x) => x.header.observe_from === id && x.header.id !== id)) requestRoutineDue(board, target, env, 'observation');
+    const subscriptions = {};
+    for (const target of board.routines.filter((x) => x.header.observe_from === id && x.header.id !== id)) {
+      const binding = target.header.approval_id ?? target.header.approved_hash ?? target.header.approved ?? '';
+      const prior = state.routines[skey]?.subscriptions?.[target.header.id];
+      if (prior && prior.binding === binding && prior.sig !== sig) requestRoutineDue(board, target, env, 'observation');
+      subscriptions[target.header.id] = { binding, sig };
     }
-    state.routines[skey] = { v: 1, problems: next, sig, last_observed: now };
+    state.routines[skey] = { v: 1, problems: next, sig, last_observed: now, ...(Object.keys(subscriptions).length ? { subscriptions } : {}) };
     try {
       writeObserveState(env, state);
     } catch {
@@ -4344,9 +4348,11 @@ export async function routineCommand(flags, args, io, env = process.env) {
     const item = tick.items.find((candidate) => candidate.kind === 'RUN' && candidate.id === r.header.id);
     const current = findRoutine(loadBoard(board.dir), r.header.id).header;
     if (d.agent !== r.header.agent || d.model !== r.header.model || d.reasons?.length || current.env !== item.routine.env || current.approved !== r.header.approved) throw new Error('routine changed or is no longer allowed');
-    const limits = await checkLimits(d.agent, loadRegistry(env), { env });
-    if (limits.code !== 0) { io.err(`roadctl routine run-now: ${limits.message}\n`); return limits.code; }
-    if (limits.provider !== tick.limits.provider) throw new Error('provider changed since tick');
+    if (d.model !== 'none') {
+      const limits = await checkLimits(d.agent, loadRegistry(env), { env });
+      if (limits.code !== 0) { io.err(`roadctl routine run-now: ${limits.message}\n`); return limits.code; }
+      if (limits.provider !== tick.limits.provider) throw new Error('provider changed since tick');
+    }
     const keep = new Set(['HOME', 'PATH', 'LANG', 'XDG_STATE_HOME', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'ROADCTL_WORKSPACE', 'ROADCTL_REGISTRY', 'ROADCTL_NOW', 'ROADCTL_DATE', 'ROADCTL_HOST', ...(d.env ?? [])]);
     const runEnv = Object.fromEntries(Object.entries(env).filter(([name]) => keep.has(name)));
     runEnv.ROADCTL_UNATTENDED = '1';

@@ -110,6 +110,21 @@ test('observation reconciliation after sleep compares the last successful snapsh
   assert.equal(r.calls('claude').length, 0);
 });
 
+test('a newly subscribed target takes its own current baseline', FAKES_SKIP, () => {
+  const r = rig();
+  r.routine(ME, 'source');
+  assert.equal(r.observe('source', { problems: [] }).status, 0);
+  r.routine(ME, 'target');
+  const file = r.routineFile('target');
+  fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('every: 2h', 'every: 2h\nobserve_from: source'));
+  r.ok(['routine', 'done', 'target', '--as', ME, '--result', 'ok', 'baseline']);
+  const row = () => JSON.parse(r.ok(['routine', 'list', '--json']).stdout).find((x) => x.id === 'target');
+  assert.equal(r.observe('source', { problems: [{ key: 'first', text: 'first' }] }).status, 0);
+  assert.equal(row().due, false);
+  assert.equal(r.observe('source', { problems: [{ key: 'second', text: 'second' }] }).status, 0);
+  assert.equal(row().due, true);
+});
+
 test('simultaneous interval and event coalesce; events during a run request one recheck', FAKES_SKIP, () => {
   const r = rig();
   r.routine(ME, 'source');
