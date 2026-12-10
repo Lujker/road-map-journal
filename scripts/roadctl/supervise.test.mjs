@@ -217,11 +217,16 @@ test('P5.4 a3/a7: a timeout holds the routine (last_reason timeout); an external
   assert.match(r.routineText(), /^last_reason: timeout$/m, 'the supervisor sets the failure type');
   assert.match(r.routineText(), /^hold: timeout$/m, 'an aborted run is held at once');
   r.routine('mr-ext');
+  const extFile = path.join(r.board, 'routines', 'mr-ext.md');
+  fs.writeFileSync(extFile, r.routineText('mr-ext').replace('every: 2h', 'every: 2h\nonce_at: 2026-11-10T10:01:00Z'));
   r.ok(['routine', 'on', 'mr-ext', '--by', 'Owner', '--scope', 'read+board+external', '--source', 'chat 2026-11-13', '--board', r.board]);
   const e = r.roadctl(r.sup('mr-ext', ['sh', '-c', 'exit 0']));
   assert.equal(e.status, EXIT.failed);
   assert.match(r.routineText('mr-ext'), /^last_reason: failed$/m);
   assert.match(r.routineText('mr-ext'), /^hold: external run without a result$/m, 'a started external run without a result is never retried');
+  const rows = JSON.parse(r.roadctl(['routine', 'list', '--json', '--board', r.board], clock(shift(1))).stdout);
+  assert.equal(rows.find((row) => row.id === 'mr-ext').due, true);
+  assert.doesNotMatch(r.roadctl(['tick', '--as', ME, '--routine', 'mr-ext', '--no-pull'], clock(shift(1))).stdout, /^RUN /m, 'one-shot wake cannot retry an unknown external result');
   r.ok(['routine', 'due', 'mr-ext', '--board', r.board]);
   assert.doesNotMatch(r.roadctl(['tick', '--as', ME, '--routine', 'mr-ext', '--no-pull']).stdout, /^RUN /m, 'manual due cannot retry an unknown external result');
 }));
