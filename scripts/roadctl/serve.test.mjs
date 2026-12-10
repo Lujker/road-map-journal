@@ -337,7 +337,7 @@ test('P5.25 a5: TAKE checks the remote path before starting; local needs no ssh'
   assert.equal(calls.length, before);
 });
 
-test('P5.25 a5 CLI: executor uses the route from its actual prompt', { skip: process.platform === 'win32' }, () => {
+test('P5.25 a5 CLI: executor uses the route from its actual prompt', { skip: process.platform !== 'linux' && 'deferred ancestry requires Linux /proc' }, () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rc-route-cli-'));
   try {
     const workspace = path.join(dir, 'workspace');
@@ -374,7 +374,7 @@ test('P5.25 a5 CLI: executor uses the route from its actual prompt', { skip: pro
     fs.writeFileSync(cardPath, delegatedCard.replace('env: remote', 'env: local'));
     const cardProgram = `require('fs').writeFileSync(${JSON.stringify(marker)},'started')`;
     fs.writeFileSync(worker, `const fs=require('fs'),cp=require('child_process'); const child=cp.spawnSync(process.execPath,[${JSON.stringify(ROADCTL)},'supervise','--card','W-3','--as','claude-code@home-wsl','--board',${JSON.stringify(board)},'--',process.execPath,'-e',${JSON.stringify(cardProgram)}],{env:process.env,encoding:'utf8'}); fs.writeFileSync(${JSON.stringify(childResult)},JSON.stringify({status:child.status,stderr:child.stderr})); cp.spawnSync(process.execPath,[${JSON.stringify(ROADCTL)},'run','done','--as','claude-code@home-wsl','--result','ok','--did','fixture'],{env:process.env});`);
-    const nested = run(); assert.equal(nested.status, 0, nested.stderr + nested.stdout);
+    const nested = run(); assert.equal(nested.status, 1, nested.stderr + nested.stdout); assert.match(nested.stderr, /deferred card W-3 failed/);
     assert.ok(fs.existsSync(marker), `card executor did not start: ${fs.readFileSync(childResult, 'utf8')}`);
     fs.writeFileSync(worker, originalWorker);
     fs.unlinkSync(log); fs.writeFileSync(cardPath, delegatedCard.replace('env: remote', 'env: local'));

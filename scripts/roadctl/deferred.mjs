@@ -11,7 +11,7 @@
 //     it waits for the nested supervise, does no heavy work of its own.
 // A detached supervisor (ROADCTL_SUPERVISE_CHILD) and a manual supervisor are never deferred: the first could run
 // beside its parent, the second keeps its bounded wait. If the parent supervisor dies before the pickup, the item
-// is dropped by the stale purge and the board recovers the work (claim lease, handoff) like after any crash.
+// stays on disk for explicit reconciliation; it is not replayed automatically.
 import fs from 'node:fs';
 import path from 'node:path';
 import { ledgerPaths, readRuns, runKey } from './run-store.mjs';
@@ -63,7 +63,7 @@ const ppidOf = (pid) => {
 
 /** The nearest ancestor that supervises an active heavy run (source supervisor, model not `none`), or null. Read-only: a wrong or stale lock only fails to match. */
 export function ancestorHeavyRun(env = process.env) {
-  if (process.platform === 'win32') return null;
+  if (process.platform !== 'linux') return null;
   let dir;
   let locks;
   try {
@@ -110,13 +110,11 @@ export function collectDeferred(dir, runId) {
   return own.sort((a, b) => (a.at ?? '').localeCompare(b.at ?? '') || a.file.localeCompare(b.file));
 }
 
-/** Drop items whose run is no longer open and that no supervisor could still pick up (older than the takeover window). A load failure keeps everything. */
+/** Drop malformed stale items; valid assignments remain for reconciliation. */
 export function purgeDeferred(env, dir, { staleMs, now = Date.now() } = {}) {
   let names;
   try { names = fs.readdirSync(dir).filter((name) => ITEM_RE.test(name)); } catch { return; }
   if (!names.length) return;
-  let runs = null;
-  try { runs = readRuns(env); } catch { return; }
   for (const name of names) {
     const file = path.join(dir, name);
     let age;
@@ -124,7 +122,6 @@ export function purgeDeferred(env, dir, { staleMs, now = Date.now() } = {}) {
     if (age <= staleMs) continue; // fresh: a live supervisor may still pick it up
     let item = null;
     try { item = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { /* drop by age */ }
-    const rec = validItem(item) ? runs.get(item.parent) : null;
-    if (!rec || rec.outcome !== 'started') fs.rmSync(file, { force: true });
+    if (!validItem(item)) fs.rmSync(file, { force: true });
   }
 }

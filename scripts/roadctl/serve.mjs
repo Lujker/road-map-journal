@@ -149,7 +149,7 @@ export function machinePower(service, directory = '/sys/class/power_supply') {
   } catch { return { required: true, state: 'unknown', open: false }; }
 }
 
-function globalPause(service) {
+export function globalPause(service) {
   if (!service.global_pause_file) return { paused: false, configured: false };
   try {
     if (!fs.statSync(path.dirname(service.global_pause_file)).isDirectory()) throw new Error('global pause directory unavailable');
@@ -163,7 +163,7 @@ function globalPause(service) {
     return { paused: true, configured: true };
   }
 }
-const projectPaused = (board) => board.config.portfolio?.class === 'paused';
+export const projectPaused = (board) => board.config.portfolio?.class === 'paused';
 
 function machineCommand(ctx) {
   if (!['preview', 'projects', 'pause', 'resume'].includes(ctx.args[1]) || (ctx.args[1] !== 'projects' && ctx.args.length !== 2)) throw new Error('usage: roadctl machine preview [--json] | machine projects [NAME ...] | machine pause | machine resume');

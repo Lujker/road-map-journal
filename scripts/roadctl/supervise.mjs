@@ -11,7 +11,7 @@
 //     keeps a routine whose result cannot be written from being offered again on every tick.
 // POSIX only (WSL included). Real time is used for processes (pulse, grace, liveness); the times the ledger shows use `nowMs` (ROADCTL_NOW).
 // Node standard library only, no side effects at import.
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -418,24 +418,62 @@ const deferredLabel = (argv) => argv[0] === '--orchestrator' ? `orchestrator of 
  * Each is an ordinary supervise run (its own key lock, admission, limits, pause); its own timeout bounds it, and the lock keeps its pulse while it runs.
  * When the run was stopped (pause, TERM, timeout) nothing further starts from it: the items are dropped, the board recovers the work.
  */
-function runDeferredAssignments(ctx, dir, run_id, lock, { stopping, fatal }) {
+async function runDeferredAssignments(ctx, dir, run_id, lock, { stopping, fatal }) {
   const picked = [];
+  let failed = false;
   const items = collectDeferred(dir, run_id);
   const beat = items.length && !stopping && !fatal ? setInterval(() => lock.heartbeat(), knob(ctx.env, 'ROADCTL_SUPERVISE_HEARTBEAT_MS', 30000)) : null;
   try {
     for (const item of items) {
       if (stopping || fatal) { fs.rmSync(item.file, { force: true }); continue; }
       const label = deferredLabel(item.argv);
+      const cond = readConductor(ctx.env);
+      const service = cond.conductor?.service;
+      let blocked = cond.state !== 'ok' && cond.state !== 'missing' ? cond.reason : null;
+      if (!blocked && service) {
+        const { globalPause, machineWindow, machinePower, projectPaused } = await import('./serve.mjs');
+        try {
+          if (globalPause(service).paused) blocked = 'global pause';
+          else if (!machineWindow(service, ctx.api, ctx.env).open) blocked = 'outside machine hours';
+          else if (!machinePower(service, ctx.env.ROADCTL_POWER_SUPPLY_DIR).open) blocked = 'mains power unavailable';
+          else {
+            const i = item.argv.indexOf('--board');
+            if (i >= 0 && projectPaused(ctx.api.loadBoard(item.argv[i + 1]))) blocked = 'project pause';
+          }
+        } catch { blocked = 'machine policy unavailable'; }
+      }
+      const selector = item.argv.indexOf('--routine');
+      const boardAt = item.argv.indexOf('--board');
+      let modelFree = false;
+      if (selector >= 0 && boardAt >= 0) {
+        try { modelFree = ctx.api.routineRows(ctx.api.loadBoard(item.argv[boardAt + 1]), nowMs(ctx.env), ctx.env).find((row) => row.id === item.argv[selector + 1])?.model === 'none'; } catch { blocked ??= 'routine policy unavailable'; }
+      }
+      if (!blocked && service && !modelFree) {
+        const i = item.argv.indexOf('--as');
+        let reg = null; try { reg = ctx.api.loadRegistry(ctx.env); } catch { /* the limits check fails closed */ }
+        const limits = await ctx.api.checkLimits(item.argv[i + 1], reg, { env: ctx.env });
+        if (limits.code !== 0) blocked = `limits: ${cleanText(limits.message, 120)}`;
+      }
+      if (blocked) { failed = true; picked.push(`deferred ${label} waiting: ${blocked}`); continue; }
       const { ROADCTL_RUN_ID: _id, ROADCTL_SUPERVISE_CHILD: _child, ROADCTL_CARD_SHIFT: _shift, ...itemEnv } = ctx.env;
-      const r = spawnSync(process.execPath, [ROADCTL, 'supervise', ...item.argv], { cwd: item.cwd, input: item.stdin ?? '', env: itemEnv, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });
+      const r = await new Promise((resolve) => {
+        const child = spawn(process.execPath, [ROADCTL, 'supervise', ...item.argv], { cwd: item.cwd, env: itemEnv, stdio: ['pipe', 'pipe', 'pipe'] });
+        let stdout = '', stderr = '', error = null;
+        child.stdout.on('data', (data) => { stdout = (stdout + data).slice(-4096); });
+        child.stderr.on('data', (data) => { stderr = (stderr + data).slice(-4096); });
+        child.on('error', (e) => { error = e; });
+        child.on('close', (status) => resolve({ status, error, stdout, stderr }));
+        child.stdin.on('error', () => {}); child.stdin.end(item.stdin ?? '');
+      });
       fs.rmSync(item.file, { force: true });
+      if (r.status !== 0) failed = true;
       picked.push(r.status === 0 ? `deferred ${label} ran ok` : `deferred ${label} failed (${r.error?.code ?? r.status ?? 'signal'}): ${cleanText(r.stderr || r.stdout || 'no output', 120)}`);
     }
   } finally {
     if (beat) clearInterval(beat);
     purgeDeferred(ctx.env, dir, { staleMs: LOCK_STALE_MS, now: Date.now() });
   }
-  return picked;
+  return { picked, failed };
 }
 
 /** Everything after the lock is held. Returns { code, text, run_id?, outcome? }. `started(run_id)` is called when the command runs (a detached parent waits for it). */
@@ -702,9 +740,9 @@ async function runLocked(ctx, a, t, bdir, dir, lock, started) {
     }
   }
   if (!penalized) updateState(env, dir, (s) => { if (!s[key]?.stopped) delete s[key]; }); // a run that got to its end clears the count of orphans (a failed clear only leaves the old, stricter state)
-  const picked = runDeferredAssignments(ctx, dir, run_id, lock, { stopping, fatal });
+  const { picked, failed: deferredFailed } = await runDeferredAssignments(ctx, dir, run_id, lock, { stopping, fatal });
   if (picked.length) text += `; ${picked.join('; ')}`;
-  const code = ['ok', 'escalated'].includes(outcome) ? EXIT.ok : outcome === 'timeout' ? EXIT.timeout : outcome === 'aborted' ? EXIT.aborted : EXIT.failed;
+  const code = deferredFailed ? EXIT.failed : ['ok', 'escalated'].includes(outcome) ? EXIT.ok : outcome === 'timeout' ? EXIT.timeout : outcome === 'aborted' ? EXIT.aborted : EXIT.failed;
   if (lost.length) return { code: code === EXIT.ok ? EXIT.failed : code, text: `${text}; WARNING: ${lost.join('; ')}`, run_id, outcome, ...(unsaved ? { unsavedStop: lost.join('; ') } : {}) };
   return { code, text, run_id, outcome };
 }

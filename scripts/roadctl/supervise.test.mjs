@@ -14,6 +14,7 @@ import { tickJsonProblems } from '../testkit/tick-schema.mjs';
 import { clock, shift, T0, wallClock } from '../testkit/time.mjs';
 import { claudeResult, createRunLog, dropStaleGuard, EXIT, finishLock, inspectLock, LOG_KEEP_MS, pruneRunLogs, removeMarkedLock, superviseRun, takeDeadLock } from './supervise.mjs';
 import { recordSkip } from './run-store.mjs';
+import { purgeDeferred } from './deferred.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const scripts = path.join(here, '..');
@@ -24,6 +25,7 @@ const EXAMPLE = path.join(scripts, '..', 'examples', 'scheduler', 'supervised-ro
 const DOCS = fs.readFileSync(path.join(scripts, '..', 'docs', 'roadctl.md'), 'utf8');
 const ME = 'claude-code@home-wsl';
 const NEEDS = FAKES_SKIP;
+const DEFERRED_SKIP = { skip: process.platform !== 'linux' && 'deferred ancestry requires Linux /proc' };
 
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 const wait = async (fn, ms = 8000) => { const end = wallClock() + ms; let v = fn(); while (!v && wallClock() < end) { await new Promise((r) => setTimeout(r, 25)); v = fn(); } return v; }; // real time: a process
@@ -32,7 +34,8 @@ test('P5.60 a4: two processes cannot take the default last heavy slot', NEEDS, a
   const r = rig();
   try {
     const marker = path.join(r.dir, 'first-started'), second = path.join(r.dir, 'second-started');
-    const run = (agent, file) => ['supervise', '--orchestrator', '--as', agent, '--', process.execPath, '-e', `require('fs').writeFileSync(${JSON.stringify(file)}, 'started'); setTimeout(() => {}, 8000)`];
+    const release = path.join(r.dir, 'release');
+    const run = (agent, file) => ['supervise', '--orchestrator', '--as', agent, '--', process.execPath, '-e', `require('fs').writeFileSync(${JSON.stringify(file)}, 'started'); const t=setInterval(() => { if(require('fs').existsSync(${JSON.stringify(release)})) clearInterval(t); }, 25)`];
     const first = r.start(run('first@test', marker), { ROADCTL_UNATTENDED: '1' });
     assert.ok(await wait(() => fs.existsSync(marker)));
     const other = r.start(run('second@test', second), { ROADCTL_UNATTENDED: '1' });
@@ -43,7 +46,7 @@ test('P5.60 a4: two processes cannot take the default last heavy slot', NEEDS, a
     const spoof = path.join(r.dir, 'spoof-started');
     const forged = await r.start(run('forged@test', spoof), { ROADCTL_UNATTENDED: '1', ROADCTL_RUN_ID: parentId }).done;
     assert.notEqual(forged.code, 0); assert.equal(fs.existsSync(spoof), false, 'a copied run ID cannot take the occupied slot');
-    await first.done;
+    fs.writeFileSync(release, ''); await first.done;
   } finally { r.cleanup(); }
 });
 
@@ -75,7 +78,43 @@ test('P5.60 a4: configured two slots, manual waiter wins, and released slot is r
 const cardIds = (r, n = 1) => fs.readdirSync(path.join(r.board, 'cards'))
   .map((name) => /^id: (\S+)/m.exec(fs.readFileSync(path.join(r.board, 'cards', name), 'utf8'))?.[1]).filter(Boolean).slice(0, n);
 
-test('P5.60 a4: a nested card supervise is deferred to after the parent heavy run ends', NEEDS, async () => {
+test('P5.60 a4: global pause after deferral blocks the child', DEFERRED_SKIP, async () => {
+  const r = rig();
+  try {
+    const config = path.join(r.dir, 'config', 'road-map-journal'), pause = path.join(r.dir, 'global-pause.json'), marker = path.join(r.dir, 'ran');
+    fs.mkdirSync(config, { recursive: true }); fs.writeFileSync(path.join(config, 'conductor.json'), JSON.stringify({ templates: {}, service: { workspace: r.ws, global_pause_file: pause } }), { mode: 0o600 });
+    const [cardId] = cardIds(r), cardProgram = `require('fs').writeFileSync(${JSON.stringify(marker)},'ran')`;
+    const worker = `const fs=require('fs'),cp=require('child_process'); cp.spawnSync(process.execPath,[${JSON.stringify(SELF)},'supervise','--card',${JSON.stringify(cardId)},'--as','orch@test','--board',${JSON.stringify(r.board)},'--',process.execPath,'-e',${JSON.stringify(cardProgram)}],{env:process.env}); fs.writeFileSync(${JSON.stringify(pause)},'{"paused":true}'); cp.spawnSync('roadctl',['run','done','--as','orch@test','--result','ok','--did','dispatch'],{env:process.env});`;
+    const parent = r.start(['supervise', '--orchestrator', '--as', 'orch@test', '--', process.execPath, '-e', worker], { ROADCTL_UNATTENDED: '1' });
+    const result = await parent.done;
+    assert.equal(fs.existsSync(marker), false, result.err + result.out);
+    assert.notEqual(result.code, 0, 'a deferred child blocked by pause must not be reported as a successful turn');
+    assert.match(result.err, /global pause/);
+    const pending = fs.readdirSync(r.state).filter((name) => name.startsWith('deferred-')); assert.equal(pending.length, 1, 'blocked assignment remains available for reconciliation');
+    fs.rmSync(pause);
+    const withoutPause = worker.replace(`fs.writeFileSync(${JSON.stringify(pause)},'{"paused":true}');`, '');
+    const quota = await r.start(['supervise', '--orchestrator', '--as', 'orch@test', '--', process.execPath, '-e', withoutPause], { ROADCTL_UNATTENDED: '1' }).done;
+    assert.equal(fs.existsSync(marker), false, quota.err + quota.out); assert.notEqual(quota.code, 0); assert.match(quota.err, /limits/);
+  } finally { r.cleanup(); }
+});
+
+test('P5.60 a4: killed parent leaves deferred assignment for reconciliation', DEFERRED_SKIP, async () => {
+  const r = rig();
+  try {
+    const [cardId] = cardIds(r), queued = path.join(r.dir, 'queued'), ran = path.join(r.dir, 'ran');
+    const child = `require('fs').writeFileSync(${JSON.stringify(ran)},'ran')`;
+    const worker = `const fs=require('fs'),cp=require('child_process'); cp.spawnSync(process.execPath,[${JSON.stringify(SELF)},'supervise','--card',${JSON.stringify(cardId)},'--as','orch@test','--board',${JSON.stringify(r.board)},'--',process.execPath,'-e',${JSON.stringify(child)}],{env:process.env}); fs.writeFileSync(${JSON.stringify(queued)},'yes'); setInterval(()=>{},1000);`;
+    const parent = r.start(['supervise', '--orchestrator', '--as', 'orch@test', '--', process.execPath, '-e', worker], { ROADCTL_UNATTENDED: '1' });
+    assert.ok(await wait(() => fs.existsSync(queued)));
+    const group = sidecarOf(r).pgid;
+    parent.child.kill('SIGKILL'); await parent.done; process.kill(-group, 'SIGKILL');
+    purgeDeferred(r.env, r.state, { staleMs: 0, now: Date.now() + 1000 });
+    assert.equal(fs.existsSync(ran), false);
+    assert.equal(fs.readdirSync(r.state).filter((name) => name.startsWith('deferred-')).length, 1);
+  } finally { r.cleanup(); }
+});
+
+test('P5.60 a4: a nested card supervise is deferred to after the parent heavy run ends', DEFERRED_SKIP, async () => {
   const r = rig();
   try {
     const [cardId] = cardIds(r);
@@ -91,8 +130,8 @@ test('P5.60 a4: a nested card supervise is deferred to after the parent heavy ru
     assert.ok(alive(parent.child.pid));
     assert.ok(fs.readdirSync(r.state).some((n) => /^deferred-r-[0-9a-f]{12}-\d+\.json$/.test(n)), 'the assignment is recorded');
     const result = await parent.done;
-    assert.equal(result.code, 0, result.err + result.out);
-    assert.match(result.out, /deferred card /, 'the pickup of the deferred card is reported');
+    assert.equal(result.code, 1, result.err + result.out);
+    assert.match(result.err, /deferred card /, 'the failed deferred card is reported');
     assert.ok(await wait(() => fs.existsSync(marker)));
     assert.equal(fs.readFileSync(marker, 'utf8'), 'ran', 'the card ran exactly once');
     const runs = r.runs();
@@ -106,7 +145,8 @@ test('P5.60 a4: a standalone unattended supervise is refused, not deferred, even
   const r = rig();
   try {
     const marker = path.join(r.dir, 'first-started'), spoof = path.join(r.dir, 'spoof-started');
-    const run = (agent, file) => ['supervise', '--orchestrator', '--as', agent, '--', process.execPath, '-e', `require('fs').writeFileSync(${JSON.stringify(file)}, 'started'); setTimeout(() => {}, 8000)`];
+    const release = path.join(r.dir, 'release');
+    const run = (agent, file) => ['supervise', '--orchestrator', '--as', agent, '--', process.execPath, '-e', `require('fs').writeFileSync(${JSON.stringify(file)}, 'started'); const t=setInterval(() => { if(require('fs').existsSync(${JSON.stringify(release)})) clearInterval(t); }, 25)`];
     const first = r.start(run('first@test', marker), { ROADCTL_UNATTENDED: '1' });
     assert.ok(await wait(() => fs.existsSync(marker)));
     const parentId = r.runs().find((x) => x.id === 'first@test' && x.outcome === 'started').run_id;
@@ -115,11 +155,11 @@ test('P5.60 a4: a standalone unattended supervise is refused, not deferred, even
     assert.match(forged.err, /heavy slot busy/);
     assert.equal(fs.existsSync(spoof), false);
     assert.equal(fs.readdirSync(r.state).filter((n) => /^deferred-/.test(n)).length, 0, 'a process outside the chain is never deferred');
-    await first.done;
+    fs.writeFileSync(release, ''); await first.done;
   } finally { r.cleanup(); }
 });
 
-test('P5.60 a4: two deferred assignments of one parent run run sequentially, outcomes land in the ledger', NEEDS, async () => {
+test('P5.60 a4: two deferred assignments of one parent run run sequentially, outcomes land in the ledger', DEFERRED_SKIP, async () => {
   const r = rig();
   try {
     const [cardId] = cardIds(r);
@@ -133,9 +173,9 @@ test('P5.60 a4: two deferred assignments of one parent run run sequentially, out
     const worker = `const fs=require('fs'),cp=require('child_process'); for (const args of ${JSON.stringify(nested)}) { const c = cp.spawnSync(process.execPath, [${JSON.stringify(SELF)}, ...args], {env: process.env, encoding: 'utf8'}); if (c.status !== 0) process.exit(6); } cp.spawnSync('roadctl', ['run', 'done', '--as', 'orch@test', '--result', 'ok', '--did', 'dispatch'], {env: process.env, encoding: 'utf8'});`;
     const parent = r.start(['supervise', '--orchestrator', '--as', 'orch@test', '--', process.execPath, '-e', worker], { ROADCTL_UNATTENDED: '1' });
     const result = await parent.done;
-    assert.equal(result.code, 0, result.err + result.out);
-    assert.match(result.out, /deferred card .+ failed/, 'the card without a result keeps its designed outcome');
-    assert.match(result.out, /deferred orchestrator of helper@test ran ok/, 'the reporting helper ran ok');
+    assert.equal(result.code, 1, result.err + result.out);
+    assert.match(result.err, /deferred card .+ failed/, 'the card without a result keeps its designed outcome');
+    assert.match(result.err, /deferred orchestrator of helper@test ran ok/, 'the reporting helper ran ok');
     assert.equal(fs.readFileSync(marker, 'utf8'), 'ran');
     assert.equal(fs.readFileSync(helper, 'utf8'), 'ran');
     const runs = r.runs();
@@ -145,7 +185,7 @@ test('P5.60 a4: two deferred assignments of one parent run run sequentially, out
   } finally { r.cleanup(); }
 });
 
-test('P5.60 a4: a deferred card keeps its stdin prompt', NEEDS, async () => {
+test('P5.60 a4: a deferred card keeps its stdin prompt', DEFERRED_SKIP, async () => {
   const r = rig();
   try {
     const [cardId] = cardIds(r);
@@ -154,7 +194,7 @@ test('P5.60 a4: a deferred card keeps its stdin prompt', NEEDS, async () => {
     const worker = `const fs=require('fs'),cp=require('child_process'); const c=cp.spawnSync(process.execPath,[${JSON.stringify(SELF)},'supervise','--card',${JSON.stringify(cardId)},'--as','orch@test','--board',${JSON.stringify(r.board)},'--stdin','--',process.execPath,'-e',${JSON.stringify(cardProgram)}],{input:'card prompt text\\n',env:process.env,encoding:'utf8'}); if(c.status!==0) process.exit(7); cp.spawnSync('roadctl',['run','done','--as','orch@test','--result','ok','--did','dispatch'],{env:process.env,encoding:'utf8'});`;
     const parent = r.start(['supervise', '--orchestrator', '--as', 'orch@test', '--', process.execPath, '-e', worker], { ROADCTL_UNATTENDED: '1' });
     const result = await parent.done;
-    assert.equal(result.code, 0, result.err + result.out);
+    assert.equal(result.code, 1, result.err + result.out);
     assert.ok(await wait(() => fs.existsSync(promptFile)), 'the card never ran');
     assert.equal(fs.readFileSync(promptFile, 'utf8'), 'card prompt text\n');
   } finally { r.cleanup(); }
