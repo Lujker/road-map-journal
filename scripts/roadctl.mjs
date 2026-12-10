@@ -1162,10 +1162,12 @@ export function findCard(board, id) {
   return c;
 }
 
-export function appendLog(board, id, msg, { author = 'agent', commit, date = today(), loose = false, maxLength = loose ? 1500 : 400 } = {}) {
+export function appendLog(board, id, msg, { author = 'agent', commit, date = today(), loose = false, maxLength = loose ? 1500 : 400, onTruncate } = {}) {
   const c = findCard(board, id);
   let t = readNorm(c);
-  const entry = `- ${date} [${author}] ${sanitizeText(msg, maxLength)}${commit ? ` (commit ${sanitize(commit, 40)})` : ''}`;
+  const text = sanitizeText(msg, maxLength);
+  if (onTruncate && sanitizeText(msg, Infinity).length > maxLength) onTruncate(text.length); // measure the cleaned text, not the raw one
+  const entry = `- ${date} [${author}] ${text}${commit ? ` (commit ${sanitize(commit, 40)})` : ''}`;
   if (/^## Log$/m.test(t)) {
     t = t.replace(/(^## Log\n)([\s\S]*?)(?=^## |\s*$(?![\s\S]))/m, (all, h, body) => `${h}${body.replace(/\n*$/, '\n')}${entry}\n\n`);
   } else if (/^## Handoff$/m.test(t)) {
@@ -4549,7 +4551,7 @@ export const COMMANDS = {
     usage: ['roadctl log <id> "text" [--author A] [--commit SHA]'],
     flags: [['--author A', 'who writes the entry (default: agent)'], ['--commit SHA', 'commit the entry refers to']],
     examples: ['roadctl log P4.1 "help overview written, 52 tests pass" --author "worker/sonnet-5-5"', 'roadctl log P2.3 "decided to keep one file" --commit 22bd5d8'],
-    changes: 'One line in the card file (and its as_of header). BOARD.md is refreshed by roadctl sync.', exits: '0 ok; 2 missing arguments, unknown card or no board found',
+    changes: 'One line in the card file (and its as_of header); text over the 400-character cap is shortened to one line ending with …, and a warning on stderr names Evidence on the card or a note for the full text. BOARD.md is refreshed by roadctl sync.', exits: '0 ok; 2 missing arguments, unknown card or no board found',
   },
   new: {
     group: 'Record', effect: 'write', summary: 'create a card (ready or idea)',
@@ -5069,7 +5071,13 @@ async function mainRun(argv, io, audit) {
       case 'log': {
         io.err(staleWarning(board));
         if (!args[1] || !args[2]) throw new Error('usage: roadctl log <id> "text" [--author A] [--commit SHA]');
-        out(appendLog(board, args[1], args[2], { author: flags.author || 'agent', commit: flags.commit, date: today() }));
+        const entry = appendLog(board, args[1], args[2], {
+          author: flags.author || 'agent',
+          commit: flags.commit,
+          date: today(),
+          onTruncate: (n) => io.err(`roadctl log: WARNING: entry shortened to ${n} characters and ends with …; save the full text in Evidence on the card or a note\n`), // P5.53 a2: the cap stays, the author learns where the full text goes
+        });
+        out(entry);
         return 0;
       }
       case 'review':
