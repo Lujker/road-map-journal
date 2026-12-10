@@ -370,6 +370,13 @@ test('P5.25 a5 CLI: executor uses the route from its actual prompt', { skip: pro
     assert.equal(workerEnv.PRIVATE_FIXTURE, undefined);
     assert.ok(!Object.values(workerEnv).some(value => value.includes('config-only-sentinel')));
     assert.ok(!Object.values(workerEnv).includes(fs.readFileSync(path.join(config, 'conductor.json'), 'utf8')));
+    const originalWorker = fs.readFileSync(worker, 'utf8'), marker = path.join(dir, 'card-started'), childResult = path.join(dir, 'child-result.json');
+    fs.writeFileSync(cardPath, delegatedCard.replace('env: remote', 'env: local'));
+    const cardProgram = `require('fs').writeFileSync(${JSON.stringify(marker)},'started')`;
+    fs.writeFileSync(worker, `const fs=require('fs'),cp=require('child_process'); const child=cp.spawnSync(process.execPath,[${JSON.stringify(ROADCTL)},'supervise','--card','W-3','--as','claude-code@home-wsl','--board',${JSON.stringify(board)},'--',process.execPath,'-e',${JSON.stringify(cardProgram)}],{env:process.env,encoding:'utf8'}); fs.writeFileSync(${JSON.stringify(childResult)},JSON.stringify({status:child.status,stderr:child.stderr})); cp.spawnSync(process.execPath,[${JSON.stringify(ROADCTL)},'run','done','--as','claude-code@home-wsl','--result','ok','--did','fixture'],{env:process.env});`);
+    const nested = run(); assert.equal(nested.status, 0, nested.stderr + nested.stdout);
+    assert.ok(fs.existsSync(marker), `card executor did not start: ${fs.readFileSync(childResult, 'utf8')}`);
+    fs.writeFileSync(worker, originalWorker);
     fs.unlinkSync(log); fs.writeFileSync(cardPath, delegatedCard.replace('env: remote', 'env: local'));
     const local = run(); assert.equal(local.status, 0, local.stderr + local.stdout); assert.deepEqual(JSON.parse(local.stdout).started, [['TAKE', 'my-app', 'W-3']]); assert.equal(fs.existsSync(log), false);
     fs.writeFileSync(cardPath, delegatedCard); fs.writeFileSync(path.join(dir, 'unreachable'), '');

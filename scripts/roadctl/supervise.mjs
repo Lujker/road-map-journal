@@ -11,7 +11,7 @@
 //     keeps a routine whose result cannot be written from being offered again on every tick.
 // POSIX only (WSL included). Real time is used for processes (pulse, grace, liveness); the times the ledger shows use `nowMs` (ROADCTL_NOW).
 // Node standard library only, no side effects at import.
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -26,6 +26,7 @@ import { unattended } from './owner-gate.mjs';
 import { acquireLock } from './state.mjs';
 import { appendLine, beginRun, cleanText, DEFAULT_TIMEOUT_MS, isoAt, ledgerPaths, nowMs, readRuns, recordSkip, runKey, summaryFields, usable, withLedgerLock } from './run-store.mjs';
 import { approvedExecution, executionDecision } from './portfolio.mjs';
+import { ancestorHeavyRun, collectDeferred, purgeDeferred, writeDeferred } from './deferred.mjs';
 
 export const LOG_LIMIT = 1024 * 1024;
 export const LOG_KEEP_MS = 30 * 86400e3;
@@ -391,6 +392,52 @@ function reconcileOrphans(ctx, bdir, dir, t, as, now) {
 /** The `subtype` of the last JSON line of `claude -p --output-format json` when the model ran out of turns: Claude Code 2.1.x says `error_max_turns`, an older or shortened form is `max_turns` (P5.4 a3/a7). */
 const MAX_TURNS_SUBTYPES = ['error_max_turns', 'max_turns'];
 
+/** The supervise invocation to hand to the parent supervisor: only the run-defining flags, the command, and the stdin prompt (P5.60 a4). */
+function deferredItem(ctx, a) {
+  let stdin = null;
+  if (a.stdin) {
+    try { stdin = fs.readFileSync(0, 'utf8'); } catch { return null; }
+    if (stdin.length > 1024 * 1024) return null;
+  }
+  const argv = [];
+  if (a.sel.kind === 'orchestrator') argv.push('--orchestrator');
+  else argv.push(`--${a.sel.kind}`, a.sel.id);
+  argv.push('--as', a.as);
+  for (const [flag, value] of [['--board', ctx.flags.board], ['--model', ctx.flags.model], ['--timeout', ctx.flags.timeout], ['--owner-answers', ctx.flags['owner-answers']]]) {
+    if (typeof value === 'string') argv.push(flag, value);
+  }
+  if (a.stdin) argv.push('--stdin');
+  argv.push('--', ...a.argv);
+  return { v: 1, at: isoAt(nowMs(ctx.env)), cwd: process.cwd(), stdin, argv };
+}
+
+const deferredLabel = (argv) => argv[0] === '--orchestrator' ? `orchestrator of ${argv[2]}` : `${argv[0].slice(2)} ${argv[1]}`;
+
+/**
+ * P5.60 a4: run the assignments that nested supervises handed to this run, after its end and its slot release, one at a time.
+ * Each is an ordinary supervise run (its own key lock, admission, limits, pause); its own timeout bounds it, and the lock keeps its pulse while it runs.
+ * When the run was stopped (pause, TERM, timeout) nothing further starts from it: the items are dropped, the board recovers the work.
+ */
+function runDeferredAssignments(ctx, dir, run_id, lock, { stopping, fatal }) {
+  const picked = [];
+  const items = collectDeferred(dir, run_id);
+  const beat = items.length && !stopping && !fatal ? setInterval(() => lock.heartbeat(), knob(ctx.env, 'ROADCTL_SUPERVISE_HEARTBEAT_MS', 30000)) : null;
+  try {
+    for (const item of items) {
+      if (stopping || fatal) { fs.rmSync(item.file, { force: true }); continue; }
+      const label = deferredLabel(item.argv);
+      const { ROADCTL_RUN_ID: _id, ROADCTL_SUPERVISE_CHILD: _child, ROADCTL_CARD_SHIFT: _shift, ...itemEnv } = ctx.env;
+      const r = spawnSync(process.execPath, [ROADCTL, 'supervise', ...item.argv], { cwd: item.cwd, input: item.stdin ?? '', env: itemEnv, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });
+      fs.rmSync(item.file, { force: true });
+      picked.push(r.status === 0 ? `deferred ${label} ran ok` : `deferred ${label} failed (${r.error?.code ?? r.status ?? 'signal'}): ${cleanText(r.stderr || r.stdout || 'no output', 120)}`);
+    }
+  } finally {
+    if (beat) clearInterval(beat);
+    purgeDeferred(ctx.env, dir, { staleMs: LOCK_STALE_MS, now: Date.now() });
+  }
+  return picked;
+}
+
 /** Everything after the lock is held. Returns { code, text, run_id?, outcome? }. `started(run_id)` is called when the command runs (a detached parent waits for it). */
 async function runLocked(ctx, a, t, bdir, dir, lock, started) {
   const { env, api } = ctx;
@@ -518,7 +565,19 @@ async function runLocked(ctx, a, t, bdir, dir, lock, started) {
       await sleep(100);
     } while (Date.now() < end);
   } finally { fs.rmSync(path.join(dir, `heavy-wait-${process.pid}`), { force: true }); }
-  if (begin.status === 'unavailable') return { code: EXIT.usage, text: `the run ledger is not available (${begin.reason}); supervise needs it to know whether the command reported a result` };
+  if (begin.status === 'unavailable') {
+    // P5.60 a4: an unattended nested supervise (the chain serve → heavy orchestrator → supervise --card) cannot get the only heavy
+    // slot while the parent run that synchronously waits for it holds it, and waiting would deadlock it in turn. When the nesting
+    // is proven from the live process tree (never from an environment value) and the supervisor is neither detached nor manual,
+    // the assignment is handed to the parent supervisor, which runs it after its own run has ended and its slot is released.
+    const parent = !manual && !auto && ctx.env.ROADCTL_SUPERVISE_CHILD !== '1' && begin.reason === 'heavy slot busy or manual work waiting' ? ancestorHeavyRun(env) : null;
+    const item = parent ? deferredItem(ctx, a) : null;
+    if (item && writeDeferred(dir, { ...item, parent: parent.run_id })) {
+      recordSkip(ctx.env, { kind: t.kind, project: t.project, id: t.id, agent: a.as, reason: 'deferred', now: nowMs(ctx.env), version: api.VERSION });
+      return { code: EXIT.ok, text: `deferred: the heavy slot is busy; the supervisor of run ${parent.run_id} (${parent.agent}) runs this ${t.kind} after its own run ends`, deferred: parent.run_id };
+    }
+    return { code: EXIT.usage, text: `the run ledger is not available (${begin.reason}); supervise needs it to know whether the command reported a result` };
+  }
   // an open run begun by `run begin` or a claim: nothing proves that its executor has stopped, so a second command does not start on top of it
   if (begin.status === 'already') return busyResult(ctx, a, t, `${key} already has an open run (${begin.run.run_id}, begun by ${begin.run.source ?? 'an agent'}); end it with run done, report or routine done, or wait for its deadline ${begin.run.deadline ?? ''}`.trim());
   const run = begin.run;
@@ -643,6 +702,8 @@ async function runLocked(ctx, a, t, bdir, dir, lock, started) {
     }
   }
   if (!penalized) updateState(env, dir, (s) => { if (!s[key]?.stopped) delete s[key]; }); // a run that got to its end clears the count of orphans (a failed clear only leaves the old, stricter state)
+  const picked = runDeferredAssignments(ctx, dir, run_id, lock, { stopping, fatal });
+  if (picked.length) text += `; ${picked.join('; ')}`;
   const code = ['ok', 'escalated'].includes(outcome) ? EXIT.ok : outcome === 'timeout' ? EXIT.timeout : outcome === 'aborted' ? EXIT.aborted : EXIT.failed;
   if (lost.length) return { code: code === EXIT.ok ? EXIT.failed : code, text: `${text}; WARNING: ${lost.join('; ')}`, run_id, outcome, ...(unsaved ? { unsavedStop: lost.join('; ') } : {}) };
   return { code, text, run_id, outcome };

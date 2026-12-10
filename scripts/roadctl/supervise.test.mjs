@@ -32,7 +32,7 @@ test('P5.60 a4: two processes cannot take the default last heavy slot', NEEDS, a
   const r = rig();
   try {
     const marker = path.join(r.dir, 'first-started'), second = path.join(r.dir, 'second-started');
-    const run = (agent, file) => ['supervise', '--orchestrator', '--as', agent, '--', process.execPath, '-e', `require('fs').writeFileSync(${JSON.stringify(file)}, 'started'); setTimeout(() => {}, 1500)`];
+    const run = (agent, file) => ['supervise', '--orchestrator', '--as', agent, '--', process.execPath, '-e', `require('fs').writeFileSync(${JSON.stringify(file)}, 'started'); setTimeout(() => {}, 8000)`];
     const first = r.start(run('first@test', marker), { ROADCTL_UNATTENDED: '1' });
     assert.ok(await wait(() => fs.existsSync(marker)));
     const other = r.start(run('second@test', second), { ROADCTL_UNATTENDED: '1' });
@@ -69,6 +69,94 @@ test('P5.60 a4: configured two slots, manual waiter wins, and released slot is r
     const after = r.start(run('after'), auto); assert.ok(await wait(() => fs.existsSync(file('after.started'))));
     fs.writeFileSync(file('after.release'), ''); fs.writeFileSync(file('b.release'), '');
     await Promise.all([after.done, b.done]);
+  } finally { r.cleanup(); }
+});
+
+const cardIds = (r, n = 1) => fs.readdirSync(path.join(r.board, 'cards'))
+  .map((name) => /^id: (\S+)/m.exec(fs.readFileSync(path.join(r.board, 'cards', name), 'utf8'))?.[1]).filter(Boolean).slice(0, n);
+
+test('P5.60 a4: a nested card supervise is deferred to after the parent heavy run ends', NEEDS, async () => {
+  const r = rig();
+  try {
+    const [cardId] = cardIds(r);
+    const marker = path.join(r.dir, 'card-ran'), childResult = path.join(r.dir, 'child.json');
+    const cardProgram = `require('fs').appendFileSync(${JSON.stringify(marker)}, 'ran')`;
+    const worker = `const fs=require('fs'),cp=require('child_process'); const c=cp.spawnSync(process.execPath,[${JSON.stringify(SELF)},'supervise','--card',${JSON.stringify(cardId)},'--as','orch@test','--board',${JSON.stringify(r.board)},'--',process.execPath,'-e',${JSON.stringify(cardProgram)}],{env:process.env,encoding:'utf8'}); fs.writeFileSync(${JSON.stringify(childResult)},JSON.stringify({status:c.status,stdout:c.stdout,stderr:c.stderr})); if(c.status!==0) process.exit(5); cp.spawnSync('roadctl',['run','done','--as','orch@test','--result','ok','--did','dispatch'],{env:process.env,encoding:'utf8'});`;
+    const parent = r.start(['supervise', '--orchestrator', '--as', 'orch@test', '--', process.execPath, '-e', worker], { ROADCTL_UNATTENDED: '1' });
+    assert.ok(await wait(() => fs.existsSync(childResult)), 'the nested supervise never returned');
+    const child = JSON.parse(fs.readFileSync(childResult, 'utf8'));
+    assert.equal(child.status, 0, child.stderr);
+    assert.match(child.stdout, /deferred/, child.stdout);
+    assert.equal(fs.existsSync(marker), false, 'the card must not run while the parent run is open');
+    assert.ok(alive(parent.child.pid));
+    assert.ok(fs.readdirSync(r.state).some((n) => /^deferred-r-[0-9a-f]{12}-\d+\.json$/.test(n)), 'the assignment is recorded');
+    const result = await parent.done;
+    assert.equal(result.code, 0, result.err + result.out);
+    assert.match(result.out, /deferred card /, 'the pickup of the deferred card is reported');
+    assert.ok(await wait(() => fs.existsSync(marker)));
+    assert.equal(fs.readFileSync(marker, 'utf8'), 'ran', 'the card ran exactly once');
+    const runs = r.runs();
+    assert.ok(runs.some((x) => x.kind === 'orchestrator' && x.id === 'orch@test' && x.outcome === 'ok'), JSON.stringify(runs.map((x) => [x.kind, x.id, x.outcome])));
+    assert.ok(runs.some((x) => x.kind === 'task' && x.id === cardId && x.outcome === 'failed'), 'the card run is recorded (no result reported by the command)');
+    assert.equal(fs.readdirSync(r.state).filter((n) => /^deferred-/.test(n)).length, 0, 'the assignment is consumed');
+  } finally { r.cleanup(); }
+});
+
+test('P5.60 a4: a standalone unattended supervise is refused, not deferred, even with the active run id copied', NEEDS, async () => {
+  const r = rig();
+  try {
+    const marker = path.join(r.dir, 'first-started'), spoof = path.join(r.dir, 'spoof-started');
+    const run = (agent, file) => ['supervise', '--orchestrator', '--as', agent, '--', process.execPath, '-e', `require('fs').writeFileSync(${JSON.stringify(file)}, 'started'); setTimeout(() => {}, 8000)`];
+    const first = r.start(run('first@test', marker), { ROADCTL_UNATTENDED: '1' });
+    assert.ok(await wait(() => fs.existsSync(marker)));
+    const parentId = r.runs().find((x) => x.id === 'first@test' && x.outcome === 'started').run_id;
+    const forged = await r.start(run('forged@test', spoof), { ROADCTL_UNATTENDED: '1', ROADCTL_RUN_ID: parentId }).done;
+    assert.notEqual(forged.code, 0);
+    assert.match(forged.err, /heavy slot busy/);
+    assert.equal(fs.existsSync(spoof), false);
+    assert.equal(fs.readdirSync(r.state).filter((n) => /^deferred-/.test(n)).length, 0, 'a process outside the chain is never deferred');
+    await first.done;
+  } finally { r.cleanup(); }
+});
+
+test('P5.60 a4: two deferred assignments of one parent run run sequentially, outcomes land in the ledger', NEEDS, async () => {
+  const r = rig();
+  try {
+    const [cardId] = cardIds(r);
+    const marker = path.join(r.dir, 'card-ran'), helper = path.join(r.dir, 'helper-ran');
+    const cardProgram = `require('fs').appendFileSync(${JSON.stringify(marker)}, 'ran')`;
+    const helperProgram = `require('fs').appendFileSync(${JSON.stringify(helper)}, 'ran'); require('child_process').spawnSync('roadctl', ['run', 'done', '--as', 'helper@test', '--result', 'ok', '--did', 'helper work'], {env: process.env, encoding: 'utf8'})`;
+    const nested = [
+      ['supervise', '--card', cardId, '--as', 'orch@test', '--board', r.board, '--', process.execPath, '-e', cardProgram],
+      ['supervise', '--orchestrator', '--as', 'helper@test', '--', process.execPath, '-e', helperProgram],
+    ];
+    const worker = `const fs=require('fs'),cp=require('child_process'); for (const args of ${JSON.stringify(nested)}) { const c = cp.spawnSync(process.execPath, [${JSON.stringify(SELF)}, ...args], {env: process.env, encoding: 'utf8'}); if (c.status !== 0) process.exit(6); } cp.spawnSync('roadctl', ['run', 'done', '--as', 'orch@test', '--result', 'ok', '--did', 'dispatch'], {env: process.env, encoding: 'utf8'});`;
+    const parent = r.start(['supervise', '--orchestrator', '--as', 'orch@test', '--', process.execPath, '-e', worker], { ROADCTL_UNATTENDED: '1' });
+    const result = await parent.done;
+    assert.equal(result.code, 0, result.err + result.out);
+    assert.match(result.out, /deferred card .+ failed/, 'the card without a result keeps its designed outcome');
+    assert.match(result.out, /deferred orchestrator of helper@test ran ok/, 'the reporting helper ran ok');
+    assert.equal(fs.readFileSync(marker, 'utf8'), 'ran');
+    assert.equal(fs.readFileSync(helper, 'utf8'), 'ran');
+    const runs = r.runs();
+    assert.ok(runs.some((x) => x.kind === 'task' && x.id === cardId && x.outcome === 'failed'));
+    assert.ok(runs.some((x) => x.kind === 'orchestrator' && x.id === 'helper@test' && x.outcome === 'ok'));
+    assert.equal(fs.readdirSync(r.state).filter((n) => /^deferred-/.test(n)).length, 0);
+  } finally { r.cleanup(); }
+});
+
+test('P5.60 a4: a deferred card keeps its stdin prompt', NEEDS, async () => {
+  const r = rig();
+  try {
+    const [cardId] = cardIds(r);
+    const promptFile = path.join(r.dir, 'prompt-got');
+    const cardProgram = `require('fs').writeFileSync(${JSON.stringify(promptFile)}, require('fs').readFileSync(0, 'utf8'))`;
+    const worker = `const fs=require('fs'),cp=require('child_process'); const c=cp.spawnSync(process.execPath,[${JSON.stringify(SELF)},'supervise','--card',${JSON.stringify(cardId)},'--as','orch@test','--board',${JSON.stringify(r.board)},'--stdin','--',process.execPath,'-e',${JSON.stringify(cardProgram)}],{input:'card prompt text\\n',env:process.env,encoding:'utf8'}); if(c.status!==0) process.exit(7); cp.spawnSync('roadctl',['run','done','--as','orch@test','--result','ok','--did','dispatch'],{env:process.env,encoding:'utf8'});`;
+    const parent = r.start(['supervise', '--orchestrator', '--as', 'orch@test', '--', process.execPath, '-e', worker], { ROADCTL_UNATTENDED: '1' });
+    const result = await parent.done;
+    assert.equal(result.code, 0, result.err + result.out);
+    assert.ok(await wait(() => fs.existsSync(promptFile)), 'the card never ran');
+    assert.equal(fs.readFileSync(promptFile, 'utf8'), 'card prompt text\n');
   } finally { r.cleanup(); }
 });
 
