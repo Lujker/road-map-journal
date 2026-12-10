@@ -39,6 +39,10 @@ test('P5.60 a4: two processes cannot take the default last heavy slot', NEEDS, a
     const result = await other.done;
     assert.equal(fs.existsSync(second), false, 'the second heavy process must not start while the slot is occupied');
     assert.notEqual(result.code, 0);
+    const parentId = r.runs().find((x) => x.id === 'first@test' && x.outcome === 'started').run_id;
+    const spoof = path.join(r.dir, 'spoof-started');
+    const forged = await r.start(run('forged@test', spoof), { ROADCTL_UNATTENDED: '1', ROADCTL_RUN_ID: parentId }).done;
+    assert.notEqual(forged.code, 0); assert.equal(fs.existsSync(spoof), false, 'a copied run ID cannot take the occupied slot');
     await first.done;
   } finally { r.cleanup(); }
 });
