@@ -2828,6 +2828,14 @@ test('routines: parseEvery and the due rule (no last_run is due; due exactly at 
   assert.equal(rc.routineRows(rc.loadBoard(path.join(root, 'board')), Date.parse('2026-11-11T10:00:00Z')).find((r) => r.id === 'bad-date').due, false);
 });
 
+test('routine show reports a missing id without an unhandled rejection', () => {
+  const root = project();
+  const result = cli(root, ['routine', 'show', 'no-such-id', '--board', path.join(root, 'board')]);
+  assert.equal(result.status, 2);
+  assert.equal(result.stderr, 'roadctl: no routine with id no-such-id\n');
+  assert.equal(result.stdout, '');
+});
+
 test('one-shot wake is due at its time and still obeys routine gates', () => {
   const root = project();
   const dir = path.join(root, 'board', 'routines');

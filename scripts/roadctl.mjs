@@ -4955,7 +4955,7 @@ async function mainRun(argv, io, audit) {
     }
     if (cmd === 'limits') return await limitsCommand(flags, io);
     if (cmd === 'tick') return await tickCommand(flags, args, io);
-    if (cmd === 'routine') return routineCommand(flags, args, io);
+    if (cmd === 'routine') return await routineCommand(flags, args, io);
     if (cmd === 'hook-install' || cmd === 'hook-uninstall') {
       const kind = flags.claude ? 'claude' : flags.codex ? 'codex' : flags.hermes ? 'hermes' : flags.git ? 'git' : null;
       const dir = flags.all || flags.user ? null : findBoard(process.cwd(), flags.board);
