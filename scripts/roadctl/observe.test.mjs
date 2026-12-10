@@ -110,6 +110,29 @@ test('observation reconciliation after sleep compares the last successful snapsh
   assert.equal(r.calls('claude').length, 0);
 });
 
+test('simultaneous interval and event coalesce; events during a run request one recheck', FAKES_SKIP, () => {
+  const r = rig();
+  r.routine(ME, 'source');
+  r.routine(ME, 'target');
+  const file = r.routineFile('target');
+  fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('every: 2h', 'every: 2h\nobserve_from: source'));
+  r.ok(['routine', 'done', 'target', '--as', ME, '--result', 'ok', 'initial']);
+  assert.equal(r.observe('source', { problems: [] }).status, 0);
+  const at = (m) => clock(shift(m));
+  assert.equal(r.observe('source', { problems: [{ key: 'a', text: 'a' }] }, ME, at(120)).status, 0);
+  const tick = (m) => r.run(['tick', '--as', ME, '--routine', 'target', '--no-pull', '--json'], at(m));
+  assert.equal(JSON.parse(tick(120).stdout).items.filter((x) => x.id === 'target').length, 1);
+  r.ok(['run', 'begin', 'target', '--as', ME], at(120));
+  assert.equal(r.observe('source', { problems: [{ key: 'b', text: 'b' }] }, ME, at(121)).status, 0);
+  assert.equal(r.observe('source', { problems: [{ key: 'c', text: 'c' }] }, ME, at(122)).status, 0);
+  assert.equal(r.observe('source', { problems: [{ key: 'c', text: 'c' }] }, ME, at(123)).status, 0);
+  r.ok(['routine', 'done', 'target', '--as', ME, '--result', 'ok', 'first'], at(124));
+  assert.equal(JSON.parse(tick(125).stdout).items.filter((x) => x.id === 'target').length, 1);
+  r.ok(['run', 'begin', 'target', '--as', ME], at(125));
+  r.ok(['routine', 'done', 'target', '--as', ME, '--result', 'ok', 'recheck'], at(126));
+  assert.equal(tick(127).status, 4);
+});
+
 // ---------------------------------------------------------------- a2: one digest message per problem key
 
 test('P5.6 a2: the same problem key in two observations gives one digest message; the snapshot is local machine state', FAKES_SKIP, () => {
