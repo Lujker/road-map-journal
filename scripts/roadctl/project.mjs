@@ -37,7 +37,7 @@ function eventProblems(events) {
   return [...current.values()];
 }
 
-export function projectSnapshot(board, { api, env, consumer = 'session', since, agent = null } = {}) {
+export function projectSnapshot(board, { api, env, consumer = 'session', since, agent = null, diagnostics = false } = {}) {
   if (!/^[A-Za-z0-9._-]{1,40}$/.test(consumer)) throw new Error('consumer must be 1-40 letters, digits, dot, underscore or dash');
   let seen = null;
   if (typeof since === 'string' && since.startsWith('events-v1:')) {
@@ -60,7 +60,7 @@ export function projectSnapshot(board, { api, env, consumer = 'session', since, 
   const decisions = ownerItems(board, now, api).filter((item) => ['question', 'decision', 'review', 'approval', 'escalation', 'proposed', 'milestone', 'refused'].includes(item.type));
   const problems = eventProblems(allEvents);
   const recommendations = [];
-  const routines = api.routineRows(board, now, env).filter((row) => row.diagnostic);
+  const routines = api.routineRows(board, now, env, { diagnostics }).filter((row) => row.diagnostic);
   if (decisions.length) recommendations.push({ kind: 'owner-decision', text: `Resolve ${decisions.length} open owner item(s).` });
   if (problems.length) recommendations.push({ kind: 'problem', text: `Investigate ${problems.length} open problem(s).` });
   if (!active.length && next.length) recommendations.push({ kind: 'next', text: `Continue with ${next[0].id}.` });
@@ -110,7 +110,7 @@ function command(ctx) {
   const board = api.loadBoard(dir), sub = args[1];
   if (sub === 'snapshot') {
     if (args.length !== 2) throw new Error('usage: roadctl project snapshot [--consumer NAME] [--since ISO_OR_CURSOR] [--view skill|telegram|tui] --json');
-    const snapshot = projectSnapshot(board, { api, env, consumer: flags.consumer, since: flags.since, agent: typeof flags.agent === 'string' ? flags.agent : null });
+    const snapshot = projectSnapshot(board, { api, env, consumer: flags.consumer, since: flags.since, agent: typeof flags.agent === 'string' ? flags.agent : null, diagnostics: flags.diagnostics === true });
     out(JSON.stringify(flags.view ? { ...snapshot, projection: projectProjection(snapshot, flags.view) } : snapshot, null, 2));
     return 0;
   }
@@ -123,4 +123,4 @@ function command(ctx) {
   throw new Error('usage: roadctl project snapshot | project propose FILE');
 }
 
-export default { name: 'project', commands: { project: { group: 'Look', effect: 'read', hidden: true, summary: 'canonical project snapshot and typed proposal preview', purpose: 'Read one strict project status model or preview a typed conversational request. Neither command writes, resolves, delivers or confirms anything.', usage: ['roadctl project snapshot --agent AGENT --json', 'roadctl project snapshot --agent AGENT --consumer telegram --since ISO_OR_CURSOR --view telegram --json', 'roadctl project propose FILE --json'], flags: [['--agent NAME', 'executor whose START permissions the portfolio snapshot evaluates'], ['--consumer NAME', 'independent caller cursor name'], ['--since ISO_OR_CURSOR', 'closed and delivered history after this time'], ['--view NAME', 'skill, telegram or tui projection']], examples: ['roadctl project snapshot --agent orchestrator@host --consumer session --view skill --json'], changes: 'None. Read only; action gates are separate commands.', exits: '0 success; 2 invalid input', run: command } } };
+export default { name: 'project', commands: { project: { group: 'Look', effect: 'read', hidden: true, summary: 'canonical project snapshot and typed proposal preview', purpose: 'Read one strict project status model or preview a typed conversational request. Neither command writes, resolves, delivers or confirms anything.', usage: ['roadctl project snapshot --agent AGENT --json', 'roadctl project snapshot --agent AGENT --consumer telegram --since ISO_OR_CURSOR --view telegram --json', 'roadctl project propose FILE --json'], flags: [['--diagnostics', 'include trigger timing for every-only routines'], ['--agent NAME', 'executor whose START permissions the portfolio snapshot evaluates'], ['--consumer NAME', 'independent caller cursor name'], ['--since ISO_OR_CURSOR', 'closed and delivered history after this time'], ['--view NAME', 'skill, telegram or tui projection']], examples: ['roadctl project snapshot --agent orchestrator@host --consumer session --view skill --json'], changes: 'None. Read only; action gates are separate commands.', exits: '0 success; 2 invalid input', run: command } } };

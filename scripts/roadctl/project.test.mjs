@@ -47,6 +47,13 @@ test('routine diagnostics agree across next, show, list and project snapshot', (
   assert.match(list.diagnostic.coalescing, /one check/);
   assert.ok(list.reasons.includes('disabled'));
   for (const row of [next, show, snap]) { assert.deepEqual(row.diagnostic, list.diagnostic); assert.deepEqual(row.reasons, list.reasons); }
+  fs.writeFileSync(path.join(r.board, 'routines', 'legacy.md'), '---\nid: legacy\ntitle: Legacy\nevery: 2h\nenabled: false\nagent: worker@home\nmodel: none\nenv: local\nlast_run: 2026-12-02T07:00:00Z\n---\n\n## Goal\nCheck\n');
+  assert.equal(r.json(['routine', 'list', '--json']).find((x) => x.id === 'legacy').diagnostic, undefined);
+  const legacy = r.json(['routine', 'list', '--diagnostics', '--json']).find((x) => x.id === 'legacy');
+  assert.deepEqual(legacy.diagnostic.triggers, ['interval']);
+  assert.deepEqual(r.json(['routine', 'show', 'legacy', '--diagnostics', '--json']).state.diagnostic, legacy.diagnostic);
+  assert.deepEqual(r.json(['routine', 'next', '--diagnostics', '--json']).find((x) => x.id === 'legacy').diagnostic, legacy.diagnostic);
+  assert.deepEqual(r.json(['project', 'snapshot', '--diagnostics', '--json']).routines.find((x) => x.id === 'legacy').diagnostic, legacy.diagnostic);
 });
 
 test('P5.55 a1/a4/a7: strict snapshot is read only and keeps old open items plus requested history', () => {
