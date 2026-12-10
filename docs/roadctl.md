@@ -816,6 +816,8 @@ A template is found under the agent's full name, else under its host (`claude-co
 
 Optional `service.hours` sets a machine window in the same format as routine hours. It may cross midnight: `mon 22:00-02:00 tz=UTC` includes early Tuesday, but not early Monday. The end is exclusive. `machine preview` shows the window and `serve` checks it before starting each supervised action; a running action may finish after closing. Invalid windows refuse service work. Routine hour rules are unchanged.
 
+Optional `service.require_ac: true` requires a confirmed online Linux mains supply before each supervised start. Offline or unknown power waits; when omitted or false it is not checked. `ROADCTL_POWER_SUPPLY_DIR` overrides `/sys/class/power_supply` for an isolated test source.
+
 `tick --json` keeps the same decision enum and adds optional `shift: {start,open_until,end,state,reason,ceilings}` and `status`; text/prompt name the shift start so monitor schedulers see a new slot. `serve` repeats the limit and pacing checks immediately before a normal unattended start. The daily digest adds one aggregate line with distinct shifts with supervised card work, summed run time during the last 24 hours, provider-window deltas (shared subscription use, not card cost), and pace stops.
 
 The doctor names this configuration check `shift-pacing`.

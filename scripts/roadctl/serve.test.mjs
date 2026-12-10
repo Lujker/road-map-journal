@@ -15,6 +15,26 @@ const scripts = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const ROADCTL = path.join(scripts, 'roadctl.mjs');
 const EXAMPLE = path.join(scripts, '..', 'examples', 'board-example', 'board');
 
+test('P5.60 a2: required mains power is checked by preview and serve', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rc-power-'));
+  try {
+    const workspace = path.join(dir, 'workspace'), config = path.join(dir, 'config', 'road-map-journal'), supply = path.join(dir, 'power'), ac = path.join(supply, 'AC');
+    fs.cpSync(EXAMPLE, path.join(workspace, 'projects', 'one', 'board'), { recursive: true }); fs.mkdirSync(config, { recursive: true }); fs.mkdirSync(ac, { recursive: true });
+    fs.writeFileSync(path.join(ac, 'type'), 'Mains\n');
+    const file = path.join(config, 'conductor.json');
+    const settings = { templates: { 'worker@test': { argv: ['true'] } }, profiles: { service: { agent: 'worker@test', model: 'fake', attempt: { timeout: '1m' } } }, service: { workspace, profile: 'service', require_ac: true } };
+    fs.writeFileSync(file, JSON.stringify(settings), { mode: 0o600 });
+    const env = { ...process.env, HOME: dir, XDG_CONFIG_HOME: path.join(dir, 'config'), XDG_STATE_HOME: path.join(dir, 'state'), ROADCTL_REGISTRY: path.join(dir, 'missing'), ROADCTL_POWER_SUPPLY_DIR: supply };
+    const cli = (...args) => spawnSync(process.execPath, [ROADCTL, ...args], { cwd: dir, env, encoding: 'utf8' });
+    const preview = () => { const r = cli('machine', 'preview', '--json'); assert.equal(r.status, 0, r.stderr); return JSON.parse(r.stdout).power; };
+    assert.equal(preview().state, 'unknown'); assert.equal(cli('serve', '--once').status, 6);
+    fs.writeFileSync(path.join(ac, 'online'), '0\n'); assert.equal(preview().state, 'offline'); assert.equal(cli('serve', '--once').status, 6);
+    fs.writeFileSync(path.join(ac, 'online'), '1\n'); assert.equal(preview().state, 'online'); assert.equal(cli('serve', '--once').status, 0);
+    settings.service.require_ac = false; fs.writeFileSync(file, JSON.stringify(settings)); fs.rmSync(supply, { recursive: true });
+    assert.equal(preview().state, 'not-checked'); assert.equal(cli('serve', '--once').status, 0);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('P5.60 a2: machine window crosses midnight and a wake after closing waits', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rc-window-'));
   try {
