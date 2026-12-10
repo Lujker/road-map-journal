@@ -141,6 +141,52 @@ test('observation wake cannot bypass recipient approval, environment or reserve'
   assert.equal(fs.existsSync(marker), false);
 }));
 
+for (const trigger of ['interval', 'calendar', 'one-shot', 'manual', 'observation']) {
+  test(`trigger gate matrix: ${trigger}`, FAKES_SKIP, withRig((r) => {
+    r.routine('source', 'laptop');
+    r.routine('target', 'Work-notebook');
+    const file = path.join(r.board, 'routines', 'target.md');
+    const extra = trigger === 'calendar' ? '\ncalendar: daily 10:30 tz=UTC' : trigger === 'one-shot' ? '\nonce_at: 2026-11-10T10:30:00Z' : trigger === 'observation' ? '\nobserve_from: source' : '';
+    fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('every: 2h', `every: ${trigger === 'interval' ? '2h' : '4h'}${extra}`));
+    r.ok(['routine', 'on', 'target', '--by', 'Owner', '--source', 'chat', '--board', r.board]);
+    const baseTime = trigger === 'interval' ? '2026-11-10T08:00:00Z' : '2026-11-10T10:00:00Z';
+    assert.equal(r.run(['routine', 'done', 'target', '--as', ME, '--result', 'ok', 'baseline', '--board', r.board], clock(baseTime)).status, 0);
+    if (trigger === 'manual') r.ok(['routine', 'due', 'target', '--board', r.board]);
+    if (trigger === 'observation') {
+      const obs = (input) => r.run(['routine', 'observe', 'source', '--as', ME, '--board', r.board], {}, JSON.stringify(input));
+      assert.equal(obs({ problems: [] }).status, 0);
+      assert.equal(obs({ problems: [{ key: 'change', text: 'changed' }] }).status, 0);
+    }
+    const now = clock('2026-11-10T11:00:00Z');
+    const original = fs.readFileSync(file, 'utf8');
+    const marker = path.join(r.dir, 'started');
+    const isolated = (gate) => {
+      const dst = path.join(r.dir, `state-${gate}`);
+      fs.cpSync(path.join(r.dir, 'state'), dst, { recursive: true });
+      return { ...now, XDG_STATE_HOME: dst, XDG_CACHE_HOME: path.join(r.dir, `cache-${gate}`) };
+    };
+    const tick = (over) => r.run(['tick', '--as', ME, '--routine', 'target', '--no-pull', '--json'], over);
+    const rows = JSON.parse(r.run(['routine', 'list', '--json', '--board', r.board], now).stdout);
+    assert.equal(rows.find((x) => x.id === 'target').due, true, trigger);
+    for (const [gate, change] of [['disabled', (s) => s.replace('enabled: true', 'enabled: false')], ['approval', (s) => s.replace(/^approved: .*\n/m, '')], ['hold', (s) => s.replace('enabled: true', 'enabled: true\nhold: unknown')]]) {
+      fs.writeFileSync(file, change(original));
+      assert.equal(tick(isolated(gate)).status, 4, `${trigger}/${gate}`);
+      assert.equal(fs.existsSync(marker), false);
+    }
+    fs.writeFileSync(file, original);
+    const paused = isolated('paused');
+    assert.equal(r.run(['pause', '--by', 'Owner'], paused).status, 0);
+    assert.equal(tick(paused).status, 6);
+    const reserve = tick({ ...isolated('reserve'), FAKE_U5: '0.9' });
+    assert.equal(reserve.status, 1, reserve.stderr + reserve.stdout);
+    assert.equal(JSON.parse(reserve.stdout).decision, 'blocked-reserve');
+    const unavailable = r.run(['supervise', '--routine', 'target', '--as', ME, '--board', r.board, '--', 'sh', '-c', `touch '${marker}'`], { ...isolated('environment'), FAKE_SSH_MODE: 'crash' });
+    assert.equal(unavailable.status, 4, unavailable.stderr + unavailable.stdout);
+    assert.match(unavailable.stdout + unavailable.stderr, /unreachable/);
+    assert.equal(fs.existsSync(marker), false);
+  }));
+}
+
 // ---------------------------------------------------------------- candidates
 
 test('multiagent advisory is read-only and preserves role, needs and preference order', withRig((r) => {
