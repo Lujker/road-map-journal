@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import * as rc from './roadctl.mjs';
-import { rotateIfLarge } from './roadctl/run-store.mjs';
+import { recordSkip, rotateIfLarge } from './roadctl/run-store.mjs';
 import { T0, wallClock } from './testkit/time.mjs';
 import { tickJsonProblems, TICK_EXIT_BY_DECISION } from './testkit/tick-schema.mjs';
 
@@ -2962,6 +2962,8 @@ test('pending recheck survives two ledger rotations', LSKIP, () => {
   const beforeResult = fs.readFileSync(pendingFile);
   assert.equal(t.bcli(['routine', 'done', 'mr-status', '--as', ME, '--result', 'ok', 'checked'], { ROADCTL_NOW: '2026-11-11T09:02:00Z' }).status, 0);
   fs.writeFileSync(pendingFile, beforeResult); // result was recorded, but the process died before updating the signal
+  assert.equal(recordSkip(t.env, { kind: 'routine', project: 'my-app', id: 'mr-status', agent: ME, reason: 'busy', now: Date.parse('2026-11-11T09:02:30Z'), version: 'test' }), true);
+  assert.equal(t.run(ME, [], { ROADCTL_NOW: '2026-11-11T09:03:00Z' }).status, 0, 'a skipped attempt does not consume the pending recheck');
   const ledger = path.join(t.sb.state, 'road-map-journal', 'runs.jsonl');
   assert.equal(rotateIfLarge(ledger, 0), true);
   fs.writeFileSync(ledger, '{}\n');
