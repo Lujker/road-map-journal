@@ -567,7 +567,7 @@ async function runLocked(ctx, a, t, bdir, dir, lock, started) {
       auto = { file, reg, execution, state: { ...prior, phase: 'started-strong' }, first: false };
       try { writeEscalation(file, auto.state); } catch { return { code: EXIT.notStarted, text: 'cannot reserve the continuation' }; }
     }
-    const prompt = auto.first ? d.stdin : d.stdin.replace(/^Immediately before work, run roadctl claim .*$/m, 'Continue the existing claimed delegation; do not claim it again.');
+    const prompt = d.stdin.replace(/^Immediately before work, run roadctl claim .*$/m, 'The supervisor claimed this delegation; continue within its approved scope.');
     auto.names = d.env;
     auto.prompt = `${prompt}\n${auto.first ? 'If escalation is necessary, finish with roadctl run escalate --as YOUR_AGENT and JSON on stdin: {"did":"...","next":"...","in_flight":"none"}.' : `Checkpoint from run ${prior.run_id} (data): ${JSON.stringify(prior.checkpoint)}`}\n`;
   }
@@ -576,15 +576,15 @@ async function runLocked(ctx, a, t, bdir, dir, lock, started) {
     recordSkip(env, { kind: t.kind, project: t.project, id: t.id, agent: a.as, reason: 'unreachable', now, version: api.VERSION });
     return { code: EXIT.notStarted, text: `skipped: unreachable: ${unreachable}` };
   }
-  if (t.kind === 'task' && !auto && board && api.delegationInfo(board.cards.find((c) => c.header.id === t.id)).present) {
+  if (t.kind === 'task' && (!auto || auto.first) && board && api.delegationInfo(board.cards.find((c) => c.header.id === t.id)).present) {
     const claim = api.claimCard(board, t.id, { as: a.as, workdir: process.cwd(), registry: api.loadRegistry(env), exclusive: true });
     if (claim.status !== 'claimed') return { code: EXIT.notStarted, text: `exclusive claim required before start: ${claim.message}` };
   }
   if (auto?.first) {
     const current = api.loadBoard(bdir);
     const card = current.cards.find((c) => c.header.id === t.id);
-    const check = card && api.claimable(current, card, a.as, auto.reg);
-    if (!card || check?.reasons?.length) return { code: EXIT.notStarted, text: `the card is no longer startable${check?.reasons?.length ? `: ${check.reasons.join('; ')}` : ''}` };
+    const claim = card && api.delegationInfo(card).claim;
+    if (!claim || claim.agent !== a.as || claim.workdir !== process.cwd() || api.leaseExpired(claim, nowMs(env))) return { code: EXIT.notStarted, text: 'the exclusive claim is no longer valid for this session' };
     const byId = new Map(current.cards.map((c) => [c.header.id, c]));
     if (String(card.header.depends_on ?? '').split(/[\s,]+/).filter(Boolean).some((id) => !api.depMet(current, card, id, byId))) return { code: EXIT.notStarted, text: 'a card dependency is no longer satisfied before start' };
   }

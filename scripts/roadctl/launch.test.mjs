@@ -131,8 +131,10 @@ test('opt-in supervised escalation binds a checkpoint, spends one measured budge
   fs.writeFileSync(cardFile, fs.readFileSync(cardFile, 'utf8').replace('status: done', 'status: doing').replace('scope=implementation,', 'scope=implementation+auto,'));
   r.ok(['delegate', CARD, '--to', ME, '--by', 'owner@local', '--board', r.board]);
   for (const args of [['config', 'user.name', 'Test'], ['config', 'user.email', 'test@invalid'], ['add', '.'], ['commit', '-qm', 'fixture']]) assert.equal(spawnSync('git', args, { cwd: r.ws }).status, 0);
+  const remote = path.join(r.dir, 'remote.git');
+  for (const args of [['init', '--bare', '-q', remote], ['remote', 'add', 'origin', remote], ['push', '-qu', 'origin', 'HEAD']]) assert.equal(spawnSync('git', args, { cwd: r.ws }).status, 0);
   const stub = path.join(r.dir, 'worker.cjs');
-  fs.writeFileSync(stub, `const fs=require('fs'), cp=require('child_process'); const prompt=fs.readFileSync(0,'utf8'); if(process.env.LAUNCH_TEST_TOKEN) process.exit(9); fs.appendFileSync(${JSON.stringify(path.join(r.dir, 'prompts'))}, prompt+'\\n---\\n'); if(process.argv[2]==='model-a'){const c=cp.spawnSync(process.execPath,[${JSON.stringify(SELF)},'claim',${JSON.stringify(CARD)},'--as',${JSON.stringify(ME)},'--board',${JSON.stringify(r.board)}],{env:process.env}); if(c.status) process.exit(c.status); const x=cp.spawnSync(process.execPath,[${JSON.stringify(SELF)},'run','escalate','--as',${JSON.stringify(ME)}],{input:JSON.stringify({did:'done',next:'continue',in_flight:'none'}),env:process.env}); process.exit(x.status)}\n`);
+  fs.writeFileSync(stub, `const fs=require('fs'), cp=require('child_process'); const prompt=fs.readFileSync(0,'utf8'); if(process.env.LAUNCH_TEST_TOKEN) process.exit(9); fs.appendFileSync(${JSON.stringify(path.join(r.dir, 'prompts'))}, prompt+'\\n---\\n'); if(process.argv[2]==='model-a'){if(!fs.readFileSync(${JSON.stringify(cardFile)},'utf8').includes('claim: '+${JSON.stringify(ME)}+' ')) process.exit(8); const x=cp.spawnSync(process.execPath,[${JSON.stringify(SELF)},'run','escalate','--as',${JSON.stringify(ME)}],{input:JSON.stringify({did:'done',next:'continue',in_flight:'none'}),env:process.env}); process.exit(x.status)}\n`);
   const profiles = { worker: { ...PROFILES.worker, attempt: { timeout: '3s' }, card: { timeout: '4s' } }, strong: { ...PROFILES.strong, attempt: { timeout: '10s' } } };
   r.writeConductor({ version: 1, templates: { 'claude-code': { argv: [process.execPath, stub, '{model}'] } }, profiles });
   json(r.card('worker'));
@@ -156,6 +158,25 @@ test('opt-in supervised escalation binds a checkpoint, spends one measured budge
   assert.ok(logs.some((s) => s.includes(`timeout=${state.limit_s - state.used_s}s`) && s.includes('model-b')));
   assert.match(fs.readFileSync(path.join(r.dir, 'prompts'), 'utf8'), /Checkpoint from run .*continue/);
   assert.equal(launch('strong').status, 4);
+}));
+
+test('P5.61: automatic start refuses a claim won by another clone', FAKES_SKIP, withRig((r) => {
+  assert.equal(spawnSync('git', ['init', '-q'], { cwd: r.ws }).status, 0);
+  fs.writeFileSync(r.env.ROADCTL_REGISTRY, JSON.stringify({ version: 1, agents: { [ME]: { host: 'claude-code', roles: ['worker'] }, 'owner@local': { host: 'claude-code', roles: ['orchestrator'] } } }));
+  const cardFile = path.join(r.board, 'cards', fs.readdirSync(path.join(r.board, 'cards')).find((x) => x.startsWith('W-1')));
+  fs.writeFileSync(cardFile, fs.readFileSync(cardFile, 'utf8').replace('status: done', 'status: doing').replace('scope=implementation,', 'scope=implementation+auto,'));
+  r.ok(['delegate', CARD, '--to', ME, '--by', 'owner@local', '--board', r.board]);
+  const remote = path.join(r.dir, 'remote.git'), other = path.join(r.dir, 'other');
+  for (const args of [['config', 'user.name', 'Test'], ['config', 'user.email', 'test@invalid'], ['add', '.'], ['commit', '-qm', 'fixture'], ['init', '--bare', '-q', remote], ['remote', 'add', 'origin', remote], ['push', '-qu', 'origin', 'HEAD'], ['clone', '-q', remote, other]]) assert.equal(spawnSync('git', args, { cwd: r.ws }).status, 0);
+  const otherBoard = path.join(other, 'projects', 'my-app', 'board');
+  const claimed = spawnSync(process.execPath, [SELF, 'claim', CARD, '--as', ME, '--workdir', other, '--board', otherBoard], { cwd: other, encoding: 'utf8', env: { ...r.env, GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@invalid', GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@invalid' } });
+  assert.equal(claimed.status, 0, claimed.stderr + claimed.stdout);
+  const marker = path.join(r.dir, 'started'), stub = path.join(r.dir, 'worker.cjs');
+  fs.writeFileSync(stub, `require('fs').writeFileSync(${JSON.stringify(marker)},'started')`);
+  r.writeConductor({ version: 1, templates: { 'claude-code': { argv: [process.execPath, stub] } }, profiles: PROFILES });
+  const result = r.roadctl(['supervise', '--card', CARD, '--auto-profile', 'worker', '--board', r.board]);
+  assert.equal(result.status, 4, result.stderr + result.stdout);
+  assert.equal(fs.existsSync(marker), false);
 }));
 
 test('opt-in refuses parallel starts and an unknown stopped run', FAKES_SKIP, withRig(async (r) => {
