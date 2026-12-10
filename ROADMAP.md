@@ -156,7 +156,7 @@ Local continuity trial (P5.36): Codex and DSH recovered the updated owner decisi
 
 Real-dialogue handoff trial (P5.36): retrieval restored metric labels lost in a short handoff, but a summary misattributed a suggested threshold to the owner. Preserve decision status, author and source, verify disputed claims against the original turn, and include handoff generation in cost comparisons.
 
-### Delivery stages (2026-12-09)
+### Delivery stages (2026-12-10)
 
 | Stage | State | Deliverables |
 |---|---|---|
@@ -170,6 +170,10 @@ Real-dialogue handoff trial (P5.36): retrieval restored metric labels lost in a 
 | Later interfaces | Optional | The full portfolio TUI P6.1 and expanded Telegram adapter P5.26 build on the pilot chat after P5.18. Channel actions P5.32 and requests P5.36 follow their adapter dependencies. Evaluate MCP separately under P6.3. |
 
 P5.37 follows P5.11 when a one-shot check is needed. P5.38 follows a stable pilot. P5.19, macOS and native Windows installers, and starting a model on the environment's machine from the service are deferred until after the RC. Unattended external writes remain deferred until the pilot ends and P5.57 admits an Act contract.
+
+**Integration sequence (2026-12-10).** Design P5.63/P5.64 around one assignment ID and shared operations for submitting work, answering questions, pausing and reading progress, journal and report. RMJ ships its own Telegram and terminal interfaces and runs P5.18 independently. An owner with access to the assignment can read its report through either channel without specifying a Telegram recipient.
+
+After the pilot, a host application can expose the same operations in a web tab and migrate scheduled jobs one at a time. RMJ owns scheduling, execution and assignment records. The host owns its connected accounts, access to conversations and files, outbound approvals and addressed delivery. The web tab is a downstream consumer with its own release schedule.
 
 ## Queue
 
