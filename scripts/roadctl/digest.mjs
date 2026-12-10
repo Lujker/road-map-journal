@@ -49,6 +49,12 @@ function readState(env) {
   return { v: 1, names: {} };
 }
 
+// A digest receipt records printed output, not external channel acknowledgement.
+export function pendingDelivery(events, env, consumer) {
+  const seen = readState(env).names[consumer]?.seen ?? {};
+  return events.filter(event => seen[event.sig] === undefined).map(event => ({ id: event.sig, target: event.id, kind: event.kind, at: new Date(event.time).toISOString() }));
+}
+
 function writeState(env, state) {
   const file = stateFile(env);
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -219,7 +225,7 @@ function digestCommand({ flags, args, out, env, api }) {
   const language = boards[0]?.config?.language;
   const refused = new Map(boards.map((b) => [projectOf(b), api.boardRequires(b.config)]).filter(([, why]) => why));
   const usable = boards.filter((b) => !refused.has(projectOf(b)));
-  const result = flags.daily ? daily({ boards: usable, refused, env, api, now, language }) : immediate({ boards: usable, refused, env, api, now, name, dry: Boolean(flags['dry-run']), warn });
+  const result = flags.daily ? daily({ boards: usable, refused, env, api, now, language, name }) : immediate({ boards: usable, refused, env, api, now, name, dry: Boolean(flags['dry-run']), warn });
   if (flags.json) out(JSON.stringify({ mode: flags.daily ? 'daily' : 'immediate', state: flags.daily ? null : name, ...result.json, text: result.lines.join('\n') }, null, 2));
   else for (const l of result.lines) out(l);
   result.commit?.(); // the delivery state moves after the text is printed
@@ -443,11 +449,13 @@ function unpublishedOf(api, boards, ev, cache, host, now) {
 
 // ---------------------------------------------------------------- daily: one line per routine, overdue ones included
 
-function daily({ boards, refused, env, api, now, language }) {
+function daily({ boards, refused, env, api, now, language, name }) {
   const w = dailyWords(language);
   const lines = [];
   const live = serveLiveness(env, now);
-  lines.push(`conductor: last turn ${live.last ?? 'unknown'}, turns in 24h ${live.turns_24h}`);
+  const overdue = boards.flatMap(b => api.routineRows(b, now, env).filter(r => r.enabled && r.due).map(r => `${projectOf(b)}/${r.id}`));
+  const pending = pendingDelivery(boards.flatMap(b => boardEvents(b, env)), env, name);
+  lines.push(`conductor: last turn ${live.last ?? 'unknown'}, turns in 24h ${live.turns_24h}; due obligations ${overdue.length}${overdue.length ? ` (${overdue.slice(0, 4).map(x => short(x, 80)).join(', ')}${overdue.length > 4 ? ', …' : ''})` : ''}; unprinted events for ${name} ${pending.length}`);
   const rowsJson = [];
   for (const [project, why] of refused) lines.push(`requires: ${project}: ${why}`);
   const pause = readPause(stateDir(env), now); // P5.5: a paused machine starts nothing, so every routine is "late" for a reason the owner set himself
@@ -533,7 +541,7 @@ function daily({ boards, refused, env, api, now, language }) {
     size += l.length + 1;
   }
   if (kept.length < lines.length) kept.push(`+${lines.length - kept.length} ${w.more}: roadctl routine list`);
-  return { lines: kept, json: { routines: rowsJson, owner_commands: cmds.length } };
+  return { lines: kept, json: { liveness: { health: live, overdue_obligations: overdue, delivery: { consumer: name, pending } }, routines: rowsJson, owner_commands: cmds.length } };
 }
 
 // ---------------------------------------------------------------- the module

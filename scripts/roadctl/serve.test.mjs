@@ -119,7 +119,7 @@ test('P5.25 a1/a2 CLI: an idle real tick is a successful serve turn and leaves n
   const runAt = (at) => spawnSync(process.execPath, [ROADCTL, 'serve', '--once'], { cwd: workspace, env: { ...env, ...clock(at) }, encoding: 'utf8' });
   assert.equal(runAt('2026-11-27T09:59:00Z').status, 0);
   assert.equal(runAt('2026-11-27T10:01:00Z').status, 0);
-  assert.equal(serve.serveLiveness({ ...env, ...clock('2026-11-27T10:01:00Z') }).turns_24h, 2);
+  assert.deepEqual(serve.serveLiveness({ ...env, ...clock('2026-11-27T10:01:00Z') }), { first: '2026-11-26T10:00:00.000Z', last: '2026-11-27T10:01:00.000Z', turns_24h: 2 });
   const doctorAt = (at) => {
     const result = spawnSync(process.execPath, [ROADCTL, 'doctor', '--json', '--liveness-max-age', '2h'], { cwd: workspace, env: { ...env, ...clock(at) }, encoding: 'utf8' });
     return JSON.parse(result.stdout).checks.find(c => c.id === 'conductor-liveness');
