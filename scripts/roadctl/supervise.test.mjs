@@ -114,6 +114,18 @@ test('P5.60 a4: killed parent leaves deferred assignment for reconciliation', DE
   } finally { r.cleanup(); }
 });
 
+test('P5.60 a4: failed parent does not start its deferred child', DEFERRED_SKIP, async () => {
+  const r = rig();
+  try {
+    const [cardId] = cardIds(r), ran = path.join(r.dir, 'ran');
+    const child = `require('fs').writeFileSync(${JSON.stringify(ran)},'ran')`;
+    const worker = `require('child_process').spawnSync(process.execPath,[${JSON.stringify(SELF)},'supervise','--card',${JSON.stringify(cardId)},'--as','orch@test','--board',${JSON.stringify(r.board)},'--',process.execPath,'-e',${JSON.stringify(child)}],{env:process.env}); process.exit(1);`;
+    const result = await r.start(['supervise', '--orchestrator', '--as', 'orch@test', '--', process.execPath, '-e', worker], { ROADCTL_UNATTENDED: '1' }).done;
+    assert.notEqual(result.code, 0); assert.match(result.err, /parent did not finish successfully/); assert.equal(fs.existsSync(ran), false);
+    assert.equal(fs.readdirSync(r.state).filter((name) => name.startsWith('deferred-')).length, 1);
+  } finally { r.cleanup(); }
+});
+
 test('P5.60 a4: a nested card supervise is deferred to after the parent heavy run ends', DEFERRED_SKIP, async () => {
   const r = rig();
   try {

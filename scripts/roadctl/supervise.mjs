@@ -418,14 +418,14 @@ const deferredLabel = (argv) => argv[0] === '--orchestrator' ? `orchestrator of 
  * Each is an ordinary supervise run (its own key lock, admission, limits, pause); its own timeout bounds it, and the lock keeps its pulse while it runs.
  * When the run was stopped (pause, TERM, timeout) nothing further starts from it: the items are dropped, the board recovers the work.
  */
-async function runDeferredAssignments(ctx, dir, run_id, lock, { stopping, fatal }) {
+async function runDeferredAssignments(ctx, dir, run_id, lock, { stopping, fatal, outcome }) {
   const picked = [];
   let failed = false;
   const items = collectDeferred(dir, run_id);
   const beat = items.length && !stopping && !fatal ? setInterval(() => lock.heartbeat(), knob(ctx.env, 'ROADCTL_SUPERVISE_HEARTBEAT_MS', 30000)) : null;
   try {
     for (const item of items) {
-      if (stopping || fatal) { fs.rmSync(item.file, { force: true }); continue; }
+      if (stopping || fatal || !['ok', 'escalated'].includes(outcome)) { failed = true; picked.push(`deferred ${deferredLabel(item.argv)} waiting: parent did not finish successfully`); continue; }
       const label = deferredLabel(item.argv);
       const cond = readConductor(ctx.env);
       const service = cond.conductor?.service;
@@ -457,7 +457,7 @@ async function runDeferredAssignments(ctx, dir, run_id, lock, { stopping, fatal 
       if (blocked) { failed = true; picked.push(`deferred ${label} waiting: ${blocked}`); continue; }
       const { ROADCTL_RUN_ID: _id, ROADCTL_SUPERVISE_CHILD: _child, ROADCTL_CARD_SHIFT: _shift, ...itemEnv } = ctx.env;
       const r = await new Promise((resolve) => {
-        const child = spawn(process.execPath, [ROADCTL, 'supervise', ...item.argv], { cwd: item.cwd, env: itemEnv, stdio: ['pipe', 'pipe', 'pipe'] });
+        const child = spawn(process.execPath, [ROADCTL, 'supervise', '--json', ...item.argv], { cwd: item.cwd, env: itemEnv, stdio: ['pipe', 'pipe', 'pipe'] });
         let stdout = '', stderr = '', error = null;
         child.stdout.on('data', (data) => { stdout = (stdout + data).slice(-4096); });
         child.stderr.on('data', (data) => { stderr = (stderr + data).slice(-4096); });
@@ -465,7 +465,8 @@ async function runDeferredAssignments(ctx, dir, run_id, lock, { stopping, fatal 
         child.on('close', (status) => resolve({ status, error, stdout, stderr }));
         child.stdin.on('error', () => {}); child.stdin.end(item.stdin ?? '');
       });
-      fs.rmSync(item.file, { force: true });
+      let result = null; try { result = JSON.parse(r.status === 0 ? r.stdout : r.stderr); } catch { /* an unknown start outcome needs reconciliation */ }
+      if (r.status === 0 || result?.run_id) fs.rmSync(item.file, { force: true });
       if (r.status !== 0) failed = true;
       picked.push(r.status === 0 ? `deferred ${label} ran ok` : `deferred ${label} failed (${r.error?.code ?? r.status ?? 'signal'}): ${cleanText(r.stderr || r.stdout || 'no output', 120)}`);
     }
@@ -740,7 +741,7 @@ async function runLocked(ctx, a, t, bdir, dir, lock, started) {
     }
   }
   if (!penalized) updateState(env, dir, (s) => { if (!s[key]?.stopped) delete s[key]; }); // a run that got to its end clears the count of orphans (a failed clear only leaves the old, stricter state)
-  const { picked, failed: deferredFailed } = await runDeferredAssignments(ctx, dir, run_id, lock, { stopping, fatal });
+  const { picked, failed: deferredFailed } = await runDeferredAssignments(ctx, dir, run_id, lock, { stopping, fatal, outcome });
   if (picked.length) text += `; ${picked.join('; ')}`;
   const code = deferredFailed ? EXIT.failed : ['ok', 'escalated'].includes(outcome) ? EXIT.ok : outcome === 'timeout' ? EXIT.timeout : outcome === 'aborted' ? EXIT.aborted : EXIT.failed;
   if (lost.length) return { code: code === EXIT.ok ? EXIT.failed : code, text: `${text}; WARNING: ${lost.join('; ')}`, run_id, outcome, ...(unsaved ? { unsavedStop: lost.join('; ') } : {}) };
