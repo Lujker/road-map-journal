@@ -3483,6 +3483,11 @@ export async function tickCommand(flags, args, io, env = process.env, capture = 
       }
       limits = { provider, state: 'not-checked' };
     }
+    let quotaWait = null;
+    if (['reserve', 'unknown'].includes(limits.state)) {
+      const observation = items.filter((i) => i.kind === 'RUN' && i.routine?.model === 'none');
+      if (observation.length) { quotaWait = `model work waiting: limits ${limits.state}`; items = observation; limits = { provider: limits.provider, state: 'not-applicable' }; }
+    }
     let shift = null;
     let status = null;
     for (const h of MODULE_REG.callHook('tick-admit', { agent, env, filter, items, limits, boardDirs: Object.fromEntries(boards.map((b) => [b.name, b.dir])), api: moduleApi() }, io)) {
@@ -3490,6 +3495,7 @@ export async function tickCommand(flags, args, io, env = process.env, capture = 
       if (h.value?.shift !== undefined) shift = h.value.shift;
       if (typeof h.value?.status === 'string') status = h.value.status;
     }
+    if (quotaWait) status = [status, quotaWait].filter(Boolean).join('; ');
     const decision = !items.length ? 'idle' : limits.state === 'reserve' ? 'blocked-reserve' : limits.state === 'unknown' ? 'blocked-unknown' : 'work';
     const milestones = loaded.filter((b) => !boardRequires(b.board.config)).flatMap((b) => { const m = milestoneSummary(b.board); return m ? [`milestones: ${sanitize(b.name, 40)}: ${milestoneLine(m)}`] : []; });
     const t = { agent: shown, as: asGiven, agentExecutor: agent, decision, limits, items, ...(shift ? { shift } : {}), ...(status ? { status } : {}), sync: [...pulled, ...unreadable, ...refused, ...milestones].sort(), boardDirs: Object.fromEntries(boards.map((b) => [b.name, b.dir])) };

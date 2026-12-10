@@ -297,8 +297,10 @@ async function serveCommand(ctx) {
     };
     let snapshotBoard;
     const supervise = async (d, board) => {
-      const limits = await ctx.api.checkLimits(d.agent, reg, { env });
-      if (limits.code !== 0) throw new Error(`limits gate closed before ${d.kind}: ${clean(limits.message)}`);
+      if (!(d.kind === 'routine' && d.model === 'none')) {
+        const limits = await ctx.api.checkLimits(d.agent, reg, { env });
+        if (limits.code !== 0) throw new Error(`limits gate closed before ${d.kind}: ${clean(limits.message)}`);
+      }
       if (!window().open) throw new Error('outside machine hours');
       const supply = power();
       if (!supply.open) throw new Error(`mains power ${supply.state}`);

@@ -296,6 +296,17 @@ test('P5.25 a3 CLI: cached reserve skips the provider past normal TTL and probes
     assert.equal(before.status, 1, before.stderr + before.stdout);
     assert.equal(run(shift(90)).status, 1, 'closed_until outlives the normal ten-minute cache TTL');
     assert.equal(readCalls(log).filter(isProbe).length, 0, 'no provider call before reset');
+    assert.equal(setup(['routine', 'new', 'watch', 'Watch', '--agent', agent, '--model', 'none', '--env', 'test', '--every', '30m']).status, 0);
+    assert.equal(setup(['routine', 'on', 'watch', '--by', 'Owner', '--source', 'test']).status, 0);
+    const tick = spawnSync(process.execPath, [ROADCTL, 'tick', '--as', agent, '--no-pull', '--json', '--board', board], { cwd: workspace, env: { ...env, XDG_STATE_HOME: path.join(dir, 'fresh-state') }, encoding: 'utf8' }); assert.equal(tick.status, 0, tick.stderr);
+    assert.match(JSON.parse(tick.stdout).status, /model work waiting: limits reserve/);
+    const configFile = path.join(config, 'conductor.json'), initial = fs.readFileSync(configFile, 'utf8'), conductor = JSON.parse(initial);
+    const done = `require('child_process').spawnSync(process.execPath, [${JSON.stringify(ROADCTL)}, 'routine', 'done', 'watch', '--as', ${JSON.stringify(agent)}, '--result', 'ok', '--board', ${JSON.stringify(board)}, 'observed'])`;
+    conductor.templates.codex.argv = [process.execPath, '-e', done]; fs.writeFileSync(configFile, JSON.stringify(conductor));
+    const watch = run(shift(90)); assert.equal(watch.status, 0, watch.stderr + watch.stdout);
+    assert.deepEqual(JSON.parse(watch.stdout).started, [['RUN', 'queued', 'watch']]);
+    assert.equal(readCalls(log).filter(isProbe).length, 0, 'observation does not spend the reserved quota');
+    fs.writeFileSync(configFile, initial);
     const after = run(shift(121));
     assert.equal(readCalls(log).filter(isProbe).length, 1, 'the first turn after reset rechecks the provider once');
     assert.equal(after.status, 1);
