@@ -91,6 +91,25 @@ test('observation changes wake an opted-in routine after its baseline, through i
   assert.equal(row().run_now, false);
 });
 
+test('observation reconciliation after sleep compares the last successful snapshot', FAKES_SKIP, () => {
+  const r = rig();
+  r.routine(ME, 'source');
+  r.routine(ME, 'target');
+  const file = r.routineFile('target');
+  fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('every: 2h', 'every: 2h\nobserve_from: source'));
+  const at = clock(shift(24 * 60));
+  r.ok(['routine', 'done', 'target', '--as', ME, '--result', 'ok', 'baseline'], at);
+  assert.equal(r.observe('source', { problems: [] }).status, 0);
+  assert.equal(r.observe('source', { problems: 'invalid' }, ME, clock(shift(10))).status, 1);
+  assert.equal(r.observe('source', { problems: [] }, ME, at).status, 0);
+  const row = () => JSON.parse(r.ok(['routine', 'list', '--json'], at).stdout).find((x) => x.id === 'target');
+  assert.equal(row().due, false);
+  assert.equal(r.calls('claude').length, 0);
+  assert.equal(r.observe('source', { problems: [{ key: 'change', text: 'changed' }] }, ME, at).status, 0);
+  assert.equal(row().due, true);
+  assert.equal(r.calls('claude').length, 0);
+});
+
 // ---------------------------------------------------------------- a2: one digest message per problem key
 
 test('P5.6 a2: the same problem key in two observations gives one digest message; the snapshot is local machine state', FAKES_SKIP, () => {

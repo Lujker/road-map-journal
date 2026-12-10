@@ -2881,6 +2881,18 @@ test('routine due wakes tick without clearing HOLD', LSKIP, () => {
   assert.equal(t.run(ME, [], { ROADCTL_NOW: '2026-11-11T09:31:00Z' }).status, 4);
 });
 
+test('three missed intervals are one routine run', LSKIP, () => {
+  const t = tenv();
+  routineOn(t);
+  assert.equal(t.bcli(['routine', 'done', 'mr-status', '--as', ME, '--result', 'ok', 'checked'], { ROADCTL_NOW: '2026-11-11T08:00:00Z' }).status, 0);
+  const now = { ROADCTL_NOW: '2026-11-11T14:00:00Z' };
+  const tick = t.run(ME, ['--json'], now);
+  assert.equal(tick.status, 0, tick.stderr);
+  assert.equal(JSON.parse(tick.stdout).items.filter((x) => x.kind === 'RUN').length, 1);
+  assert.equal(t.bcli(['routine', 'done', 'mr-status', '--as', ME, '--result', 'ok', 'checked'], now).status, 0);
+  assert.equal(t.run(ME, [], { ROADCTL_NOW: '2026-11-11T14:01:00Z' }).status, 4);
+});
+
 test('routine due during a run requests one recheck after its result', LSKIP, () => {
   const t = tenv();
   routineOn(t);
