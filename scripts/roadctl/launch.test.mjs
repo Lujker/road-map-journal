@@ -208,6 +208,32 @@ test('P5.61: automatic start refuses a claim won by another clone', FAKES_SKIP, 
   assert.equal(fs.readFileSync(marker, 'utf8'), 'started\n');
 }));
 
+test('P5.61: automatic and manual starts in different clones share one claim', FAKES_SKIP, withRig(async (r) => {
+  assert.equal(spawnSync('git', ['init', '-q'], { cwd: r.ws }).status, 0);
+  fs.writeFileSync(r.env.ROADCTL_REGISTRY, JSON.stringify({ version: 1, agents: { [ME]: { host: 'claude-code', roles: ['worker'] }, 'owner@local': { host: 'claude-code', roles: ['orchestrator'] } } }));
+  const cardFile = path.join(r.board, 'cards', fs.readdirSync(path.join(r.board, 'cards')).find((x) => x.startsWith('W-1')));
+  fs.writeFileSync(cardFile, fs.readFileSync(cardFile, 'utf8').replace('status: done', 'status: doing').replace('scope=implementation,', 'scope=implementation+auto,'));
+  r.ok(['delegate', CARD, '--to', ME, '--by', 'owner@local', '--board', r.board]);
+  const remote = path.join(r.dir, 'remote.git'), other = path.join(r.dir, 'other');
+  for (const args of [['config', 'user.name', 'Test'], ['config', 'user.email', 'test@invalid'], ['add', '.'], ['commit', '-qm', 'fixture'], ['init', '--bare', '-q', remote], ['remote', 'add', 'origin', remote], ['push', '-qu', 'origin', 'HEAD'], ['clone', '-q', remote, other]]) assert.equal(spawnSync('git', args, { cwd: r.ws }).status, 0);
+  const marker = path.join(r.dir, 'starts'), stub = path.join(r.dir, 'worker.cjs');
+  fs.writeFileSync(stub, `require('fs').appendFileSync(${JSON.stringify(marker)},'start\\n');setTimeout(()=>{},300);`);
+  r.writeConductor({ version: 1, templates: { 'claude-code': { argv: [process.execPath, stub] } }, profiles: PROFILES });
+  const start = (cwd, args, env) => new Promise((resolve) => {
+    const child = spawn(process.execPath, [SELF, ...args], { cwd, env }); let text = '';
+    child.stdout.on('data', (v) => text += v); child.stderr.on('data', (v) => text += v);
+    child.on('close', (status) => resolve({ status, text }));
+  });
+  const otherBoard = path.join(other, 'projects', 'my-app', 'board');
+  const otherEnv = { ...r.env, XDG_STATE_HOME: path.join(r.dir, 'other-state'), GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@invalid', GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@invalid' };
+  const results = await Promise.all([
+    start(r.ws, ['supervise', '--card', CARD, '--auto-profile', 'worker', '--board', r.board], r.env),
+    start(other, ['supervise', '--card', CARD, '--as', ME, '--board', otherBoard, '--', process.execPath, stub], otherEnv),
+  ]);
+  assert.equal(fs.readFileSync(marker, 'utf8'), 'start\n', JSON.stringify(results));
+  assert.ok(results.some((result) => result.status === 4 && /claim|assignment/i.test(result.text)), JSON.stringify(results));
+}));
+
 test('opt-in refuses parallel starts and an unknown stopped run', FAKES_SKIP, withRig(async (r) => {
   assert.equal(spawnSync('git', ['init', '-q'], { cwd: r.ws }).status, 0);
   const card = path.join(r.board, 'cards', fs.readdirSync(path.join(r.board, 'cards')).find((x) => x.startsWith('W-1')));

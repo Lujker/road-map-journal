@@ -44,7 +44,9 @@
 // Global: --board <dir>, --project NAME, --date YYYY-MM-DD, --json (lint). Exit codes: 0 ok, 1 findings/refusal, 2 usage/error, 3 limits unknown (limits --check only).
 
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { takeoverPending } from './roadctl/takeover.mjs';
+let takeoverPending = () => false;
+try { ({ takeoverPending } = await import('./roadctl/takeover.mjs')); }
+catch (e) { if (e?.code !== 'ERR_MODULE_NOT_FOUND') throw e; }
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -88,7 +90,7 @@ try {
   if (e?.code !== 'ERR_MODULE_NOT_FOUND' || !/roadctl[\\/]who-takes\.mjs/.test(String(e.message))) throw e;
 }
 
-export const VERSION = '0.19.0'; // raised with every change of a format (card/routine/config keys); see docs/developing-roadctl.md
+export const VERSION = '0.20.0'; // raised with every change of a format (card/routine/config keys); see docs/developing-roadctl.md
 export const BOARD_VERSION = 1;
 export const STATUSES = ['idea', 'ready', 'doing', 'review', 'blocked', 'done', 'parked', 'dropped'];
 const KNOWN_KEYS = new Set(['id', 'title', 'status', 'depends_on', 'blocked', 'approved', 'accepted', 'as_of', 'delegate', 'claim']);
@@ -351,7 +353,7 @@ export function boardRequires(config, version = VERSION) {
   return null;
 }
 const WHO_REQUIRES = '0.14.0'; // the first roadctl that reads profiles and orchestrator/profile pairs in --as and --to
-const REQUIRES_MODULE = [['0.6.0', 'approval-hash'], ['0.8.0', 'mandate'], ['0.12.0', 'outcome-policy'], ['0.13.0', 'owner-questions'], ['0.15.0', 'rule-acceptance'], ['0.15.0', 'milestone'], ['0.17.0', 'course'], ['0.18.0', 'plan'], ['0.19.0', 'calendar']]; // required modules for board format versions
+const REQUIRES_MODULE = [['0.6.0', 'approval-hash'], ['0.8.0', 'mandate'], ['0.12.0', 'outcome-policy'], ['0.13.0', 'owner-questions'], ['0.15.0', 'rule-acceptance'], ['0.15.0', 'milestone'], ['0.17.0', 'course'], ['0.18.0', 'plan'], ['0.19.0', 'calendar'], ['0.20.0', 'takeover']]; // required modules for board format versions
 
 const statusOf = (board, card) => {
   const s = card.header.status ?? '';
@@ -4852,7 +4854,7 @@ let MODULE_REG = { modules: [], commands: {}, headerKeys: new Set(), routineKeys
 try {
   MODULE_REG = (await import('./roadctl/index.mjs')).buildModuleRegistry({ builtin: COMMANDS, groups: HELP_GROUPS, knownKeys: KNOWN_KEYS, knownRoutineKeys: ROUTINE_KEYS, knownSections: SECTIONS, knownRoutineSections: ROUTINE_SECTIONS, knownTickKinds: TICK_KINDS, knownTopics: Object.keys(HELP_TOPICS) });
 } catch (e) {
-  if (e?.code !== 'ERR_MODULE_NOT_FOUND' || !/roadctl[\\/]index\.mjs/.test(String(e.message))) throw e;
+  if (e?.code !== 'ERR_MODULE_NOT_FOUND' || !(/roadctl[\\/]index\.mjs/.test(String(e.message)) || /roadctl[\\/]takeover\.mjs/.test(String(e.message)))) throw e;
 }
 for (const k of MODULE_REG.headerKeys) KNOWN_KEYS.add(k);
 // seam (P5.28): what modules declare joins the core lists, so an unknown key or section is still only a warning and a module's own are not

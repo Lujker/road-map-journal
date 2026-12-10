@@ -77,6 +77,7 @@ export default {
         const dir = api.findBoard(process.cwd(), typeof flags.board === 'string' ? flags.board : undefined);
         if (!dir) throw new Error('no board found');
         const board = api.loadBoard(dir);
+        if (op !== 'show' && (api.boardRequires(board.config) || (api.compareVersions(board.config.requires, '0.20.0') ?? -1) < 0)) throw new Error('takeover requires a board with requires 0.20.0 or newer; update every client first');
         return api.withRepoLock(board, () => {
           const pulled = api.pullBoard(board);
           if (!['pulled', 'up-to-date', 'offline', 'no-git', 'no-remote'].includes(pulled.status)) throw new Error(pulled.message);
@@ -173,6 +174,19 @@ export default {
           }
           const prepared = api.ownerUpdateContext(current, file);
           const value = { version: 1, state: op === 'cancel' ? 'cancelled' : 'requested', to: op === 'cancel' ? previous.value.to : flags.to, by: flags.by, at: new Date(api.nowMs()).toISOString(), nonce: crypto.randomBytes(16).toString('hex'), ...(['change', 'cancel'].includes(op) ? { last: { op, hash: flags.hash, by: flags.by, ...(op === 'change' ? { to: flags.to } : {}) } } : {}) };
+          if (op === 'change' && previous.value.checkpoint) {
+            const checkpoints = previous.value.checkpoints ?? { [previous.value.checkpoint.card]: previous.value.checkpoint };
+            const proofs = previous.value.stop_proofs ?? { [previous.value.checkpoint.card]: previous.value.stop_proof };
+            const confirmed = Object.entries(checkpoints).every(([id, cp]) => {
+              const info = current.cards.find((c) => c.header.id === id), claim = info && api.delegationInfo(info).claim, proof = proofs[id];
+              return claim && claim.agent === cp.agent && claim.at === cp.claim_at && claim.workdir === cp.workdir && proof?.run === cp.run && proof.nonce === previous.value.nonce;
+            });
+            if (confirmed) {
+              value.checkpoint = previous.value.checkpoint; value.checkpoints = checkpoints;
+              value.stop_proofs = Object.fromEntries(Object.entries(proofs).map(([id, proof]) => [id, { ...proof, nonce: value.nonce }]));
+              value.stop_proof = value.stop_proofs[value.checkpoint.card];
+            }
+          }
           fs.writeFileSync(file, JSON.stringify(value) + '\n');
           const published = api.publishOwnerUpdate(prepared, `${op} takeover`, flags.to ?? flags.by);
           out(`takeover ${op}: ${published}; active writers have not yet stopped`);

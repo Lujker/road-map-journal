@@ -6,6 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import * as rc from './roadctl.mjs';
+import { approvalHash } from './roadctl/approval-hash.mjs';
 import { recordSkip, rotateIfLarge } from './roadctl/run-store.mjs';
 import { T0, wallClock } from './testkit/time.mjs';
 import { tickJsonProblems, TICK_EXIT_BY_DECISION } from './testkit/tick-schema.mjs';
@@ -739,13 +740,17 @@ test('help: an unknown command is a clear error with exit code 2, and nothing is
 Object.assign(process.env, { GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' });
 const g = (cwd, ...a) => execFileSync('git', a, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
 
-function pair() {
+function pair({ takeover = false } = {}) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'rcs-'));
   const server = path.join(base, 'server.git');
   g(base, 'init', '-q', '--bare', '-b', 'main', server);
   const a = path.join(base, 'a');
   fs.mkdirSync(a);
   fs.cpSync(EXAMPLE, path.join(a, 'projects', 'my-app', 'board'), { recursive: true });
+  if (takeover) {
+    const config = path.join(a, 'projects', 'my-app', 'board', 'config.json');
+    fs.writeFileSync(config, JSON.stringify({ ...JSON.parse(fs.readFileSync(config, 'utf8')), requires: '0.20.0' }));
+  }
   g(a, 'init', '-q', '-b', 'main');
   g(a, 'add', '-A');
   g(a, 'commit', '-q', '-m', 'init');
@@ -1228,11 +1233,31 @@ test('tasks --all covers every board of the workspace', () => {
 
 // the claim race and offline behavior against a local bare repository with two clones
 
+test('P5.61: takeover requires the version that understands its gate', () => {
+  const legacy = pair(), env = { ROADCTL_REGISTRY: NOREG, ROADCTL_NOW: T0 };
+  const rejected = legacy.run(legacy.a, ['takeover', 'request', '--to', 'owner', '--by', 'owner'], '', env);
+  assert.equal(rejected.status, 2);
+  assert.match(rejected.stderr, /requires 0\.20\.0/);
+  assert.equal(fs.existsSync(path.join(legacy.bd(legacy.a), 'takeover.json')), false);
+  const p = pair({ takeover: true }), old = path.join(p.base, 'old');
+  fs.mkdirSync(old);
+  fs.writeFileSync(path.join(old, 'roadctl.mjs'), fs.readFileSync(SELF, 'utf8').replace("export const VERSION = '0.20.0';", "export const VERSION = '0.19.0';"));
+  fs.cpSync(path.join(here, 'roadctl'), path.join(old, 'roadctl'), { recursive: true });
+  const result = spawnSync(process.execPath, [path.join(old, 'roadctl.mjs'), 'tick', '--as', CODEX, '--no-pull', '--board', p.bd(p.a)], { cwd: p.a, encoding: 'utf8', env: { ...process.env, ...env, XDG_STATE_HOME: path.join(p.base, 'old-state') } });
+  assert.match(result.stdout, /requires roadctl 0\.20\.0 or newer/);
+  assert.doesNotMatch(result.stdout, /^TAKE |^START /m);
+  fs.writeFileSync(path.join(old, 'roadctl.mjs'), fs.readFileSync(SELF, 'utf8'));
+  fs.rmSync(path.join(old, 'roadctl', 'takeover.mjs'));
+  const missing = spawnSync(process.execPath, [path.join(old, 'roadctl.mjs'), 'tick', '--as', CODEX, '--no-pull', '--board', p.bd(p.a)], { cwd: p.a, encoding: 'utf8', env: { ...process.env, ...env, XDG_STATE_HOME: path.join(p.base, 'missing-module-state') } });
+  assert.match(missing.stdout, /board requires the module/, missing.stderr);
+  assert.doesNotMatch(missing.stdout, /^TAKE |^START /m);
+});
+
 test('P5.61: takeover request blocks development but leaves a light routine', () => {
-  const p = pair(), env = { ROADCTL_REGISTRY: NOREG, ROADCTL_NOW: T0, XDG_STATE_HOME: path.join(p.base, 'state') };
+  const p = pair({ takeover: true }), env = { ROADCTL_REGISTRY: NOREG, ROADCTL_NOW: T0, XDG_STATE_HOME: path.join(p.base, 'state') };
   const run = (w, args) => p.run(w, args, '', env);
   const cfg = path.join(p.bd(p.a), 'config.json');
-  fs.writeFileSync(cfg, JSON.stringify({ ...JSON.parse(fs.readFileSync(cfg, 'utf8')), requires: '0.6.0' }));
+  fs.writeFileSync(cfg, JSON.stringify({ ...JSON.parse(fs.readFileSync(cfg, 'utf8')), requires: '0.20.0' }));
   for (const args of [['delegate', 'W-3', '--to', 'worker', '--by', ME], ['routine', 'new', 'watch', 'Watch', '--agent', CODEX, '--model', 'none', '--env', 'local', '--every', '2h'], ['routine', 'on', 'watch', '--by', 'Owner', '--source', 'test'], ['autonomy', 'routines', 'on', '--by', 'Owner'], ['save']]) {
     const r = run(p.a, args); assert.equal(r.status, 0, r.stderr + r.stdout);
   }
@@ -1256,7 +1281,7 @@ test('P5.61: takeover request blocks development but leaves a light routine', ()
 });
 
 test('P5.61: stale takeover commands cannot cancel a newer recipient', () => {
-  const p = pair(), env = { ROADCTL_REGISTRY: NOREG, ROADCTL_NOW: T0 };
+  const p = pair({ takeover: true }), env = { ROADCTL_REGISTRY: NOREG, ROADCTL_NOW: T0 };
   const run = (w, args) => p.run(w, args, '', env);
   assert.equal(run(p.a, ['delegate', 'W-3', '--to', 'worker', '--by', ME]).status, 0);
   assert.equal(run(p.a, ['save']).status, 0);
@@ -1264,6 +1289,10 @@ test('P5.61: stale takeover commands cannot cancel a newer recipient', () => {
   assert.equal(run(p.b, ['pull']).status, 0);
   const old = out(run(p.b, ['takeover', 'show'])).hash;
   assert.equal(run(p.a, ['takeover', 'request', '--to', 'first', '--by', 'owner']).status, 0);
+  g(p.a, 'remote', 'set-url', '--push', 'origin', path.join(p.base, 'unreachable-change.git'));
+  assert.equal(run(p.a, ['takeover', 'change', '--to', 'second', '--by', 'owner', '--hash', old]).status, 1);
+  assert.equal(out(run(p.b, ['takeover', 'show'])).to, 'first');
+  g(p.a, 'remote', 'set-url', '--push', 'origin', p.server);
   assert.equal(run(p.a, ['takeover', 'change', '--to', 'second', '--by', 'owner', '--hash', old]).status, 0);
   assert.equal(run(p.a, ['takeover', 'change', '--to', 'second', '--by', 'owner', '--hash', old]).status, 0);
   assert.equal(run(p.b, ['takeover', 'cancel', '--by', 'owner', '--hash', old]).status, 1);
@@ -1285,7 +1314,7 @@ test('P5.61: stale takeover commands cannot cancel a newer recipient', () => {
 });
 
 test('P5.61: retry publishes an offline request without other board changes', () => {
-  const p = pair(), env = { ROADCTL_REGISTRY: NOREG, ROADCTL_NOW: T0 };
+  const p = pair({ takeover: true }), env = { ROADCTL_REGISTRY: NOREG, ROADCTL_NOW: T0 };
   const run = (w, args) => p.run(w, args, '', env);
   g(p.a, 'remote', 'set-url', 'origin', path.join(p.base, 'missing.git'));
   const request = ['takeover', 'request', '--to', 'owner', '--by', 'owner'];
@@ -1298,11 +1327,11 @@ test('P5.61: retry publishes an offline request without other board changes', ()
   assert.deepEqual(g(p.server, 'show', '--name-only', '--format=', 'main').split('\n').filter(Boolean), ['projects/my-app/board/takeover.json']);
 });
 
-const liveTakeover = (recipientChanged, directStage = false, offlinePush = false) => async () => {
-  const p = pair(), env = { ROADCTL_REGISTRY: NOREG, ROADCTL_NOW: T0, XDG_STATE_HOME: path.join(p.base, 'state-a') };
+const liveTakeover = (recipientChanged, directStage = false, offlinePush = false, changeAfterProof = false) => async () => {
+  const p = pair({ takeover: true }), env = { ROADCTL_REGISTRY: NOREG, ROADCTL_NOW: T0, XDG_STATE_HOME: path.join(p.base, 'state-a') };
   const run = (w, args, extra = {}) => p.run(w, args, '', { ...env, XDG_STATE_HOME: path.join(p.base, `state-${path.basename(w)}`), ...extra });
   const standby = path.join(p.bd(p.a), 'cards', 'W-5-filtr-sklad.md');
-  fs.writeFileSync(standby, fs.readFileSync(standby, 'utf8').replace('depends_on: W-2', 'approved: Owner, 2026-11-10, scope=implementation'));
+  fs.writeFileSync(standby, fs.readFileSync(standby, 'utf8').replace('status: ready', 'status: doing').replace('depends_on: W-2', 'approved: Owner, 2026-11-10, scope=implementation'));
   assert.equal(run(p.a, ['delegate', 'W-3', '--to', 'worker', '--by', ME]).status, 0);
   assert.equal(run(p.a, ['delegate', 'W-5', '--to', 'worker', '--by', ME]).status, 0);
   assert.equal(run(p.a, ['save']).status, 0);
@@ -1340,6 +1369,15 @@ const liveTakeover = (recipientChanged, directStage = false, offlinePush = false
     assert.equal(reconciled.status, 0, reconciled.stdout + reconciled.stderr);
     assert.equal(run(p.a, ['takeover', 'reconcile', '--as', CODEX, '--hash', waiting.hash]).status, 0, 'repeating the last confirmation is idempotent');
     const stopped = out(run(p.b, ['takeover', 'show']));
+    if (changeAfterProof) {
+      assert.equal(run(p.b, ['takeover', 'change', '--to', 'new-owner', '--by', 'owner', '--hash', stopped.hash]).status, 0);
+      const current = out(run(p.b, ['takeover', 'show']));
+      assert.equal(run(p.b, ['takeover', 'accept', '--as', 'owner', '--hash', stopped.hash]).status, 1);
+      const accepted = run(p.b, ['takeover', 'accept', '--as', 'new-owner', '--hash', current.hash]);
+      assert.equal(accepted.status, 0, accepted.stderr + accepted.stdout);
+      assert.equal(fs.readFileSync(result, 'utf8'), 'final');
+      return;
+    }
     const otherCard = path.join(p.bd(p.b), 'cards', 'W-5-filtr-sklad.md');
     const otherOriginal = fs.readFileSync(otherCard, 'utf8');
     fs.writeFileSync(otherCard, otherOriginal.replace('status: ready', 'status: doing').replace('state=open', 'state=claimed').replace(/^delegate: (.*)$/m, '$&\nclaim: other@host at=2026-11-10T10:00:00Z until=2026-11-10T12:00:00Z'));
@@ -1424,9 +1462,10 @@ test('P5.61: delayed stop proof cannot affect a changed recipient', liveTakeover
 test('P5.61: direct stage return preserves an independent pause', liveTakeover(false, true));
 test('P5.61: stop proof retries after its push failed', liveTakeover(false, false, true));
 test('P5.61: failed proof push cannot replace a newer recipient', liveTakeover(true, false, true));
+test('P5.61: changing recipient preserves already confirmed stopped work', liveTakeover(false, false, false, true));
 
 test('P5.61: return refuses a newer claim without changing either board file', () => {
-  const p = pair(), env = { ROADCTL_REGISTRY: NOREG, ROADCTL_NOW: T0 };
+  const p = pair({ takeover: true }), env = { ROADCTL_REGISTRY: NOREG, ROADCTL_NOW: T0 };
   const run = (w, args) => p.run(w, args, '', env);
   assert.equal(run(p.a, ['delegate', 'W-3', '--to', 'worker', '--by', ME]).status, 0);
   assert.equal(run(p.a, ['save']).status, 0);
@@ -1447,11 +1486,46 @@ test('P5.61: return refuses a newer claim without changing either board file', (
   assert.equal(g(p.b, 'status', '--porcelain', '--', 'projects'), '');
 });
 
+test('P5.61: stage return preserves a nonempty approved queue and independent pause', () => {
+  const p = pair({ takeover: true }), env = { ROADCTL_REGISTRY: NOREG, ROADCTL_NOW: T0, XDG_STATE_HOME: path.join(p.base, 'state-b') };
+  const run = (w, args) => p.run(w, args, '', env);
+  const board = p.bd(p.a), config = path.join(board, 'config.json');
+  fs.writeFileSync(config, JSON.stringify({ ...JSON.parse(fs.readFileSync(config, 'utf8')), autonomy: { enabled: true, queue: ['W-5'] } }));
+  const mandate = '---\nmandate: 1\nlevel: L3\nkinds: fix\nmax_size: M\nbudget: cards_per_day=2, runs_per_week=2\n---\n\n## Goals\n- G1 (priority 1): work\n';
+  fs.writeFileSync(path.join(board, 'mandate.md'), mandate.replace('\n---\n\n', `\napproved: Owner, 2026-11-10\napproved_hash: ${approvalHash(mandate)}\n---\n\n`));
+  const queued = path.join(board, 'cards', 'W-5-filtr-sklad.md');
+  fs.writeFileSync(queued, fs.readFileSync(queued, 'utf8').replace('depends_on: W-2', 'approved: Owner, 2026-11-10, scope=implementation+auto'));
+  const proposal = path.join(p.base, 'course.json');
+  fs.writeFileSync(proposal, JSON.stringify({ course: 1, objective: 'Work', added: ['Result'], deferred: [] }));
+  const preview = run(p.a, ['course', 'preview', proposal, '--json']); assert.equal(preview.status, 0, preview.stderr);
+  const confirm = run(p.a, ['course', 'confirm', proposal, '--hash', out(preview).confirmation_hash, '--by', 'Owner']); assert.equal(confirm.status, 0, confirm.stderr);
+  const course = out(run(p.a, ['course', 'show'])).course.current;
+  fs.writeFileSync(queued, fs.readFileSync(queued, 'utf8').replace('status: ready\n', `status: ready\nplan_mandate: ${course.mandate}\nplan_course: ${course.revision}\nplan_generation: ${course.generation}\n`));
+  assert.equal(run(p.a, ['delegate', 'W-3', '--to', 'worker', '--by', ME]).status, 0);
+  const saved = run(p.a, ['save']); assert.equal(saved.status, 0, saved.stderr + saved.stdout);
+  assert.equal(run(p.a, ['claim', 'W-3', '--as', CODEX, '--workdir', p.a]).status, 0);
+  const claim = rc.delegationInfo(rc.loadBoard(board).cards.find((c) => c.header.id === 'W-3')).claim;
+  const takeover = path.join(board, 'takeover.json');
+  fs.writeFileSync(takeover, JSON.stringify({ version: 1, state: 'accepted', to: 'owner', by: 'owner', nonce: 'fixture', checkpoint: { card: 'W-3', agent: claim.agent, claim_at: claim.at, workdir: claim.workdir } }) + '\n');
+  g(p.a, 'add', '--', takeover); g(p.a, 'commit', '-qm', 'accepted fixture'); g(p.a, 'push', '-q');
+  assert.equal(run(p.b, ['pull']).status, 0);
+  const queue = () => out(run(p.b, ['queue', 'list', '--json']));
+  assert.deepEqual(queue().map((row) => row.id), ['W-5']); assert.equal(queue()[0].eligible, false);
+  assert.equal(run(p.b, ['pause', '--by', 'Owner', '--reason', 'independent']).status, 0);
+  const accepted = out(run(p.b, ['takeover', 'show']));
+  const returned = run(p.b, ['takeover', 'return', '--stage', '--as', 'owner', '--hash', accepted.hash]); assert.equal(returned.status, 0, returned.stderr + returned.stdout);
+  assert.deepEqual(queue().map((row) => row.id), ['W-5']); assert.equal(queue()[0].eligible, true);
+  assert.equal(run(p.b, ['tick', '--as', CODEX, '--no-pull', '--json']).status, 6);
+  assert.equal(run(p.b, ['resume']).status, 0);
+  const tick = run(p.b, ['tick', '--as', CODEX, '--no-pull', '--json']);
+  assert.ok(out(tick).items.some((item) => item.kind === 'START' && item.id === 'W-5'), tick.stderr + tick.stdout);
+});
+
 test('P5.61: takeover waits for two supervised writers and both results', async () => {
-  const p = pair(), env = { ROADCTL_REGISTRY: NOREG, ROADCTL_NOW: T0 };
+  const p = pair({ takeover: true }), env = { ROADCTL_REGISTRY: NOREG, ROADCTL_NOW: T0 };
   const run = (w, args) => p.run(w, args, '', { ...env, XDG_STATE_HOME: path.join(p.base, `state-${path.basename(w)}`) });
   const standby = path.join(p.bd(p.a), 'cards', 'W-5-filtr-sklad.md');
-  fs.writeFileSync(standby, fs.readFileSync(standby, 'utf8').replace('depends_on: W-2', 'approved: Owner, 2026-11-10, scope=implementation'));
+  fs.writeFileSync(standby, fs.readFileSync(standby, 'utf8').replace('status: ready', 'status: doing').replace('depends_on: W-2', 'approved: Owner, 2026-11-10, scope=implementation'));
   for (const id of ['W-3', 'W-5']) assert.equal(run(p.a, ['delegate', id, '--to', 'worker', '--by', ME]).status, 0);
   assert.equal(run(p.a, ['save']).status, 0);
   assert.equal(run(p.b, ['pull']).status, 0);
