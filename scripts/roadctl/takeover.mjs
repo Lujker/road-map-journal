@@ -86,18 +86,17 @@ export default {
             out(`takeover reconcile: ${result}`); return result === 'published' ? 0 : 1;
           }
           if (op === 'return') {
-            if (previous?.value.state !== 'accepted' || previous.hash !== flags.hash || previous.value.to !== flags.as || (flags.card && flags.card !== previous.value.checkpoint?.card)) { out('accepted assignment changed or recipient differs; no change'); return 1; }
-            if (Object.keys(previous.value.checkpoints ?? {}).length > 1) { out('return of multiple writers is not yet available'); return 1; }
-            if (flags.card) {
-              const published = api.returnTakeoverCard(current, previous.value, { ...previous.value, returned_card: flags.card }, flags.as);
-              out(`takeover return: ${published}`); return published === 'published' ? 0 : 1;
-            }
-            if (!previous.value.returned_card) {
-              const published = api.returnTakeoverCard(current, previous.value, { ...previous.value, state: 'returned', returned_card: previous.value.checkpoint.card }, flags.as);
+            if (previous?.value.state !== 'accepted' || previous.hash !== flags.hash || previous.value.to !== flags.as) { out('accepted assignment changed or recipient differs; no change'); return 1; }
+            const checkpoints = previous.value.checkpoints ?? { [previous.value.checkpoint.card]: previous.value.checkpoint };
+            const returned = previous.value.returned_cards ?? (previous.value.returned_card ? [previous.value.returned_card] : []);
+            const ids = flags.card ? [flags.card] : Object.keys(checkpoints).filter((id) => !returned.includes(id));
+            if (ids.some((id) => !checkpoints[id] || returned.includes(id))) { out('card is not pending return'); return 1; }
+            const next = { ...previous.value, ...(flags.stage ? { state: 'returned' } : {}), returned_cards: [...returned, ...ids] };
+            if (ids.length) {
+              const published = api.returnTakeoverCard(current, previous.value, next, flags.as, ids);
               out(`takeover return: ${published}`); return published === 'published' ? 0 : 1;
             }
             const prepared = api.ownerUpdateContext(current, file);
-            const next = flags.stage ? { ...previous.value, state: 'returned' } : { ...previous.value, returned_card: flags.card };
             fs.writeFileSync(file, JSON.stringify(next) + '\n');
             const published = api.publishOwnerUpdate(prepared, 'return takeover', flags.card ?? 'stage');
             if (published !== 'published') fs.writeFileSync(file, previous.raw);

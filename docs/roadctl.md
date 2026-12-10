@@ -209,7 +209,7 @@ For a supervised writer, `takeover checkpoint --card ID --as AGENT --hash HASH -
 
 If the supervisor cannot reach the board while stopping, it saves a local stop proof. After reconnecting, the writer runs `takeover reconcile --as AGENT --hash HASH` on the same machine and state directory; add `--card ID` for a non-primary checkpoint. It checks the latest request, original claim and result digest before publishing. A changed request or result is refused. Recovery after an ambiguous push is not yet implemented.
 
-Each active claimed writer records its own checkpoint and stop proof. Acceptance waits for every claim and for access to each matching final result. Returning an accepted takeover with more than one writer is not yet implemented; the return command refuses it and keeps the project gate.
+Each active claimed writer records its own checkpoint and stop proof. Acceptance waits for every claim and for access to each matching final result. Returning the stage reopens all remaining original delegations in one board commit.
 
 `takeover return --card ID --as NAME --hash HASH` reopens the original delegation and keeps the takeover gate. `takeover return --stage --as NAME --hash HASH` returns the stage and removes only that gate. The queue and independent local pause are not changed. When the board is offline, return refuses; rerun the command after reconnecting and refreshing the hash if the request changed.
 

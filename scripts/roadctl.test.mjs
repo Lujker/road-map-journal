@@ -1240,6 +1240,9 @@ test('P5.61: takeover request blocks development but leaves a light routine', ()
   assert.ok(rc.tickItems('my-app', rc.loadBoard(p.bd(p.a)), CODEX).some((i) => i.kind === 'TAKE'));
   const request = run(p.b, ['takeover', 'request', '--to', 'owner', '--by', 'owner']);
   assert.equal(request.status, 0, request.stdout + request.stderr);
+  const staleClaim = run(p.a, ['claim', 'W-3', '--as', CODEX]);
+  assert.equal(staleClaim.status, 1, staleClaim.stderr + staleClaim.stdout);
+  assert.doesNotMatch(fs.readFileSync(path.join(p.bd(p.a), 'cards', 'W-3-eksport-csv.md'), 'utf8'), /^claim:/m);
   const marker = path.join(p.base, 'writer');
   const start = cli(p.a, ['supervise', '--card', 'W-3', '--as', CODEX, '--board', p.bd(p.a), '--', process.execPath, '-e', `require('fs').writeFileSync(${JSON.stringify(marker)},'started')`], '', env);
   assert.equal(start.status, 4, start.stderr + start.stdout);
@@ -1445,6 +1448,26 @@ test('P5.61: takeover waits for two supervised writers and both results', async 
     assert.equal(accepted.status, 0, accepted.stderr + accepted.stdout);
     assert.ok(writers.every((w) => fs.readFileSync(w.file, 'utf8') === 'final'));
     assert.ok(writers.every((w) => !g(p.server, 'ls-tree', '-r', '--name-only', 'main').includes(`${w.id}.txt`)));
+    const assigned = out(run(c, ['takeover', 'show']));
+    const queue = out(run(c, ['brief', '--json'])).autonomy.queue;
+    const changedCard = path.join(p.bd(c), 'cards', 'W-5-filtr-sklad.md'), originalCard = fs.readFileSync(changedCard, 'utf8');
+    fs.writeFileSync(changedCard, originalCard.replace(/^claim: (.*) at=\S+/m, 'claim: $1 at=2026-11-10T10:01:00Z'));
+    g(c, 'add', '--', changedCard); g(c, 'commit', '-qm', 'change one claim'); g(c, 'push', '-q');
+    assert.equal(run(c, ['takeover', 'return', '--stage', '--as', 'owner', '--hash', assigned.hash]).status, 1);
+    assert.match(out(run(c, ['show', 'W-3', '--json'])).header.delegate, /state=claimed/, 'no partial return');
+    assert.equal(out(run(c, ['takeover', 'show'])).state, 'accepted');
+    fs.writeFileSync(changedCard, originalCard);
+    g(c, 'add', '--', changedCard); g(c, 'commit', '-qm', 'restore test claim'); g(c, 'push', '-q');
+    const returned = run(c, ['takeover', 'return', '--stage', '--as', 'owner', '--hash', assigned.hash]);
+    assert.equal(returned.status, 0, returned.stderr + returned.stdout);
+    assert.equal(out(run(c, ['takeover', 'show'])).state, 'returned');
+    assert.deepEqual(out(run(c, ['brief', '--json'])).autonomy.queue, queue);
+    for (const w of writers) {
+      const card = out(run(c, ['show', w.id, '--json']));
+      assert.match(card.header.delegate, /state=open/); assert.equal(card.header.claim, undefined);
+    }
+    const files = g(c, 'show', '--format=', '--name-only', 'HEAD').split('\n').filter(Boolean).sort();
+    assert.deepEqual(files, ['projects/my-app/board/cards/W-3-eksport-csv.md', 'projects/my-app/board/cards/W-5-filtr-sklad.md', 'projects/my-app/board/takeover.json']);
   } finally {
     for (const w of writers) if (w.child.exitCode === null) { w.child.kill('SIGTERM'); await w.done; }
   }

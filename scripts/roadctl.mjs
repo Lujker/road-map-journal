@@ -1967,6 +1967,7 @@ function claimCardUnlocked(board, id, { as, lease = '2h', workdir, registry = lo
     if (i.status === 'offline') return local(i.message);
     if (i.status === 'conflict') return drop('the same card was changed on the server');
     if (!['pulled', 'up-to-date'].includes(i.status)) return { status: 'error', ...base, message: `${i.message}; the claim is committed locally and not exclusive` };
+    if (takeoverPending(loadBoard(board.dir))) return drop('project takeover requested');
     const now = delegationInfo(findCard(loadBoard(board.dir), id));
     if (!(now.delegate?.state === 'claimed' && now.claim?.agent === claim.agent && now.claim.at === claim.at)) return drop('after merging');
   }
@@ -2022,19 +2023,24 @@ function publishOwnerUpdate(prepared, action, id, timeout = netTimeout(), additi
 }
 
 /** Return the exact stopped claim and takeover record as one commit. Caller holds the repository lock. */
-function returnTakeoverCard(board, request, next, as) {
-  const cp = request.checkpoint, card = cp && findCard(board, cp.card);
-  const info = card && delegationInfo(card), claim = info?.claim;
-  if (!claim || info.delegate?.state !== 'claimed' || claim.agent !== cp.agent || claim.at !== cp.claim_at || claim.workdir !== cp.workdir) return 'assignment changed; no change';
+function returnTakeoverCard(board, request, next, as, ids) {
+  const checkpoints = request.checkpoints ?? { [request.checkpoint.card]: request.checkpoint };
+  const rows = ids.map((id) => {
+    const cp = checkpoints[id], card = cp && findCard(board, id), info = card && delegationInfo(card), claim = info?.claim;
+    return { cp, card, info, claim };
+  });
+  if (rows.some(({ cp, info, claim }) => !cp || !claim || info.delegate?.state !== 'claimed' || claim.agent !== cp.agent || claim.at !== cp.claim_at || claim.workdir !== cp.workdir)) return 'assignment changed; no change';
   const takeoverFile = path.join(board.dir, 'takeover.json');
-  const prepared = ownerUpdateContext(board, takeoverFile), other = ownerUpdateContext(board, card.file);
-  if (!prepared || !other || prepared.ctx.root !== other.ctx.root) return 'shared board is unavailable; no change';
-  let text = setHeader(readNorm(card), 'delegate', formatDelegate({ ...info.delegate, state: 'open' }));
-  text = removeHeader(text, 'claim');
-  writeCard(card, text);
-  appendLog(board, cp.card, 'TAKEOVER returned to the original delegation', { author: as, loose: true });
+  const prepared = ownerUpdateContext(board, takeoverFile), others = rows.map(({ card }) => ownerUpdateContext(board, card.file));
+  if (!prepared || others.some((other) => !other || prepared.ctx.root !== other.ctx.root)) return 'shared board is unavailable; no change';
+  for (const { cp, card, info } of rows) {
+    let text = setHeader(readNorm(card), 'delegate', formatDelegate({ ...info.delegate, state: 'open' }));
+    text = removeHeader(text, 'claim');
+    writeCard(card, text);
+    appendLog(board, cp.card, 'TAKEOVER returned to the original delegation', { author: as, loose: true });
+  }
   fs.writeFileSync(takeoverFile, JSON.stringify(next) + '\n');
-  return publishOwnerUpdate(prepared, 'return takeover', cp.card, netTimeout(), [other.rel]);
+  return publishOwnerUpdate(prepared, 'return takeover', ids.join(','), netTimeout(), others.map((other) => other.rel));
 }
 
 
