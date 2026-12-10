@@ -32,6 +32,7 @@ roadctl pause --now [--reason TEXT] ...   the same, and the runs held by roadctl
 roadctl resume                    end the pause of this machine (owner only)
 roadctl supervise (--routine ID | --card ID | --orchestrator) --as AGENT [--timeout 30m] [--stdin] [--model NAME] [--detach] -- COMMAND...   run COMMAND as one supervised run: a lock for the whole run, a timeout, a check that a result was reported (see Run supervisor)
 roadctl serve --once [--json]   run one conductor turn from the local conductor.json and exit
+roadctl machine preview [--json]   preview service projects, queues, routines and profile without starting work
 roadctl runs [--open] [--json] [--as AGENT] [-n 20]   the runs of routines and delegated tasks on this machine: outcome, attempt, duration, summary fields (read-only; see Run ledger)
 roadctl run begin <routine|card> --as AGENT [--run ID] | run note [RUN_ID] "text"   start a run (a second begin: exit 5) or leave a checkpoint
 roadctl run done --as AGENT --result ok|escalated|failed --did "text" [--decision T] [--problem "kind: key: text"] [--ask T] [--not-checked T]   the duty orchestrator ends its run with a summary (local; see Run summary and delivery)

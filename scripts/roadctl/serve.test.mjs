@@ -15,6 +15,32 @@ const scripts = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const ROADCTL = path.join(scripts, 'roadctl.mjs');
 const EXAMPLE = path.join(scripts, '..', 'examples', 'board-example', 'board');
 
+test('P5.60: machine preview reads two project queues and routines from isolated configuration', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rc-machine-'));
+  try {
+    const workspace = path.join(dir, 'workspace'), config = path.join(dir, 'config', 'road-map-journal');
+    fs.mkdirSync(config, { recursive: true });
+    for (const name of ['one', 'two']) {
+      const board = path.join(workspace, 'projects', name, 'board');
+      fs.cpSync(EXAMPLE, board, { recursive: true });
+      const file = path.join(board, 'config.json'), data = JSON.parse(fs.readFileSync(file, 'utf8'));
+      data.autonomy = { enabled: true, routines: true, queue: ['W-1'] };
+      fs.writeFileSync(file, JSON.stringify(data));
+      fs.mkdirSync(path.join(board, 'routines'));
+      fs.writeFileSync(path.join(board, 'routines', 'check.md'), '---\nid: check\ntitle: Check\nagent: worker@test\nmodel: fake\nenv: test\nevery: 1h\nenabled: true\napproved: Owner, 2026-11-10, scope=implementation\n---\n\n## Goal\nCheck.\n');
+    }
+    fs.writeFileSync(path.join(config, 'conductor.json'), JSON.stringify({ templates: { 'worker@test': { argv: ['true'] } }, profiles: { service: { agent: 'worker@test', model: 'fake', attempt: { timeout: '1m' } } }, service: { workspace, profile: 'service' } }), { mode: 0o600 });
+    const env = { ...process.env, HOME: dir, XDG_CONFIG_HOME: path.join(dir, 'config'), XDG_STATE_HOME: path.join(dir, 'state'), ROADCTL_REGISTRY: path.join(dir, 'missing') };
+    const run = spawnSync(process.execPath, [ROADCTL, 'machine', 'preview', '--json'], { cwd: dir, env, encoding: 'utf8' });
+    assert.equal(run.status, 0, run.stderr);
+    const result = JSON.parse(run.stdout);
+    assert.equal(result.agent, 'worker@test'); assert.equal(result.model, 'fake');
+    assert.deepEqual(result.projects.map((p) => p.project), ['one', 'two']);
+    for (const project of result.projects) { assert.equal(project.cards[0].id, 'W-1'); assert.equal(project.routines[0].id, 'check'); }
+    assert.equal(fs.existsSync(path.join(dir, 'state')), false);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('P5.25 a1: every RUN is separate and up to three non-RUN decisions share one supervised prompt', async () => {
   const calls = [];
   const snapshot = { prompt: 'real tick prompt', boardDirs: { one: '/boards/one', two: '/boards/two' }, items: [

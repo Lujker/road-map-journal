@@ -102,6 +102,28 @@ export const serviceBoards = (workspace) => {
   return boards.sort();
 };
 
+function machineCommand(ctx) {
+  if (ctx.args.length !== 2 || ctx.args[1] !== 'preview') throw new Error('usage: roadctl machine preview [--json]');
+  const cond = readConductor(ctx.env);
+  if (cond.state !== 'ok') throw new Error(`conductor: ${clean(cond.reason)}`);
+  const service = cond.conductor.service, profile = cond.conductor.profiles?.[service?.profile];
+  if (!service?.workspace || !profile) throw new Error('conductor.json needs service.workspace and a valid service.profile');
+  const projects = serviceBoards(service.workspace).map((dir) => {
+    const board = ctx.api.loadBoard(dir), autonomy = ctx.api.autonomyOf(board);
+    return { project: path.basename(path.dirname(dir)), autonomy: { enabled: autonomy.enabled, agents: autonomy.agents }, cards: ctx.api.autonomyRows(board, autonomy), routines: ctx.api.routineRows(board, ctx.api.nowMs(ctx.env), ctx.env) };
+  });
+  const result = { profile: service.profile, agent: profile.agent, model: profile.model, projects, not_checked: ['limits', 'environment', 'pause'] };
+  if (ctx.flags.json) ctx.out(JSON.stringify(result));
+  else {
+    ctx.out(`profile ${result.profile} | agent ${result.agent} | model ${result.model}`);
+    for (const p of projects) {
+      ctx.out(`${p.project} | autonomy ${p.autonomy.enabled ? 'on' : 'off'} | agents ${p.autonomy.agents.join(', ') || 'any'}\n  cards: ${p.cards.map((c) => `${c.id} (${c.eligible ? 'queue eligible' : c.reasons.join('; ')})`).join(', ') || '(none)'}\n  routines: ${p.routines.map((r) => `${r.id} (${r.run_now ? 'due' : r.reasons.join('; ') || 'not due'}) [${r.agent}/${r.model}]`).join(', ') || '(none)'}`);
+    }
+    ctx.out('Not checked: limits, environment, pause');
+  }
+  return 0;
+}
+
 async function serveCommand(ctx) {
   if (!ctx.flags.once || ctx.args.length !== 1) throw new Error('usage: roadctl serve --once');
   const lock = acquireServeLock(ctx.env);
@@ -195,6 +217,12 @@ async function serveCommand(ctx) {
 export default {
   name: 'serve',
   commands: {
+    machine: {
+      group: 'Delegate', effect: 'read', summary: 'preview the machine configuration',
+      purpose: 'Read the configured service profile and project queues and routines without starting work or probing limits.',
+      usage: ['roadctl machine preview [--json]'], flags: [['--json', 'print the preview as JSON']], examples: ['roadctl machine preview'],
+      changes: 'None.', exits: '0 success; 2 invalid configuration or usage', run: machineCommand,
+    },
     serve: {
       group: 'Delegate', effect: 'write', summary: 'run one conductor turn and exit',
       purpose: 'With --once, reads one aggregate tick snapshot of the boards below service.workspace for service.profile and exits. Every RUN gets its own synchronous supervisor; up to three other decisions across all boards share one exact tick orchestrator prompt. A machine lock excludes another turn, and pause and limits are checked before every start. Any missing or invalid local setting, launch description or pause check stops closed.',
