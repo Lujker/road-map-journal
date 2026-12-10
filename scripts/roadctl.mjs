@@ -4844,7 +4844,6 @@ export function helpOverview() {
     '  all projects   roadctl status --all | roadctl next --all | roadctl list --all --status review',
     '  one project    run inside the project folder (or add --board DIR / --project NAME); roadctl where [path] shows which board',
     '  one card       roadctl show <id>',
-    '',
     'How the board is found: board/config.json in the project folder (searching upwards), else a known',
     'board (central workspace <workspace>/projects/<name>/board, or roadctl boards add) whose project',
     'folder name or "match" name is the folder name. Override: --board DIR, --project NAME, --workspace DIR,',
