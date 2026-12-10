@@ -19,7 +19,7 @@ export function selectProject(rows, { now = Date.now(), history = {} } = {}) {
   const age = (r) => Math.max(0, Math.floor((now - Date.parse(history[r.project] ?? r.waiting_since ?? new Date(now).toISOString())) / DAY));
   const ranked = eligible.map((r) => ({ ...r, tier: tier(r), age_days: age(r) })).sort((a, b) => a.tier - b.tier || (a.tier >= 3 ? b.age_days - a.age_days : 0) || a.project.localeCompare(b.project, 'en'));
   const selected = ranked[0] ?? null;
-  return { selected, candidates: ranked.map((r) => ({ ...r, explanation: `tier ${r.tier}; waiting ${r.age_days}d${r === selected ? '; selected' : ''}` })) };
+  return { selected, candidates: ranked.map((r) => ({ ...r, explanation: `tier ${r.tier}; waiting ${r.age_days}d${r === selected ? '; selected' : selected ? `; behind ${selected.project}` : ''}` })) };
 }
 
 /** Current milestone only, then downstream-unblocking/risk and stable id. */
@@ -58,7 +58,7 @@ export function approvedExecution(card) {
   } catch { return { ok: false, reason: 'execution contract is missing or malformed' }; }
 }
 
-export function admitPortfolio({ items, env = process.env, boardDirs = {} }) {
+export function admitPortfolio({ items, agent = null, env = process.env, boardDirs = {} }) {
   const starts = items.filter((i) => i.kind === 'START');
   if (!starts.length) return { items };
   const now = env.ROADCTL_NOW ? Date.parse(env.ROADCTL_NOW) : Date.now();
@@ -71,13 +71,18 @@ export function admitPortfolio({ items, env = process.env, boardDirs = {} }) {
   });
   if (!managed.length) return { items };
   const rows = managed.map(({ item: i, config: p }) => {
-    return { project: i.project, eligible: !active.some((r) => r.project === i.project), class: p.class, owner_focus: p.owner_focus, recovery: p.recovery, commitment: p.commitment, waiting_since: p.waiting_since };
+    const writer = active.some((r) => r.project === i.project);
+    return { project: i.project, agent: i.agent ?? agent, eligible: !writer, reason: writer ? 'project writer slot is full' : null, class: p.class, owner_focus: p.owner_focus, recovery: p.recovery, commitment: p.commitment, waiting_since: p.waiting_since };
   });
-  const choice = selectProject(rows, { now, history }).selected;
   const max = capacity(env), available = Math.max(0, max - active.length);
-  const admitted = available && choice ? managed.find(({ item }) => item.project === choice.project)?.item : null;
+  const plan = selectProject(rows, { now, history });
+  const admitted = available && plan.selected ? managed.find(({ item }) => item.project === plan.selected.project)?.item : null;
   const managedItems = new Set(managed.map(({ item }) => item));
-  return { items: items.filter((i) => !managedItems.has(i) || i === admitted), status: admitted ? `portfolio selected ${admitted.project}/${admitted.id}; global ${active.length}/${max}, writer ${admitted.project} 0/1` : `portfolio start refused; global ${active.length}/${max} or project writer busy` };
+  const who = plan.selected?.agent ? ` for ${plan.selected.agent}` : '';
+  const status = admitted
+    ? `portfolio selected ${admitted.project}/${admitted.id}${who}; global ${active.length}/${max}, writer ${admitted.project} 0/1`
+    : `portfolio start waits; ${!available ? `global writer slots are full (${active.length}/${max})` : rows[0]?.reason ?? 'no eligible START'}`;
+  return { items: items.filter((i) => !managedItems.has(i) || i === admitted), status };
 }
 
 export function boardLint({ board }) {
@@ -107,7 +112,7 @@ export function portfolioSelection(api, env = process.env, agent = null, current
   const rows = boards.flatMap((b) => {
     try {
       const board = b.board ?? api.loadBoard(b.dir), start = api.startCandidate(board, agent, reg), cards = boardCardSelection(board).candidates, p = board.config.portfolio ?? {}, writer = active.some((r) => r.project === b.name), slots = active.length < capacity(env);
-      return [{ project: b.name, card: start?.id ?? null, cards, eligible: Boolean(start) && slots && !writer, reason: !agent ? 'agent is required to evaluate START permissions' : !start ? 'no eligible queued or mandate START' : !slots ? 'global writer slots are full' : writer ? 'project writer slot is full' : `eligible ${start.basis} START`, class: p.class, owner_focus: p.owner_focus, recovery: p.recovery, commitment: p.commitment, waiting_since: p.waiting_since }];
+      return [{ project: b.name, agent: agent ?? null, card: start?.id ?? null, cards, eligible: Boolean(start) && slots && !writer, reason: !agent ? 'agent is required to evaluate START permissions' : !start ? 'no eligible queued or mandate START' : !slots ? 'global writer slots are full' : writer ? 'project writer slot is full' : `eligible ${start.basis} START`, class: p.class, owner_focus: p.owner_focus, recovery: p.recovery, commitment: p.commitment, waiting_since: p.waiting_since }];
     } catch { return []; }
   });
   return selectProject(rows, { now, history });

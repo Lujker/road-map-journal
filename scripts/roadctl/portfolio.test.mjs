@@ -32,6 +32,44 @@ test('P5.56 a1: admission reads durable start history across successive runs and
   assert.deepEqual(admitPortfolio({ items: [{ kind: 'START', project: 'paused', id: 'A' }], env, boardDirs }).items, []);
 });
 
+test('P5.60 a5: selection keeps task links, owner focus, waiting time and the assigned executor; replacement follows the ranking and shows the wait reason', () => {
+  const now = Date.parse('2026-12-02T00:00:00Z');
+  const rows = [{ project: 'new', class: 'active', waiting_since: '2026-12-01T00:00:00Z', agent: 'orch@home' }, { project: 'old', class: 'active', waiting_since: '2026-11-01T00:00:00Z', agent: 'orch@home' }, { project: 'focus', owner_focus: true, waiting_since: '2026-12-01T00:00:00Z', agent: 'orch@home' }];
+  const plan = selectProject(rows, { now });
+  assert.equal(plan.selected.project, 'focus');
+  assert.equal(plan.selected.agent, 'orch@home', 'the assigned executor travels with the choice');
+  const explain = Object.fromEntries(plan.candidates.map((c) => [c.project, c.explanation]));
+  assert.match(explain.focus, /; selected$/);
+  assert.match(explain.old, /waiting 31d; behind focus$/);
+  assert.match(explain.new, /waiting 1d; behind focus$/);
+  const rotated = selectProject(rows.filter((r) => r.project !== 'focus'), { now });
+  assert.equal(rotated.selected.project, 'old', 'replacement follows the agreed ranking: waiting time beats the stable name');
+  assert.match(rotated.candidates.find((c) => c.project === 'new').explanation, /behind old$/);
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'portfolio-a5-')), env = { ...process.env, HOME: root, XDG_STATE_HOME: path.join(root, 'state'), ROADCTL_NOW: '2026-12-02T00:00:00Z' };
+  const boardDirs = {};
+  for (const project of ['alpha', 'beta']) { const dir = path.join(root, project, 'board'); fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ portfolio: { class: 'active', waiting_since: '2026-11-01T00:00:00Z' } })); boardDirs[project] = dir; }
+  const alpha = { kind: 'START', project: 'alpha', id: 'A' }, beta = { kind: 'START', project: 'beta', id: 'B' };
+  const first = admitPortfolio({ items: [alpha, beta], agent: 'orch@home', env, boardDirs });
+  assert.equal(first.items[0], alpha, 'admission keeps the exact linked task item');
+  assert.equal(first.items.length, 1);
+  assert.match(first.status, /portfolio selected alpha\/A for orch@home; global 0\/2/);
+  const ledger = path.join(env.XDG_STATE_HOME, 'road-map-journal', 'runs.jsonl'); fs.mkdirSync(path.dirname(ledger), { recursive: true });
+  fs.writeFileSync(ledger, `${JSON.stringify({ event: 'begin', run_id: 'r-alpha', kind: 'task', id: 'A', project: 'alpha', agent: 'orch@home', source: 'supervisor', started: '2026-12-01T23:00:00Z', outcome: 'started', deadline: '2026-12-02T00:30:00Z' })}\n`);
+  const second = admitPortfolio({ items: [alpha, beta], agent: 'orch@home', env, boardDirs });
+  assert.deepEqual(second.items, [beta], 'a busy writer is replaced by the next candidate of the same ranking');
+  assert.deepEqual(second.items[0], beta);
+  assert.match(second.status, /portfolio selected beta\/B for orch@home/);
+  const solo = admitPortfolio({ items: [alpha], agent: 'orch@home', env, boardDirs });
+  assert.deepEqual(solo.items, []);
+  assert.equal(solo.status, 'portfolio start waits; project writer slot is full');
+  fs.appendFileSync(ledger, `${JSON.stringify({ event: 'begin', run_id: 'r-x', kind: 'task', id: 'X', project: 'x', agent: 'a', source: 'supervisor', started: '2026-12-01T23:40:00Z', outcome: 'started', deadline: '2026-12-02T01:30:00Z' })}\n${JSON.stringify({ event: 'begin', run_id: 'r-y', kind: 'task', id: 'Y', project: 'y', agent: 'a', source: 'supervisor', started: '2026-12-01T23:41:00Z', outcome: 'started', deadline: '2026-12-02T01:31:00Z' })}\n`);
+  const full = admitPortfolio({ items: [alpha, beta], agent: 'orch@home', env, boardDirs });
+  assert.deepEqual(full.items, []);
+  assert.equal(full.status, 'portfolio start waits; global writer slots are full (3/2)');
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
 test('P5.56 a1/a8: normal multi-board tick rotates from durable history and omits the only paused project', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'portfolio-tick-')), ws = path.join(root, 'workspace'), state = path.join(root, 'state');
   const make = (name, cls = 'active') => { const board = path.join(ws, 'projects', name, 'board'); fs.mkdirSync(path.join(board, 'cards'), { recursive: true }); fs.writeFileSync(path.join(board, 'config.json'), JSON.stringify({ title: name, portfolio: { class: cls, waiting_since: '2026-11-01T00:00:00Z' }, autonomy: { enabled: true, agents: [], queue: ['A'] } })); fs.writeFileSync(path.join(board, 'cards', 'A.md'), `---\nid: A\ntitle: Work\nstatus: ready\napproved: Owner, 2026-12-02, scope=implementation+auto, source=test\n---\n\n## Goal\nWork\n\n## Acceptance\n- [ ] a1: done\n`); return board; };
@@ -42,6 +80,7 @@ test('P5.56 a1/a8: normal multi-board tick rotates from durable history and omit
   const tick = (extra = []) => { const r = spawnSync(process.execPath, [CLI, 'tick', '--as', 'orch@home', '--all', '--no-pull', '--json', ...extra], { env, encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr + r.stdout); return JSON.parse(r.stdout); };
   const firstStart = tick().items.find((x) => x.kind === 'START'); assert.equal(firstStart.project, 'alpha');
   const firstSnapshot = spawnSync(process.execPath, [CLI, 'project', 'snapshot', '--agent', 'orch@home', '--board', path.join(ws, 'projects', 'alpha', 'board'), '--json'], { env, encoding: 'utf8' }); assert.equal(firstSnapshot.status, 0, firstSnapshot.stderr); const firstSelection = JSON.parse(firstSnapshot.stdout).selection; assert.deepEqual([firstSelection.project, firstSelection.card], [firstStart.project, firstStart.id], 'snapshot uses the exact normal-entrypoint queue candidate'); assert.ok(firstSelection.cards.some((c) => c.selected && c.id === firstSelection.card));
+  const betaRow = firstSelection.projects.find((p) => p.project === 'beta'); assert.equal(betaRow.agent, 'orch@home', 'selection rows keep the assigned executor'); assert.match(betaRow.explanation, /behind alpha$/, 'a waiting candidate names the project that holds the slot');
   for (const actor of [null, 'forbidden@home']) { const args = [CLI, 'project', 'snapshot', ...(actor ? ['--agent', actor] : []), '--board', path.join(ws, 'projects', 'alpha', 'board'), '--json']; const x = spawnSync(process.execPath, args, { env, encoding: 'utf8' }); assert.equal(x.status, 0, x.stderr); assert.equal(JSON.parse(x.stdout).selection.project, null, `${actor ?? 'unknown actor context'} promises no START`); }
   const ledger = path.join(state, 'road-map-journal', 'runs.jsonl'); fs.mkdirSync(path.dirname(ledger), { recursive: true }); fs.writeFileSync(ledger, `${JSON.stringify({ event: 'begin', run_id: 'r-alpha', kind: 'task', id: 'A', project: 'alpha', agent: 'a', source: 'supervisor', started: '2026-12-01T23:00:00Z', outcome: 'started', deadline: '2026-12-01T23:30:00Z' })}\n${JSON.stringify({ event: 'end', run_id: 'r-alpha', finished: '2026-12-01T23:10:00Z', outcome: 'ok' })}\n`);
   const secondStart = tick().items.find((x) => x.kind === 'START'); assert.equal(secondStart.project, 'beta');
