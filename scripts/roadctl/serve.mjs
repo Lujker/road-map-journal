@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { readConductor, serviceDescription } from './launch.mjs';
+import { conductorPath, readConductor, serviceDescription } from './launch.mjs';
 import { acquireLock, stateDir } from './state.mjs';
 import { environmentGate, accessOf } from './environment.mjs';
 import { admitPacing } from './pacing.mjs';
@@ -103,23 +103,50 @@ export const serviceBoards = (workspace) => {
 };
 
 function machineCommand(ctx) {
-  if (ctx.args.length !== 2 || ctx.args[1] !== 'preview') throw new Error('usage: roadctl machine preview [--json]');
+  if (!['preview', 'projects'].includes(ctx.args[1]) || (ctx.args[1] === 'preview' && ctx.args.length !== 2)) throw new Error('usage: roadctl machine preview [--json] | machine projects [NAME ...]');
   const cond = readConductor(ctx.env);
   if (cond.state !== 'ok') throw new Error(`conductor: ${clean(cond.reason)}`);
   const service = cond.conductor.service, profile = cond.conductor.profiles?.[service?.profile];
   if (!service?.workspace || !profile) throw new Error('conductor.json needs service.workspace and a valid service.profile');
+  if (ctx.args[1] === 'projects') {
+    const lock = acquireServeLock(ctx.env);
+    if (!lock) throw new Error('another conductor turn is running');
+    try {
+      const current = readConductor(ctx.env);
+      if (current.state !== 'ok') throw new Error(`conductor: ${clean(current.reason)}`);
+      const names = ctx.args.slice(2), known = serviceBoards(current.conductor.service.workspace).map((dir) => path.basename(path.dirname(dir)));
+      if (new Set(names).size !== names.length || names.some((name) => !known.includes(name))) throw new Error('projects must be distinct names in service.workspace');
+      current.conductor.service.projects = names;
+      const file = conductorPath(ctx.env), temp = `${file}.${process.pid}.tmp`;
+      try { fs.writeFileSync(temp, `${JSON.stringify(current.conductor, null, 2)}\n`, { mode: 0o600, flag: 'wx' }); fs.renameSync(temp, file); }
+      finally { fs.rmSync(temp, { force: true }); }
+      ctx.out(`selected projects: ${names.join(', ') || '(none)'}`);
+      return 0;
+    } finally { lock.release(); }
+  }
   const projects = serviceBoards(service.workspace).map((dir) => {
     const board = ctx.api.loadBoard(dir), autonomy = ctx.api.autonomyOf(board);
-    return { project: path.basename(path.dirname(dir)), autonomy: { enabled: autonomy.enabled, agents: autonomy.agents }, cards: ctx.api.autonomyRows(board, autonomy), routines: ctx.api.routineRows(board, ctx.api.nowMs(ctx.env), ctx.env) };
+    const project = path.basename(path.dirname(dir));
+    const selected = service.projects === undefined || service.projects.includes(project);
+    const cards = ctx.api.autonomyRows(board, autonomy).map((row) => {
+      const waiting = [...(!selected ? ['project excluded'] : []), ...(!autonomy.enabled ? ['autonomy off'] : []), ...(autonomy.agents.length && !autonomy.agents.includes(profile.agent) ? ['agent not allowed'] : []), ...row.reasons];
+      return { ...row, state: waiting.length ? 'waiting' : 'available', waiting };
+    });
+    const routines = ctx.api.routineRows(board, ctx.api.nowMs(ctx.env), ctx.env).map((row) => {
+      const waiting = [...(!selected ? ['project excluded'] : []), ...row.reasons, ...(!row.due ? ['not due'] : [])];
+      return { ...row, state: waiting.length ? 'waiting' : 'available', waiting };
+    });
+    return { project, selected, autonomy: { enabled: autonomy.enabled, agents: autonomy.agents }, cards, routines };
   });
-  const result = { profile: service.profile, agent: profile.agent, model: profile.model, projects, not_checked: ['limits', 'environment', 'pause'] };
+  const result = { profile: service.profile, agent: profile.agent, model: profile.model, projects, not_checked: ['executor role', 'limits', 'environment', 'pause'] };
   if (ctx.flags.json) ctx.out(JSON.stringify(result));
   else {
     ctx.out(`profile ${result.profile} | agent ${result.agent} | model ${result.model}`);
     for (const p of projects) {
-      ctx.out(`${p.project} | autonomy ${p.autonomy.enabled ? 'on' : 'off'} | agents ${p.autonomy.agents.join(', ') || 'any'}\n  cards: ${p.cards.map((c) => `${c.id} (${c.eligible ? 'queue eligible' : c.reasons.join('; ')})`).join(', ') || '(none)'}\n  routines: ${p.routines.map((r) => `${r.id} (${r.run_now ? 'due' : r.reasons.join('; ') || 'not due'}) [${r.agent}/${r.model}]`).join(', ') || '(none)'}`);
+      const label = (r) => `${r.state}${r.waiting.length ? `: ${r.waiting.join('; ')}` : ''}`;
+      ctx.out(`${p.project} | ${p.selected ? 'selected' : 'excluded'} | autonomy ${p.autonomy.enabled ? 'on' : 'off'} | agents ${p.autonomy.agents.join(', ') || 'any'}\n  cards: ${p.cards.map((c) => `${c.id} (${label(c)})`).join(', ') || '(none)'}\n  routines: ${p.routines.map((r) => `${r.id} (${label(r)}) [${r.agent}/${r.model}]`).join(', ') || '(none)'}`);
     }
-    ctx.out('Not checked: limits, environment, pause');
+    ctx.out(`Not checked: ${result.not_checked.join(', ')}`);
   }
   return 0;
 }
@@ -144,7 +171,7 @@ async function serveCommand(ctx) {
       catch (e) { if (e.code !== 'ENOENT') { ctx.io.err(`roadctl serve: refused: cannot resolve owner_clone: ${clean(e.message)}\n`); return 1; } }
     }
     let boards;
-    try { boards = serviceBoards(service.workspace); } catch (e) { ctx.io.err(`roadctl serve: refused: ${clean(e.message)}\n`); return 1; }
+    try { boards = serviceBoards(service.workspace).filter((dir) => service.projects === undefined || service.projects.includes(path.basename(path.dirname(dir)))); } catch (e) { ctx.io.err(`roadctl serve: refused: ${clean(e.message)}\n`); return 1; }
     if (!boards.length) { ctx.io.err('roadctl serve: refused: service.workspace has no projects/*/board/config.json\n'); return 1; }
     const foreign = [];
     const rootOf = (board) => spawnSync("git", ["rev-parse", "--show-toplevel"], { cwd: board, encoding: "utf8" }).stdout?.trim();
@@ -218,10 +245,10 @@ export default {
   name: 'serve',
   commands: {
     machine: {
-      group: 'Delegate', effect: 'read', summary: 'preview the machine configuration',
+      group: 'Delegate', effect: 'write', owner: { sub: ['projects'] }, summary: 'preview and select machine projects',
       purpose: 'Read the configured service profile and project queues and routines without starting work or probing limits.',
-      usage: ['roadctl machine preview [--json]'], flags: [['--json', 'print the preview as JSON']], examples: ['roadctl machine preview'],
-      changes: 'None.', exits: '0 success; 2 invalid configuration or usage', run: machineCommand,
+      usage: ['roadctl machine preview [--json]', 'roadctl machine projects [NAME ...]'], flags: [['--json', 'print the preview as JSON']], examples: ['roadctl machine preview'],
+      changes: 'Projects replaces the selection in conductor.json; preview changes nothing.', exits: '0 success; 2 invalid configuration or usage', run: machineCommand,
     },
     serve: {
       group: 'Delegate', effect: 'write', summary: 'run one conductor turn and exit',

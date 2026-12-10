@@ -38,6 +38,24 @@ test('P5.60: machine preview reads two project queues and routines from isolated
     assert.deepEqual(result.projects.map((p) => p.project), ['one', 'two']);
     for (const project of result.projects) { assert.equal(project.cards[0].id, 'W-1'); assert.equal(project.routines[0].id, 'check'); }
     assert.equal(fs.existsSync(path.join(dir, 'state')), false);
+    const cli = (...args) => spawnSync(process.execPath, [ROADCTL, ...args], { cwd: dir, env: { ...env, ROADCTL_UNATTENDED: '0' }, encoding: 'utf8' });
+    const board = path.join(workspace, 'projects', 'two', 'board');
+    const saved = fs.readFileSync(path.join(board, 'config.json'), 'utf8');
+    const routine = fs.readFileSync(path.join(board, 'routines', 'check.md'), 'utf8');
+    assert.equal(cli('machine', 'projects', 'one', 'two').status, 0);
+    assert.equal(cli('machine', 'projects', 'one').status, 0);
+    assert.deepEqual(JSON.parse(cli('machine', 'preview', '--json').stdout).projects.map((p) => p.selected), [true, false]);
+    const firstConfig = path.join(workspace, 'projects', 'one', 'board', 'config.json');
+    const first = JSON.parse(fs.readFileSync(firstConfig, 'utf8')); first.autonomy = { enabled: false, routines: false, queue: [] }; fs.writeFileSync(firstConfig, JSON.stringify(first));
+    fs.writeFileSync(path.join(board, 'config.json'), '{invalid');
+    const serve = cli('serve', '--once', '--json');
+    assert.equal(serve.status, 0, serve.stderr + serve.stdout);
+    fs.writeFileSync(path.join(board, 'config.json'), saved);
+    assert.equal(cli('machine', 'projects', 'one', 'two').status, 0);
+    const restored = JSON.parse(cli('machine', 'preview', '--json').stdout);
+    assert.deepEqual(restored.projects.map((p) => p.selected), [true, true]);
+    assert.equal(fs.readFileSync(path.join(board, 'config.json'), 'utf8'), saved);
+    assert.equal(fs.readFileSync(path.join(board, 'routines', 'check.md'), 'utf8'), routine);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
