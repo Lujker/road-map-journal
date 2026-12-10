@@ -3755,7 +3755,15 @@ let manualRunStore = null;
 try { manualRunStore = await import('./roadctl/run-store.mjs'); } catch (e) { if (e.code !== 'ERR_MODULE_NOT_FOUND') throw e; }
 const manualRuns = (board, id, env) => manualRunStore ? [...manualRunStore.readRuns(env).values()].filter((r) => r.kind === 'routine' && r.project === path.basename(board.project) && r.id === id) : [];
 
+function withManualLock(board, id, env, fn) {
+  if (!STATE) throw new Error('routine due state lock unavailable');
+  const lock = STATE.acquireLock(`${manualDueFile(board, id, env)}.lock`, { staleMs: 30000, waitMs: 2000, strict: true });
+  if (!lock.ok) throw new Error(`routine due state lock unavailable: ${lock.reason}`);
+  try { return fn(); } finally { lock.release(); }
+}
+
 function requestRoutineDue(board, r, env) {
+  return withManualLock(board, r.header.id, env, () => {
   const file = manualDueFile(board, r.header.id, env);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
@@ -3764,6 +3772,7 @@ function requestRoutineDue(board, r, env) {
     fs.writeFileSync(tmp, JSON.stringify({ v: 1, last_run: localLastRun(board, r.header.id, r.header.last_run, env) ?? null, ...(active ? { during_run: active.run_id } : {}) }), { mode: 0o600 });
     fs.renameSync(tmp, file);
   } finally { fs.rmSync(tmp, { force: true }); }
+  });
 }
 
 function manualDue(board, id, lastRun, env) {
@@ -4110,6 +4119,21 @@ export function routineDoneWithHooks(board, id, { as, result, text, flags = {}, 
     headers[k] = v;
   }
   const r = refusal ? { status: 'refused', message: refusal } : routineDone(board, id, { as: asName, result, text: before.find((h) => typeof h.value?.text === 'string')?.value.text ?? text, quiet, source, outcome, reason, headers });
+  if (['recorded', 'recorded-local'].includes(r.status)) {
+    const runId = before.find((h) => h.value?.plan?.run)?.value.plan.run.run_id;
+    if (runId && fs.existsSync(manualDueFile(board, id, env))) try { withManualLock(board, id, env, () => {
+      const file = manualDueFile(board, id, env);
+      let state;
+      try { state = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return; }
+      if (state.during_run !== runId) return;
+      const current = findRoutine(loadBoard(board.dir), id);
+      const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+      try {
+        fs.writeFileSync(tmp, JSON.stringify({ v: 1, last_run: current.header.last_run ?? null }), { mode: 0o600 });
+        fs.renameSync(tmp, file);
+      } finally { fs.rmSync(tmp, { force: true }); }
+    }); } catch (e) { io.err(`roadctl routine done: warning: could not preserve pending due signal: ${e.message}\n`); }
+  }
   const after = MODULE_REG.callHook('routine-done-after', { ...hookCtx, done: r }, io, before);
   return { r, after };
 }
