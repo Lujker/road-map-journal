@@ -6,6 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { approvalHash } from './approval-hash.mjs';
+import { recordSkip } from './run-store.mjs';
 import { projectSnapshotProblems } from '../testkit/project-schema.mjs';
 
 const cli = fileURLToPath(new URL('../roadctl.mjs', import.meta.url));
@@ -54,10 +55,12 @@ test('routine diagnostics agree across next, show, list and project snapshot', (
   assert.deepEqual(r.json(['routine', 'show', 'legacy', '--diagnostics', '--json']).state.diagnostic, legacy.diagnostic);
   assert.deepEqual(r.json(['routine', 'next', '--diagnostics', '--json']).find((x) => x.id === 'legacy').diagnostic, legacy.diagnostic);
   assert.deepEqual(r.json(['project', 'snapshot', '--diagnostics', '--json']).routines.find((x) => x.id === 'legacy').diagnostic, legacy.diagnostic);
+  assert.equal(recordSkip(r.env, { kind: 'routine', project: 'project', id: 'watch', agent: 'worker@home', reason: 'unreachable', now: Date.parse('2026-12-02T07:30:00Z'), version: 'test' }), true);
   r.good(['pause', '--by', 'Owner', '--reason', 'maintenance']);
   for (const row of [r.json(['routine', 'list', '--json']).find((x) => x.id === 'watch'), r.json(['routine', 'next', '--json']).find((x) => x.id === 'watch'), r.json(['routine', 'show', 'watch', '--json']).state, r.json(['project', 'snapshot', '--json']).routines.find((x) => x.id === 'watch')]) {
     assert.ok(row.diagnostic.refusals.includes('paused: maintenance'));
     assert.deepEqual(row.diagnostic.not_checked, ['limits', 'environment']);
+    assert.deepEqual(row.diagnostic.last_skip, { reason: 'unreachable', at: '2026-12-02T07:30:00Z' });
   }
 });
 

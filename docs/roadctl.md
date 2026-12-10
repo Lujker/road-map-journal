@@ -475,7 +475,7 @@ The shipped example: [`examples/routines/watchdog.md`](../examples/routines/watc
 `calendar: mon-fri 09:00,14:00 tz=Europe/Moscow` sets local slots; `routine new` accepts `--calendar` with or without `--every`. Each elapsed slot since the last run or a limits/unreachable skip makes one check due, with missed slots coalesced. At a repeated DST wall time only the first occurrence fires; a nonexistent wall time fires at the end of the gap. Diagnostics show the next slot and the count of missed slots, capped to the last 370 days.
 
 Use `--diagnostics` with `routine list`, `routine next`, `routine show` or `project snapshot` to include trigger and timing details for an every-only routine; its default output stays unchanged.
-The diagnostic names known refusal reasons, including a local pause. It labels limits and environment as not checked: those live checks run immediately before a start, not while reading the views.
+The diagnostic names known refusal reasons, including a local pause, and the most recent limits or unreachable skip recorded on this machine. It labels current limits and environment as not checked: those live checks run immediately before a start, not while reading the views.
 
 `routine run-now ID` requests a local check and attempts it immediately through the ordinary tick, limits, local launch template and supervisor. It uses the routine's agent, model, environment and approved scope; HOLD, pause, reserve, an unreachable environment or a live run still stop it. A refused attempt leaves the request due for a later eligible check.
 
