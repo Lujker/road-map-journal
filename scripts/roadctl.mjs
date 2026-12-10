@@ -3750,10 +3750,18 @@ function skippedSince(board, r, lastRun, env) {
 
 const manualDueFile = (board, id, env) => path.join(tickStateDir(env), 'routine-due', `${crypto.createHash('sha256').update(JSON.stringify([fs.realpathSync(board.dir), id])).digest('hex')}.json`);
 
+let manualRunStore = null;
+try { manualRunStore = await import('./roadctl/run-store.mjs'); } catch (e) { if (e.code !== 'ERR_MODULE_NOT_FOUND') throw e; }
+const manualRuns = (board, id, env) => manualRunStore ? [...manualRunStore.readRuns(env).values()].filter((r) => r.kind === 'routine' && r.project === path.basename(board.project) && r.id === id) : [];
+
 function manualDue(board, id, lastRun, env) {
-  // shortcut: a request during a run is consumed by that run's result; retain it when run-start tracking is added.
   try {
     const state = JSON.parse(fs.readFileSync(manualDueFile(board, id, env), 'utf8'));
+    if (state.v === 1 && state.during_run) {
+      const runs = manualRuns(board, id, env);
+      const i = runs.findIndex((r) => r.run_id === state.during_run);
+      return i >= 0 && !runs.slice(i + 1).some((r) => r.started);
+    }
     return state.v === 1 && state.last_run === (lastRun ?? null);
   } catch { return false; }
 }
@@ -4249,7 +4257,8 @@ export function routineCommand(flags, args, io, env = process.env) {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
     try {
-      fs.writeFileSync(tmp, JSON.stringify({ v: 1, last_run: localLastRun(board, r.header.id, r.header.last_run, env) ?? null }), { mode: 0o600 });
+      const active = manualRuns(board, r.header.id, env).findLast((run) => run.outcome === 'started');
+      fs.writeFileSync(tmp, JSON.stringify({ v: 1, last_run: localLastRun(board, r.header.id, r.header.last_run, env) ?? null, ...(active ? { during_run: active.run_id } : {}) }), { mode: 0o600 });
       fs.renameSync(tmp, file);
     } finally { fs.rmSync(tmp, { force: true }); }
     out(`${args[2]}: due on this machine; ordinary gates still apply`);

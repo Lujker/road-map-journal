@@ -2880,6 +2880,18 @@ test('routine due wakes tick without clearing HOLD', LSKIP, () => {
   assert.equal(t.run(ME, [], { ROADCTL_NOW: '2026-11-11T09:31:00Z' }).status, 4);
 });
 
+test('routine due during a run requests one recheck after its result', LSKIP, () => {
+  const t = tenv();
+  routineOn(t);
+  assert.equal(t.bcli(['run', 'begin', 'mr-status', '--as', ME], { ROADCTL_NOW: '2026-11-11T09:00:00Z' }).status, 0);
+  for (const minute of ['01', '02', '03']) assert.equal(t.bcli(['routine', 'due', 'mr-status'], { ROADCTL_NOW: `2026-11-11T09:${minute}:00Z` }).status, 0);
+  assert.equal(t.bcli(['routine', 'done', 'mr-status', '--as', ME, '--result', 'ok', 'checked'], { ROADCTL_NOW: '2026-11-11T09:04:00Z' }).status, 0);
+  assert.equal(t.run(ME, [], { ROADCTL_NOW: '2026-11-11T09:05:00Z' }).status, 0);
+  assert.equal(t.bcli(['run', 'begin', 'mr-status', '--as', ME], { ROADCTL_NOW: '2026-11-11T09:06:00Z' }).status, 0);
+  assert.equal(t.bcli(['routine', 'done', 'mr-status', '--as', ME, '--result', 'ok', 'checked'], { ROADCTL_NOW: '2026-11-11T09:07:00Z' }).status, 0);
+  assert.equal(t.run(ME, [], { ROADCTL_NOW: '2026-11-11T09:08:00Z' }).status, 4);
+});
+
 test('routine new: a template switched off and not approved; agent, model and env are required (exit 2, nothing written); bad values and a repeated id are refused', LSKIP, () => {
   const t = tenv();
   const r = rnew(t);
