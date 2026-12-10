@@ -2886,6 +2886,9 @@ test('routine due during a run requests one recheck after its result', LSKIP, ()
   assert.equal(t.bcli(['run', 'begin', 'mr-status', '--as', ME], { ROADCTL_NOW: '2026-11-11T09:00:00Z' }).status, 0);
   for (const minute of ['01', '02', '03']) assert.equal(t.bcli(['routine', 'due', 'mr-status'], { ROADCTL_NOW: `2026-11-11T09:${minute}:00Z` }).status, 0);
   assert.equal(t.bcli(['routine', 'done', 'mr-status', '--as', ME, '--result', 'ok', 'checked'], { ROADCTL_NOW: '2026-11-11T09:04:00Z' }).status, 0);
+  redit(t.c.board, 'mr-status', (s) => s.replace('enabled: true', 'enabled: true\nhold: unknown outcome'));
+  assert.equal(t.run(ME, [], { ROADCTL_NOW: '2026-11-11T09:05:00Z' }).status, 4);
+  redit(t.c.board, 'mr-status', (s) => s.replace('\nhold: unknown outcome', ''));
   assert.equal(t.run(ME, [], { ROADCTL_NOW: '2026-11-11T09:05:00Z' }).status, 0);
   assert.equal(t.bcli(['run', 'begin', 'mr-status', '--as', ME], { ROADCTL_NOW: '2026-11-11T09:06:00Z' }).status, 0);
   assert.equal(t.bcli(['routine', 'done', 'mr-status', '--as', ME, '--result', 'ok', 'checked'], { ROADCTL_NOW: '2026-11-11T09:07:00Z' }).status, 0);
