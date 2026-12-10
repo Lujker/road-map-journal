@@ -591,7 +591,7 @@ async function runLocked(ctx, a, t, bdir, dir, lock, started) {
   const config = readConductor(env);
   if (config.state !== 'ok' && config.state !== 'missing') return { code: EXIT.notStarted, text: config.reason };
   const manual = !unattended(env) && !ctx.flags['auto-profile'];
-  const heavy = t.model !== 'none';
+  const heavy = !(t.kind === 'routine' && t.model === 'none');
   const params = { kind: t.kind, project: t.project, id: t.id, agent: a.as, model: t.model, source: 'supervisor', anchor: t.anchor, deadlineMs, now, version: api.VERSION, cardShift: t.kind === 'orchestrator' ? env.ROADCTL_CARD_SHIFT : null, ownerAnswerIds, portfolio: true, execution, heavy, manual, maxHeavy: config.conductor?.service?.max_heavy ?? 1 };
   let begin;
   try {

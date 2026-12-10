@@ -46,6 +46,10 @@ test('P5.60 a4: two processes cannot take the default last heavy slot', NEEDS, a
     const spoof = path.join(r.dir, 'spoof-started');
     const forged = await r.start(run('forged@test', spoof), { ROADCTL_UNATTENDED: '1', ROADCTL_RUN_ID: parentId }).done;
     assert.notEqual(forged.code, 0); assert.equal(fs.existsSync(spoof), false, 'a copied run ID cannot take the occupied slot');
+    const fakeModel = path.join(r.dir, 'fake-model-started'), args = run('fake@test', fakeModel);
+    args.splice(args.indexOf('--'), 0, '--model', 'none');
+    const fake = await r.start(args, { ROADCTL_UNATTENDED: '1' }).done;
+    assert.notEqual(fake.code, 0); assert.equal(fs.existsSync(fakeModel), false, 'a card or orchestrator cannot bypass the slot by claiming model none');
     fs.writeFileSync(release, ''); await first.done;
   } finally { r.cleanup(); }
 });

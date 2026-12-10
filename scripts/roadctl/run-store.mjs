@@ -266,7 +266,7 @@ export function beginRun(env, p) {
         const pid = Number(name.slice('heavy-wait-'.length));
         try { process.kill(pid, 0); return true; } catch (e) { if (e.code !== 'ESRCH') return true; fs.rmSync(path.join(dir, name), { force: true }); return false; }
       });
-      const active = [...runs.values()].filter((x) => x.source === 'supervisor' && x.outcome === 'started' && x.model !== 'none');
+      const active = [...runs.values()].filter((x) => x.source === 'supervisor' && x.outcome === 'started' && !(x.kind === 'routine' && x.model === 'none'));
       if (active.length >= p.maxHeavy || (!p.manual && waiting.length)) {
         if (p.manual) fs.writeFileSync(marker, '', { mode: 0o600 });
         return { status: 'unavailable', reason: p.manual ? 'waiting for heavy slot' : 'heavy slot busy or manual work waiting' };

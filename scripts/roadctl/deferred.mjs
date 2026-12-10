@@ -82,7 +82,7 @@ export function ancestorHeavyRun(env = process.env) {
   let runs = null;
   const activeHeavy = (key) => {
     try { runs ??= readRuns(env); } catch { return null; } // an unreadable ledger proves nothing: not eligible
-    return [...runs.values()].find((r) => runKey(r) === key && r.outcome === 'started' && r.source === 'supervisor' && r.model !== 'none') ?? null;
+    return [...runs.values()].find((r) => runKey(r) === key && r.outcome === 'started' && r.source === 'supervisor' && !(r.kind === 'routine' && r.model === 'none')) ?? null;
   };
   for (let pid = process.ppid, n = 0; Number.isInteger(pid) && pid > 1 && n < 64; n++) {
     const key = keyOf.get(pid);
