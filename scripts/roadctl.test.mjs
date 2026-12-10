@@ -2841,6 +2841,20 @@ test('one-shot wake is due at its time and still obeys routine gates', () => {
   assert.match(row('2026-11-11T09:00:00Z').reasons.join(' '), /invalid:.*once_at/);
 });
 
+test('one-shot wake through tick coalesces with every after completion', LSKIP, () => {
+  const t = tenv();
+  assert.equal(rnew(t).status, 0);
+  redit(t.c.board, 'mr-status', (s) => s.replace('every: 2h\n', 'every: 2h\nonce_at: 2026-11-11T10:00:00Z\nlast_run: 2026-11-11T08:00:00Z\n'));
+  assert.equal(t.bcli(['routine', 'on', 'mr-status', '--by', 'Lujker', '--source', 'chat']).status, 0);
+  assert.equal(t.bcli(['autonomy', 'routines', 'on', '--by', 'Lujker']).status, 0);
+  const run = t.run(ME, ['--json'], { ROADCTL_NOW: '2026-11-11T10:00:00Z' });
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(JSON.parse(run.stdout).items.filter((x) => x.kind === 'RUN').length, 1);
+  const done = t.bcli(['routine', 'done', 'mr-status', '--as', ME, '--result', 'ok', 'checked'], { ROADCTL_NOW: '2026-11-11T10:00:00Z' });
+  assert.equal(done.status, 0, done.stderr);
+  assert.equal(t.run(ME, [], { ROADCTL_NOW: '2026-11-11T10:00:01Z' }).status, 4);
+});
+
 test('routine new: a template switched off and not approved; agent, model and env are required (exit 2, nothing written); bad values and a repeated id are refused', LSKIP, () => {
   const t = tenv();
   const r = rnew(t);
