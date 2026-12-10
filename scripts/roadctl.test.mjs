@@ -143,10 +143,36 @@ test('log creates a Log section when missing', () => {
 test('log keeps underscores and brackets, drops backticks and angle brackets, caps at 400', () => {
   const root = project();
   const p = edit(root, 'W-5', (t) => t);
-  assert.equal(cli(root, ['log', 'W-5', 'adcu_soc_sw!2576 [F1] #3 `x` <b>']).status, 0);
+  const short = cli(root, ['log', 'W-5', 'adcu_soc_sw!2576 [F1] #3 `x` <b>']);
+  assert.equal(short.status, 0);
+  assert.ok(!short.stderr.includes('shortened'), 'a short entry says nothing about truncation');
   assert.match(fs.readFileSync(p, 'utf8'), /\[agent\] adcu_soc_sw!2576 \[F1\] #3 x b\n/);
-  assert.equal(cli(root, ['log', 'W-5', 'y'.repeat(500)]).status, 0);
+  const long = cli(root, ['log', 'W-5', 'y'.repeat(500)]);
+  assert.equal(long.status, 0);
   assert.match(fs.readFileSync(p, 'utf8'), new RegExp(`\\[agent\\] ${'y'.repeat(399)}…\\n`));
+  assert.match(long.stderr, /WARNING: entry shortened to 400 characters and ends with …/); // P5.53 a2
+  assert.match(long.stderr, /Evidence|note/);
+});
+
+test('blocker change and an over-limit caveat stay recoverable from the saved board (P1.1 a3 fixtures)', () => {
+  const root = project();
+  // The blocker changes: status, blocker and the next action are reconciled in the Handoff before saving.
+  edit(root, 'W-4', (t) => t
+    .replace(/^blocked: .*$/m, 'blocked: decision: поставщик выбрал API вместо файла по расписанию')
+    .replace('## Log', '## Handoff\nСтатус всё ещё blocked на новом решении; следующее действие: согласовать схему API и выбрать транспорт.\n\n## Log'));
+  // A log entry with a substantive caveat over the cap.
+  const caveat = `Сверка выполнена на копии доски; граница проверки: ${'хранение полных оговорок сверено с Evidence и заметкой, '.repeat(8)}но живая доска владельца не проверялась`;
+  const r = cli(root, ['log', 'W-4', caveat]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stderr, /WARNING: entry shortened to 400 characters/);
+  // The author keeps the full caveat where the warning points.
+  edit(root, 'W-4', (t) => t.replace('## Log', `## Evidence\n- a1: полная оговорка: ${caveat}, 2026-11-10, агент\n\n## Log`));
+  // From the saved board the next action and the caveat are restored.
+  const w4 = load(root).cards.find((c) => c.header.id === 'W-4');
+  assert.equal(w4.header.blocked, 'decision: поставщик выбрал API вместо файла по расписанию');
+  assert.match(w4.sections.Handoff, /следующее действие: согласовать схему API/);
+  assert.ok(w4.sections.Evidence.includes(caveat), 'Evidence keeps the full caveat the Log line lost');
+  assert.ok(w4.log.every((e) => !e.text.includes(caveat.slice(-60))), 'the Log line alone does not carry the caveat tail');
 });
 
 test('review and done refuse without evidence and succeed with it', () => {
