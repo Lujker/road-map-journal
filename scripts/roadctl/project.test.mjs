@@ -55,6 +55,12 @@ test('routine diagnostics agree across next, show, list and project snapshot', (
   assert.deepEqual(r.json(['routine', 'show', 'legacy', '--diagnostics', '--json']).state.diagnostic, legacy.diagnostic);
   assert.deepEqual(r.json(['routine', 'next', '--diagnostics', '--json']).find((x) => x.id === 'legacy').diagnostic, legacy.diagnostic);
   assert.deepEqual(r.json(['project', 'snapshot', '--diagnostics', '--json']).routines.find((x) => x.id === 'legacy').diagnostic, legacy.diagnostic);
+  r.good(['routine', 'due', 'legacy']);
+  const manual = r.json(['routine', 'list', '--json']).find((x) => x.id === 'legacy').diagnostic;
+  assert.deepEqual(manual.triggers, ['interval', 'manual']);
+  assert.deepEqual(r.json(['routine', 'show', 'legacy', '--json']).state.diagnostic, manual);
+  assert.deepEqual(r.json(['routine', 'next', '--json']).find((x) => x.id === 'legacy').diagnostic, manual);
+  assert.deepEqual(r.json(['project', 'snapshot', '--json']).routines.find((x) => x.id === 'legacy').diagnostic, manual);
   assert.equal(recordSkip(r.env, { kind: 'routine', project: 'project', id: 'watch', agent: 'worker@home', reason: 'unreachable', now: Date.parse('2026-12-02T07:30:00Z'), version: 'test' }), true);
   r.good(['pause', '--by', 'Owner', '--reason', 'maintenance']);
   for (const row of [r.json(['routine', 'list', '--json']).find((x) => x.id === 'watch'), r.json(['routine', 'next', '--json']).find((x) => x.id === 'watch'), r.json(['routine', 'show', 'watch', '--json']).state, r.json(['project', 'snapshot', '--json']).routines.find((x) => x.id === 'watch')]) {
