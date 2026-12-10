@@ -259,6 +259,16 @@ test('P5.4 a3/a7: a timeout holds the routine (last_reason timeout); an external
   assert.equal(r.routineText('mr-ext'), held, 'run-now does not change HOLD, approval, agent or model');
 }));
 
+test('a manual wake does not retry an unknown external result on an older board', NEEDS, withRig(async (r) => {
+  r.routine('legacy-external');
+  r.ok(['routine', 'on', 'legacy-external', '--by', 'Owner', '--scope', 'read+board+external', '--source', 'chat', '--board', r.board]);
+  assert.equal(r.roadctl(r.sup('legacy-external', ['sh', '-c', 'exit 0'])).status, EXIT.failed);
+  assert.doesNotMatch(r.routineText('legacy-external'), /^hold:/m);
+  r.ok(['routine', 'due', 'legacy-external', '--board', r.board]);
+  assert.doesNotMatch(r.roadctl(['tick', '--as', ME, '--routine', 'legacy-external', '--no-pull']).stdout, /^RUN /m);
+  assert.equal(r.roadctl(['routine', 'run-now', 'legacy-external', '--board', r.board]).status, 4);
+}));
+
 test('P5.2 a14: ROADCTL_RUN_ID reaches the command (the fake claude sees it); native Windows is refused with an explanation', NEEDS, withRig(async (r) => {
   r.routine();
   r.roadctl(r.sup('mr-status', ['claude', '-p', 'hello']), { FAKE_MODE: 'ok' });

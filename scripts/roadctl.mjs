@@ -3835,6 +3835,12 @@ export function routineRows(board, ms = nowMs(), env = process.env, { diagnostic
     if (calendar?.due) due = true;
     const manual = manualDue(board, h.id, lastRun, env);
     due ||= manual;
+    if (h.calendar || h.once_at || h.observe_from || manual) {
+      const recent = manualRuns(board, h.id, env).at(-1);
+      const external = scopesOf(h.approved).includes('external');
+      const uncertain = recent && (['started', 'crashed', 'aborted', 'timeout'].includes(recent.outcome) || (external && recent.outcome === 'failed' && recent.source === 'supervisor' && /no result/i.test(recent.reason ?? '')));
+      if (uncertain || (!recent && external && h.last_result === 'failed')) reasons.push('unknown outcome: inspect previous run');
+    }
     const wakeOrigin = manual ? (() => { try { return JSON.parse(fs.readFileSync(manualDueFile(board, h.id, env), 'utf8')).origin; } catch { return null; } })() : null;
     const triggers = [...(h.every ? ['interval'] : []), ...(h.calendar ? ['calendar'] : []), ...(h.once_at ? ['one-shot'] : []), ...(h.observe_from ? ['observation'] : []), ...(manual && wakeOrigin !== 'observation' ? ['manual'] : [])];
     const times = [];
