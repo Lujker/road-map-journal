@@ -1885,7 +1885,7 @@ function claimable(board, c, as, reg) {
  * Statuses: claimed (pushed, exclusive), claimed-local (offline, no remote or no git: not yet exclusive), lost, refused, error.
  */
 export const claimCard = repoLocked((...a) => claimCardUnlocked(...a), { fresh: true });
-function claimCardUnlocked(board, id, { as, lease = '2h', workdir, registry = loadRegistry(), timeout = netTimeout() }) {
+function claimCardUnlocked(board, id, { as, lease = '2h', workdir, registry = loadRegistry(), timeout = netTimeout(), exclusive = false }) {
   const who = WHO.resolveAs(as, registry); // P5.41: --as/ROADCTL_AS accept an executor, a profile or orchestrator/profile; the claim stores the executor
   if (who.error) return { status: 'refused', message: `${who.error}${who.hint ? `; ${who.hint}` : ''}` };
   const e = checkAgent(who.executor, '--as');
@@ -1903,6 +1903,7 @@ function claimCardUnlocked(board, id, { as, lease = '2h', workdir, registry = lo
   if (!chk.d) return { status: 'refused', message: chk.reasons.join('; '), holder: chk.holder ?? null };
   const ctx = syncContext(board);
   const remote = ctx && gitx(['remote'], ctx.root).out;
+  if (exclusive && (!ctx || !remote || !upstreamOf(ctx.root))) return { status: 'refused', message: 'exclusive claim requires a configured remote and upstream' };
   const rel = ctx ? path.relative(ctx.root, real(c.file)).split(path.sep).join('/') : null;
   if (remote && pendingIn(ctx).some((l) => l.replace(/\\/g, '/').endsWith(` ${rel}`) || l.replace(/\\/g, '/') === rel)) return { status: 'refused', message: `the card file has uncommitted changes; run roadctl save first so the claim is the only change pushed` };
   const claim = { agent: who.executor, at: isoAt(), until: isoAt(nowMs() + ms), ...(wd ? { workdir: wd } : {}) };
@@ -1932,7 +1933,16 @@ function claimCardUnlocked(board, id, { as, lease = '2h', workdir, registry = lo
   const cm = gitx(['commit', '-q', '-m', `board ${path.basename(board.project)}: claim ${id} by ${as}`, '--', rel], ctx.root);
   if (!cm.ok) { restoreFailedCommit(ctx, rel, c.file, original); return { status: 'error', message: `git commit failed: ${failureHint(cm)}` }; }
   if (!upstreamOf(ctx.root)) return { ...base, status: 'claimed-local', message: 'claimed and committed locally (the branch has no upstream): not yet exclusive' };
-  const local = (why) => ({ ...base, status: 'claimed-local', message: `${why}; the claim is committed locally and NOT yet exclusive: another agent may take it; run roadctl save to push it` });
+  const local = (why) => {
+    if (exclusive) {
+      const reset = gitx(['reset', '-q', '--soft', 'HEAD~1'], ctx.root);
+      if (reset.ok) {
+        restoreFailedCommit(ctx, rel, c.file, original);
+        return { status: 'refused', message: `${why}; exclusive claim not confirmed, local claim withdrawn` };
+      }
+    }
+    return { ...base, status: 'claimed-local', message: `${why}; the claim is committed locally and NOT yet exclusive: another agent may take it; run roadctl save to push it` };
+  };
   const drop = (note) => {
     // our claim commit is HEAD: remove it and take the card as the server has it
     gitx(['reset', '-q', '--soft', 'HEAD~1'], ctx.root);

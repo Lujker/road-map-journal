@@ -577,7 +577,7 @@ async function runLocked(ctx, a, t, bdir, dir, lock, started) {
     return { code: EXIT.notStarted, text: `skipped: unreachable: ${unreachable}` };
   }
   if (t.kind === 'task' && !auto && board && api.delegationInfo(board.cards.find((c) => c.header.id === t.id)).present) {
-    const claim = api.claimCard(board, t.id, { as: a.as, workdir: process.cwd(), registry: api.loadRegistry(env) });
+    const claim = api.claimCard(board, t.id, { as: a.as, workdir: process.cwd(), registry: api.loadRegistry(env), exclusive: true });
     if (claim.status !== 'claimed') return { code: EXIT.notStarted, text: `exclusive claim required before start: ${claim.message}` };
   }
   if (auto?.first) {

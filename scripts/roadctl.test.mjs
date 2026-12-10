@@ -1247,6 +1247,26 @@ test('P5.61: two clones with the same agent start only one writer', async () => 
   assert.ok(results.some((result) => result.status === 4 && /exclusive claim required before start/.test(result.output)), JSON.stringify(results));
 });
 
+test('P5.61: offline supervisor leaves no claim to overwrite the winner after reconnect', () => {
+  const p = pair(), env = { ROADCTL_REGISTRY: NOREG, ROADCTL_NOW: T0 };
+  const run = (w, args) => p.run(w, args, '', { ...env, XDG_STATE_HOME: path.join(p.base, `state-${path.basename(w)}`) });
+  assert.equal(run(p.a, ['delegate', 'W-3', '--to', 'worker', '--by', ME]).status, 0);
+  assert.equal(run(p.a, ['save']).status, 0);
+  assert.equal(run(p.b, ['pull']).status, 0);
+  g(p.b, 'remote', 'set-url', 'origin', path.join(p.base, 'unavailable.git'));
+  const marker = path.join(p.base, 'marker');
+  const start = () => cli(p.b, ['supervise', '--card', 'W-3', '--as', CODEX, '--board', p.bd(p.b), '--', process.execPath, '-e', `require('fs').writeFileSync(${JSON.stringify(marker)},'started')`], '', { ...env, XDG_STATE_HOME: path.join(p.base, 'state-b') });
+  assert.equal(start().status, 4);
+  assert.equal(fs.existsSync(marker), false);
+  g(p.b, 'remote', 'set-url', 'origin', p.server);
+  assert.equal(out(run(p.a, ['claim', 'W-3', '--as', CODEX, '--json'])).status, 'claimed');
+  assert.equal(start().status, 4);
+  assert.equal(fs.existsSync(marker), false);
+  assert.equal(g(p.b, 'status', '--porcelain', '--', 'projects'), '');
+  assert.ok(['pulled', 'up-to-date'].includes(out(run(p.b, ['pull', '--json'])).status));
+  assert.match(fs.readFileSync(path.join(p.bd(p.b), 'cards', 'W-3-eksport-csv.md'), 'utf8'), /^claim: codex@home-wsl /m);
+});
+
 test('claim race: two clones claim the same task, git lets one win; the other leaves the board as the server has it', () => {
   const p = pair();
   const env = { ROADCTL_REGISTRY: NOREG, ROADCTL_NOW: T0 };
