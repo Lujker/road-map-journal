@@ -219,7 +219,7 @@ function applyPlan(ctx, file, plan) {
 const statusOf = (board, c) => board.config.status_map?.[c.header.status ?? ''] ?? c.header.status ?? '';
 const setKey = (c) => norm(c.criteria.map((x) => norm(x.text)).filter(Boolean).sort().join('|'));
 
-function registryView(api, env) {
+export function registryView(api, env) {
   let reg = null;
   try { reg = api.loadRegistry(env); } catch { /* a broken registry judges nothing */ }
   const envs = reg?.environments ? Object.keys(reg.environments).map((k) => k.toLowerCase()) : null;

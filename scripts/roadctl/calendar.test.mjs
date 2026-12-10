@@ -159,8 +159,8 @@ function rolloutRig({ requires = null, keys = 'every: 2h\n' } = {}) {
   return rig;
 }
 
-test('P5.11 rollout: VERSION 0.19.0 and the requires matrix — an older copy refuses the board, this copy reads it, a board without requires is never refused', () => {
-  assert.equal(rc.VERSION, '0.19.0', 'the trigger keys are a format change, so the version moved');
+test('P5.11 rollout: the trigger keys moved VERSION (0.19.0, superseded by the policy keys of P5.57 at 0.20.0) and the requires matrix — an older copy refuses the board, this copy reads it, a board without requires is never refused', () => {
+  assert.equal(rc.VERSION, '0.20.0', 'a format change moves the version (0.19.0 the trigger keys, 0.20.0 the policy keys)');
   assert.match(rc.boardRequires({ requires: '0.19.0' }, '0.18.0'), /board requires roadctl 0\.19\.0 or newer; this is 0\.18\.0/);
   assert.equal(rc.boardRequires({ requires: '0.19.0' }), null, 'a copy with the keys reads the board');
   assert.equal(rc.boardRequires({}, '0.18.0'), null, 'a board without requires is unchanged for every copy');
