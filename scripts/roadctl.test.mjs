@@ -2852,6 +2852,7 @@ test('one-shot wake through tick coalesces with every after completion', LSKIP, 
   redit(t.c.board, 'mr-status', (s) => s.replace('enabled: false', 'enabled: true\nhold: unknown outcome'));
   assert.equal(t.run(ME, [], { ROADCTL_NOW: '2026-11-11T10:00:00Z' }).status, 4);
   redit(t.c.board, 'mr-status', (s) => s.replace('\nhold: unknown outcome', ''));
+  assert.equal(t.run(ME, [], { ROADCTL_NOW: '2026-11-11T10:00:00Z', FAKE_U5: '0.9', XDG_CACHE_HOME: path.join(t.sb.state, 'reserve-cache') }).status, 1);
   const run = t.run(ME, ['--json'], { ROADCTL_NOW: '2026-11-11T10:00:00Z' });
   assert.equal(run.status, 0, run.stderr);
   assert.equal(JSON.parse(run.stdout).items.filter((x) => x.kind === 'RUN').length, 1);
