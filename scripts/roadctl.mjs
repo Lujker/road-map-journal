@@ -1993,14 +1993,15 @@ function ownerUpdateContext(board, file) {
 }
 
 /** Publish exactly the owner-updated file; on failure retain the local change or commit. */
-function publishOwnerUpdate(prepared, action, id, timeout = netTimeout()) {
+function publishOwnerUpdate(prepared, action, id, timeout = netTimeout(), additional = []) {
   if (!prepared) return 'recorded locally; save the board to share it';
   const { ctx, rel } = prepared;
-  const add = gitx(['add', '--', rel], ctx.root);
+  const paths = [rel, ...additional];
+  const add = gitx(['add', '--', ...paths], ctx.root);
   if (!add.ok) return 'recorded locally; git add failed';
-  const commit = gitx(['commit', '-q', '-m', `board: ${action} ${id}`, '--', rel], ctx.root);
+  const commit = gitx(['commit', '-q', '-m', `board: ${action} ${id}`, '--', ...paths], ctx.root);
   if (!commit.ok) {
-    gitx(['reset', '-q', 'HEAD', '--', rel], ctx.root);
+    gitx(['reset', '-q', 'HEAD', '--', ...paths], ctx.root);
     return 'recorded locally; git commit failed';
   }
   if (!upstreamOf(ctx.root)) return 'committed locally; no upstream';
@@ -2009,7 +2010,7 @@ function publishOwnerUpdate(prepared, action, id, timeout = netTimeout()) {
   const sha = head.out.trim();
   if (!head.ok || !/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(sha)) return 'committed locally; the new commit cannot be read';
   const files = gitx(['show', '--name-only', '--format=', '--no-renames', sha], ctx.root);
-  if (!files.ok || files.out.split('\n').filter(Boolean).some((p) => p !== rel)) return 'committed locally; the new commit touches other files';
+  if (!files.ok || files.out.split('\n').filter(Boolean).some((p) => !paths.includes(p))) return 'committed locally; the new commit touches other files';
   const count = gitx(['rev-list', '--count', `@{u}..${sha}`], ctx.root);
   if (!count.ok || count.out !== '1') return 'committed locally; other commits or files are unpushed or cannot be checked';
   const branch = gitx(['symbolic-ref', '--quiet', '--short', 'HEAD'], ctx.root);
@@ -2018,6 +2019,22 @@ function publishOwnerUpdate(prepared, action, id, timeout = netTimeout()) {
   if (!remote?.ok || !target?.ok || !remote.out || remote.out === '.' || !/^refs\/heads\//.test(target.out)) return 'committed locally; upstream branch cannot be checked';
   const pushed = gitx(['push', '--quiet', '--no-follow-tags', '--', remote.out, `${sha}:${target.out}`], ctx.root, { timeout });
   return pushed.ok ? 'published' : 'committed locally; push failed, reconcile and save the board';
+}
+
+/** Return the exact stopped claim and takeover record as one commit. Caller holds the repository lock. */
+function returnTakeoverCard(board, request, next, as) {
+  const cp = request.checkpoint, card = cp && findCard(board, cp.card);
+  const info = card && delegationInfo(card), claim = info?.claim;
+  if (!claim || info.delegate?.state !== 'claimed' || claim.agent !== cp.agent || claim.at !== cp.claim_at || claim.workdir !== cp.workdir) return 'assignment changed; no change';
+  const takeoverFile = path.join(board.dir, 'takeover.json');
+  const prepared = ownerUpdateContext(board, takeoverFile), other = ownerUpdateContext(board, card.file);
+  if (!prepared || !other || prepared.ctx.root !== other.ctx.root) return 'shared board is unavailable; no change';
+  let text = setHeader(readNorm(card), 'delegate', formatDelegate({ ...info.delegate, state: 'open' }));
+  text = removeHeader(text, 'claim');
+  writeCard(card, text);
+  appendLog(board, cp.card, 'TAKEOVER returned to the original delegation', { author: as, loose: true });
+  fs.writeFileSync(takeoverFile, JSON.stringify(next) + '\n');
+  return publishOwnerUpdate(prepared, 'return takeover', cp.card, netTimeout(), [other.rel]);
 }
 
 
@@ -4825,7 +4842,7 @@ TICK_KINDS.push(...Object.keys(MODULE_REG.tickKinds));
 export const ALL_COMMANDS = { ...COMMANDS, ...MODULE_REG.commands };
 /** The helpers a module may use (modules do not import this file). Extending this list is an edit of the shared file. */
 const moduleApi = () => Object.freeze({ VERSION, findBoard, loadBoard, parseCard, parseHours, withinHours, criteriaProblems, readyMilestones, milestoneSummary, milestoneLine, ruleStale, workBasisStale, checkpointWorkBasis, depMet, startCandidate, autonomyOf, autonomyRows, withRepoLock, repoLockDead, knownBoards, hasBoardSources, loadRegistry, sanitize, today, lint, appendLog,
-  boardRequires, compareVersions, nowMs, delegationInfo, approvalBasis, scopesOf, eligibility, claimable, claimCard, formatDelegate, leaseExpired, ownerUpdateContext, publishOwnerUpdate, workspaceRoots, userBoardsFile, registryPath, syncContext, syncState, pullBoard, saveBoard, routineRows, providerTable, resolveTarget, splitCommand, hostOfAgent, limitsCachePath, tickLedgerPath, routineDoneWithHooks, checkLimits, reserveFor, evaluateLimits,
+  boardRequires, compareVersions, nowMs, delegationInfo, approvalBasis, scopesOf, eligibility, claimable, claimCard, formatDelegate, leaseExpired, ownerUpdateContext, publishOwnerUpdate, returnTakeoverCard, workspaceRoots, userBoardsFile, registryPath, syncContext, syncState, pullBoard, saveBoard, routineRows, providerTable, resolveTarget, splitCommand, hostOfAgent, limitsCachePath, tickLedgerPath, routineDoneWithHooks, checkLimits, reserveFor, evaluateLimits,
   async tickSnapshot(agent, boardDirs, env, io) {
     let snapshot = null;
     const code = await tickCommand({ as: agent, _boardDirs: boardDirs }, ['tick'], io, env, (t) => {

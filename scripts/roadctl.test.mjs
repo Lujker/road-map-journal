@@ -1276,7 +1276,10 @@ test('P5.61: stale takeover commands cannot cancel a newer recipient', () => {
 test('P5.61: takeover accepts only after supervised writer stops and result is accessible', async () => {
   const p = pair(), env = { ROADCTL_REGISTRY: NOREG, ROADCTL_NOW: T0, XDG_STATE_HOME: path.join(p.base, 'state-a') };
   const run = (w, args, extra = {}) => p.run(w, args, '', { ...env, XDG_STATE_HOME: path.join(p.base, `state-${path.basename(w)}`), ...extra });
+  const standby = path.join(p.bd(p.a), 'cards', 'W-5-filtr-sklad.md');
+  fs.writeFileSync(standby, fs.readFileSync(standby, 'utf8').replace('depends_on: W-2', 'approved: Owner, 2026-11-10, scope=implementation'));
   assert.equal(run(p.a, ['delegate', 'W-3', '--to', 'worker', '--by', ME]).status, 0);
+  assert.equal(run(p.a, ['delegate', 'W-5', '--to', 'worker', '--by', ME]).status, 0);
   assert.equal(run(p.a, ['save']).status, 0);
   assert.equal(run(p.b, ['pull']).status, 0);
   const result = path.join(p.a, 'unfinished.txt'), ready = path.join(p.base, 'ready'), release = path.join(p.base, 'release');
@@ -1305,9 +1308,63 @@ test('P5.61: takeover accepts only after supervised writer stops and result is a
     assert.equal(accepted.status, 0, accepted.stderr + accepted.stdout);
     assert.equal(fs.readFileSync(result, 'utf8'), 'final');
     assert.equal(g(p.server, 'ls-tree', '-r', '--name-only', 'main').includes('unfinished.txt'), false);
+    const assigned = out(run(p.b, ['takeover', 'show']));
+    assert.equal(assigned.to, 'owner', 'manual assignment survives a new CLI invocation');
+    const queueBefore = out(run(p.b, ['brief', '--json'])).autonomy.queue;
+    const returned = run(p.b, ['takeover', 'return', '--card', 'W-3', '--as', 'owner', '--hash', assigned.hash]);
+    assert.equal(returned.status, 0, returned.stderr + returned.stdout);
+    const changed = g(p.b, 'show', '--format=', '--name-only', 'HEAD').split('\n').filter(Boolean).sort();
+    assert.deepEqual(changed, ['projects/my-app/board/cards/W-3-eksport-csv.md', 'projects/my-app/board/takeover.json']);
+    const cardReturn = out(run(p.b, ['takeover', 'show']));
+    assert.equal(cardReturn.state, 'accepted', 'returning a card keeps the project pause');
+    const returnedCard = out(run(p.b, ['show', 'W-3', '--json']));
+    assert.match(returnedCard.header.delegate, /state=open/, 'returned assignment is available to its original worker');
+    assert.equal(returnedCard.header.claim, undefined, 'the stopped writer no longer holds the claim');
+    assert.deepEqual(out(run(p.b, ['brief', '--json'])).autonomy.queue, queueBefore);
+    assert.equal(run(p.b, ['claim', 'W-3', '--as', CODEX]).status, 1, 'project pause still blocks development');
+    assert.equal(run(p.b, ['pause', '--by', 'Owner', '--reason', 'independent']).status, 0);
+    const stage = run(p.b, ['takeover', 'return', '--stage', '--as', 'owner', '--hash', cardReturn.hash]);
+    assert.equal(stage.status, 0, stage.stderr + stage.stdout);
+    assert.equal(out(run(p.b, ['takeover', 'show'])).state, 'returned');
+    assert.deepEqual(out(run(p.b, ['brief', '--json'])).autonomy.queue, queueBefore);
+    const marker = path.join(p.base, 'after-return');
+    const start = () => cli(p.b, ['supervise', '--card', 'W-5', '--as', CODEX, '--board', p.bd(p.b), '--', process.execPath, '-e', `require('fs').writeFileSync(${JSON.stringify(marker)},'started')`], '', { ...env, XDG_STATE_HOME: path.join(p.base, 'state-b') });
+    assert.equal(start().status, 6, 'independent pause still blocks the actual spawn');
+    assert.equal(fs.existsSync(marker), false);
+    assert.equal(run(p.b, ['resume']).status, 0);
+    const resumed = path.join(p.base, 'resumed-original');
+    const reentry = cli(p.b, ['supervise', '--card', 'W-3', '--as', CODEX, '--board', p.bd(p.b), '--', process.execPath, '-e', `require('fs').writeFileSync(${JSON.stringify(resumed)},'started')`], '', { ...env, XDG_STATE_HOME: path.join(p.base, 'state-b') });
+    assert.equal(fs.readFileSync(resumed, 'utf8'), 'started', reentry.stderr);
+    const newClaim = out(run(p.b, ['show', 'W-3', '--json'])).header.claim;
+    assert.equal(run(p.a, ['takeover', 'return', '--card', 'W-3', '--as', 'owner', '--hash', assigned.hash]).status, 1);
+    assert.equal(out(run(p.a, ['show', 'W-3', '--json'])).header.claim, newClaim);
+    start();
+    assert.equal(fs.readFileSync(marker, 'utf8'), 'started');
   } finally {
     if (child.exitCode === null) { child.kill('SIGTERM'); await done; }
   }
+});
+
+test('P5.61: return refuses a newer claim without changing either board file', () => {
+  const p = pair(), env = { ROADCTL_REGISTRY: NOREG, ROADCTL_NOW: T0 };
+  const run = (w, args) => p.run(w, args, '', env);
+  assert.equal(run(p.a, ['delegate', 'W-3', '--to', 'worker', '--by', ME]).status, 0);
+  assert.equal(run(p.a, ['save']).status, 0);
+  assert.equal(run(p.a, ['claim', 'W-3', '--as', CODEX, '--workdir', p.a]).status, 0);
+  const cardFile = path.join(p.bd(p.a), 'cards', 'W-3-eksport-csv.md');
+  const claim = rc.delegationInfo(rc.loadBoard(p.bd(p.a)).cards.find((c) => c.header.id === 'W-3')).claim;
+  const takeover = path.join(p.bd(p.a), 'takeover.json');
+  fs.writeFileSync(takeover, JSON.stringify({ version: 1, state: 'accepted', to: 'owner', by: 'owner', nonce: 'fixture', checkpoint: { card: 'W-3', agent: claim.agent, claim_at: claim.at, workdir: claim.workdir } }) + '\n');
+  g(p.a, 'add', '--', takeover); g(p.a, 'commit', '-qm', 'accepted fixture'); g(p.a, 'push', '-q');
+  assert.equal(run(p.b, ['pull']).status, 0);
+  const old = out(run(p.b, ['takeover', 'show'])).hash;
+  fs.writeFileSync(cardFile, fs.readFileSync(cardFile, 'utf8').replace(/^claim: (.*) at=\S+/m, 'claim: $1 at=2026-11-10T10:01:00Z'));
+  g(p.a, 'add', '--', cardFile); g(p.a, 'commit', '-qm', 'newer claim'); g(p.a, 'push', '-q');
+  const expectedCard = fs.readFileSync(cardFile, 'utf8'), expectedTakeover = fs.readFileSync(takeover, 'utf8');
+  assert.equal(run(p.b, ['takeover', 'return', '--card', 'W-3', '--as', 'owner', '--hash', old]).status, 1);
+  assert.equal(fs.readFileSync(path.join(p.bd(p.b), 'cards', path.basename(cardFile)), 'utf8'), expectedCard);
+  assert.equal(fs.readFileSync(path.join(p.bd(p.b), 'takeover.json'), 'utf8'), expectedTakeover);
+  assert.equal(g(p.b, 'status', '--porcelain', '--', 'projects'), '');
 });
 
 test('P5.61: two clones with the same agent start only one writer', async () => {
