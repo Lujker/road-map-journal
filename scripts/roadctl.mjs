@@ -3567,7 +3567,7 @@ export function boardsCommand(flags, args, io, env = process.env) {
 export const ROUTINE_RESULTS = ['ok', 'escalated', 'failed']; // last_result never grows (P5.4 a5): the detail lives in last_reason
 export const ROUTINE_SCOPES = ['read', 'board', 'external'];
 export const HOLD_AFTER = 3; // P5.4: K consecutive `failed` runs hold the routine until `routine resume`
-const ROUTINE_KEYS = new Set(['id', 'title', 'every', 'once_at', 'hours', 'enabled', 'agent', 'model', 'env', 'approved', 'last_run', 'last_result', 'last_reason', 'fails', 'hold', 'hold_id', 'timeout', 'notify']); // notify (0.5.0, P5.13): problems|always|never; timeout (0.3.0, P5.1): after this long an unfinished run counts as crashed; last_reason/fails/hold (0.12.0, P5.4): the outcome detail, the consecutive-failure counter and the hold
+const ROUTINE_KEYS = new Set(['id', 'title', 'every', 'once_at', 'observe_from', 'hours', 'enabled', 'agent', 'model', 'env', 'approved', 'last_run', 'last_result', 'last_reason', 'fails', 'hold', 'hold_id', 'timeout', 'notify']); // notify (0.5.0, P5.13): problems|always|never; timeout (0.3.0, P5.1): after this long an unfinished run counts as crashed; last_reason/fails/hold (0.12.0, P5.4): the outcome detail, the consecutive-failure counter and the hold
 const ROUTINE_SECTIONS = ['Goal', 'Steps', 'May write', 'Escalate', 'Log'];
 const MODEL_RE = /^[A-Za-z0-9][\w.:[\]-]*$/;
 const ENV_RE = /^[A-Za-z0-9][\w.:@-]*$/;
@@ -3695,6 +3695,7 @@ function routineFindings(r) {
     if (e.error) add('error', 25, e.error);
   }
   if ('once_at' in h && (!ISO_RE.test(h.once_at) || !Number.isFinite(Date.parse(h.once_at)))) add('error', 25, 'once_at must be an ISO-8601 UTC time');
+  if ('observe_from' in h && !ID_RE.test(h.observe_from)) add('error', 25, 'observe_from must be a routine id');
   if ('hours' in h) {
     const e = parseHours(h.hours);
     if (e.error) add('error', 25, e.error);
@@ -3753,6 +3754,17 @@ const manualDueFile = (board, id, env) => path.join(tickStateDir(env), 'routine-
 let manualRunStore = null;
 try { manualRunStore = await import('./roadctl/run-store.mjs'); } catch (e) { if (e.code !== 'ERR_MODULE_NOT_FOUND') throw e; }
 const manualRuns = (board, id, env) => manualRunStore ? [...manualRunStore.readRuns(env).values()].filter((r) => r.kind === 'routine' && r.project === path.basename(board.project) && r.id === id) : [];
+
+function requestRoutineDue(board, r, env) {
+  const file = manualDueFile(board, r.header.id, env);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  try {
+    const active = manualRuns(board, r.header.id, env).findLast((run) => run.outcome === 'started');
+    fs.writeFileSync(tmp, JSON.stringify({ v: 1, last_run: localLastRun(board, r.header.id, r.header.last_run, env) ?? null, ...(active ? { during_run: active.run_id } : {}) }), { mode: 0o600 });
+    fs.renameSync(tmp, file);
+  } finally { fs.rmSync(tmp, { force: true }); }
+}
 
 function manualDue(board, id, lastRun, env) {
   try {
@@ -4156,6 +4168,7 @@ export function routineObserve(board, id, { as, input, env = process.env, io = {
     return failed('stdin is not JSON');
   }
   if (!data || typeof data !== 'object' || Array.isArray(data) || !Array.isArray(data.problems)) return failed('stdin JSON must be an object with a problems array');
+  if ('command' in data || data.problems.some((p) => p && typeof p === 'object' && 'command' in p)) return { r: { status: 'refused', message: 'observation cannot contain a command' }, after: [], exit: 1 };
   const problems = [];
   const seen = new Set();
   for (const p of data.problems) {
@@ -4200,6 +4213,9 @@ export function routineObserve(board, id, { as, input, env = process.env, io = {
   const quiet = heartbeatMs !== null && state.routines[skey]?.sig === sig && r.header.last_result === 'ok' && Number.isFinite(gitRun) && nowMs() - gitRun < heartbeatMs;
   const res = routineDoneWithHooks(board, id, { as, result: 'ok', text: did, flags: { did: [did], problem: fields.map((p) => `unknown: ${p.key}: ${sanitizeText(p.text, 160)}`) }, env, io, quiet });
   if (['recorded', 'recorded-local'].includes(res.r.status)) {
+    if (state.routines[skey]?.sig !== undefined && state.routines[skey].sig !== sig) {
+      for (const target of board.routines.filter((x) => x.header.observe_from === id && x.header.id !== id)) requestRoutineDue(board, target, env);
+    }
     state.routines[skey] = { v: 1, problems: next, sig, last_observed: now };
     try {
       writeObserveState(env, state);
@@ -4253,14 +4269,7 @@ export function routineCommand(flags, args, io, env = process.env) {
     const board = one();
     const r = findRoutine(board, args[2]);
     if (board.routines.filter((x) => x.header.id === r.header.id).length !== 1) throw new Error('duplicate routine id');
-    const file = manualDueFile(board, r.header.id, env);
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-    try {
-      const active = manualRuns(board, r.header.id, env).findLast((run) => run.outcome === 'started');
-      fs.writeFileSync(tmp, JSON.stringify({ v: 1, last_run: localLastRun(board, r.header.id, r.header.last_run, env) ?? null, ...(active ? { during_run: active.run_id } : {}) }), { mode: 0o600 });
-      fs.renameSync(tmp, file);
-    } finally { fs.rmSync(tmp, { force: true }); }
+    requestRoutineDue(board, r, env);
     out(`${args[2]}: due on this machine; ordinary gates still apply`);
     return 0;
   }

@@ -69,6 +69,28 @@ test('P5.6 a1: an empty problem set closes the run (recorded, ok) without the fa
   assert.deepEqual(ours[0].problems, []);
 });
 
+test('observation changes wake an opted-in routine after its baseline, through its gates', FAKES_SKIP, () => {
+  const r = rig();
+  r.routine(ME, 'source');
+  r.routine(ME, 'target');
+  const file = r.routineFile('target');
+  fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('every: 2h', 'every: 2h\nobserve_from: source'));
+  r.ok(['routine', 'done', 'target', '--as', ME, '--result', 'ok', 'baseline']);
+  const row = () => JSON.parse(r.ok(['routine', 'list', '--json']).stdout).find((x) => x.id === 'target');
+  assert.equal(r.observe('source', { problems: [] }).status, 0);
+  assert.equal(row().due, false);
+  assert.equal(r.observe('source', { problems: [], command: 'touch /tmp/no' }).status, 1);
+  assert.equal(row().due, false);
+  assert.equal(r.observe('source', { problems: [{ key: 'changed', text: 'changed' }] }, ME, clock(shift(10))).status, 0);
+  assert.equal(row().due, true);
+  assert.equal(r.observe('source', { problems: [{ key: 'changed', text: 'changed' }] }, ME, clock(shift(11))).status, 0);
+  assert.equal(r.calls('claude').length, 0);
+  const tick = r.run(['tick', '--as', ME, '--no-pull', '--json', '--routine', 'target'], clock(shift(11)));
+  assert.equal(JSON.parse(tick.stdout).items.filter((x) => x.id === 'target').length, 1);
+  fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('enabled: true', 'enabled: false'));
+  assert.equal(row().run_now, false);
+});
+
 // ---------------------------------------------------------------- a2: one digest message per problem key
 
 test('P5.6 a2: the same problem key in two observations gives one digest message; the snapshot is local machine state', FAKES_SKIP, () => {
