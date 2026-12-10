@@ -152,11 +152,15 @@ export function machinePower(service, directory = '/sys/class/power_supply') {
 function globalPause(service) {
   if (!service.global_pause_file) return { paused: false, configured: false };
   try {
+    if (!fs.statSync(path.dirname(service.global_pause_file)).isDirectory()) throw new Error('global pause directory unavailable');
     const value = JSON.parse(fs.readFileSync(service.global_pause_file, 'utf8'));
     if (value?.paused !== true) throw new Error('invalid global pause');
     return { paused: true, configured: true };
   } catch (e) {
-    return { paused: e.code !== 'ENOENT', configured: true };
+    if (e.code === 'ENOENT') {
+      try { if (fs.statSync(path.dirname(service.global_pause_file)).isDirectory()) return { paused: false, configured: true }; } catch { /* inaccessible storage must stay closed */ }
+    }
+    return { paused: true, configured: true };
   }
 }
 const projectPaused = (board) => board.config.portfolio?.class === 'paused';

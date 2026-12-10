@@ -36,6 +36,10 @@ test('P5.60 a3: clearing global pause keeps project routine paused after restart
     r = cli('resume'); assert.equal(r.status, 0, r.stderr);
     r = cli('serve', '--once', '--json'); assert.equal(r.status, 0, r.stderr + r.stdout); assert.deepEqual(JSON.parse(r.stdout).started, []);
     r = cli('serve', '--once', '--json'); assert.equal(r.status, 0, r.stderr + r.stdout); assert.deepEqual(JSON.parse(r.stdout).started, []);
+    const configFile = path.join(config, 'conductor.json'), conductor = JSON.parse(fs.readFileSync(configFile, 'utf8'));
+    conductor.service.global_pause_file = path.join(dir, 'unavailable', 'pause.json'); fs.writeFileSync(configFile, JSON.stringify(conductor));
+    r = cli('machine', 'preview', '--json'); assert.equal(JSON.parse(r.stdout).pauses.global.paused, true);
+    r = cli('serve', '--once'); assert.equal(r.status, 6);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
