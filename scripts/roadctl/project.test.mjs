@@ -38,13 +38,13 @@ test('routine diagnostics agree across next, show, list and project snapshot', (
   const r = rig();
   r.env.ROADCTL_NOW = '2026-12-02T08:00:00Z';
   fs.mkdirSync(path.join(r.board, 'routines'));
-  fs.writeFileSync(path.join(r.board, 'routines', 'watch.md'), '---\nid: watch\ntitle: Watch\nevery: 2h\nonce_at: 2026-12-02T09:00:00Z\nobserve_from: source\nenabled: false\nagent: worker@home\nmodel: none\nenv: local\nlast_run: 2026-12-02T07:00:00Z\n---\n\n## Goal\nWatch\n');
+  fs.writeFileSync(path.join(r.board, 'routines', 'watch.md'), '---\nid: watch\ntitle: Watch\nevery: 2h\ncalendar: daily 08:30 tz=UTC\nonce_at: 2026-12-02T09:00:00Z\nobserve_from: source\nenabled: false\nagent: worker@home\nmodel: none\nenv: local\nlast_run: 2026-12-02T07:00:00Z\n---\n\n## Goal\nWatch\n');
   const list = r.json(['routine', 'list', '--json'])[0];
   const next = r.json(['routine', 'next', '--json'])[0];
   const show = r.json(['routine', 'show', 'watch', '--json']).state;
   const snap = r.json(['project', 'snapshot', '--json']).routines[0];
-  assert.deepEqual(list.diagnostic.triggers, ['interval', 'one-shot', 'observation']);
-  assert.equal(list.diagnostic.next_due, '2026-12-02T09:00:00.000Z');
+  assert.deepEqual(list.diagnostic.triggers, ['interval', 'calendar', 'one-shot', 'observation']);
+  assert.equal(list.diagnostic.next_due, '2026-12-02T08:30:00.000Z');
   assert.match(list.diagnostic.coalescing, /one check/);
   assert.ok(list.reasons.includes('disabled'));
   for (const row of [next, show, snap]) { assert.deepEqual(row.diagnostic, list.diagnostic); assert.deepEqual(row.reasons, list.reasons); }
