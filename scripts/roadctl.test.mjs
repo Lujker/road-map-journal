@@ -1228,6 +1228,25 @@ test('tasks --all covers every board of the workspace', () => {
 
 // the claim race and offline behavior against a local bare repository with two clones
 
+test('P5.61: two clones with the same agent start only one writer', async () => {
+  const p = pair();
+  const env = { ROADCTL_REGISTRY: NOREG, ROADCTL_NOW: T0 };
+  assert.equal(p.run(p.a, ['delegate', 'W-3', '--to', 'worker', '--by', ME], '', env).status, 0);
+  assert.equal(p.run(p.a, ['save'], '', env).status, 0);
+  assert.equal(p.run(p.b, ['pull'], '', env).status, 0);
+  const marker = path.join(p.base, 'starts');
+  const code = `require('fs').appendFileSync(${JSON.stringify(marker)},'start\\n')`;
+  const start = (w) => new Promise((resolve) => {
+    const child = spawn(process.execPath, [SELF, 'supervise', '--card', 'W-3', '--as', CODEX, '--board', p.bd(w), '--', process.execPath, '-e', code], { cwd: w, env: { ...process.env, ...env, XDG_STATE_HOME: path.join(p.base, `state-${path.basename(w)}`) } });
+    let output = ''; child.stdout.on('data', (v) => output += v); child.stderr.on('data', (v) => output += v);
+    child.on('close', (status) => resolve({ status, output }));
+  });
+  const results = await Promise.all([start(p.a), start(p.b)]);
+  assert.ok(fs.existsSync(marker), JSON.stringify(results));
+  assert.equal(fs.readFileSync(marker, 'utf8').trim().split('\n').length, 1, JSON.stringify(results));
+  assert.ok(results.some((result) => result.status === 4 && /exclusive claim required before start/.test(result.output)), JSON.stringify(results));
+});
+
 test('claim race: two clones claim the same task, git lets one win; the other leaves the board as the server has it', () => {
   const p = pair();
   const env = { ROADCTL_REGISTRY: NOREG, ROADCTL_NOW: T0 };
