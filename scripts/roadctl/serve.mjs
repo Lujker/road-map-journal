@@ -306,7 +306,7 @@ async function serveCommand(ctx) {
       if (!supply.open) throw new Error(`mains power ${supply.state}`);
       if (globalPause(service).paused || projectPaused(ctx.api.loadBoard(board))) throw new Error('global or project pause');
       if (!reserveHourlyStart(env, d.agent, service.max_starts_per_hour?.[d.agent])) throw new Error(`hourly start limit reached for ${d.agent}`);
-      const keep = new Set(['HOME', 'PATH', 'LANG', 'XDG_STATE_HOME', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'ROADCTL_WORKSPACE', 'ROADCTL_REGISTRY', 'ROADCTL_NOW', 'ROADCTL_DATE', 'ROADCTL_HOST', ...(d.env ?? [])]);
+      const keep = new Set(['HOME', 'PATH', 'LANG', 'XDG_STATE_HOME', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'ROADCTL_WORKSPACE', 'ROADCTL_REGISTRY', 'ROADCTL_NOW', 'ROADCTL_DATE', 'ROADCTL_HOST', 'ROADCTL_POWER_SUPPLY_DIR', ...(d.env ?? [])]);
       const runEnv = Object.fromEntries(Object.entries(env).filter(([name]) => keep.has(name)));
       runEnv.ROADCTL_UNATTENDED = '1';
       if (d.kind === 'orchestrator' && cardShiftStart) runEnv.ROADCTL_CARD_SHIFT = cardShiftStart;

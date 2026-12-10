@@ -114,6 +114,21 @@ test('P5.60 a4: killed parent leaves deferred assignment for reconciliation', DE
   } finally { r.cleanup(); }
 });
 
+test('P5.60 a4: loss of required power after deferral blocks the child', DEFERRED_SKIP, async () => {
+  const r = rig();
+  try {
+    const config = path.join(r.dir, 'config', 'road-map-journal'), supply = path.join(r.dir, 'supply'), ac = path.join(supply, 'AC'), marker = path.join(r.dir, 'ran');
+    fs.mkdirSync(config, { recursive: true }); fs.mkdirSync(ac, { recursive: true });
+    fs.writeFileSync(path.join(ac, 'type'), 'Mains'); fs.writeFileSync(path.join(ac, 'online'), '1');
+    fs.writeFileSync(path.join(config, 'conductor.json'), JSON.stringify({ templates: {}, service: { workspace: r.ws, require_ac: true } }), { mode: 0o600 });
+    const [cardId] = cardIds(r), cardProgram = `require('fs').writeFileSync(${JSON.stringify(marker)},'ran')`;
+    const worker = `const fs=require('fs'),cp=require('child_process'); cp.spawnSync(process.execPath,[${JSON.stringify(SELF)},'supervise','--card',${JSON.stringify(cardId)},'--as','orch@test','--board',${JSON.stringify(r.board)},'--',process.execPath,'-e',${JSON.stringify(cardProgram)}],{env:process.env}); fs.writeFileSync(${JSON.stringify(path.join(ac, 'online'))},'0'); cp.spawnSync('roadctl',['run','done','--as','orch@test','--result','ok','--did','dispatch'],{env:process.env});`;
+    const result = await r.start(['supervise', '--orchestrator', '--as', 'orch@test', '--', process.execPath, '-e', worker], { ROADCTL_UNATTENDED: '1', ROADCTL_POWER_SUPPLY_DIR: supply }).done;
+    assert.notEqual(result.code, 0); assert.match(result.err, /mains power unavailable/); assert.equal(fs.existsSync(marker), false);
+    assert.equal(fs.readdirSync(r.state).filter((name) => name.startsWith('deferred-')).length, 1);
+  } finally { r.cleanup(); }
+});
+
 test('P5.60 a4: failed parent does not start its deferred child', DEFERRED_SKIP, async () => {
   const r = rig();
   try {
