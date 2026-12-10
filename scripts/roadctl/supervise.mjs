@@ -1,4 +1,4 @@
-import { takeoverPending } from './takeover.mjs';
+import { takeoverPending, recordTakeoverStop } from './takeover.mjs';
 // Run supervisor (P5.2): `roadctl supervise (--routine ID | --card ID | --orchestrator) --as AGENT [--timeout 30m] [--detach] -- COMMAND...`.
 // One run of a command at a time per key (a routine of a project, a card of a project, the orchestrator of an agent), for the WHOLE run:
 //   - the lock is a file of the machine state directory taken with the shared helper (state.mjs `acquireLock`), content = the pid of the supervisor,
@@ -756,6 +756,13 @@ async function runLocked(ctx, a, t, bdir, dir, lock, started) {
     if (checkpoint && checkpoint.in_flight === 'none' && typeof checkpoint.did === 'string' && typeof checkpoint.next === 'string' && !groupAlive(pgid)) {
       const state = { ...auto.state, phase: 'ready', outcome, group_gone: true, used_s: Math.ceil((Date.now() - t0) / 1000), checkpoint: { run_id, ...checkpoint } };
       try { writeEscalation(auto.file, state); } catch { lost.push('the escalation state could not be saved'); }
+    }
+  }
+  if (t.kind === 'task' && bdir && pgid && !fatal && !spawnError && !stopping && result.code === 0) {
+    for (let i = 0; i < 20 && groupAlive(pgid); i++) await sleep(50);
+    const finished = readRuns(env).get(run_id);
+    if (!groupAlive(pgid) && finished?.source === 'supervisor' && finished.outcome !== 'started' && !lost.length) {
+      try { recordTakeoverStop(api.loadBoard(bdir), dir, run_id, env); } catch { lost.push('takeover stop proof could not be saved'); }
     }
   }
   if (!penalized) updateState(env, dir, (s) => { if (!s[key]?.stopped) delete s[key]; }); // a run that got to its end clears the count of orphans (a failed clear only leaves the old, stricter state)

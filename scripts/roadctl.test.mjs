@@ -1273,6 +1273,39 @@ test('P5.61: stale takeover commands cannot cancel a newer recipient', () => {
   assert.ok(!fs.existsSync(path.join(p.bd(p.b), 'pause.json')));
 });
 
+test('P5.61: takeover accepts only after supervised writer stops and result is accessible', async () => {
+  const p = pair(), env = { ROADCTL_REGISTRY: NOREG, ROADCTL_NOW: T0, XDG_STATE_HOME: path.join(p.base, 'state-a') };
+  const run = (w, args, extra = {}) => p.run(w, args, '', { ...env, ...extra });
+  assert.equal(run(p.a, ['delegate', 'W-3', '--to', 'worker', '--by', ME]).status, 0);
+  assert.equal(run(p.a, ['save']).status, 0);
+  assert.equal(run(p.b, ['pull']).status, 0);
+  const result = path.join(p.a, 'unfinished.txt'), ready = path.join(p.base, 'ready'), release = path.join(p.base, 'release');
+  const writer = `const fs=require('fs'); fs.writeFileSync(${JSON.stringify(result)},'partial'); fs.writeFileSync(${JSON.stringify(ready)},'ready'); const t=setInterval(()=>{if(fs.existsSync(${JSON.stringify(release)})){clearInterval(t);fs.writeFileSync(${JSON.stringify(result)},'final');}},20);`;
+  const child = spawn(process.execPath, [SELF, 'supervise', '--card', 'W-3', '--as', CODEX, '--board', p.bd(p.a), '--', process.execPath, '-e', writer], { cwd: p.a, env: { ...process.env, ...env }, stdio: 'ignore' });
+  const done = new Promise((resolve) => child.on('close', resolve));
+  try {
+    for (let i = 0; i < 200 && !fs.existsSync(ready); i++) await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.ok(fs.existsSync(ready), 'supervised writer started');
+    assert.equal(run(p.b, ['takeover', 'request', '--to', 'owner', '--by', 'owner']).status, 0);
+    const request = out(run(p.b, ['takeover', 'show']));
+    const checkpoint = run(p.a, ['takeover', 'checkpoint', '--card', 'W-3', '--as', CODEX, '--hash', request.hash, '--file', result, '--did', 'partial work', '--not-checked', 'tests pending', '--note', 'writer still running']);
+    assert.equal(checkpoint.status, 0, checkpoint.stderr + checkpoint.stdout);
+    const waiting = out(run(p.b, ['takeover', 'show']));
+    assert.equal(run(p.b, ['takeover', 'accept', '--as', 'owner', '--hash', waiting.hash]).status, 1);
+    assert.equal(out(run(p.b, ['takeover', 'show'])).state, 'requested');
+    fs.writeFileSync(release, 'continue');
+    await done;
+    assert.equal(fs.readFileSync(result, 'utf8'), 'final');
+    const stopped = out(run(p.b, ['takeover', 'show']));
+    const accepted = run(p.b, ['takeover', 'accept', '--as', 'owner', '--hash', stopped.hash]);
+    assert.equal(accepted.status, 0, accepted.stderr + accepted.stdout);
+    assert.equal(fs.readFileSync(result, 'utf8'), 'final');
+    assert.equal(g(p.server, 'ls-tree', '-r', '--name-only', 'main').includes('unfinished.txt'), false);
+  } finally {
+    if (child.exitCode === null) { child.kill('SIGTERM'); await done; }
+  }
+});
+
 test('P5.61: two clones with the same agent start only one writer', async () => {
   const p = pair();
   const env = { ROADCTL_REGISTRY: NOREG, ROADCTL_NOW: T0 };

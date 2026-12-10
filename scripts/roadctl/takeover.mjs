@@ -1,13 +1,14 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { hostName, readRuns } from './run-store.mjs';
 
 const fileOf = (board) => path.join(board.dir, 'takeover.json');
 const read = (board) => {
   try {
     const raw = fs.readFileSync(fileOf(board), 'utf8');
     const value = JSON.parse(raw);
-    if (value?.version !== 1 || !['requested', 'cancelled'].includes(value.state) || typeof value.to !== 'string' || typeof value.by !== 'string') throw new Error('invalid request');
+    if (value?.version !== 1 || !['requested', 'cancelled', 'accepted'].includes(value.state) || typeof value.to !== 'string' || typeof value.by !== 'string') throw new Error('invalid request');
     return { value, raw, hash: crypto.createHash('sha256').update(raw).digest('hex') };
   } catch (e) {
     if (e.code === 'ENOENT') return null;
@@ -15,8 +16,16 @@ const read = (board) => {
   }
 };
 export const takeoverPending = (board) => {
-  try { return read(board)?.value.state === 'requested'; } catch { return true; }
+  try { return ['requested', 'accepted'].includes(read(board)?.value.state); } catch { return true; }
 };
+const proofFile = (dir, run) => path.join(dir, `takeover-stop-${run}.json`);
+const digestFile = (file) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+export function recordTakeoverStop(board, dir, run, env) {
+  const request = read(board)?.value, cp = request?.checkpoint;
+  if (request?.state !== 'requested' || cp?.run !== run || cp.host !== hostName(env)) return;
+  const proof = { run, nonce: request.nonce, digest: digestFile(cp.file) };
+  fs.writeFileSync(proofFile(dir, run), JSON.stringify(proof), { flag: 'wx', mode: 0o600 });
+}
 const name = (s) => typeof s === 'string' && /^[A-Za-z0-9@._-]{1,100}$/.test(s);
 
 export default {
@@ -27,14 +36,14 @@ export default {
       group: 'Record', effect: 'write', hidden: true,
       summary: 'request or cancel a project takeover',
       purpose: 'A request blocks new development but does not confirm that an active writer has stopped. Use the current hash to cancel or change its recipient.',
-      usage: ['roadctl takeover show --board DIR', 'roadctl takeover request --to AGENT --by NAME --board DIR', 'roadctl takeover change --to AGENT --by NAME --hash HASH --board DIR', 'roadctl takeover cancel --by NAME --hash HASH --board DIR'],
-      flags: [['--to AGENT', 'receiving session'], ['--by NAME', 'requester'], ['--hash HASH', 'hash from takeover show']],
+      usage: ['roadctl takeover show --board DIR', 'roadctl takeover request --to AGENT --by NAME --board DIR', 'roadctl takeover change --to AGENT --by NAME --hash HASH --board DIR', 'roadctl takeover cancel --by NAME --hash HASH --board DIR', 'roadctl takeover checkpoint --card ID --as AGENT --hash HASH --file FILE --did TEXT --not-checked TEXT --note TEXT', 'roadctl takeover accept --as AGENT --hash HASH'],
+      flags: [['--to AGENT', 'receiving session'], ['--by NAME', 'requester'], ['--hash HASH', 'hash from takeover show'], ['--card ID', 'claimed card'], ['--as AGENT', 'writer or receiving session'], ['--file FILE', 'result file in the claimed workdir'], ['--did TEXT', 'completed work'], ['--not-checked TEXT', 'checks and their state'], ['--note TEXT', 'unfinished operations']],
       examples: ['roadctl takeover show --board ./board'],
       changes: 'Writes takeover.json in the board; publishes that file when possible.',
       exits: '0 success; 1 pending locally or refused; 2 invalid input',
       run({ args, flags, api, out }) {
         const op = args[1];
-        if (args.length !== 2 || !['show', 'request', 'change', 'cancel'].includes(op) || (op !== 'show' && !name(flags.by)) || (['request', 'change'].includes(op) && !name(flags.to)) || (['change', 'cancel'].includes(op) && !/^[a-f0-9]{64}$/.test(flags.hash ?? ''))) throw new Error('usage: roadctl takeover show | request --to AGENT --by NAME | change --to AGENT --by NAME --hash HASH | cancel --by NAME --hash HASH');
+        if (args.length !== 2 || !['show', 'request', 'change', 'cancel', 'checkpoint', 'accept'].includes(op) || (['request', 'change', 'cancel'].includes(op) && !name(flags.by)) || (['checkpoint', 'accept'].includes(op) && !name(flags.as)) || (['request', 'change'].includes(op) && !name(flags.to)) || (['change', 'cancel', 'checkpoint', 'accept'].includes(op) && !/^[a-f0-9]{64}$/.test(flags.hash ?? ''))) throw new Error('usage: roadctl takeover show | request | change | cancel | checkpoint | accept');
         const dir = api.findBoard(process.cwd(), typeof flags.board === 'string' ? flags.board : undefined);
         if (!dir) throw new Error('no board found');
         const board = api.loadBoard(dir);
@@ -43,9 +52,37 @@ export default {
           if (!['pulled', 'up-to-date', 'offline', 'no-git', 'no-remote'].includes(pulled.status)) throw new Error(pulled.message);
           const current = api.loadBoard(dir), file = fileOf(current), previous = read(current);
           if (op === 'show') { out(JSON.stringify(previous ? { ...previous.value, hash: previous.hash, sync: pulled.status } : { state: 'none', sync: pulled.status })); return 0; }
-          if (['change', 'cancel'].includes(op) && !['pulled', 'up-to-date'].includes(pulled.status)) { out('cannot verify the latest request; no change'); return 1; }
+          if (['change', 'cancel', 'checkpoint', 'accept'].includes(op) && !['pulled', 'up-to-date'].includes(pulled.status)) { out('cannot verify the latest request; no change'); return 1; }
           if (op === 'request' && previous?.value.state === 'requested') { out(previous.value.to === flags.to && previous.value.by === flags.by ? 'takeover already requested; no change' : 'another takeover is pending; no change'); return previous.value.to === flags.to && previous.value.by === flags.by && ['pulled', 'up-to-date'].includes(pulled.status) ? 0 : 1; }
+          if (op === 'request' && previous?.value.state === 'accepted') { out('takeover is already accepted; return it before requesting another'); return 1; }
           if (['change', 'cancel'].includes(op) && (previous?.value.state !== 'requested' || previous.hash !== flags.hash || previous.value.by !== flags.by)) { out('request changed or requester differs; no change'); return 1; }
+          if (['checkpoint', 'accept'].includes(op) && (previous?.value.state !== 'requested' || previous.hash !== flags.hash)) { out('request changed; no change'); return 1; }
+          if (op === 'checkpoint') {
+            const card = current.cards.find((c) => c.header.id === flags.card);
+            const claim = card && api.delegationInfo(card).claim;
+            const runs = [...readRuns(process.env).values()].filter((r) => r.kind === 'task' && r.project === path.basename(current.project) && r.id === flags.card && r.agent === flags.as && r.source === 'supervisor' && r.outcome === 'started');
+            const details = [flags.did?.join('; '), flags['not-checked'], flags.note];
+            if (!claim || claim.agent !== flags.as || claim.workdir !== process.cwd() || runs.length !== 1 || typeof flags.file !== 'string' || details.some((v) => typeof v !== 'string' || !v.trim() || v.length > 350 || /[\x00-\x1f\x7f]/.test(v))) { out('checkpoint requires the claimed workdir, active supervisor and result details'); return 1; }
+            const work = fs.realpathSync(claim.workdir), target = fs.realpathSync(flags.file);
+            if (!target.startsWith(work + path.sep) || !fs.statSync(target).isFile()) { out('result must be a file in the claimed workdir'); return 1; }
+            const prepared = api.ownerUpdateContext(current, file);
+            const value = { ...previous.value, checkpoint: { card: flags.card, agent: flags.as, claim_at: claim.at, workdir: claim.workdir, run: runs[0].run_id, host: hostName(process.env), file: target, did: flags.did.join('; '), checks: flags['not-checked'], in_flight: flags.note } };
+            fs.writeFileSync(file, JSON.stringify(value) + '\n');
+            const published = api.publishOwnerUpdate(prepared, 'checkpoint takeover', flags.card);
+            out(`takeover checkpoint: ${published}`); return published === 'published' ? 0 : 1;
+          }
+          if (op === 'accept') {
+            const cp = previous.value.checkpoint, card = cp && current.cards.find((c) => c.header.id === cp.card), claim = card && api.delegationInfo(card).claim;
+            let proof;
+            try { if (/^[A-Za-z0-9._-]+$/.test(cp?.run ?? '')) proof = JSON.parse(fs.readFileSync(proofFile(path.dirname(api.tickLedgerPath(process.env)), cp.run), 'utf8')); } catch { /* no proof */ }
+            if (previous.value.to !== flags.as || !cp || cp.host !== hostName(process.env) || !claim || claim.agent !== cp.agent || claim.at !== cp.claim_at || claim.workdir !== cp.workdir || proof?.run !== cp.run || proof.nonce !== previous.value.nonce) { out('writer has not confirmed stopping or assignment changed'); return 1; }
+            try { if (digestFile(cp.file) !== proof.digest) throw new Error(); } catch { out('the final result is unavailable or changed'); return 1; }
+            const prepared = api.ownerUpdateContext(current, file);
+            fs.writeFileSync(file, JSON.stringify({ ...previous.value, state: 'accepted', result_digest: proof.digest }) + '\n');
+            const published = api.publishOwnerUpdate(prepared, 'accept takeover', cp.card);
+            if (published !== 'published') fs.writeFileSync(file, previous.raw);
+            out(`takeover accept: ${published}`); return published === 'published' ? 0 : 1;
+          }
           const prepared = api.ownerUpdateContext(current, file);
           const value = { version: 1, state: op === 'cancel' ? 'cancelled' : 'requested', to: op === 'cancel' ? previous.value.to : flags.to, by: flags.by, at: new Date(api.nowMs()).toISOString(), nonce: crypto.randomBytes(16).toString('hex') };
           fs.writeFileSync(file, JSON.stringify(value) + '\n');
