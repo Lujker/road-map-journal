@@ -1238,7 +1238,10 @@ export function brief(board) {
   if (milestones) l.push(`MILESTONES ${milestoneLine(milestones)}`);
   for (const c of board.cards.filter((card) => ruleStale(board, card))) l.push(`STALE RULE [${c.header.id}]: dependency or evidence changed; impact check required`);
   for (const c of board.cards.filter((card) => workBasisStale(board, card))) l.push(`STALE WORK [${c.header.id}]: checkpoint and reassess basis impact`);
-  for (const c of by('doing')) l.push(`DOING [${c.header.id}] ${sanitize(c.header.title, 80)} | approved: ${approvedText(c)} | as_of ${sanitize(c.header.as_of, 10)}${nextOpen(c) ? ` | next ${nextOpen(c)}` : ''}`);
+  for (const c of by('doing')) {
+    const claim = delegationInfo(c).claim;
+    l.push(`DOING [${c.header.id}] ${sanitize(c.header.title, 80)} | approved: ${approvedText(c)} | as_of ${sanitize(c.header.as_of, 10)}${claim ? ` | claim ${claim.agent} at ${claim.at} until ${claim.until}` : ''}${nextOpen(c) ? ` | next ${nextOpen(c)}` : ''}`);
+  }
   for (const c of by('review')) l.push(`REVIEW [${c.header.id}] ${sanitize(c.header.title, 80)} | ${c.header.accepted === 'rule' ? 'accepted by rule; ' : ''}${reviewByRule(board, c) ? reviewRuleHint : 'awaiting owner acceptance, do not mark done'}`);
   for (const c of by('blocked')) l.push(`BLOCKED [${c.header.id}] ${sanitize(c.header.title, 60)} | ${sanitize(c.header.blocked, 80)}`);
   const ready = by('ready').map((c) => `${c.header.id}${scopesOf(c.header.approved).length ? '*' : ''}${scopesOf(c.header.approved).includes('auto') ? 'auto' : ''}`);

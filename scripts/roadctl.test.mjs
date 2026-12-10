@@ -1240,6 +1240,10 @@ test('claim race: two clones claim the same task, git lets one win; the other le
   const ra = run(p.a, ['claim', 'W-3', '--as', CODEX, '--json']);
   assert.equal(ra.status, 0, ra.stderr);
   assert.equal(JSON.parse(ra.stdout).status, 'claimed');
+  assert.match(run(p.a, ['brief']).stdout, /claim codex@home-wsl at .* until /);
+  const active = out(run(p.a, ['project', 'snapshot', '--json'])).active.find((c) => c.id === 'W-3');
+  assert.equal(active.claim.agent, CODEX);
+  assert.equal(active.claim.at, T0);
   assert.match(p.serverLog()[0], /^board my-app: claim W-3 by codex@home-wsl$/);
   const serverHead = g(p.server, 'rev-parse', 'main');
   // b still sees the task as open (it did not pull) and claims it too: its push is rejected, the claim is lost
