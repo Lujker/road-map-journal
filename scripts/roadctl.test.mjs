@@ -1265,18 +1265,40 @@ test('P5.61: stale takeover commands cannot cancel a newer recipient', () => {
   const old = out(run(p.b, ['takeover', 'show'])).hash;
   assert.equal(run(p.a, ['takeover', 'request', '--to', 'first', '--by', 'owner']).status, 0);
   assert.equal(run(p.a, ['takeover', 'change', '--to', 'second', '--by', 'owner', '--hash', old]).status, 0);
+  assert.equal(run(p.a, ['takeover', 'change', '--to', 'second', '--by', 'owner', '--hash', old]).status, 0);
   assert.equal(run(p.b, ['takeover', 'cancel', '--by', 'owner', '--hash', old]).status, 1);
   assert.equal(run(p.b, ['takeover', 'change', '--to', 'third', '--by', 'owner', '--hash', old]).status, 1);
   const current = out(run(p.b, ['takeover', 'show']));
   assert.equal(current.to, 'second');
   assert.ok(!rc.tickItems('my-app', rc.loadBoard(p.bd(p.b)), CODEX).some((i) => i.kind === 'TAKE'));
+  g(p.b, 'remote', 'set-url', '--push', 'origin', path.join(p.base, 'unreachable-cancel.git'));
+  assert.equal(run(p.b, ['takeover', 'cancel', '--by', 'owner', '--hash', current.hash]).status, 1);
+  assert.ok(!rc.tickItems('my-app', rc.loadBoard(p.bd(p.b)), CODEX).some((i) => i.kind === 'TAKE'), 'an unconfirmed cancellation keeps the gate');
+  g(p.b, 'remote', 'set-url', '--push', 'origin', p.server);
+  assert.equal(run(p.b, ['takeover', 'cancel', '--by', 'owner', '--hash', current.hash]).status, 0);
   assert.equal(run(p.b, ['takeover', 'cancel', '--by', 'owner', '--hash', current.hash]).status, 0);
   assert.ok(rc.tickItems('my-app', rc.loadBoard(p.bd(p.b)), CODEX).some((i) => i.kind === 'TAKE'));
   assert.equal(out(run(p.a, ['takeover', 'show'])).state, 'cancelled');
+  assert.equal(run(p.a, ['takeover', 'request', '--to', 'third', '--by', 'owner']).status, 0);
+  assert.equal(run(p.b, ['takeover', 'cancel', '--by', 'owner', '--hash', current.hash]).status, 1, 'a repeated old cancel cannot cancel a later request');
   assert.ok(!fs.existsSync(path.join(p.bd(p.b), 'pause.json')));
 });
 
-const liveTakeover = (recipientChanged, directStage = false) => async () => {
+test('P5.61: retry publishes an offline request without other board changes', () => {
+  const p = pair(), env = { ROADCTL_REGISTRY: NOREG, ROADCTL_NOW: T0 };
+  const run = (w, args) => p.run(w, args, '', env);
+  g(p.a, 'remote', 'set-url', 'origin', path.join(p.base, 'missing.git'));
+  const request = ['takeover', 'request', '--to', 'owner', '--by', 'owner'];
+  assert.equal(run(p.a, request).status, 1);
+  assert.equal(out(run(p.b, ['takeover', 'show'])).state, 'none');
+  g(p.a, 'remote', 'set-url', 'origin', p.server);
+  const retry = run(p.a, request);
+  assert.equal(retry.status, 0, retry.stderr + retry.stdout);
+  assert.equal(out(run(p.b, ['takeover', 'show'])).state, 'requested');
+  assert.deepEqual(g(p.server, 'show', '--name-only', '--format=', 'main').split('\n').filter(Boolean), ['projects/my-app/board/takeover.json']);
+});
+
+const liveTakeover = (recipientChanged, directStage = false, offlinePush = false) => async () => {
   const p = pair(), env = { ROADCTL_REGISTRY: NOREG, ROADCTL_NOW: T0, XDG_STATE_HOME: path.join(p.base, 'state-a') };
   const run = (w, args, extra = {}) => p.run(w, args, '', { ...env, XDG_STATE_HOME: path.join(p.base, `state-${path.basename(w)}`), ...extra });
   const standby = path.join(p.bd(p.a), 'cards', 'W-5-filtr-sklad.md');
@@ -1299,7 +1321,7 @@ const liveTakeover = (recipientChanged, directStage = false) => async () => {
     const waiting = out(run(p.b, ['takeover', 'show']));
     assert.equal(run(p.b, ['takeover', 'accept', '--as', 'owner', '--hash', waiting.hash]).status, 1);
     assert.equal(out(run(p.b, ['takeover', 'show'])).state, 'requested');
-    g(p.a, 'remote', 'set-url', 'origin', path.join(p.base, 'unreachable-writer.git'));
+    g(p.a, 'remote', 'set-url', ...(offlinePush ? ['--push'] : []), 'origin', path.join(p.base, 'unreachable-writer.git'));
     fs.writeFileSync(release, 'continue');
     await done;
     assert.equal(fs.readFileSync(result, 'utf8'), 'final');
@@ -1307,15 +1329,16 @@ const liveTakeover = (recipientChanged, directStage = false) => async () => {
     if (recipientChanged) {
       assert.equal(run(p.b, ['takeover', 'change', '--to', 'new-owner', '--by', 'owner', '--hash', waiting.hash]).status, 0);
       const current = out(run(p.b, ['takeover', 'show']));
-      g(p.a, 'remote', 'set-url', 'origin', p.server);
-      assert.equal(run(p.a, ['takeover', 'reconcile', '--as', CODEX, '--hash', waiting.hash]).status, 1);
+      g(p.a, 'remote', 'set-url', ...(offlinePush ? ['--push'] : []), 'origin', p.server);
+      assert.notEqual(run(p.a, ['takeover', 'reconcile', '--as', CODEX, '--hash', waiting.hash]).status, 0);
       const after = out(run(p.b, ['takeover', 'show']));
       assert.equal(after.to, 'new-owner'); assert.equal(after.hash, current.hash); assert.equal(after.stop_proof, undefined);
       return;
     }
-    g(p.a, 'remote', 'set-url', 'origin', p.server);
+    g(p.a, 'remote', 'set-url', ...(offlinePush ? ['--push'] : []), 'origin', p.server);
     const reconciled = run(p.a, ['takeover', 'reconcile', '--as', CODEX, '--hash', waiting.hash]);
     assert.equal(reconciled.status, 0, reconciled.stdout + reconciled.stderr);
+    assert.equal(run(p.a, ['takeover', 'reconcile', '--as', CODEX, '--hash', waiting.hash]).status, 0, 'repeating the last confirmation is idempotent');
     const stopped = out(run(p.b, ['takeover', 'show']));
     const otherCard = path.join(p.bd(p.b), 'cards', 'W-5-filtr-sklad.md');
     const otherOriginal = fs.readFileSync(otherCard, 'utf8');
@@ -1328,8 +1351,12 @@ const liveTakeover = (recipientChanged, directStage = false) => async () => {
     assert.equal(run(p.b, ['takeover', 'accept', '--as', 'owner', '--hash', stopped.hash]).status, 1);
     assert.equal(out(run(p.b, ['takeover', 'show'])).state, 'requested');
     fs.renameSync(`${result}.hidden`, result);
+    g(p.b, 'remote', 'set-url', '--push', 'origin', path.join(p.base, 'unreachable-accept.git'));
+    assert.equal(run(p.b, ['takeover', 'accept', '--as', 'owner', '--hash', stopped.hash]).status, 1);
+    g(p.b, 'remote', 'set-url', '--push', 'origin', p.server);
     const accepted = run(p.b, ['takeover', 'accept', '--as', 'owner', '--hash', stopped.hash]);
     assert.equal(accepted.status, 0, accepted.stderr + accepted.stdout);
+    assert.equal(run(p.b, ['takeover', 'accept', '--as', 'owner', '--hash', stopped.hash]).status, 0);
     assert.equal(fs.readFileSync(result, 'utf8'), 'final');
     assert.equal(g(p.server, 'ls-tree', '-r', '--name-only', 'main').includes('unfinished.txt'), false);
     const assigned = out(run(p.b, ['takeover', 'show']));
@@ -1337,8 +1364,14 @@ const liveTakeover = (recipientChanged, directStage = false) => async () => {
     const queueBefore = out(run(p.b, ['brief', '--json'])).autonomy.queue;
     if (directStage) {
       assert.equal(run(p.b, ['pause', '--by', 'Owner', '--reason', 'independent']).status, 0);
-      const stage = run(p.b, ['takeover', 'return', '--stage', '--as', 'owner', '--hash', assigned.hash]);
+      const stageArgs = ['takeover', 'return', '--stage', '--as', 'owner', '--hash', assigned.hash];
+      g(p.b, 'remote', 'set-url', '--push', 'origin', path.join(p.base, 'unreachable-stage.git'));
+      assert.equal(run(p.b, stageArgs).status, 1);
+      assert.equal(run(p.b, ['claim', 'W-3', '--as', CODEX]).status, 1, 'unconfirmed stage return keeps the project gate');
+      g(p.b, 'remote', 'set-url', '--push', 'origin', p.server);
+      const stage = run(p.b, stageArgs);
       assert.equal(stage.status, 0, stage.stderr + stage.stdout);
+      assert.equal(run(p.b, stageArgs).status, 0, 'the last stage return is idempotent');
       assert.equal(out(run(p.b, ['takeover', 'show'])).state, 'returned');
       assert.deepEqual(out(run(p.b, ['brief', '--json'])).autonomy.queue, queueBefore);
       assert.match(out(run(p.b, ['show', 'W-3', '--json'])).header.delegate, /state=open/);
@@ -1389,6 +1422,8 @@ const liveTakeover = (recipientChanged, directStage = false) => async () => {
 test('P5.61: takeover accepts only after supervised writer stops and result is accessible', liveTakeover(false));
 test('P5.61: delayed stop proof cannot affect a changed recipient', liveTakeover(true));
 test('P5.61: direct stage return preserves an independent pause', liveTakeover(false, true));
+test('P5.61: stop proof retries after its push failed', liveTakeover(false, false, true));
+test('P5.61: failed proof push cannot replace a newer recipient', liveTakeover(true, false, true));
 
 test('P5.61: return refuses a newer claim without changing either board file', () => {
   const p = pair(), env = { ROADCTL_REGISTRY: NOREG, ROADCTL_NOW: T0 };

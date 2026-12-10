@@ -2005,13 +2005,21 @@ function publishOwnerUpdate(prepared, action, id, timeout = netTimeout(), additi
     gitx(['reset', '-q', 'HEAD', '--', ...paths], ctx.root);
     return 'recorded locally; git commit failed';
   }
+  return publishPendingOwnerUpdate(prepared, timeout, additional);
+}
+
+/** Push only the single, scoped commit after rechecking the upstream. */
+function publishPendingOwnerUpdate(prepared, timeout = netTimeout(), additional = []) {
+  if (!prepared) return 'recorded locally; save the board to share it';
+  const { ctx, rel } = prepared, paths = [rel, ...additional];
   if (!upstreamOf(ctx.root)) return 'committed locally; no upstream';
   // P5.24 a4: pin the commit that was checked. A commit another process adds afterwards stays local; `push HEAD:...` would take it along.
   const head = gitx(['rev-parse', 'HEAD'], ctx.root);
   const sha = head.out.trim();
   if (!head.ok || !/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(sha)) return 'committed locally; the new commit cannot be read';
   const files = gitx(['show', '--name-only', '--format=', '--no-renames', sha], ctx.root);
-  if (!files.ok || files.out.split('\n').filter(Boolean).some((p) => !paths.includes(p))) return 'committed locally; the new commit touches other files';
+  const committed = files.out.split('\n').filter(Boolean);
+  if (!files.ok || committed.length !== paths.length || committed.some((p) => !paths.includes(p))) return 'committed locally; the new commit does not match the intended files';
   const count = gitx(['rev-list', '--count', `@{u}..${sha}`], ctx.root);
   if (!count.ok || count.out !== '1') return 'committed locally; other commits or files are unpushed or cannot be checked';
   const branch = gitx(['symbolic-ref', '--quiet', '--short', 'HEAD'], ctx.root);
@@ -2041,6 +2049,13 @@ function returnTakeoverCard(board, request, next, as, ids) {
   }
   fs.writeFileSync(takeoverFile, JSON.stringify(next) + '\n');
   return publishOwnerUpdate(prepared, 'return takeover', ids.join(','), netTimeout(), others.map((other) => other.rel));
+}
+
+function retryTakeoverReturn(board, ids) {
+  const prepared = ownerUpdateContext(board, path.join(board.dir, 'takeover.json'));
+  const others = ids.map((id) => ownerUpdateContext(board, findCard(board, id).file));
+  if (!prepared || others.some((other) => !other || other.ctx.root !== prepared.ctx.root)) return 'shared board is unavailable; no change';
+  return publishPendingOwnerUpdate(prepared, netTimeout(), others.map((other) => other.rel));
 }
 
 
@@ -4848,7 +4863,7 @@ TICK_KINDS.push(...Object.keys(MODULE_REG.tickKinds));
 export const ALL_COMMANDS = { ...COMMANDS, ...MODULE_REG.commands };
 /** The helpers a module may use (modules do not import this file). Extending this list is an edit of the shared file. */
 const moduleApi = () => Object.freeze({ VERSION, findBoard, loadBoard, parseCard, parseHours, withinHours, criteriaProblems, readyMilestones, milestoneSummary, milestoneLine, ruleStale, workBasisStale, checkpointWorkBasis, depMet, startCandidate, autonomyOf, autonomyRows, withRepoLock, repoLockDead, knownBoards, hasBoardSources, loadRegistry, sanitize, today, lint, appendLog,
-  boardRequires, compareVersions, nowMs, delegationInfo, approvalBasis, scopesOf, eligibility, claimable, claimCard, formatDelegate, leaseExpired, ownerUpdateContext, publishOwnerUpdate, returnTakeoverCard, workspaceRoots, userBoardsFile, registryPath, syncContext, syncState, pullBoard, saveBoard, routineRows, providerTable, resolveTarget, splitCommand, hostOfAgent, limitsCachePath, tickLedgerPath, routineDoneWithHooks, checkLimits, reserveFor, evaluateLimits,
+  boardRequires, compareVersions, nowMs, delegationInfo, approvalBasis, scopesOf, eligibility, claimable, claimCard, formatDelegate, leaseExpired, ownerUpdateContext, publishOwnerUpdate, publishPendingOwnerUpdate, returnTakeoverCard, retryTakeoverReturn, workspaceRoots, userBoardsFile, registryPath, syncContext, syncState, pullBoard, saveBoard, routineRows, providerTable, resolveTarget, splitCommand, hostOfAgent, limitsCachePath, tickLedgerPath, routineDoneWithHooks, checkLimits, reserveFor, evaluateLimits,
   async tickSnapshot(agent, boardDirs, env, io) {
     let snapshot = null;
     const code = await tickCommand({ as: agent, _boardDirs: boardDirs }, ['tick'], io, env, (t) => {

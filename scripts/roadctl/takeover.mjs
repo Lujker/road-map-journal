@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { hostName, readRuns } from './run-store.mjs';
 
 const fileOf = (board) => path.join(board.dir, 'takeover.json');
@@ -16,7 +17,16 @@ const read = (board) => {
   }
 };
 export const takeoverPending = (board) => {
-  try { return ['requested', 'accepted'].includes(read(board)?.value.state); } catch { return true; }
+  try {
+    const request = read(board);
+    if (['requested', 'accepted'].includes(request?.value.state)) return true;
+    if (!['returned', 'cancelled'].includes(request?.value.state)) return false;
+    const root = spawnSync('git', ['rev-parse', '--show-toplevel'], { cwd: board.dir, encoding: 'utf8' });
+    if (root.status !== 0) return true;
+    const rel = path.relative(root.stdout.trim(), fileOf(board)).split(path.sep).join('/');
+    const remote = spawnSync('git', ['show', `@{u}:${rel}`], { cwd: board.dir, encoding: 'utf8' });
+    return remote.status !== 0 || remote.stdout !== request.raw;
+  } catch { return true; }
 };
 const digestFile = (file) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const proofPath = (env, api, run) => {
@@ -34,9 +44,9 @@ function publishStop(board, previous, proof, api) {
   return api.publishOwnerUpdate(prepared, 'confirm takeover stop', cp.card);
 }
 export function recordTakeoverStop(board, run, env, api) {
-  const local = read(board)?.value, cp = Object.values(local?.checkpoints ?? {}).find((c) => c.run === run) ?? local?.checkpoint;
+  const snapshot = read(board), local = snapshot?.value, cp = Object.values(local?.checkpoints ?? {}).find((c) => c.run === run) ?? local?.checkpoint;
   if (local?.state !== 'requested' || cp?.run !== run || cp.host !== hostName(env)) return;
-  const proof = { card: cp.card, run, nonce: local.nonce, claim_at: cp.claim_at, workdir: cp.workdir, digest: digestFile(cp.file) };
+  const proof = { card: cp.card, run, nonce: local.nonce, request_hash: snapshot.hash, claim_at: cp.claim_at, workdir: cp.workdir, digest: digestFile(cp.file) };
   fs.writeFileSync(proofPath(env, api, run), JSON.stringify(proof), { flag: 'wx', mode: 0o600 });
   return api.withRepoLock(board, () => {
     const pulled = api.pullBoard(board);
@@ -71,27 +81,50 @@ export default {
           const pulled = api.pullBoard(board);
           if (!['pulled', 'up-to-date', 'offline', 'no-git', 'no-remote'].includes(pulled.status)) throw new Error(pulled.message);
           const current = api.loadBoard(dir), file = fileOf(current), previous = read(current);
-          if (op === 'show') { out(JSON.stringify(previous ? { ...previous.value, hash: previous.hash, sync: pulled.status } : { state: 'none', sync: pulled.status })); return 0; }
+          if (op === 'show') { out(JSON.stringify(previous ? { ...previous.value, hash: previous.hash, sync: pulled.status, ahead: pulled.ahead ?? null } : { state: 'none', sync: pulled.status, ahead: pulled.ahead ?? null })); return 0; }
           if (['change', 'cancel', 'checkpoint', 'accept', 'return', 'reconcile'].includes(op) && !['pulled', 'up-to-date'].includes(pulled.status)) { out('cannot verify the latest request; no change'); return 1; }
-          if (op === 'request' && previous?.value.state === 'requested') { out(previous.value.to === flags.to && previous.value.by === flags.by ? 'takeover already requested; no change' : 'another takeover is pending; no change'); return previous.value.to === flags.to && previous.value.by === flags.by && ['pulled', 'up-to-date'].includes(pulled.status) ? 0 : 1; }
+          if (op === 'request' && previous?.value.state === 'requested') {
+            if (previous.value.to !== flags.to || previous.value.by !== flags.by) { out('another takeover is pending; no change'); return 1; }
+            if (!['pulled', 'up-to-date'].includes(pulled.status)) { out('takeover remains local; reconnect to publish'); return 1; }
+            const result = pulled.ahead > 0 ? api.publishPendingOwnerUpdate(api.ownerUpdateContext(current, file)) : 'published';
+            out(`takeover request: ${result}`); return result === 'published' ? 0 : 1;
+          }
           if (op === 'request' && previous?.value.state === 'accepted') { out('takeover is already accepted; return it before requesting another'); return 1; }
+          const last = previous?.value.last;
+          if (['change', 'cancel'].includes(op) && last?.op === op && last.hash === flags.hash && last.by === flags.by && (op !== 'change' || last.to === flags.to)) {
+            const result = pulled.ahead > 0 ? api.publishPendingOwnerUpdate(api.ownerUpdateContext(current, file)) : 'published';
+            out(`takeover ${op}: ${result}`); return result === 'published' ? 0 : 1;
+          }
           if (['change', 'cancel'].includes(op) && (previous?.value.state !== 'requested' || previous.hash !== flags.hash || previous.value.by !== flags.by)) { out('request changed or requester differs; no change'); return 1; }
+          if (op === 'accept' && previous?.value.state === 'accepted' && previous.value.last_accept?.hash === flags.hash && previous.value.last_accept.as === flags.as) {
+            const result = pulled.ahead > 0 ? api.publishPendingOwnerUpdate(api.ownerUpdateContext(current, file)) : 'published';
+            out(`takeover accept: ${result}`); return result === 'published' ? 0 : 1;
+          }
           if (['checkpoint', 'accept'].includes(op) && (previous?.value.state !== 'requested' || previous.hash !== flags.hash)) { out('request changed; no change'); return 1; }
           if (op === 'reconcile') {
             const cp = flags.card ? previous?.value.checkpoints?.[flags.card] : previous?.value.checkpoint;
-            if (pulled.ahead > 0 || previous?.value.state !== 'requested' || previous.hash !== flags.hash || !cp || cp.agent !== flags.as || cp.host !== hostName(process.env)) { out('request or writer changed, or local commits are unpushed; no proof published'); return 1; }
+            if (previous?.value.state !== 'requested' || !cp || cp.agent !== flags.as || cp.host !== hostName(process.env)) { out('request or writer changed; no proof published'); return 1; }
             let proof;
             try { proof = JSON.parse(fs.readFileSync(proofPath(process.env, api, cp.run), 'utf8')); } catch { out('no local stop proof'); return 1; }
-            const result = publishStop(current, previous, proof, api);
+            const existing = previous.value.stop_proofs?.[cp.card];
+            if (previous.hash !== flags.hash && !(proof.request_hash === flags.hash && existing?.run === proof.run && existing?.nonce === proof.nonce && existing?.digest === proof.digest)) { out('request changed; no proof published'); return 1; }
+            if (pulled.ahead > 0 && (previous.value.stop_proofs?.[cp.card]?.run !== proof.run || previous.value.stop_proofs?.[cp.card]?.digest !== proof.digest)) { out('unrelated local commits prevent proof publication'); return 1; }
+            let result = publishStop(current, previous, proof, api);
+            if (result === 'published' && pulled.ahead > 0) result = api.publishPendingOwnerUpdate(api.ownerUpdateContext(current, file));
             out(`takeover reconcile: ${result}`); return result === 'published' ? 0 : 1;
           }
           if (op === 'return') {
+            const lastReturn = previous?.value.last_return;
+            if (lastReturn?.hash === flags.hash && lastReturn.as === flags.as && lastReturn.card === (flags.card ?? null) && Array.isArray(lastReturn.ids)) {
+              const published = pulled.ahead > 0 ? api.retryTakeoverReturn(current, lastReturn.ids) : 'published';
+              out(`takeover return: ${published}`); return published === 'published' ? 0 : 1;
+            }
             if (previous?.value.state !== 'accepted' || previous.hash !== flags.hash || previous.value.to !== flags.as) { out('accepted assignment changed or recipient differs; no change'); return 1; }
             const checkpoints = previous.value.checkpoints ?? { [previous.value.checkpoint.card]: previous.value.checkpoint };
             const returned = previous.value.returned_cards ?? (previous.value.returned_card ? [previous.value.returned_card] : []);
             const ids = flags.card ? [flags.card] : Object.keys(checkpoints).filter((id) => !returned.includes(id));
             if (ids.some((id) => !checkpoints[id] || returned.includes(id))) { out('card is not pending return'); return 1; }
-            const next = { ...previous.value, ...(flags.stage ? { state: 'returned' } : {}), returned_cards: [...returned, ...ids] };
+            const next = { ...previous.value, ...(flags.stage ? { state: 'returned' } : {}), returned_cards: [...returned, ...ids], last_return: { hash: flags.hash, as: flags.as, card: flags.card ?? null, ids } };
             if (ids.length) {
               const published = api.returnTakeoverCard(current, previous.value, next, flags.as, ids);
               out(`takeover return: ${published}`); return published === 'published' ? 0 : 1;
@@ -99,7 +132,6 @@ export default {
             const prepared = api.ownerUpdateContext(current, file);
             fs.writeFileSync(file, JSON.stringify(next) + '\n');
             const published = api.publishOwnerUpdate(prepared, 'return takeover', flags.card ?? 'stage');
-            if (published !== 'published') fs.writeFileSync(file, previous.raw);
             out(`takeover return: ${published}`); return published === 'published' ? 0 : 1;
           }
           if (op === 'checkpoint') {
@@ -135,16 +167,14 @@ export default {
             }
             try { if (digestFile(cp.file) !== proof.digest) throw new Error(); } catch { out('the final result is unavailable or changed'); return 1; }
             const prepared = api.ownerUpdateContext(current, file);
-            fs.writeFileSync(file, JSON.stringify({ ...previous.value, state: 'accepted', result_digest: proof.digest }) + '\n');
+            fs.writeFileSync(file, JSON.stringify({ ...previous.value, state: 'accepted', result_digest: proof.digest, last_accept: { hash: flags.hash, as: flags.as } }) + '\n');
             const published = api.publishOwnerUpdate(prepared, 'accept takeover', cp.card);
-            if (published !== 'published') fs.writeFileSync(file, previous.raw);
             out(`takeover accept: ${published}`); return published === 'published' ? 0 : 1;
           }
           const prepared = api.ownerUpdateContext(current, file);
-          const value = { version: 1, state: op === 'cancel' ? 'cancelled' : 'requested', to: op === 'cancel' ? previous.value.to : flags.to, by: flags.by, at: new Date(api.nowMs()).toISOString(), nonce: crypto.randomBytes(16).toString('hex') };
+          const value = { version: 1, state: op === 'cancel' ? 'cancelled' : 'requested', to: op === 'cancel' ? previous.value.to : flags.to, by: flags.by, at: new Date(api.nowMs()).toISOString(), nonce: crypto.randomBytes(16).toString('hex'), ...(['change', 'cancel'].includes(op) ? { last: { op, hash: flags.hash, by: flags.by, ...(op === 'change' ? { to: flags.to } : {}) } } : {}) };
           fs.writeFileSync(file, JSON.stringify(value) + '\n');
           const published = api.publishOwnerUpdate(prepared, `${op} takeover`, flags.to ?? flags.by);
-          if (op === 'cancel' && published !== 'published' && previous) fs.writeFileSync(file, previous.raw);
           out(`takeover ${op}: ${published}; active writers have not yet stopped`);
           return published === 'published' ? 0 : 1;
         });
