@@ -13,6 +13,7 @@ import { FAKES_SKIP, installFakes, isProbe, readCalls } from '../testkit/fakes.m
 import { tickJsonProblems } from '../testkit/tick-schema.mjs';
 import { clock, shift, T0, wallClock } from '../testkit/time.mjs';
 import { claudeResult, createRunLog, dropStaleGuard, EXIT, finishLock, inspectLock, LOG_KEEP_MS, pruneRunLogs, removeMarkedLock, superviseRun, takeDeadLock } from './supervise.mjs';
+import { recordSkip } from './run-store.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const scripts = path.join(here, '..');
@@ -264,6 +265,7 @@ test('a manual wake does not retry an unknown external result on an older board'
   r.ok(['routine', 'on', 'legacy-external', '--by', 'Owner', '--scope', 'read+board+external', '--source', 'chat', '--board', r.board]);
   assert.equal(r.roadctl(r.sup('legacy-external', ['sh', '-c', 'exit 0'])).status, EXIT.failed);
   assert.doesNotMatch(r.routineText('legacy-external'), /^hold:/m);
+  assert.equal(recordSkip(r.env, { kind: 'routine', project: 'my-app', id: 'legacy-external', agent: ME, reason: 'busy', now: Date.parse(T0), version: 'test' }), true);
   r.ok(['routine', 'due', 'legacy-external', '--board', r.board]);
   assert.doesNotMatch(r.roadctl(['tick', '--as', ME, '--routine', 'legacy-external', '--no-pull']).stdout, /^RUN /m);
   assert.equal(r.roadctl(['routine', 'run-now', 'legacy-external', '--board', r.board]).status, 4);
