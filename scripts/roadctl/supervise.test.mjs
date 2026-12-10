@@ -212,6 +212,29 @@ test('P5.60 a4: two deferred assignments of one parent run run sequentially, out
   } finally { r.cleanup(); }
 });
 
+test('P5.60 a4: simultaneous nested requests use one slot in sequence', DEFERRED_SKIP, async () => {
+  const r = rig();
+  try {
+    const [cardId] = cardIds(r), file = (name) => path.join(r.dir, name);
+    const work = (name) => `const fs=require('fs'); fs.writeFileSync(${JSON.stringify(file(`${name}.started`))},'yes'); const t=setInterval(()=>{if(fs.existsSync(${JSON.stringify(file(`${name}.release`))})) clearInterval(t)},25)`;
+    const requests = [
+      ['supervise', '--card', cardId, '--as', 'orch@test', '--board', r.board, '--', process.execPath, '-e', work('card')],
+      ['supervise', '--orchestrator', '--as', 'helper@test', '--', process.execPath, '-e', work('helper')],
+    ];
+    const worker = `const cp=require('child_process'); const requests=${JSON.stringify(requests)}; Promise.all(requests.map(a=>new Promise(resolve=>{const p=cp.spawn(process.execPath,[${JSON.stringify(SELF)},...a],{env:process.env,stdio:'ignore'}); p.on('close',resolve)}))).then(codes=>{if(codes.some(x=>x!==0)) process.exit(6); cp.spawnSync('roadctl',['run','done','--as','orch@test','--result','ok','--did','dispatch'],{env:process.env});});`;
+    const parent = r.start(['supervise', '--orchestrator', '--as', 'orch@test', '--', process.execPath, '-e', worker], { ROADCTL_UNATTENDED: '1' });
+    assert.ok(await wait(() => fs.existsSync(file('card.started')) || fs.existsSync(file('helper.started'))));
+    const first = fs.existsSync(file('card.started')) ? 'card' : 'helper', second = first === 'card' ? 'helper' : 'card';
+    assert.equal(fs.existsSync(file(`${second}.started`)), false, 'the second child cannot overlap the first');
+    assert.equal(r.runs().filter((run) => run.source === 'supervisor' && run.outcome === 'started').length, 1, 'only the active child occupies the slot');
+    fs.writeFileSync(file(`${first}.release`), '');
+    assert.ok(await wait(() => fs.existsSync(file(`${second}.started`))));
+    fs.writeFileSync(file(`${second}.release`), '');
+    const result = await parent.done; assert.notEqual(result.code, 0, 'both fixture commands omit their result');
+    assert.equal(r.runs().filter((run) => run.source === 'supervisor' && run.outcome === 'started').length, 0);
+  } finally { r.cleanup(); }
+});
+
 test('P5.60 a4: a deferred card keeps its stdin prompt', DEFERRED_SKIP, async () => {
   const r = rig();
   try {
