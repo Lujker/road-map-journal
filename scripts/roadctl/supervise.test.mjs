@@ -147,6 +147,8 @@ test('observation wake cannot start a second run while recipient lock is held', 
   assert.equal(r.roadctl(r.sup('target', ['sh', '-c', `touch '${marker}'`])).status, EXIT.busy);
   assert.equal(fs.existsSync(marker), false);
   assert.doesNotMatch(r.roadctl(['tick', '--as', ME, '--routine', 'target', '--no-pull']).stdout, /^RUN /m);
+  assert.equal(r.roadctl(['routine', 'run-now', 'target', '--board', r.board]).status, 4);
+  assert.equal(fs.existsSync(marker), false);
   process.kill(-sidecarOf(r).pgid, 'SIGKILL');
   await first.done;
 }));
