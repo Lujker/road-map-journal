@@ -20,3 +20,46 @@ test('scheduled cursor and pending batch survive restart together and deduplicat
     assert.equal(readReviewQueue(board, env).cursor, 'cursor-2');
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+test('serve scans enabled inherited reviews on an idle isolated workspace', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const { fileURLToPath } = await import('node:url');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'review-serve-'));
+  try {
+    const cli = fileURLToPath(new URL('../roadctl.mjs', import.meta.url));
+    const example = fileURLToPath(new URL('../../examples/board-example/board', import.meta.url));
+    const workspace = path.join(root, 'workspace'), board = path.join(workspace, 'projects', 'one', 'board');
+    fs.cpSync(example, board, { recursive: true });
+    const config = path.join(root, 'config', 'road-map-journal'); fs.mkdirSync(config, { recursive: true });
+    fs.writeFileSync(path.join(config, 'conductor.json'), JSON.stringify({ templates: { 'worker@test': { argv: ['false'] } }, profiles: { service: { agent: 'worker@test', model: 'fake', attempt: { timeout: '1m' } } }, service: { workspace, profile: 'service' } }), { mode: 0o600 });
+    const env = { ...process.env, HOME: root, XDG_CONFIG_HOME: path.join(root, 'config'), XDG_STATE_HOME: path.join(root, 'state'), XDG_CACHE_HOME: path.join(root, 'cache'), ROADCTL_REGISTRY: path.join(root, 'no-registry'), ROADCTL_HOST: 'test', ROADCTL_WORKSPACE: workspace, ROADCTL_NOW: '2026-01-01T12:00:00Z' };
+    const run = (...args) => spawnSync(process.execPath, [cli, ...args], { cwd: root, env, encoding: 'utf8' });
+    let r = run('project', 'review', 'on', '--all', '--by', 'Owner', '--board', board); assert.equal(r.status, 0, r.stderr);
+    r = run('serve', '--once', '--json'); assert.equal(r.status, 0, r.stderr + r.stdout);
+    assert.ok(readReviewQueue(board, env)?.cursor);
+    const other = path.join(workspace, 'projects', 'two', 'board'); fs.cpSync(example, other, { recursive: true });
+    r = run('serve', '--once', '--json'); assert.equal(r.status, 0, r.stderr + r.stdout);
+    assert.ok(readReviewQueue(other, env)?.cursor, 'new board inherits common setting');
+    assert.deepEqual(JSON.parse(r.stdout).started, []);
+    r = run('project', 'review', 'run', '--board', board); assert.equal(r.status, 0, r.stderr);
+    r = run('serve', '--once', '--json'); assert.equal(r.status, 0, r.stderr + r.stdout, 'manual review does not poison subsequent service turns');
+    const runAt = (at, ...args) => spawnSync(process.execPath, [cli, ...args], { cwd: root, env: { ...env, ROADCTL_NOW: at }, encoding: 'utf8' });
+    r = runAt('2026-01-01T12:01:00Z', 'project', 'review', 'off', '--by', 'Owner', '--board', board); assert.equal(r.status, 0, r.stderr);
+    r = runAt('2026-01-01T12:02:00Z', 'project', 'review', 'on', '--by', 'Owner', '--board', board); assert.equal(r.status, 0, r.stderr);
+    r = runAt('2026-01-01T12:02:00Z', 'serve', '--once', '--json'); assert.equal(r.status, 0, r.stderr + r.stdout);
+    assert.match(readReviewQueue(board, env).connected_at, /^2026-01-01T12:02:00/);
+    fs.writeFileSync(env.ROADCTL_REGISTRY, JSON.stringify({ version: 1, agents: { 'worker@test': { host: 'local', provider: 'test', roles: ['orchestrator'], budget: true } }, providers: { test: { kind: 'api' } } }));
+    const cfg = path.join(board, 'config.json'), boardConfig = JSON.parse(fs.readFileSync(cfg, 'utf8'));
+    boardConfig.autonomy = { enabled: true, routines: false, agents: ['worker@test'], queue: [] }; fs.writeFileSync(cfg, JSON.stringify(boardConfig));
+    const worker = path.join(root, 'worker.cjs');
+    fs.writeFileSync(worker, `const fs=require('fs'),cp=require('child_process'); let p=''; process.stdin.setEncoding('utf8'); process.stdin.on('data', x=>p+=x); process.stdin.on('end',()=>{ const cursor=p.match(/cursor must be "([^"]+)"/)[1]; const token=p.match(/token must be "([^"]+)"/)[1]; const file=${JSON.stringify(path.join(root, 'result.json'))}; fs.writeFileSync(file,JSON.stringify({cursor,token,analysis:'reviewed'})); let r=cp.spawnSync(process.execPath,[${JSON.stringify(cli)},'project','review','result','--file',file,'--board',${JSON.stringify(board)}],{env:process.env,encoding:'utf8'}); if(r.status) {process.stderr.write(r.stderr);process.exit(1)} r=cp.spawnSync(process.execPath,[${JSON.stringify(cli)},'run','done','--as','worker@test','--result','ok','--did','review'],{env:process.env,encoding:'utf8'}); if(r.status){process.stderr.write(r.stderr);process.exit(1)} });`);
+    const conductorFile = path.join(config, 'conductor.json'), conductor = JSON.parse(fs.readFileSync(conductorFile, 'utf8'));
+    conductor.templates['worker@test'].argv = [process.execPath, worker]; fs.writeFileSync(conductorFile, JSON.stringify(conductor));
+    r = runAt('2026-01-01T12:02:00Z', 'project', 'review', 'on', '--periodic', '--every', '5m', '--by', 'Owner', '--board', board); assert.equal(r.status, 0, r.stderr);
+    const later = spawnSync(process.execPath, [cli, 'serve', '--once', '--json'], { cwd: root, env: { ...env, ROADCTL_NOW: '2026-01-01T12:08:00Z' }, encoding: 'utf8' });
+    assert.equal(later.status, 0, later.stderr + later.stdout);
+    const show = run('project', 'review', 'show', '--json', '--board', board); assert.equal(show.status, 0, show.stderr);
+    assert.equal(JSON.parse(show.stdout).analysis.text, 'reviewed');
+    assert.equal(readReviewQueue(board, env).pending.length, 0);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
