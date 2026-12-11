@@ -1,3 +1,6 @@
+import { reviewBoardIdentity } from './review-settings.mjs';
+import { assignmentForRun } from './assignment.mjs';
+import { boardIdentity } from './run-store.mjs';
 import { takeoverPending, recordTakeoverStop } from './takeover.mjs';
 // Run supervisor (P5.2): `roadctl supervise (--routine ID | --card ID | --orchestrator) --as AGENT [--timeout 30m] [--detach] -- COMMAND...`.
 // One run of a command at a time per key (a routine of a project, a card of a project, the orchestrator of an agent), for the WHOLE run:
@@ -610,7 +613,8 @@ async function runLocked(ctx, a, t, bdir, dir, lock, started) {
   if (config.state !== 'ok' && config.state !== 'missing') return { code: EXIT.notStarted, text: config.reason };
   const manual = !unattended(env) && !ctx.flags['auto-profile'];
   const heavy = !(t.kind === 'routine' && t.model === 'none');
-  const params = { kind: t.kind, project: t.project, id: t.id, agent: a.as, model: t.model, source: 'supervisor', anchor: t.anchor, deadlineMs, now, version: api.VERSION, cardShift: t.kind === 'orchestrator' ? env.ROADCTL_CARD_SHIFT : null, ownerAnswerIds, portfolio: true, execution, heavy, manual, maxHeavy: config.conductor?.service?.max_heavy ?? 1 };
+  const assignmentId = t.kind === 'task' && board ? assignmentForRun(board, t.id, a.as, nowMs(env)) : null;
+  const params = { boardId: assignmentId ? boardIdentity(reviewBoardIdentity(board.dir, env)) : null, kind: t.kind, project: t.project, id: t.id, agent: a.as, model: t.model, source: 'supervisor', anchor: t.anchor, deadlineMs, now, version: api.VERSION, cardShift: t.kind === 'orchestrator' ? env.ROADCTL_CARD_SHIFT : null, ownerAnswerIds, portfolio: true, execution, heavy, manual, maxHeavy: config.conductor?.service?.max_heavy ?? 1 };
   let begin;
   try {
     const end = Date.now() + t.timeout;
@@ -693,6 +697,7 @@ async function runLocked(ctx, a, t, bdir, dir, lock, started) {
       // shortcut: a SIGKILL of the supervisor between the spawn and this write leaves a group whose id nobody saved, so the next supervise takes the lock for dead; closing it needs the group created by a helper that reports its id first, when this is seen in practice
       fs.writeFileSync(`${side}.tmp`, JSON.stringify({ pid: process.pid, pgid, run_id, key, started: isoAt(now), deadline: isoAt(deadlineMs) }));
       fs.renameSync(`${side}.tmp`, side); // whole or not there: a reader never sees half of it
+      try { if (assignmentId) withLedgerLock(env, () => appendLine(ledgerPaths(env).runs, { event: 'process-started', run_id, process_started: isoAt(nowMs(env)), assignment_id: assignmentId })); } catch { /* A missing marker leaves the start unconfirmed. */ }
       if (stopping) termGroup();
       started?.(run_id);
       result = await new Promise((resolve) => {
