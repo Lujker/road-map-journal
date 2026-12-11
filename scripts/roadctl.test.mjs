@@ -6,6 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import * as rc from './roadctl.mjs';
+import { approvalHash } from './roadctl/approval-hash.mjs';
 import { recordSkip, rotateIfLarge } from './roadctl/run-store.mjs';
 import { T0, wallClock } from './testkit/time.mjs';
 import { tickJsonProblems, TICK_EXIT_BY_DECISION } from './testkit/tick-schema.mjs';
@@ -739,13 +740,17 @@ test('help: an unknown command is a clear error with exit code 2, and nothing is
 Object.assign(process.env, { GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' });
 const g = (cwd, ...a) => execFileSync('git', a, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
 
-function pair() {
+function pair({ takeover = false } = {}) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'rcs-'));
   const server = path.join(base, 'server.git');
   g(base, 'init', '-q', '--bare', '-b', 'main', server);
   const a = path.join(base, 'a');
   fs.mkdirSync(a);
   fs.cpSync(EXAMPLE, path.join(a, 'projects', 'my-app', 'board'), { recursive: true });
+  if (takeover) {
+    const config = path.join(a, 'projects', 'my-app', 'board', 'config.json');
+    fs.writeFileSync(config, JSON.stringify({ ...JSON.parse(fs.readFileSync(config, 'utf8')), requires: '0.20.0' }));
+  }
   g(a, 'init', '-q', '-b', 'main');
   g(a, 'add', '-A');
   g(a, 'commit', '-q', '-m', 'init');
@@ -1228,6 +1233,420 @@ test('tasks --all covers every board of the workspace', () => {
 
 // the claim race and offline behavior against a local bare repository with two clones
 
+test('P5.61: takeover requires the version that understands its gate', () => {
+  const legacy = pair(), env = { ROADCTL_REGISTRY: NOREG, ROADCTL_NOW: T0 };
+  const rejected = legacy.run(legacy.a, ['takeover', 'request', '--to', 'owner', '--by', 'owner'], '', env);
+  assert.equal(rejected.status, 2);
+  assert.match(rejected.stderr, /requires 0\.20\.0/);
+  assert.equal(fs.existsSync(path.join(legacy.bd(legacy.a), 'takeover.json')), false);
+  const p = pair({ takeover: true }), old = path.join(p.base, 'old');
+  fs.mkdirSync(old);
+  fs.writeFileSync(path.join(old, 'roadctl.mjs'), fs.readFileSync(SELF, 'utf8').replace("export const VERSION = '0.20.0';", "export const VERSION = '0.19.0';"));
+  fs.cpSync(path.join(here, 'roadctl'), path.join(old, 'roadctl'), { recursive: true });
+  const result = spawnSync(process.execPath, [path.join(old, 'roadctl.mjs'), 'tick', '--as', CODEX, '--no-pull', '--board', p.bd(p.a)], { cwd: p.a, encoding: 'utf8', env: { ...process.env, ...env, XDG_STATE_HOME: path.join(p.base, 'old-state') } });
+  assert.match(result.stdout, /requires roadctl 0\.20\.0 or newer/);
+  assert.doesNotMatch(result.stdout, /^TAKE |^START /m);
+  fs.writeFileSync(path.join(old, 'roadctl.mjs'), fs.readFileSync(SELF, 'utf8'));
+  fs.rmSync(path.join(old, 'roadctl', 'takeover.mjs'));
+  const missing = spawnSync(process.execPath, [path.join(old, 'roadctl.mjs'), 'tick', '--as', CODEX, '--no-pull', '--board', p.bd(p.a)], { cwd: p.a, encoding: 'utf8', env: { ...process.env, ...env, XDG_STATE_HOME: path.join(p.base, 'missing-module-state') } });
+  assert.match(missing.stdout, /board requires the module/, missing.stderr);
+  assert.doesNotMatch(missing.stdout, /^TAKE |^START /m);
+});
+
+test('P5.61: takeover request blocks development but leaves a light routine', () => {
+  const p = pair({ takeover: true }), env = { ROADCTL_REGISTRY: NOREG, ROADCTL_NOW: T0, XDG_STATE_HOME: path.join(p.base, 'state') };
+  const run = (w, args) => p.run(w, args, '', env);
+  const cfg = path.join(p.bd(p.a), 'config.json');
+  fs.writeFileSync(cfg, JSON.stringify({ ...JSON.parse(fs.readFileSync(cfg, 'utf8')), requires: '0.20.0' }));
+  for (const args of [['delegate', 'W-3', '--to', 'worker', '--by', ME], ['routine', 'new', 'watch', 'Watch', '--agent', CODEX, '--model', 'none', '--env', 'local', '--every', '2h'], ['routine', 'on', 'watch', '--by', 'Owner', '--source', 'test'], ['autonomy', 'routines', 'on', '--by', 'Owner'], ['save']]) {
+    const r = run(p.a, args); assert.equal(r.status, 0, r.stderr + r.stdout);
+  }
+  assert.equal(run(p.b, ['pull']).status, 0);
+  assert.ok(rc.tickItems('my-app', rc.loadBoard(p.bd(p.a)), CODEX).some((i) => i.kind === 'TAKE'));
+  const request = run(p.b, ['takeover', 'request', '--to', 'owner', '--by', 'owner']);
+  assert.equal(request.status, 0, request.stdout + request.stderr);
+  const staleClaim = run(p.a, ['claim', 'W-3', '--as', CODEX]);
+  assert.equal(staleClaim.status, 1, staleClaim.stderr + staleClaim.stdout);
+  assert.doesNotMatch(fs.readFileSync(path.join(p.bd(p.a), 'cards', 'W-3-eksport-csv.md'), 'utf8'), /^claim:/m);
+  const marker = path.join(p.base, 'writer');
+  const start = cli(p.a, ['supervise', '--card', 'W-3', '--as', CODEX, '--board', p.bd(p.a), '--', process.execPath, '-e', `require('fs').writeFileSync(${JSON.stringify(marker)},'started')`], '', env);
+  assert.equal(start.status, 4, start.stderr + start.stdout);
+  assert.equal(fs.existsSync(marker), false);
+  const items = rc.tickItems('my-app', rc.loadBoard(p.bd(p.a)), CODEX);
+  assert.ok(!items.some((i) => ['TAKE', 'START'].includes(i.kind)));
+  assert.ok(items.some((i) => i.kind === 'RUN' && i.id === 'watch'));
+  const routineMarker = path.join(p.base, 'routine');
+  cli(p.a, ['supervise', '--routine', 'watch', '--as', CODEX, '--board', p.bd(p.a), '--', process.execPath, '-e', `require('fs').writeFileSync(${JSON.stringify(routineMarker)},'ran')`], '', env);
+  assert.equal(fs.readFileSync(routineMarker, 'utf8'), 'ran');
+});
+
+test('P5.61: stale takeover commands cannot cancel a newer recipient', () => {
+  const p = pair({ takeover: true }), env = { ROADCTL_REGISTRY: NOREG, ROADCTL_NOW: T0 };
+  const run = (w, args) => p.run(w, args, '', env);
+  assert.equal(run(p.a, ['delegate', 'W-3', '--to', 'worker', '--by', ME]).status, 0);
+  assert.equal(run(p.a, ['save']).status, 0);
+  assert.equal(run(p.a, ['takeover', 'request', '--to', 'first', '--by', 'owner']).status, 0);
+  assert.equal(run(p.b, ['pull']).status, 0);
+  const old = out(run(p.b, ['takeover', 'show'])).hash;
+  assert.equal(run(p.a, ['takeover', 'request', '--to', 'first', '--by', 'owner']).status, 0);
+  g(p.a, 'remote', 'set-url', '--push', 'origin', path.join(p.base, 'unreachable-change.git'));
+  assert.equal(run(p.a, ['takeover', 'change', '--to', 'second', '--by', 'owner', '--hash', old]).status, 1);
+  assert.equal(out(run(p.b, ['takeover', 'show'])).to, 'first');
+  g(p.a, 'remote', 'set-url', '--push', 'origin', p.server);
+  assert.equal(run(p.a, ['takeover', 'change', '--to', 'second', '--by', 'owner', '--hash', old]).status, 0);
+  assert.equal(run(p.a, ['takeover', 'change', '--to', 'second', '--by', 'owner', '--hash', old]).status, 0);
+  assert.equal(run(p.b, ['takeover', 'cancel', '--by', 'owner', '--hash', old]).status, 1);
+  assert.equal(run(p.b, ['takeover', 'change', '--to', 'third', '--by', 'owner', '--hash', old]).status, 1);
+  const current = out(run(p.b, ['takeover', 'show']));
+  assert.equal(current.to, 'second');
+  assert.ok(!rc.tickItems('my-app', rc.loadBoard(p.bd(p.b)), CODEX).some((i) => i.kind === 'TAKE'));
+  g(p.b, 'remote', 'set-url', '--push', 'origin', path.join(p.base, 'unreachable-cancel.git'));
+  assert.equal(run(p.b, ['takeover', 'cancel', '--by', 'owner', '--hash', current.hash]).status, 1);
+  assert.ok(!rc.tickItems('my-app', rc.loadBoard(p.bd(p.b)), CODEX).some((i) => i.kind === 'TAKE'), 'an unconfirmed cancellation keeps the gate');
+  g(p.b, 'remote', 'set-url', '--push', 'origin', p.server);
+  assert.equal(run(p.b, ['takeover', 'cancel', '--by', 'owner', '--hash', current.hash]).status, 0);
+  assert.equal(run(p.b, ['takeover', 'cancel', '--by', 'owner', '--hash', current.hash]).status, 0);
+  assert.ok(rc.tickItems('my-app', rc.loadBoard(p.bd(p.b)), CODEX).some((i) => i.kind === 'TAKE'));
+  assert.equal(out(run(p.a, ['takeover', 'show'])).state, 'cancelled');
+  assert.equal(run(p.a, ['takeover', 'request', '--to', 'third', '--by', 'owner']).status, 0);
+  assert.equal(run(p.b, ['takeover', 'cancel', '--by', 'owner', '--hash', current.hash]).status, 1, 'a repeated old cancel cannot cancel a later request');
+  assert.ok(!fs.existsSync(path.join(p.bd(p.b), 'pause.json')));
+});
+
+test('P5.61: retry publishes an offline request without other board changes', () => {
+  const p = pair({ takeover: true }), env = { ROADCTL_REGISTRY: NOREG, ROADCTL_NOW: T0 };
+  const run = (w, args) => p.run(w, args, '', env);
+  g(p.a, 'remote', 'set-url', 'origin', path.join(p.base, 'missing.git'));
+  const request = ['takeover', 'request', '--to', 'owner', '--by', 'owner'];
+  assert.equal(run(p.a, request).status, 1);
+  assert.equal(out(run(p.b, ['takeover', 'show'])).state, 'none');
+  g(p.a, 'remote', 'set-url', 'origin', p.server);
+  const retry = run(p.a, request);
+  assert.equal(retry.status, 0, retry.stderr + retry.stdout);
+  assert.equal(out(run(p.b, ['takeover', 'show'])).state, 'requested');
+  assert.deepEqual(g(p.server, 'show', '--name-only', '--format=', 'main').split('\n').filter(Boolean), ['projects/my-app/board/takeover.json']);
+});
+
+const liveTakeover = (recipientChanged, directStage = false, offlinePush = false, changeAfterProof = false) => async () => {
+  const p = pair({ takeover: true }), env = { ROADCTL_REGISTRY: NOREG, ROADCTL_NOW: T0, XDG_STATE_HOME: path.join(p.base, 'state-a') };
+  const run = (w, args, extra = {}) => p.run(w, args, '', { ...env, XDG_STATE_HOME: path.join(p.base, `state-${path.basename(w)}`), ...extra });
+  const standby = path.join(p.bd(p.a), 'cards', 'W-5-filtr-sklad.md');
+  fs.writeFileSync(standby, fs.readFileSync(standby, 'utf8').replace('status: ready', 'status: doing').replace('depends_on: W-2', 'approved: Owner, 2026-11-10, scope=implementation'));
+  assert.equal(run(p.a, ['delegate', 'W-3', '--to', 'worker', '--by', ME]).status, 0);
+  assert.equal(run(p.a, ['delegate', 'W-5', '--to', 'worker', '--by', ME]).status, 0);
+  assert.equal(run(p.a, ['save']).status, 0);
+  assert.equal(run(p.b, ['pull']).status, 0);
+  const result = path.join(p.a, 'unfinished.txt'), ready = path.join(p.base, 'ready'), release = path.join(p.base, 'release');
+  const staged = path.join(p.a, 'staged-work.txt');
+  fs.writeFileSync(staged, 'staged work'); g(p.a, 'add', '--', staged);
+  const writer = `const fs=require('fs'); fs.writeFileSync(${JSON.stringify(result)},'partial'); fs.writeFileSync(${JSON.stringify(ready)},'ready'); const t=setInterval(()=>{if(fs.existsSync(${JSON.stringify(release)})){clearInterval(t);fs.writeFileSync(${JSON.stringify(result)},'final');}},20);`;
+  const child = spawn(process.execPath, [SELF, 'supervise', '--card', 'W-3', '--as', CODEX, '--board', p.bd(p.a), '--', process.execPath, '-e', writer], { cwd: p.a, env: { ...process.env, ...env }, stdio: 'ignore' });
+  const done = new Promise((resolve) => child.on('close', resolve));
+  try {
+    for (let i = 0; i < 200 && !fs.existsSync(ready); i++) await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.ok(fs.existsSync(ready), 'supervised writer started');
+    assert.equal(run(p.b, ['takeover', 'request', '--to', 'owner', '--by', 'owner']).status, 0);
+    const request = out(run(p.b, ['takeover', 'show']));
+    const checkpoint = run(p.a, ['takeover', 'checkpoint', '--card', 'W-3', '--as', CODEX, '--hash', request.hash, '--file', result, '--did', 'partial work', '--not-checked', 'tests pending', '--note', 'writer still running']);
+    assert.equal(checkpoint.status, 0, checkpoint.stderr + checkpoint.stdout);
+    const waiting = out(run(p.b, ['takeover', 'show']));
+    assert.equal(run(p.b, ['takeover', 'accept', '--as', 'owner', '--hash', waiting.hash]).status, 1);
+    assert.equal(out(run(p.b, ['takeover', 'show'])).state, 'requested');
+    g(p.a, 'remote', 'set-url', ...(offlinePush ? ['--push'] : []), 'origin', path.join(p.base, 'unreachable-writer.git'));
+    fs.writeFileSync(release, 'continue');
+    await done;
+    assert.equal(fs.readFileSync(result, 'utf8'), 'final');
+    assert.equal(run(p.b, ['takeover', 'accept', '--as', 'owner', '--hash', waiting.hash]).status, 1, 'offline stop is not yet shared');
+    if (recipientChanged) {
+      assert.equal(run(p.b, ['takeover', 'change', '--to', 'new-owner', '--by', 'owner', '--hash', waiting.hash]).status, 0);
+      const current = out(run(p.b, ['takeover', 'show']));
+      g(p.a, 'remote', 'set-url', ...(offlinePush ? ['--push'] : []), 'origin', p.server);
+      assert.notEqual(run(p.a, ['takeover', 'reconcile', '--as', CODEX, '--hash', waiting.hash]).status, 0);
+      const after = out(run(p.b, ['takeover', 'show']));
+      assert.equal(after.to, 'new-owner'); assert.equal(after.hash, current.hash); assert.equal(after.stop_proof, undefined);
+      return;
+    }
+    g(p.a, 'remote', 'set-url', ...(offlinePush ? ['--push'] : []), 'origin', p.server);
+    const reconciled = run(p.a, ['takeover', 'reconcile', '--as', CODEX, '--hash', waiting.hash]);
+    assert.equal(reconciled.status, 0, reconciled.stdout + reconciled.stderr);
+    assert.equal(run(p.a, ['takeover', 'reconcile', '--as', CODEX, '--hash', waiting.hash]).status, 0, 'repeating the last confirmation is idempotent');
+    const stopped = out(run(p.b, ['takeover', 'show']));
+    if (changeAfterProof) {
+      assert.equal(run(p.b, ['takeover', 'change', '--to', 'new-owner', '--by', 'owner', '--hash', stopped.hash]).status, 0);
+      const current = out(run(p.b, ['takeover', 'show']));
+      assert.equal(run(p.b, ['takeover', 'accept', '--as', 'owner', '--hash', stopped.hash]).status, 1);
+      const accepted = run(p.b, ['takeover', 'accept', '--as', 'new-owner', '--hash', current.hash]);
+      assert.equal(accepted.status, 0, accepted.stderr + accepted.stdout);
+      assert.equal(fs.readFileSync(result, 'utf8'), 'final');
+      return;
+    }
+    const otherCard = path.join(p.bd(p.b), 'cards', 'W-5-filtr-sklad.md');
+    const otherOriginal = fs.readFileSync(otherCard, 'utf8');
+    fs.writeFileSync(otherCard, otherOriginal.replace('status: ready', 'status: doing').replace('state=open', 'state=claimed').replace(/^delegate: (.*)$/m, '$&\nclaim: other@host at=2026-11-10T10:00:00Z until=2026-11-10T12:00:00Z'));
+    g(p.b, 'add', '--', otherCard); g(p.b, 'commit', '-qm', 'other active writer'); g(p.b, 'push', '-q');
+    assert.equal(run(p.b, ['takeover', 'accept', '--as', 'owner', '--hash', stopped.hash]).status, 1, 'another claimed writer prevents acceptance');
+    fs.writeFileSync(otherCard, otherOriginal);
+    g(p.b, 'add', '--', otherCard); g(p.b, 'commit', '-qm', 'other writer reconciled'); g(p.b, 'push', '-q');
+    fs.renameSync(result, `${result}.hidden`);
+    assert.equal(run(p.b, ['takeover', 'accept', '--as', 'owner', '--hash', stopped.hash]).status, 1);
+    assert.equal(out(run(p.b, ['takeover', 'show'])).state, 'requested');
+    fs.renameSync(`${result}.hidden`, result);
+    g(p.b, 'remote', 'set-url', '--push', 'origin', path.join(p.base, 'unreachable-accept.git'));
+    assert.equal(run(p.b, ['takeover', 'accept', '--as', 'owner', '--hash', stopped.hash]).status, 1);
+    g(p.b, 'remote', 'set-url', '--push', 'origin', p.server);
+    const accepted = run(p.b, ['takeover', 'accept', '--as', 'owner', '--hash', stopped.hash]);
+    assert.equal(accepted.status, 0, accepted.stderr + accepted.stdout);
+    assert.equal(run(p.b, ['takeover', 'accept', '--as', 'owner', '--hash', stopped.hash]).status, 0);
+    assert.equal(fs.readFileSync(result, 'utf8'), 'final');
+    assert.equal(g(p.server, 'ls-tree', '-r', '--name-only', 'main').includes('unfinished.txt'), false);
+    assert.equal(fs.readFileSync(staged, 'utf8'), 'staged work');
+    assert.match(g(p.a, 'status', '--porcelain', '--', staged), /^A\s+staged-work\.txt$/);
+    assert.equal(g(p.server, 'ls-tree', '-r', '--name-only', 'main').includes('staged-work.txt'), false);
+    const assigned = out(run(p.b, ['takeover', 'show']));
+    assert.equal(assigned.to, 'owner', 'manual assignment survives a new CLI invocation');
+    const queueBefore = out(run(p.b, ['brief', '--json'])).autonomy.queue;
+    if (directStage) {
+      assert.equal(run(p.b, ['pause', '--by', 'Owner', '--reason', 'independent']).status, 0);
+      const stageArgs = ['takeover', 'return', '--stage', '--as', 'owner', '--hash', assigned.hash];
+      g(p.b, 'remote', 'set-url', '--push', 'origin', path.join(p.base, 'unreachable-stage.git'));
+      assert.equal(run(p.b, stageArgs).status, 1);
+      assert.equal(run(p.b, ['claim', 'W-3', '--as', CODEX]).status, 1, 'unconfirmed stage return keeps the project gate');
+      g(p.b, 'remote', 'set-url', '--push', 'origin', p.server);
+      const stage = run(p.b, stageArgs);
+      assert.equal(stage.status, 0, stage.stderr + stage.stdout);
+      assert.equal(run(p.b, stageArgs).status, 0, 'the last stage return is idempotent');
+      assert.equal(out(run(p.b, ['takeover', 'show'])).state, 'returned');
+      assert.deepEqual(out(run(p.b, ['brief', '--json'])).autonomy.queue, queueBefore);
+      assert.match(out(run(p.b, ['show', 'W-3', '--json'])).header.delegate, /state=open/);
+      const marker = path.join(p.base, 'direct-stage-start');
+      const start = () => cli(p.b, ['supervise', '--card', 'W-3', '--as', CODEX, '--board', p.bd(p.b), '--', process.execPath, '-e', `require('fs').writeFileSync(${JSON.stringify(marker)},'started')`], '', { ...env, XDG_STATE_HOME: path.join(p.base, 'state-b') });
+      assert.equal(start().status, 6); assert.equal(fs.existsSync(marker), false);
+      assert.equal(run(p.b, ['resume']).status, 0); start();
+      assert.equal(fs.readFileSync(marker, 'utf8'), 'started');
+      return;
+    }
+    g(p.b, 'remote', 'set-url', 'origin', path.join(p.base, 'unreachable.git'));
+    assert.equal(run(p.b, ['takeover', 'return', '--card', 'W-3', '--as', 'owner', '--hash', assigned.hash]).status, 1);
+    assert.match(out(run(p.b, ['show', 'W-3', '--json'])).header.delegate, /state=claimed/, 'offline return leaves the claim intact');
+    g(p.b, 'remote', 'set-url', 'origin', p.server);
+    const returned = run(p.b, ['takeover', 'return', '--card', 'W-3', '--as', 'owner', '--hash', assigned.hash]);
+    assert.equal(returned.status, 0, returned.stderr + returned.stdout);
+    const changed = g(p.b, 'show', '--format=', '--name-only', 'HEAD').split('\n').filter(Boolean).sort();
+    assert.deepEqual(changed, ['projects/my-app/board/cards/W-3-eksport-csv.md', 'projects/my-app/board/takeover.json']);
+    const cardReturn = out(run(p.b, ['takeover', 'show']));
+    assert.equal(cardReturn.state, 'accepted', 'returning a card keeps the project pause');
+    const returnedCard = out(run(p.b, ['show', 'W-3', '--json']));
+    assert.match(returnedCard.header.delegate, /state=open/, 'returned assignment is available to its original worker');
+    assert.equal(returnedCard.header.claim, undefined, 'the stopped writer no longer holds the claim');
+    assert.deepEqual(out(run(p.b, ['brief', '--json'])).autonomy.queue, queueBefore);
+    assert.equal(run(p.b, ['claim', 'W-3', '--as', CODEX]).status, 1, 'project pause still blocks development');
+    assert.equal(run(p.b, ['pause', '--by', 'Owner', '--reason', 'independent']).status, 0);
+    const stage = run(p.b, ['takeover', 'return', '--stage', '--as', 'owner', '--hash', cardReturn.hash]);
+    assert.equal(stage.status, 0, stage.stderr + stage.stdout);
+    assert.equal(out(run(p.b, ['takeover', 'show'])).state, 'returned');
+    assert.deepEqual(out(run(p.b, ['brief', '--json'])).autonomy.queue, queueBefore);
+    const marker = path.join(p.base, 'after-return');
+    const start = () => cli(p.b, ['supervise', '--card', 'W-5', '--as', CODEX, '--board', p.bd(p.b), '--', process.execPath, '-e', `require('fs').writeFileSync(${JSON.stringify(marker)},'started')`], '', { ...env, XDG_STATE_HOME: path.join(p.base, 'state-b') });
+    assert.equal(start().status, 6, 'independent pause still blocks the actual spawn');
+    assert.equal(fs.existsSync(marker), false);
+    assert.equal(run(p.b, ['resume']).status, 0);
+    const resumed = path.join(p.base, 'resumed-original');
+    const reentry = cli(p.b, ['supervise', '--card', 'W-3', '--as', CODEX, '--board', p.bd(p.b), '--', process.execPath, '-e', `require('fs').writeFileSync(${JSON.stringify(resumed)},'started')`], '', { ...env, XDG_STATE_HOME: path.join(p.base, 'state-b') });
+    assert.equal(fs.readFileSync(resumed, 'utf8'), 'started', reentry.stderr);
+    const newClaim = out(run(p.b, ['show', 'W-3', '--json'])).header.claim;
+    assert.equal(run(p.a, ['takeover', 'return', '--card', 'W-3', '--as', 'owner', '--hash', assigned.hash]).status, 1);
+    assert.equal(out(run(p.a, ['show', 'W-3', '--json'])).header.claim, newClaim);
+    start();
+    assert.equal(fs.readFileSync(marker, 'utf8'), 'started');
+  } finally {
+    if (child.exitCode === null) { child.kill('SIGTERM'); await done; }
+  }
+};
+test('P5.61: takeover accepts only after supervised writer stops and result is accessible', liveTakeover(false));
+test('P5.61: delayed stop proof cannot affect a changed recipient', liveTakeover(true));
+test('P5.61: direct stage return preserves an independent pause', liveTakeover(false, true));
+test('P5.61: stop proof retries after its push failed', liveTakeover(false, false, true));
+test('P5.61: failed proof push cannot replace a newer recipient', liveTakeover(true, false, true));
+test('P5.61: changing recipient preserves already confirmed stopped work', liveTakeover(false, false, false, true));
+
+test('P5.61: return refuses a newer claim without changing either board file', () => {
+  const p = pair({ takeover: true }), env = { ROADCTL_REGISTRY: NOREG, ROADCTL_NOW: T0 };
+  const run = (w, args) => p.run(w, args, '', env);
+  assert.equal(run(p.a, ['delegate', 'W-3', '--to', 'worker', '--by', ME]).status, 0);
+  assert.equal(run(p.a, ['save']).status, 0);
+  assert.equal(run(p.a, ['claim', 'W-3', '--as', CODEX, '--workdir', p.a]).status, 0);
+  const cardFile = path.join(p.bd(p.a), 'cards', 'W-3-eksport-csv.md');
+  const claim = rc.delegationInfo(rc.loadBoard(p.bd(p.a)).cards.find((c) => c.header.id === 'W-3')).claim;
+  const takeover = path.join(p.bd(p.a), 'takeover.json');
+  fs.writeFileSync(takeover, JSON.stringify({ version: 1, state: 'accepted', to: 'owner', by: 'owner', nonce: 'fixture', checkpoint: { card: 'W-3', agent: claim.agent, claim_at: claim.at, workdir: claim.workdir } }) + '\n');
+  g(p.a, 'add', '--', takeover); g(p.a, 'commit', '-qm', 'accepted fixture'); g(p.a, 'push', '-q');
+  assert.equal(run(p.b, ['pull']).status, 0);
+  const old = out(run(p.b, ['takeover', 'show'])).hash;
+  fs.writeFileSync(cardFile, fs.readFileSync(cardFile, 'utf8').replace(/^claim: (.*) at=\S+/m, 'claim: $1 at=2026-11-10T10:01:00Z'));
+  g(p.a, 'add', '--', cardFile); g(p.a, 'commit', '-qm', 'newer claim'); g(p.a, 'push', '-q');
+  const expectedCard = fs.readFileSync(cardFile, 'utf8'), expectedTakeover = fs.readFileSync(takeover, 'utf8');
+  assert.equal(run(p.b, ['takeover', 'return', '--card', 'W-3', '--as', 'owner', '--hash', old]).status, 1);
+  assert.equal(fs.readFileSync(path.join(p.bd(p.b), 'cards', path.basename(cardFile)), 'utf8'), expectedCard);
+  assert.equal(fs.readFileSync(path.join(p.bd(p.b), 'takeover.json'), 'utf8'), expectedTakeover);
+  assert.equal(g(p.b, 'status', '--porcelain', '--', 'projects'), '');
+});
+
+test('P5.61: stage return preserves a nonempty approved queue and independent pause', () => {
+  const p = pair({ takeover: true }), env = { ROADCTL_REGISTRY: NOREG, ROADCTL_NOW: T0, XDG_STATE_HOME: path.join(p.base, 'state-b') };
+  const run = (w, args) => p.run(w, args, '', env);
+  const board = p.bd(p.a), config = path.join(board, 'config.json');
+  fs.writeFileSync(config, JSON.stringify({ ...JSON.parse(fs.readFileSync(config, 'utf8')), autonomy: { enabled: true, queue: ['W-5'] } }));
+  const mandate = '---\nmandate: 1\nlevel: L3\nkinds: fix\nmax_size: M\nbudget: cards_per_day=2, runs_per_week=2\n---\n\n## Goals\n- G1 (priority 1): work\n';
+  fs.writeFileSync(path.join(board, 'mandate.md'), mandate.replace('\n---\n\n', `\napproved: Owner, 2026-11-10\napproved_hash: ${approvalHash(mandate)}\n---\n\n`));
+  const queued = path.join(board, 'cards', 'W-5-filtr-sklad.md');
+  fs.writeFileSync(queued, fs.readFileSync(queued, 'utf8').replace('depends_on: W-2', 'approved: Owner, 2026-11-10, scope=implementation+auto'));
+  const proposal = path.join(p.base, 'course.json');
+  fs.writeFileSync(proposal, JSON.stringify({ course: 1, objective: 'Work', added: ['Result'], deferred: [] }));
+  const preview = run(p.a, ['course', 'preview', proposal, '--json']); assert.equal(preview.status, 0, preview.stderr);
+  const confirm = run(p.a, ['course', 'confirm', proposal, '--hash', out(preview).confirmation_hash, '--by', 'Owner']); assert.equal(confirm.status, 0, confirm.stderr);
+  const course = out(run(p.a, ['course', 'show'])).course.current;
+  fs.writeFileSync(queued, fs.readFileSync(queued, 'utf8').replace('status: ready\n', `status: ready\nplan_mandate: ${course.mandate}\nplan_course: ${course.revision}\nplan_generation: ${course.generation}\n`));
+  assert.equal(run(p.a, ['delegate', 'W-3', '--to', 'worker', '--by', ME]).status, 0);
+  const saved = run(p.a, ['save']); assert.equal(saved.status, 0, saved.stderr + saved.stdout);
+  assert.equal(run(p.a, ['claim', 'W-3', '--as', CODEX, '--workdir', p.a]).status, 0);
+  const claim = rc.delegationInfo(rc.loadBoard(board).cards.find((c) => c.header.id === 'W-3')).claim;
+  const takeover = path.join(board, 'takeover.json');
+  fs.writeFileSync(takeover, JSON.stringify({ version: 1, state: 'accepted', to: 'owner', by: 'owner', nonce: 'fixture', checkpoint: { card: 'W-3', agent: claim.agent, claim_at: claim.at, workdir: claim.workdir } }) + '\n');
+  g(p.a, 'add', '--', takeover); g(p.a, 'commit', '-qm', 'accepted fixture'); g(p.a, 'push', '-q');
+  assert.equal(run(p.b, ['pull']).status, 0);
+  const queue = () => out(run(p.b, ['queue', 'list', '--json']));
+  assert.deepEqual(queue().map((row) => row.id), ['W-5']); assert.equal(queue()[0].eligible, false);
+  assert.equal(run(p.b, ['pause', '--by', 'Owner', '--reason', 'independent']).status, 0);
+  const accepted = out(run(p.b, ['takeover', 'show']));
+  const returned = run(p.b, ['takeover', 'return', '--stage', '--as', 'owner', '--hash', accepted.hash]); assert.equal(returned.status, 0, returned.stderr + returned.stdout);
+  assert.deepEqual(queue().map((row) => row.id), ['W-5']); assert.equal(queue()[0].eligible, true);
+  assert.equal(run(p.b, ['tick', '--as', CODEX, '--no-pull', '--json']).status, 6);
+  assert.equal(run(p.b, ['resume']).status, 0);
+  const tick = run(p.b, ['tick', '--as', CODEX, '--no-pull', '--json']);
+  assert.ok(out(tick).items.some((item) => item.kind === 'START' && item.id === 'W-5'), tick.stderr + tick.stdout);
+});
+
+for (const first of [0, 1]) test(`P5.61: takeover changes recipient after writer ${first + 1} stops`, async () => {
+  const p = pair({ takeover: true }), env = { ROADCTL_REGISTRY: NOREG, ROADCTL_NOW: T0 };
+  const run = (w, args) => p.run(w, args, '', { ...env, XDG_STATE_HOME: path.join(p.base, `state-${path.basename(w)}`) });
+  const standby = path.join(p.bd(p.a), 'cards', 'W-5-filtr-sklad.md');
+  fs.writeFileSync(standby, fs.readFileSync(standby, 'utf8').replace('status: ready', 'status: doing').replace('depends_on: W-2', 'approved: Owner, 2026-11-10, scope=implementation'));
+  for (const id of ['W-3', 'W-5']) assert.equal(run(p.a, ['delegate', id, '--to', 'worker', '--by', ME]).status, 0);
+  assert.equal(run(p.a, ['save']).status, 0);
+  assert.equal(run(p.b, ['pull']).status, 0);
+  const c = path.join(p.base, 'c'); g(p.base, 'clone', '-q', p.server, c);
+  const writers = [[p.a, 'W-3'], [p.b, 'W-5']].map(([w, id]) => {
+    const file = path.join(w, `${id}.txt`), ready = path.join(p.base, `${id}.ready`), release = path.join(p.base, `${id}.release`);
+    const code = `const fs=require('fs'); fs.writeFileSync(${JSON.stringify(file)},'partial'); fs.writeFileSync(${JSON.stringify(ready)},'ready');const t=setInterval(()=>{if(fs.existsSync(${JSON.stringify(release)})){clearInterval(t);fs.writeFileSync(${JSON.stringify(file)},'final');}},20);`;
+    const child = spawn(process.execPath, [SELF, 'supervise', '--card', id, '--as', CODEX, '--board', p.bd(w), '--', process.execPath, '-e', code], { cwd: w, env: { ...process.env, ...env, XDG_STATE_HOME: path.join(p.base, `state-${path.basename(w)}`) }, stdio: 'ignore' });
+    return { w, id, file, ready, release, child, done: new Promise((resolve) => child.on('close', resolve)) };
+  });
+  try {
+    for (let i = 0; i < 250 && writers.some((w) => !fs.existsSync(w.ready)); i++) await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.ok(writers.every((w) => fs.existsSync(w.ready)), 'both writers started');
+    assert.equal(run(c, ['takeover', 'request', '--to', 'owner', '--by', 'owner']).status, 0);
+    for (const w of writers) {
+      const request = out(run(c, ['takeover', 'show']));
+      const cp = run(w.w, ['takeover', 'checkpoint', '--card', w.id, '--as', CODEX, '--hash', request.hash, '--file', w.file, '--did', 'partial', '--not-checked', 'pending', '--note', 'waiting']);
+      assert.equal(cp.status, 0, cp.stderr + cp.stdout);
+    }
+    fs.writeFileSync(writers[first].release, 'go'); await writers[first].done;
+    let request = out(run(c, ['takeover', 'show']));
+    const old = request;
+    fs.renameSync(writers[first].file, `${writers[first].file}.hidden`);
+    const change = ['takeover', 'change', '--to', 'new-owner', '--by', 'owner', '--hash', old.hash];
+    assert.equal(run(c, change).status, 0);
+    assert.equal(run(c, change).status, 0, 'change retry');
+    request = out(run(c, ['takeover', 'show']));
+    assert.equal(request.checkpoint.card, writers[first].id);
+    assert.equal(request.stop_proofs[writers[first].id].nonce, request.nonce);
+    assert.equal(request.checkpoint.claim_at, old.checkpoints[writers[first].id].claim_at);
+    assert.equal(request.stop_proof.digest, old.stop_proofs[writers[first].id].digest);
+    assert.equal(run(c, ['takeover', 'accept', '--as', 'new-owner', '--hash', request.hash]).status, 1);
+    assert.equal(run(writers[first].w, ['takeover', 'reconcile', '--card', writers[first].id, '--as', CODEX, '--hash', request.hash]).status, 1, 'old nonce proof refused');
+    const active = writers[1 - first];
+    const cp = run(active.w, ['takeover', 'checkpoint', '--card', active.id, '--as', CODEX, '--hash', request.hash, '--file', active.file, '--did', 'partial', '--not-checked', 'pending', '--note', 'waiting']);
+    assert.equal(cp.status, 0, cp.stderr + cp.stdout);
+    fs.writeFileSync(active.release, 'go'); await active.done;
+    request = out(run(c, ['takeover', 'show']));
+    assert.equal(run(c, ['takeover', 'accept', '--as', 'new-owner', '--hash', request.hash]).status, 1, 'confirmed result unavailable');
+    fs.renameSync(`${writers[first].file}.hidden`, writers[first].file);
+    fs.renameSync(writers[1].file, `${writers[1].file}.hidden`);
+    assert.equal(run(c, ['takeover', 'accept', '--as', 'new-owner', '--hash', request.hash]).status, 1, 'both final results must be accessible');
+    fs.renameSync(`${writers[1].file}.hidden`, writers[1].file);
+    fs.appendFileSync(writers[first].file, 'changed');
+    assert.equal(run(c, ['takeover', 'accept', '--as', 'new-owner', '--hash', request.hash]).status, 1, 'changed confirmed result refused');
+    fs.writeFileSync(writers[first].file, 'final');
+    const accepted = run(c, ['takeover', 'accept', '--as', 'new-owner', '--hash', request.hash]);
+    assert.equal(accepted.status, 0, accepted.stderr + accepted.stdout);
+    assert.equal(run(c, ['takeover', 'accept', '--as', 'new-owner', '--hash', request.hash]).status, 0, 'accept retry');
+    assert.ok(writers.every((w) => fs.readFileSync(w.file, 'utf8') === 'final'));
+    assert.ok(writers.every((w) => !g(p.server, 'ls-tree', '-r', '--name-only', 'main').includes(`${w.id}.txt`)));
+    const assigned = out(run(c, ['takeover', 'show']));
+    const queue = out(run(c, ['brief', '--json'])).autonomy.queue;
+    const changedCard = path.join(p.bd(c), 'cards', 'W-5-filtr-sklad.md'), originalCard = fs.readFileSync(changedCard, 'utf8');
+    fs.writeFileSync(changedCard, originalCard.replace(/^claim: (.*) at=\S+/m, 'claim: $1 at=2026-11-10T10:01:00Z'));
+    g(c, 'add', '--', changedCard); g(c, 'commit', '-qm', 'change one claim'); g(c, 'push', '-q');
+    assert.equal(run(c, ['takeover', 'return', '--stage', '--as', 'new-owner', '--hash', assigned.hash]).status, 1);
+    assert.match(out(run(c, ['show', 'W-3', '--json'])).header.delegate, /state=claimed/, 'no partial return');
+    assert.equal(out(run(c, ['takeover', 'show'])).state, 'accepted');
+    fs.writeFileSync(changedCard, originalCard);
+    g(c, 'add', '--', changedCard); g(c, 'commit', '-qm', 'restore test claim'); g(c, 'push', '-q');
+    const returned = run(c, ['takeover', 'return', '--stage', '--as', 'new-owner', '--hash', assigned.hash]);
+    assert.equal(returned.status, 0, returned.stderr + returned.stdout);
+    assert.equal(run(c, ['takeover', 'return', '--stage', '--as', 'new-owner', '--hash', assigned.hash]).status, 0, 'return retry');
+    assert.equal(out(run(c, ['takeover', 'show'])).state, 'returned');
+    assert.deepEqual(out(run(c, ['brief', '--json'])).autonomy.queue, queue);
+    for (const w of writers) {
+      const card = out(run(c, ['show', w.id, '--json']));
+      assert.match(card.header.delegate, /state=open/); assert.equal(card.header.claim, undefined);
+    }
+    const files = g(c, 'show', '--format=', '--name-only', 'HEAD').split('\n').filter(Boolean).sort();
+    assert.deepEqual(files, ['projects/my-app/board/cards/W-3-eksport-csv.md', 'projects/my-app/board/cards/W-5-filtr-sklad.md', 'projects/my-app/board/takeover.json']);
+  } finally {
+    for (const w of writers) if (w.child.exitCode === null) { w.child.kill('SIGTERM'); await w.done; }
+  }
+});
+
+test('P5.61: two clones with the same agent start only one writer', async () => {
+  const p = pair();
+  const env = { ROADCTL_REGISTRY: NOREG, ROADCTL_NOW: T0 };
+  assert.equal(p.run(p.a, ['delegate', 'W-3', '--to', 'worker', '--by', ME], '', env).status, 0);
+  assert.equal(p.run(p.a, ['save'], '', env).status, 0);
+  assert.equal(p.run(p.b, ['pull'], '', env).status, 0);
+  const marker = path.join(p.base, 'starts');
+  const code = `require('fs').appendFileSync(${JSON.stringify(marker)},'start\\n')`;
+  const start = (w) => new Promise((resolve) => {
+    const child = spawn(process.execPath, [SELF, 'supervise', '--card', 'W-3', '--as', CODEX, '--board', p.bd(w), '--', process.execPath, '-e', code], { cwd: w, env: { ...process.env, ...env, XDG_STATE_HOME: path.join(p.base, `state-${path.basename(w)}`) } });
+    let output = ''; child.stdout.on('data', (v) => output += v); child.stderr.on('data', (v) => output += v);
+    child.on('close', (status) => resolve({ status, output }));
+  });
+  const results = await Promise.all([start(p.a), start(p.b)]);
+  assert.ok(fs.existsSync(marker), JSON.stringify(results));
+  assert.equal(fs.readFileSync(marker, 'utf8').trim().split('\n').length, 1, JSON.stringify(results));
+  assert.ok(results.some((result) => result.status === 4 && /exclusive claim required before start/.test(result.output)), JSON.stringify(results));
+});
+
+test('P5.61: offline supervisor leaves no claim to overwrite the winner after reconnect', () => {
+  const p = pair(), env = { ROADCTL_REGISTRY: NOREG, ROADCTL_NOW: T0 };
+  const run = (w, args) => p.run(w, args, '', { ...env, XDG_STATE_HOME: path.join(p.base, `state-${path.basename(w)}`) });
+  assert.equal(run(p.a, ['delegate', 'W-3', '--to', 'worker', '--by', ME]).status, 0);
+  assert.equal(run(p.a, ['save']).status, 0);
+  assert.equal(run(p.b, ['pull']).status, 0);
+  g(p.b, 'remote', 'set-url', 'origin', path.join(p.base, 'unavailable.git'));
+  const marker = path.join(p.base, 'marker');
+  const start = () => cli(p.b, ['supervise', '--card', 'W-3', '--as', CODEX, '--board', p.bd(p.b), '--', process.execPath, '-e', `require('fs').writeFileSync(${JSON.stringify(marker)},'started')`], '', { ...env, XDG_STATE_HOME: path.join(p.base, 'state-b') });
+  assert.equal(start().status, 4);
+  assert.equal(fs.existsSync(marker), false);
+  g(p.b, 'remote', 'set-url', 'origin', p.server);
+  assert.equal(out(run(p.a, ['claim', 'W-3', '--as', CODEX, '--json'])).status, 'claimed');
+  assert.equal(start().status, 4);
+  assert.equal(fs.existsSync(marker), false);
+  assert.equal(g(p.b, 'status', '--porcelain', '--', 'projects'), '');
+  assert.ok(['pulled', 'up-to-date'].includes(out(run(p.b, ['pull', '--json'])).status));
+  assert.match(fs.readFileSync(path.join(p.bd(p.b), 'cards', 'W-3-eksport-csv.md'), 'utf8'), /^claim: codex@home-wsl /m);
+});
+
 test('claim race: two clones claim the same task, git lets one win; the other leaves the board as the server has it', () => {
   const p = pair();
   const env = { ROADCTL_REGISTRY: NOREG, ROADCTL_NOW: T0 };
@@ -1240,6 +1659,10 @@ test('claim race: two clones claim the same task, git lets one win; the other le
   const ra = run(p.a, ['claim', 'W-3', '--as', CODEX, '--json']);
   assert.equal(ra.status, 0, ra.stderr);
   assert.equal(JSON.parse(ra.stdout).status, 'claimed');
+  assert.match(run(p.a, ['brief']).stdout, /claim codex@home-wsl at .* until /);
+  const active = out(run(p.a, ['project', 'snapshot', '--json'])).active.find((c) => c.id === 'W-3');
+  assert.equal(active.claim.agent, CODEX);
+  assert.equal(active.claim.at, T0);
   assert.match(p.serverLog()[0], /^board my-app: claim W-3 by codex@home-wsl$/);
   const serverHead = g(p.server, 'rev-parse', 'main');
   // b still sees the task as open (it did not pull) and claims it too: its push is rejected, the claim is lost

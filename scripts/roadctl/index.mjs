@@ -31,7 +31,8 @@ import project from './project.mjs';
 import pacing from './pacing.mjs';
 import portfolio from './portfolio.mjs';
 import calendar from './calendar.mjs';
+import takeover from './takeover.mjs';
 
-export const MODULES = [probe, doctor, runLedger, pause, digest, supervise, approvalHash, launch, mandate, ownerGateModule, stats, environment, plan, checkpoint, outcomePolicy, lock, worktree, handoff, limitCheckpoint, orchestrator, ownerQuestions, ruleAcceptance, milestone, serve, course, project, portfolio, pacing, calendar];
+export const MODULES = [probe, doctor, runLedger, pause, digest, supervise, approvalHash, launch, mandate, ownerGateModule, stats, environment, plan, checkpoint, outcomePolicy, lock, worktree, handoff, limitCheckpoint, orchestrator, ownerQuestions, ruleAcceptance, milestone, serve, course, project, portfolio, pacing, calendar, takeover];
 
 export const buildModuleRegistry = (opts) => ({ ...buildRegistry(MODULES, opts), ownerGate }); // P5.3: main() asks ownerGate before every command

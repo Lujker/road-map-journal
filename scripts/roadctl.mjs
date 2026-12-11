@@ -44,6 +44,9 @@
 // Global: --board <dir>, --project NAME, --date YYYY-MM-DD, --json (lint). Exit codes: 0 ok, 1 findings/refusal, 2 usage/error, 3 limits unknown (limits --check only).
 
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
+let takeoverPending = () => false;
+try { ({ takeoverPending } = await import('./roadctl/takeover.mjs')); }
+catch (e) { if (e?.code !== 'ERR_MODULE_NOT_FOUND') throw e; }
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -87,7 +90,7 @@ try {
   if (e?.code !== 'ERR_MODULE_NOT_FOUND' || !/roadctl[\\/]who-takes\.mjs/.test(String(e.message))) throw e;
 }
 
-export const VERSION = '0.19.0'; // raised with every change of a format (card/routine/config keys); see docs/developing-roadctl.md
+export const VERSION = '0.20.0'; // raised with every change of a format (card/routine/config keys); see docs/developing-roadctl.md
 export const BOARD_VERSION = 1;
 export const STATUSES = ['idea', 'ready', 'doing', 'review', 'blocked', 'done', 'parked', 'dropped'];
 const KNOWN_KEYS = new Set(['id', 'title', 'status', 'depends_on', 'blocked', 'approved', 'accepted', 'as_of', 'delegate', 'claim']);
@@ -350,7 +353,7 @@ export function boardRequires(config, version = VERSION) {
   return null;
 }
 const WHO_REQUIRES = '0.14.0'; // the first roadctl that reads profiles and orchestrator/profile pairs in --as and --to
-const REQUIRES_MODULE = [['0.6.0', 'approval-hash'], ['0.8.0', 'mandate'], ['0.12.0', 'outcome-policy'], ['0.13.0', 'owner-questions'], ['0.15.0', 'rule-acceptance'], ['0.15.0', 'milestone'], ['0.17.0', 'course'], ['0.18.0', 'plan'], ['0.19.0', 'calendar']]; // required modules for board format versions
+const REQUIRES_MODULE = [['0.6.0', 'approval-hash'], ['0.8.0', 'mandate'], ['0.12.0', 'outcome-policy'], ['0.13.0', 'owner-questions'], ['0.15.0', 'rule-acceptance'], ['0.15.0', 'milestone'], ['0.17.0', 'course'], ['0.18.0', 'plan'], ['0.19.0', 'calendar'], ['0.20.0', 'takeover']]; // required modules for board format versions
 
 const statusOf = (board, card) => {
   const s = card.header.status ?? '';
@@ -1238,7 +1241,10 @@ export function brief(board) {
   if (milestones) l.push(`MILESTONES ${milestoneLine(milestones)}`);
   for (const c of board.cards.filter((card) => ruleStale(board, card))) l.push(`STALE RULE [${c.header.id}]: dependency or evidence changed; impact check required`);
   for (const c of board.cards.filter((card) => workBasisStale(board, card))) l.push(`STALE WORK [${c.header.id}]: checkpoint and reassess basis impact`);
-  for (const c of by('doing')) l.push(`DOING [${c.header.id}] ${sanitize(c.header.title, 80)} | approved: ${approvedText(c)} | as_of ${sanitize(c.header.as_of, 10)}${nextOpen(c) ? ` | next ${nextOpen(c)}` : ''}`);
+  for (const c of by('doing')) {
+    const claim = delegationInfo(c).claim;
+    l.push(`DOING [${c.header.id}] ${sanitize(c.header.title, 80)} | approved: ${approvedText(c)} | as_of ${sanitize(c.header.as_of, 10)}${claim ? ` | claim ${claim.agent} at ${claim.at} until ${claim.until}` : ''}${nextOpen(c) ? ` | next ${nextOpen(c)}` : ''}`);
+  }
   for (const c of by('review')) l.push(`REVIEW [${c.header.id}] ${sanitize(c.header.title, 80)} | ${c.header.accepted === 'rule' ? 'accepted by rule; ' : ''}${reviewByRule(board, c) ? reviewRuleHint : 'awaiting owner acceptance, do not mark done'}`);
   for (const c of by('blocked')) l.push(`BLOCKED [${c.header.id}] ${sanitize(c.header.title, 60)} | ${sanitize(c.header.blocked, 80)}`);
   const ready = by('ready').map((c) => `${c.header.id}${scopesOf(c.header.approved).length ? '*' : ''}${scopesOf(c.header.approved).includes('auto') ? 'auto' : ''}`);
@@ -1849,6 +1855,7 @@ export function parseLease(s = '2h') {
 
 /** Look at the delegation of a card and say whether `as` (an executor, a profile or `orchestrator/profile`) may claim it now. */
 function claimable(board, c, as, reg) {
+  if (takeoverPending(board)) return { reasons: ['project takeover requested'] };
   const info = delegationInfo(c);
   if (!info.present) return { reasons: ['the card has no delegation'] };
   if (info.errors.length) return { reasons: [`the delegation is malformed (${info.errors[0]}); run roadctl lint`] };
@@ -1882,7 +1889,7 @@ function claimable(board, c, as, reg) {
  * Statuses: claimed (pushed, exclusive), claimed-local (offline, no remote or no git: not yet exclusive), lost, refused, error.
  */
 export const claimCard = repoLocked((...a) => claimCardUnlocked(...a), { fresh: true });
-function claimCardUnlocked(board, id, { as, lease = '2h', workdir, registry = loadRegistry(), timeout = netTimeout() }) {
+function claimCardUnlocked(board, id, { as, lease = '2h', workdir, registry = loadRegistry(), timeout = netTimeout(), exclusive = false }) {
   const who = WHO.resolveAs(as, registry); // P5.41: --as/ROADCTL_AS accept an executor, a profile or orchestrator/profile; the claim stores the executor
   if (who.error) return { status: 'refused', message: `${who.error}${who.hint ? `; ${who.hint}` : ''}` };
   const e = checkAgent(who.executor, '--as');
@@ -1900,6 +1907,7 @@ function claimCardUnlocked(board, id, { as, lease = '2h', workdir, registry = lo
   if (!chk.d) return { status: 'refused', message: chk.reasons.join('; '), holder: chk.holder ?? null };
   const ctx = syncContext(board);
   const remote = ctx && gitx(['remote'], ctx.root).out;
+  if (exclusive && (!ctx || !remote || !upstreamOf(ctx.root))) return { status: 'refused', message: 'exclusive claim requires a configured remote and upstream' };
   const rel = ctx ? path.relative(ctx.root, real(c.file)).split(path.sep).join('/') : null;
   if (remote && pendingIn(ctx).some((l) => l.replace(/\\/g, '/').endsWith(` ${rel}`) || l.replace(/\\/g, '/') === rel)) return { status: 'refused', message: `the card file has uncommitted changes; run roadctl save first so the claim is the only change pushed` };
   const claim = { agent: who.executor, at: isoAt(), until: isoAt(nowMs() + ms), ...(wd ? { workdir: wd } : {}) };
@@ -1929,7 +1937,16 @@ function claimCardUnlocked(board, id, { as, lease = '2h', workdir, registry = lo
   const cm = gitx(['commit', '-q', '-m', `board ${path.basename(board.project)}: claim ${id} by ${as}`, '--', rel], ctx.root);
   if (!cm.ok) { restoreFailedCommit(ctx, rel, c.file, original); return { status: 'error', message: `git commit failed: ${failureHint(cm)}` }; }
   if (!upstreamOf(ctx.root)) return { ...base, status: 'claimed-local', message: 'claimed and committed locally (the branch has no upstream): not yet exclusive' };
-  const local = (why) => ({ ...base, status: 'claimed-local', message: `${why}; the claim is committed locally and NOT yet exclusive: another agent may take it; run roadctl save to push it` });
+  const local = (why) => {
+    if (exclusive) {
+      const reset = gitx(['reset', '-q', '--soft', 'HEAD~1'], ctx.root);
+      if (reset.ok) {
+        restoreFailedCommit(ctx, rel, c.file, original);
+        return { status: 'refused', message: `${why}; exclusive claim not confirmed, local claim withdrawn` };
+      }
+    }
+    return { ...base, status: 'claimed-local', message: `${why}; the claim is committed locally and NOT yet exclusive: another agent may take it; run roadctl save to push it` };
+  };
   const drop = (note) => {
     // our claim commit is HEAD: remove it and take the card as the server has it
     gitx(['reset', '-q', '--soft', 'HEAD~1'], ctx.root);
@@ -1952,6 +1969,7 @@ function claimCardUnlocked(board, id, { as, lease = '2h', workdir, registry = lo
     if (i.status === 'offline') return local(i.message);
     if (i.status === 'conflict') return drop('the same card was changed on the server');
     if (!['pulled', 'up-to-date'].includes(i.status)) return { status: 'error', ...base, message: `${i.message}; the claim is committed locally and not exclusive` };
+    if (takeoverPending(loadBoard(board.dir))) return drop('project takeover requested');
     const now = delegationInfo(findCard(loadBoard(board.dir), id));
     if (!(now.delegate?.state === 'claimed' && now.claim?.agent === claim.agent && now.claim.at === claim.at)) return drop('after merging');
   }
@@ -1978,23 +1996,32 @@ function ownerUpdateContext(board, file) {
 }
 
 /** Publish exactly the owner-updated file; on failure retain the local change or commit. */
-function publishOwnerUpdate(prepared, action, id, timeout = netTimeout()) {
+function publishOwnerUpdate(prepared, action, id, timeout = netTimeout(), additional = []) {
   if (!prepared) return 'recorded locally; save the board to share it';
   const { ctx, rel } = prepared;
-  const add = gitx(['add', '--', rel], ctx.root);
+  const paths = [rel, ...additional];
+  const add = gitx(['add', '--', ...paths], ctx.root);
   if (!add.ok) return 'recorded locally; git add failed';
-  const commit = gitx(['commit', '-q', '-m', `board: ${action} ${id}`, '--', rel], ctx.root);
+  const commit = gitx(['commit', '-q', '-m', `board: ${action} ${id}`, '--', ...paths], ctx.root);
   if (!commit.ok) {
-    gitx(['reset', '-q', 'HEAD', '--', rel], ctx.root);
+    gitx(['reset', '-q', 'HEAD', '--', ...paths], ctx.root);
     return 'recorded locally; git commit failed';
   }
+  return publishPendingOwnerUpdate(prepared, timeout, additional);
+}
+
+/** Push only the single, scoped commit after rechecking the upstream. */
+function publishPendingOwnerUpdate(prepared, timeout = netTimeout(), additional = []) {
+  if (!prepared) return 'recorded locally; save the board to share it';
+  const { ctx, rel } = prepared, paths = [rel, ...additional];
   if (!upstreamOf(ctx.root)) return 'committed locally; no upstream';
   // P5.24 a4: pin the commit that was checked. A commit another process adds afterwards stays local; `push HEAD:...` would take it along.
   const head = gitx(['rev-parse', 'HEAD'], ctx.root);
   const sha = head.out.trim();
   if (!head.ok || !/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(sha)) return 'committed locally; the new commit cannot be read';
   const files = gitx(['show', '--name-only', '--format=', '--no-renames', sha], ctx.root);
-  if (!files.ok || files.out.split('\n').filter(Boolean).some((p) => p !== rel)) return 'committed locally; the new commit touches other files';
+  const committed = files.out.split('\n').filter(Boolean);
+  if (!files.ok || committed.length !== paths.length || committed.some((p) => !paths.includes(p))) return 'committed locally; the new commit does not match the intended files';
   const count = gitx(['rev-list', '--count', `@{u}..${sha}`], ctx.root);
   if (!count.ok || count.out !== '1') return 'committed locally; other commits or files are unpushed or cannot be checked';
   const branch = gitx(['symbolic-ref', '--quiet', '--short', 'HEAD'], ctx.root);
@@ -2003,6 +2030,34 @@ function publishOwnerUpdate(prepared, action, id, timeout = netTimeout()) {
   if (!remote?.ok || !target?.ok || !remote.out || remote.out === '.' || !/^refs\/heads\//.test(target.out)) return 'committed locally; upstream branch cannot be checked';
   const pushed = gitx(['push', '--quiet', '--no-follow-tags', '--', remote.out, `${sha}:${target.out}`], ctx.root, { timeout });
   return pushed.ok ? 'published' : 'committed locally; push failed, reconcile and save the board';
+}
+
+/** Return the exact stopped claim and takeover record as one commit. Caller holds the repository lock. */
+function returnTakeoverCard(board, request, next, as, ids) {
+  const checkpoints = request.checkpoints ?? { [request.checkpoint.card]: request.checkpoint };
+  const rows = ids.map((id) => {
+    const cp = checkpoints[id], card = cp && findCard(board, id), info = card && delegationInfo(card), claim = info?.claim;
+    return { cp, card, info, claim };
+  });
+  if (rows.some(({ cp, info, claim }) => !cp || !claim || info.delegate?.state !== 'claimed' || claim.agent !== cp.agent || claim.at !== cp.claim_at || claim.workdir !== cp.workdir)) return 'assignment changed; no change';
+  const takeoverFile = path.join(board.dir, 'takeover.json');
+  const prepared = ownerUpdateContext(board, takeoverFile), others = rows.map(({ card }) => ownerUpdateContext(board, card.file));
+  if (!prepared || others.some((other) => !other || prepared.ctx.root !== other.ctx.root)) return 'shared board is unavailable; no change';
+  for (const { cp, card, info } of rows) {
+    let text = setHeader(readNorm(card), 'delegate', formatDelegate({ ...info.delegate, state: 'open' }));
+    text = removeHeader(text, 'claim');
+    writeCard(card, text);
+    appendLog(board, cp.card, 'TAKEOVER returned to the original delegation', { author: as, loose: true });
+  }
+  fs.writeFileSync(takeoverFile, JSON.stringify(next) + '\n');
+  return publishOwnerUpdate(prepared, 'return takeover', ids.join(','), netTimeout(), others.map((other) => other.rel));
+}
+
+function retryTakeoverReturn(board, ids) {
+  const prepared = ownerUpdateContext(board, path.join(board.dir, 'takeover.json'));
+  const others = ids.map((id) => ownerUpdateContext(board, findCard(board, id).file));
+  if (!prepared || others.some((other) => !other || other.ctx.root !== prepared.ctx.root)) return 'shared board is unavailable; no change';
+  return publishPendingOwnerUpdate(prepared, netTimeout(), others.map((other) => other.rel));
 }
 
 
@@ -4799,7 +4854,7 @@ let MODULE_REG = { modules: [], commands: {}, headerKeys: new Set(), routineKeys
 try {
   MODULE_REG = (await import('./roadctl/index.mjs')).buildModuleRegistry({ builtin: COMMANDS, groups: HELP_GROUPS, knownKeys: KNOWN_KEYS, knownRoutineKeys: ROUTINE_KEYS, knownSections: SECTIONS, knownRoutineSections: ROUTINE_SECTIONS, knownTickKinds: TICK_KINDS, knownTopics: Object.keys(HELP_TOPICS) });
 } catch (e) {
-  if (e?.code !== 'ERR_MODULE_NOT_FOUND' || !/roadctl[\\/]index\.mjs/.test(String(e.message))) throw e;
+  if (e?.code !== 'ERR_MODULE_NOT_FOUND' || !(/roadctl[\\/]index\.mjs/.test(String(e.message)) || /roadctl[\\/]takeover\.mjs/.test(String(e.message)))) throw e;
 }
 for (const k of MODULE_REG.headerKeys) KNOWN_KEYS.add(k);
 // seam (P5.28): what modules declare joins the core lists, so an unknown key or section is still only a warning and a module's own are not
@@ -4810,7 +4865,7 @@ TICK_KINDS.push(...Object.keys(MODULE_REG.tickKinds));
 export const ALL_COMMANDS = { ...COMMANDS, ...MODULE_REG.commands };
 /** The helpers a module may use (modules do not import this file). Extending this list is an edit of the shared file. */
 const moduleApi = () => Object.freeze({ VERSION, findBoard, loadBoard, parseCard, parseHours, withinHours, criteriaProblems, readyMilestones, milestoneSummary, milestoneLine, ruleStale, workBasisStale, checkpointWorkBasis, depMet, startCandidate, autonomyOf, autonomyRows, withRepoLock, repoLockDead, knownBoards, hasBoardSources, loadRegistry, sanitize, today, lint, appendLog,
-  boardRequires, compareVersions, nowMs, delegationInfo, approvalBasis, scopesOf, eligibility, claimable, formatDelegate, leaseExpired, ownerUpdateContext, publishOwnerUpdate, workspaceRoots, userBoardsFile, registryPath, syncContext, syncState, saveBoard, routineRows, providerTable, resolveTarget, splitCommand, hostOfAgent, limitsCachePath, tickLedgerPath, routineDoneWithHooks, checkLimits, reserveFor, evaluateLimits,
+  boardRequires, compareVersions, nowMs, delegationInfo, approvalBasis, scopesOf, eligibility, claimable, claimCard, formatDelegate, leaseExpired, ownerUpdateContext, publishOwnerUpdate, publishPendingOwnerUpdate, returnTakeoverCard, retryTakeoverReturn, workspaceRoots, userBoardsFile, registryPath, syncContext, syncState, pullBoard, saveBoard, routineRows, providerTable, resolveTarget, splitCommand, hostOfAgent, limitsCachePath, tickLedgerPath, routineDoneWithHooks, checkLimits, reserveFor, evaluateLimits,
   async tickSnapshot(agent, boardDirs, env, io) {
     let snapshot = null;
     const code = await tickCommand({ as: agent, _boardDirs: boardDirs }, ['tick'], io, env, (t) => {
