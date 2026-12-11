@@ -3,15 +3,17 @@ import re
 import json
 import sqlite3
 
+from chat_commands import quick_reply
+
 
 def dispatch(engine, channel, conversation, message_id, text, source):
+    reply = quick_reply(engine, conversation, text)
+    if reply is not None:
+        return reply
     command, _, argument = text.strip().partition(' ')
     argument = argument.strip()
     if command == '/new':
         return 'Опишите задачу: что сделать, какой результат нужен и кому поручить. Перед сохранением вы увидите предложение и сможете его подтвердить.'
-    if command in ('/start', '/help'):
-        return ('Напишите вопрос о проекте или расскажите, что хотите поручить. '
-                'Например: «Что сейчас происходит в проекте?» Для сводки по имени есть /status ИМЯ.')
     if command not in ('/list', '/show', '/use', '/clarify'):
         if re.fullmatch(r'(?:confirm|подтверждаю) [0-9a-f]{8}', text.strip().lower()):
             return engine.handle(channel, conversation, message_id, text, source, commands=True)

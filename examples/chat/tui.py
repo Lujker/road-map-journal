@@ -1,4 +1,5 @@
 """Line-oriented terminal interface for the shared owner conversation."""
+from concurrent.futures import ThreadPoolExecutor
 import itertools
 import sqlite3
 import subprocess
@@ -8,9 +9,13 @@ import time
 import uuid
 
 from channels import dispatch
+from chat_commands import quick_reply
+from controls import controls
 
 
 def run(engine, conversation):
+    if getattr(getattr(engine, 'model', None), 'personal', False):
+        return run_personal(engine, conversation)
     while True:
         try:
             text = input('> ')
@@ -51,3 +56,31 @@ def run(engine, conversation):
                     engine.progress = previous_progress
                 print('\r\033[K', end='', flush=True)
         print(response)
+
+
+def run_personal(engine, conversation):
+    manager = controls(engine)
+    if sys.stdout.isatty():
+        engine.progress = lambda stage: print(f'\n{stage}', flush=True)
+    def execute(text):
+        message_id = str(uuid.uuid4())
+        try:
+            response = manager.run('tui', conversation, message_id, text, f'tui:{message_id}', dispatch)
+        except (OSError, sqlite3.Error, ValueError, RuntimeError, subprocess.SubprocessError, KeyError, TypeError):
+            response = 'Обработка прервана. Сверьте состояние перед повтором.'
+        print(response, flush=True)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        while True:
+            try:
+                text = input('> ')
+            except (EOFError, KeyboardInterrupt):
+                break
+            if not text.strip():
+                continue
+            response = manager.command(conversation, text)
+            if response is None:
+                response = quick_reply(engine, conversation, text)
+            if response is None:
+                pool.submit(execute, text)
+            else:
+                print(response, flush=True)

@@ -14,14 +14,34 @@ import urllib.error
 import urllib.request
 
 from channels import dispatch
+from controls import controls
+from chat_commands import quick_reply
+from chat_commands import COMMANDS
 
 
 def render_response(text):
     def inline(value):
-        parts = re.split(r'(`[^`\n]+`|\*\*[^*\n]+\*\*)', value)
-        return ''.join('<code>' + html.escape(part[1:-1]) + '</code>' if part.startswith('`') and part.endswith('`')
-                       else '<b>' + html.escape(part[2:-2]) + '</b>' if part.startswith('**') and part.endswith('**')
-                       else html.escape(part) for part in parts)
+        parts = re.split(r'(`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\([^()\n]+\))', value)
+        rendered = []
+        for part in parts:
+            link = re.fullmatch(r'\[([^\]]+)\]\(([^()]+)\)', part)
+            if link:
+                label, target = link.groups()
+                if re.fullmatch(r'https?://[^\s]+', target):
+                    rendered.append(f'<a href="{html.escape(target, quote=True)}">{html.escape(label)}</a>')
+                elif target.startswith(('/', '~/')):
+                    home = os.path.expanduser('~') + '/'
+                    path = '~/' + target[len(home):] if target.startswith(home) else target
+                    rendered.append(html.escape(label) if path == label else f'{html.escape(label)} (<code>{html.escape(path)}</code>)')
+                else:
+                    rendered.append(html.escape(label))
+            elif part.startswith('`') and part.endswith('`'):
+                rendered.append('<code>' + html.escape(part[1:-1]) + '</code>')
+            elif part.startswith('**') and part.endswith('**'):
+                rendered.append('<b>' + html.escape(part[2:-2]) + '</b>')
+            else:
+                rendered.append(html.escape(part))
+        return ''.join(rendered)
     parts = re.split(r'(```[^\n]*\n[\s\S]*?```)', text)
     rendered = []
     for part in parts:
@@ -49,7 +69,9 @@ class Telegram:
     def __init__(self, token, owner, db, engine, project, conversation='owner'):
         self.token, self.owner, self.engine, self.conversation = token, owner, engine, conversation
         self.db_path, self.project = os.path.realpath(db), os.path.realpath(project)
+        self.controls = controls(engine)
         self.db = sqlite3.connect(db)
+        self.menu_pending = False
         self.db.executescript('''
             CREATE TABLE IF NOT EXISTS telegram_binding (id INTEGER PRIMARY KEY CHECK(id=1), bot INTEGER NOT NULL, owner INTEGER NOT NULL, project TEXT NOT NULL, conversation TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS telegram_meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
@@ -85,29 +107,47 @@ class Telegram:
         return result['result']
 
     def ingest(self, updates):
+        owner_contact = False
         for update in sorted(updates, key=lambda u: u['update_id']):
             update_id = update['update_id']
             message = update.get('message', {})
             chat = message.get('chat', {})
             sender = message.get('from', {})
+            valid = (chat.get('type') == 'private' and chat.get('id') == self.owner
+                     and sender.get('id') == self.owner and isinstance(message.get('message_id'), int)
+                     and isinstance(message.get('text'), str))
+            if valid:
+                owner_contact = True
+                text = message['text']
+                command = text.strip().split(maxsplit=1)[0] if text.strip() else ''
+                fast = (command in ('/activity', '/stop', '/steer', '/help', '/start', '/who', '/usage')
+                        or text.strip().lower() in ('остановись', 'что уже нашёл?', 'что уже нашел?'))
+                with self.db:
+                    inserted = self.db.execute('INSERT OR IGNORE INTO telegram_inbox (update_id,chat_id,message_id,text,response,status) VALUES (?,?,?,?,NULL,?)',
+                        (update_id, chat['id'], message['message_id'], text, 'handling' if fast else 'queued')).rowcount
+                if inserted and fast:
+                    response = self.controls.command(self.conversation, text)
+                    if response is None:
+                        response = quick_reply(self.engine, self.conversation, text)
+                    with self.db:
+                        self.db.execute('UPDATE telegram_inbox SET status=?,response=? WHERE update_id=?',
+                                        ('fastready' if response is not None else 'queued', response, update_id))
             with self.db:
-                if (chat.get('type') == 'private' and chat.get('id') == self.owner
-                        and sender.get('id') == self.owner and isinstance(message.get('message_id'), int)
-                        and isinstance(message.get('text'), str)):
-                    self.db.execute('INSERT OR IGNORE INTO telegram_inbox (update_id, chat_id, message_id, text, response, status) VALUES (?, ?, ?, ?, NULL, ?)',
-                                    (update_id, chat['id'], message['message_id'], message['text'], 'queued'))
-                self.db.execute('''INSERT INTO telegram_meta VALUES ('offset', ?)
-                    ON CONFLICT(key) DO UPDATE SET value = max(value, excluded.value)''', (update_id + 1,))
+                self.db.execute("INSERT INTO telegram_meta VALUES ('offset', ?) ON CONFLICT(key) DO UPDATE SET value=max(value,excluded.value)", (update_id + 1,))
+
+        if owner_contact and self.menu_pending:
+            self.register_commands()
 
     def acknowledge(self):
-        rows = self.db.execute("SELECT update_id, chat_id, status FROM telegram_inbox "
-                               "WHERE status IN ('queued', 'ready') AND status_message IS NULL ORDER BY update_id").fetchall()
-        for update_id, chat_id, status in rows:
+        rows = self.db.execute("SELECT update_id, chat_id, status, response FROM telegram_inbox "
+                               "WHERE status IN ('queued', 'ready', 'fastready') AND status_message IS NULL ORDER BY update_id").fetchall()
+        for update_id, chat_id, status, response in rows:
             with self.db:
                 self.db.execute("UPDATE telegram_inbox SET status='sending' WHERE update_id=?", (update_id,))
             try:
                 result = self.api('sendMessage', {
-                    'chat_id': chat_id, 'text': self._status('Принято', 0), 'parse_mode': 'HTML',
+                    'chat_id': chat_id, 'text': render_response(response) if status == 'fastready' else self._status('Принято', 0),
+                    'parse_mode': 'HTML',
                 })
                 status_message = result['message_id']
                 if not isinstance(status_message, int):
@@ -119,7 +159,7 @@ class Telegram:
                 continue
             with self.db:
                 self.db.execute("UPDATE telegram_inbox SET status=?, status_message=? WHERE update_id=?",
-                                (status, status_message, update_id))
+                                ('sent' if status == 'fastready' else status, status_message, update_id))
 
     def drain(self, *, acknowledge=True):
         if acknowledge:
@@ -151,8 +191,10 @@ class Telegram:
                 had_progress = hasattr(self.engine, 'progress')
                 self.engine.progress = progress
                 try:
-                    response = handle_turn(self.engine, 'telegram', self.conversation, str(message_id),
-                                           text, f'telegram:{chat_id}:{message_id}')
+                    response = self.controls.run('telegram', self.conversation, str(message_id),
+                                                 text, f'telegram:{chat_id}:{message_id}', dispatch)
+                except (sqlite3.Error, OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyError, TypeError):
+                    response = 'Обработка прервана. Сверьте /activity и результат поручения перед повтором.'
                 finally:
                     stop.set()
                     thread.join()
@@ -191,9 +233,26 @@ class Telegram:
             if row is not None and row != identity:
                 raise RuntimeError('Telegram database identity mismatch')
             self.db.execute('INSERT OR IGNORE INTO telegram_binding VALUES (1, ?, ?, ?, ?)', identity)
+            self.db.execute("UPDATE telegram_inbox SET status='fastready',response=? WHERE status='handling'",
+                            ('Обработка команды прервалась. Проверьте /activity перед повтором.',))
             # Initial sends have no ID; final edits can safely be repeated.
             self.db.execute("UPDATE telegram_inbox SET status='ready' WHERE status='sending' AND status_message IS NOT NULL AND response IS NOT NULL")
             self.db.execute("UPDATE telegram_inbox SET status='unknown' WHERE status='sending'")
+
+        self.register_commands()
+
+    def register_commands(self):
+        try:
+            self.api('setMyCommands', {
+                'scope': {'type': 'chat', 'chat_id': self.owner},
+                'commands': [{'command': key, 'description': description} for key, description in COMMANDS.items()],
+            })
+        except (OSError, RuntimeError) as exc:
+            # A freshly created bot may not know the private chat until its first message.
+            self.menu_pending = True
+            print(f'Telegram menu registration deferred ({type(exc).__name__})', file=sys.stderr)
+        else:
+            self.menu_pending = False
 
     def poll(self):
         with open(self.db_path + '.telegram.lock', 'a') as lock:
@@ -224,13 +283,6 @@ class Telegram:
         finally:
             worker.db.close()
 
-
-
-def handle_turn(engine, *args):
-    try:
-        return dispatch(engine, *args)
-    except (sqlite3.Error, OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyError, TypeError):
-        return 'Обработка прервана. Сверьте состояние поручения перед повтором.'
 
 
 def run(engine, conversation):

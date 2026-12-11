@@ -29,6 +29,12 @@ class Engine:
 
 
 class DispatchTest(unittest.TestCase):
+    def test_help_profile_and_usage_skip_model(self):
+        with tempfile.TemporaryDirectory() as directory:
+            engine = ConversationEngine(Path(directory) / 'chat.db', directory, None)
+            for name, expected in [('/who', 'effort'), ('/usage', 'пока нет'), ('/help', '/activity'), ('/typo', '/help')]:
+                self.assertIn(expected, dispatch(engine, 'tui', 'owner', '1', name, 'source'))
+
     def test_selection_and_clarification(self):
         with tempfile.TemporaryDirectory() as directory:
             engine = Engine(str(Path(directory) / 'chat.db'))

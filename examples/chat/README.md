@@ -62,6 +62,20 @@ now trigger actions as the service user. The host profile controls permissions.
 The adapter passes plain-text replies back to the owner and supports follow-up
 questions. Native interactive CLI permission dialogs are not relayed to the chat.
 
+### Command menu
+
+At startup the bot registers slash commands for the owner's private Telegram
+chat. Type `/` to open the menu. The terminal accepts the same commands.
+`/help` lists them, `/who` shows the configured agent and board, and `/usage`
+reads the last recorded parent-model token counts for this conversation.
+Cached input is included in total input. These lookups run locally without a
+model call. Use `/status PROJECT` for the board and `/activity` for work in progress.
+Use `/stop` to interrupt the current local Codex process group, or
+`/steer TEXT` to interrupt it and pass a clarification to a continuation.
+Actions performed before interruption may already have taken effect.
+After a service interruption, `/activity` shows the last observed stage and
+any saved clarification whose delivery is uncertain.
+
 ## DSH worker
 
 Use a DSH worker entry from the machine registry and an existing approved card with an open delegation to that executor. Choose its real headless model in the local conductor profile. Configure that executor's launch template in the machine's private conductor configuration. Its argument vector is:

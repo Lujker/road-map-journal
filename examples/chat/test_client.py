@@ -27,6 +27,7 @@ class TelegramTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.path = str(pathlib.Path(self.tmp.name) / 'chat.db')
         self.engine = Engine()
+        self.engine.db = self.path
         self.bot = client.Telegram('secret', 7, self.path, self.engine, self.tmp.name)
         self.addCleanup(self.bot.db.close)
 
@@ -108,6 +109,35 @@ class TelegramTests(unittest.TestCase):
         self.assertIn('• <b>bold</b> and <code>a&lt;b</code>', formatted)
         self.assertIn('<pre>&lt;b&gt;&amp;\n</pre>', formatted)
         self.assertIn('подтверждаю deadbeef', formatted)
+
+    def test_registers_owner_menu_on_every_start(self):
+        with mock.patch.object(self.bot, 'api', return_value={'id': 42}) as api:
+            self.bot.bind()
+            self.bot.bind()
+        registrations = [c.args[1] for c in api.call_args_list if c.args[0] == 'setMyCommands']
+        self.assertEqual(len(registrations), 2)
+        self.assertEqual(registrations[0], registrations[1])
+        self.assertEqual(registrations[0]['scope'], {'type': 'chat', 'chat_id': 7})
+        self.assertIn('usage', {c['command'] for c in registrations[0]['commands']})
+
+    def test_help_replies_once_without_model_or_worker(self):
+        message = update(1)
+        message['message']['text'] = '/help'
+        with mock.patch.object(self.bot, 'api', return_value={'message_id': 9}) as api:
+            self.bot.ingest([message, message])
+            self.bot.acknowledge()
+            self.bot.drain()
+        self.assertEqual(len(api.call_args_list), 1)
+        self.assertIn('/usage', api.call_args.args[1]['text'])
+        self.assertFalse(self.engine.calls)
+
+    def test_mobile_links_and_literal_code(self):
+        text = f'[доска]({pathlib.Path.home()}/projects/x) [site](https://example.org/a?x=1&y=2) `[x](/tmp/y)`'
+        rendered = client.render_response(text)
+        self.assertIn('доска (<code>~/projects/x</code>)', rendered)
+        self.assertIn('<a href="https://example.org/a?x=1&amp;y=2">site</a>', rendered)
+        self.assertIn('<code>[x](/tmp/y)</code>', rendered)
+        self.assertNotIn('href=', client.render_response('[x](file:///tmp/private)'))
 
     def test_final_edit_failure_retries_after_restart(self):
         self.bot.ingest([update(1)])
