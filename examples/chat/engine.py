@@ -247,6 +247,21 @@ class Engine:
                     model_context['handoff'] = json.loads(rotation[1])
                     model_context['history'] = history[-4:]
                     native = None
+                elif personal and native:
+                    delivered = set()
+                    for turn_channel, turn_message, basis in c.execute(
+                            'SELECT channel,message,basis FROM session_transitions WHERE conversation=? AND native=?',
+                            (conversation_id, native)):
+                        try:
+                            details = json.loads(basis)
+                            usage = details.get('usage', {})
+                            if details.get('personal_reply') is True and all(
+                                    type(usage.get(key)) is int and usage[key] >= 0
+                                    for key in ('input_tokens', 'cached_input_tokens', 'output_tokens')):
+                                delivered.add((turn_channel, turn_message))
+                        except (TypeError, ValueError, AttributeError):
+                            pass
+                    model_context['history'] = [turn for turn in history if turn[:2] not in delivered]
                 self.progress(f'✦ {MODEL_LABEL}{" · personal" if personal else ""} · обдумываю запрос')
                 result, native = self.model(text, model_context, native)
                 for read_index in range(8):
@@ -392,6 +407,8 @@ class Engine:
                                             if usages and all(isinstance(usage, dict) and type(usage.get(key)) is int
                                                               and usage[key] >= 0 for usage in usages) else None)
                                       for key in ('input_tokens', 'cached_input_tokens', 'output_tokens')}
+                    if personal and result.get('action') == 'reply' and response == result.get('reply'):
+                        audit['personal_reply'] = True
                 mode = 'handoff' if rotation else ('resume' if previous_native else 'start')
                 c.execute('INSERT INTO session_transitions VALUES (?,?,?,?,?,?,?)',
                           (conversation_id, channel, message_id, previous_native, native, mode, json.dumps(audit)))

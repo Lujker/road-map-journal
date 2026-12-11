@@ -1,0 +1,7 @@
+# Personal adapter checks
+
+On 2026-12-11, a local TUI dispatch using an isolated SQLite database and the personal Codex adapter ran a harmless nonce probe. The Codex agent launched DSH with its headless profile and Claude Code with `glm-5.3-flash`; both processes returned the nonce and exited 0. DSH's configured model was `deepseek-official/deepseek-flash`, but its response did not independently identify the API model. Claude's response identified `glm-5.3-flash`; its CLI warned that a future auto mode will not support the current Z.AI gateway fallback.
+
+DSH reported 5,442 input, 116,352 cache-read and 9 output tokens. Claude reported 99,669 input and 80 output tokens and a $0.500345 estimate with unknown cost basis; this is not a verified charge. The Codex turn coordinating both reported 331,353 input tokens including 303,360 cached and 1,227 output tokens. Usage semantics differ by harness; these numbers should not be added as independent uncached input.
+
+A separate short CodexModel probe recovered the same phrase on resume with an empty supplied history (47,565 input including 34,944 cached; 19 output) and in a fresh session supplied one earlier turn (23,143 input including 12,032 cached; 13 output). This is one qualitative example, not a controlled estimate of savings or general memory quality. The real adapter's earlier resume also recovered a phrase, while a fresh session without history correctly did not know it. No Telegram message was sent; these checks did not test a live bot or a sustained conversation.

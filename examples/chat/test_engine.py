@@ -1,14 +1,49 @@
 import json
+import copy
 import os
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import patch
 from pathlib import Path
 
 from engine import Engine
+from codex_model import CodexModel
 
 
 class EngineTest(unittest.TestCase):
+    def test_personal_resume_only_omits_confirmed_native_replies(self):
+        class Personal(CodexModel):
+            def __init__(self):
+                super().__init__(personal=True)
+                self.calls = []
+
+            def __call__(self, text, context, native):
+                self.calls.append((copy.deepcopy(context), native))
+                self.turn_usage.append({'input_tokens': 10, 'cached_input_tokens': 5, 'output_tokens': 1})
+                return {'action': 'reply', 'reply': 'answer'}, native or 'native-1'
+
+        model = Personal()
+        engine = Engine(self.db, self.tmp.name, model)
+        engine._road = lambda *args: []
+        with patch.object(engine, '_project_status', return_value='local status'):
+            engine.handle('tui', 'owner', '1', 'first', 's:1')
+            engine.handle('tui', 'owner', '2', '/status project', 's:2')
+            engine.handle('tui', 'owner', '3', 'second', 's:3')
+        self.assertEqual([x[2] for x in model.calls[-1][0]['history']], ['/status project'])
+        with sqlite3.connect(self.db) as c:
+            c.execute("UPDATE session_transitions SET basis='{}' WHERE message='1'")
+            c.execute("UPDATE session_transitions SET basis=json_set(basis, '$.usage.input_tokens', null) WHERE message='3'")
+        def handoff(connection, conversation, model, native, context, progress, audit):
+            self.assertEqual([x[2] for x in context['history']], ['first', '/status project', 'second'])
+            return (3, json.dumps({'goal': 'goal'}))
+        with patch('engine.prepare', side_effect=handoff):
+            engine.handle('tui', 'owner', '4', 'rotate', 's:4')
+        self.assertIsNone(model.calls[-1][1])
+        self.assertEqual(len(model.calls[-1][0]['history']), 3)
+        engine.handle('tui', 'owner', '5', 'next', 's:5')
+        self.assertEqual([x[2] for x in model.calls[-1][0]['history']], ['first', '/status project', 'second'])
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
