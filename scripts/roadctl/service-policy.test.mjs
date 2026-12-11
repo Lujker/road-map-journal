@@ -532,11 +532,11 @@ test('P5.57 review: episodes are scoped per board and routine; a lookup never cr
   assert.equal(escA.status, 0, escA.stderr);
   const fileA = escA.stdout.match(/proposal (\S+\.json)/)?.[1];
   assert.ok(fileA && fs.readFileSync(fileA, 'utf8').includes('disk 95% on board a'), 'the routed text is board a\'s observation, not board b\'s');
-  fs.writeFileSync(path.join(r.board, 'cards', 'OBSW.md'), `---\nid: obs-watch-dup-key\ntitle: Board A disk\nstatus: doing\nclaim: ${ME} at=${T0} until=${at(600)}\n---\n\n## Goal\nfree the disk\n`);
+  fs.writeFileSync(path.join(r.board, 'cards', 'OBSW.md'), `---\nid: obs-watch--dup-key\ntitle: Board A disk\nstatus: doing\nclaim: ${ME} at=${T0} until=${at(600)}\n---\n\n## Goal\nfree the disk\n`);
   assert.equal(r.run(['policy', 'resolve', 'dup-key', '--by', ME, '--note', 'fixed on a']).status, 0, 'the holder of this episode\'s card resolves it');
   const resolvedLine = JSON.parse(fs.readFileSync(path.join(r.state, 'road-map-journal', 'service-policy-observations.jsonl'), 'utf8').trim().split('\n').at(-1));
   assert.equal(resolvedLine.board, fs.realpathSync(r.board), 'the resolution carries the board identity');
-  assert.match(resolvedLine.authority, /card obs-watch-dup-key/);
+  assert.match(resolvedLine.authority, /card obs-watch--dup-key/);
   const other = runOther(['policy', 'resolve', 'dup-key', '--by', STRANGER]);
   assert.equal(other.status, 2, 'board b\'s episode is untouched by board a\'s resolution');
   assert.match(other.stderr, /no authority/);
@@ -587,8 +587,8 @@ test('P5.57 review 2 a7: two routines with one key and two boards with one basen
   const fileS = escS.stdout.match(/proposal (\S+\.json)/)?.[1];
   assert.ok(fileW && fileS && fileW !== fileS, 'two routines with one key write two proposal files, no overwrite');
   assert.ok(fs.existsSync(fileW) && fs.existsSync(fileS), 'both proposals exist');
-  assert.match(fs.readFileSync(fileW, 'utf8'), /"key": "obs-watch-shared"/, 'the card identity carries the routine');
-  assert.match(fs.readFileSync(fileS, 'utf8'), /"key": "obs-second-shared"/);
+  assert.match(fs.readFileSync(fileW, 'utf8'), /"key": "obs-watch--shared"/, 'the card identity carries the routine');
+  assert.match(fs.readFileSync(fileS, 'utf8'), /"key": "obs-second--shared"/);
   const twin = twinBoard(r);
   assert.equal(path.basename(path.dirname(twin.board)), path.basename(path.dirname(r.board)), 'the two boards share the project basename; only their real paths differ');
   assert.notEqual(fs.realpathSync(twin.board), fs.realpathSync(r.board));
@@ -604,7 +604,7 @@ test('P5.57 review 2 a7: two routines with one key and two boards with one basen
   const fileT = escT.stdout.match(/proposal (\S+\.json)/)?.[1];
   assert.ok(fileT && ![fileW, fileS].includes(fileT) && fs.existsSync(fileT), 'the twin board writes its own proposal file');
   assert.match(fs.readFileSync(fileT, 'utf8'), /twin saw it/, 'the twin routes its own observation text');
-  assert.match(fs.readFileSync(fileT, 'utf8'), /"key": "obs-watch-shared"/, 'the twin card identity matches its own routine and key');
+  assert.match(fs.readFileSync(fileT, 'utf8'), /"key": "obs-watch--shared"/, 'the twin card identity matches its own routine and key');
   const again = twin.run(['policy', 'escalate', 'shared', '--title', 'Twin issue 2', '--roadmap', 'P4.12']);
   assert.equal(again.status, 2, 'the twin episode is routed exactly once, by its own escalation');
   assert.match(again.stderr, /already routed/);
@@ -649,7 +649,7 @@ test('P5.57 review: resolve needs authority over the episode — the holder of i
   // the card of another identity (the first implementation's obs-<key>) is not the card of this episode
   fs.writeFileSync(path.join(r.board, 'cards', 'OBSOLD.md'), `---\nid: obs-goal-key\ntitle: Free disk\nstatus: doing\nclaim: ${STRANGER} at=${T0} until=${at(600)}\n---\n\n## Goal\nfree the disk\n`);
   const foreign = r.run(['policy', 'resolve', 'goal-key', '--by', STRANGER]);
-  assert.equal(foreign.status, 2, 'a card that is not obs-watch-goal-key gives no authority over this episode');
+  assert.equal(foreign.status, 2, 'a card that is not obs-watch--goal-key gives no authority over this episode');
   assert.match(foreign.stderr, /no authority/);
   const viaMandate = r.run(['policy', 'resolve', 'goal-key', '--by', ME, '--mandate']);
   assert.equal(viaMandate.status, 0, viaMandate.stderr);
@@ -663,17 +663,18 @@ test('P5.57 review: resolve needs authority over the episode — the holder of i
   const road = r.run(['policy', 'resolve', 'road-key', '--by', STRANGER, '--mandate']);
   assert.equal(road.status, 2, 'a mandate that the problem was not routed to resolves nothing');
   assert.match(road.stderr, /no authority/);
-  fs.writeFileSync(path.join(r.board, 'cards', 'OBS.md'), `---\nid: obs-watch-road-key\ntitle: Watch the resolver\nstatus: doing\nclaim: ${STRANGER} at=${T0} until=${at(600)}\n---\n\n## Goal\nfix the resolver\n`);
+  fs.writeFileSync(path.join(r.board, 'cards', 'OBS.md'), `---\nid: obs-watch--road-key\ntitle: Watch the resolver\nstatus: doing\nclaim: ${STRANGER} at=${T0} until=${at(600)}\n---\n\n## Goal\nfix the resolver\n`);
   const holder = r.run(['policy', 'resolve', 'road-key', '--by', STRANGER]);
   assert.equal(holder.status, 0, holder.stderr);
-  assert.match(holder.stdout, /card obs-watch-road-key/);
+  assert.match(holder.stdout, /card obs-watch--road-key/);
   const repo = path.join(r.root, 'state-repo');
   fs.mkdirSync(repo, { recursive: true });
   assert.equal(spawnSync('git', ['init', '-q', repo]).status, 0);
   const repoState = path.join(repo, 'state');
   const runIn = (args, o = {}) => spawnSync(process.execPath, [SELF, ...args, '--board', r.board], { encoding: 'utf8', input: o.stdin, env: { ...process.env, ROADCTL_NOW: T0, XDG_STATE_HOME: repoState, ROADCTL_HOST: 'test', ROADCTL_REGISTRY: path.join(r.root, 'registry.json') } });
   assert.equal(runIn(['policy', 'observation', 'watch'], { stdin: JSON.stringify({ key: 'ledger-key', text: 'disk 97%' }) }).status, 0);
-  fs.writeFileSync(path.join(r.board, 'cards', 'OBSL.md'), `---\nid: obs-watch-ledger-key\ntitle: Free disk 3\nstatus: doing\nclaim: ${STRANGER} at=${T0} until=${at(600)}\n---\n\n## Goal\nfree the disk\n`);
+  assert.equal(runIn(['policy', 'escalate', 'ledger-key', '--title', 'Free disk 3', '--goal', 'G1']).status, 0, runIn(['policy', 'escalate', 'ledger-key', '--title', 'x', '--goal', 'G1']).stderr);
+  fs.writeFileSync(path.join(r.board, 'cards', 'OBSL.md'), `---\nid: obs-watch--ledger-key\ntitle: Free disk 3\nstatus: doing\nclaim: ${STRANGER} at=${T0} until=${at(600)}\n---\n\n## Goal\nfree the disk\n`);
   const noLedger = runIn(['policy', 'resolve', 'ledger-key', '--by', STRANGER]);
   assert.equal(noLedger.status, 1, 'a correction is written only together with its recorded development run');
   assert.match(noLedger.stderr, /development run cannot be recorded/);
