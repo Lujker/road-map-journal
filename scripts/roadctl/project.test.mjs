@@ -43,6 +43,11 @@ test('project review saves and shows an empty dated result', () => {
   assert.equal(review.sources.board, r.board);
   assert.deepEqual(review.findings, []);
   assert.deepEqual(r.json(['project', 'review', 'show']), review);
+  fs.appendFileSync(path.join(r.board, 'cards', 'A.md'), '- 2026-12-02 [worker] REPORT: did: checked | problem: unknown: disk: still open [run=r-123456789ab2 host=test]\n');
+  const updated = r.json(['project', 'review', 'run']);
+  assert.equal(updated.sources.changes.length, 1);
+  assert.ok(updated.findings.some((x) => x.key === 'disk'));
+  assert.deepEqual(r.json(['project', 'review', 'run']).sources.changes, []);
 });
 
 test('routine diagnostics agree across next, show, list and project snapshot', () => {

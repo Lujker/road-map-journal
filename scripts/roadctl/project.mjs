@@ -10,7 +10,7 @@ import { boardCardSelection, portfolioSelection } from './portfolio.mjs';
 import { serveLiveness } from './serve.mjs';
 import { readRuns, readJsonl, ledgerPaths, hostName } from './run-store.mjs';
 import { readConductor } from './launch.mjs';
-import { stateDir } from './state.mjs';
+import { acquireLock, stateDir } from './state.mjs';
 
 export const PROJECT_SNAPSHOT_VERSION = 1;
 const sha = (value) => `sha256-v1:${crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex')}`;
@@ -132,11 +132,20 @@ async function command(ctx) {
   if (sub === 'review' && args.length === 3 && ['run', 'show'].includes(args[2])) {
     const file = path.join(stateDir(env), 'project-reviews', `${crypto.createHash('sha256').update(fs.realpathSync(board.dir)).digest('hex')}.json`);
     if (args[2] === 'run') {
-      const snapshot = projectSnapshot(board, { api, env, consumer: 'review', since: flags.since });
-      const review = { review: 1, project: snapshot.project, generated: snapshot.generated, sources: { board: board.dir, cursor: snapshot.cursor }, findings: [] };
+      const lock = acquireLock(`${file}.lock`, { staleMs: 30000, waitMs: 3000, strict: true });
+      if (!lock.ok) throw new Error(`project review lock: ${lock.reason}`);
+      try {
+      const previous = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null;
+      const baseline = projectSnapshot(board, { api, env, consumer: 'review', since: flags.since ?? previous?.sources.cursor.next });
+      const snapshot = !previous && !flags.since ? projectSnapshot(board, { api, env, consumer: 'review', since: baseline.cursor.next }) : baseline;
+      const changed = new Set(snapshot.changes.map((event) => `${event.kind}:${event.target}`));
+      const review = { review: 1, project: snapshot.project, generated: snapshot.generated, sources: { board: board.dir, cursor: snapshot.cursor, changes: snapshot.changes }, findings: snapshot.problems.filter((problem) => changed.has(problem.source)) };
       fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.writeFileSync(file, `${JSON.stringify(review, null, 2)}\n`);
+      const tmp = `${file}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, `${JSON.stringify(review, null, 2)}\n`);
+      fs.renameSync(tmp, file);
       out(JSON.stringify(review, null, 2));
+      } finally { lock.release(); }
     } else {
       if (!fs.existsSync(file)) throw new Error('no saved project review');
       out(fs.readFileSync(file, 'utf8').trimEnd());
