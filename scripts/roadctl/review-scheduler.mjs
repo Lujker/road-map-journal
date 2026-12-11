@@ -34,3 +34,9 @@ export function appendReview(queue, review) {
   }
   return { version: 1, cursor: review.sources.cursor.next, pending: [...changes.values()], findings: [...findings.values()], last_scan: review.generated, last_model: queue?.last_model ?? null, review };
 }
+
+// A supervisor can finish just before the conductor exits. The saved token acknowledges only its own batch.
+export function acknowledgeReview(queue, analysis) {
+  if (!queue?.attempt || queue.attempt !== analysis?.token || queue.cursor !== analysis.cursor) return queue;
+  return { ...queue, attempt: null, pending: [], findings: [], last_model: analysis.generated };
+}

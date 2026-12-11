@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { appendReview, readReviewQueue, saveReviewQueue } from './review-scheduler.mjs';
+import { acknowledgeReview, appendReview, readReviewQueue, saveReviewQueue } from './review-scheduler.mjs';
 
 test('scheduled cursor and pending batch survive restart together and deduplicate', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'review-queue-'));
@@ -13,6 +13,10 @@ test('scheduled cursor and pending batch survive restart together and deduplicat
     const review = { generated: '2026-01-01T00:00:00Z', sources: { cursor: { next: 'cursor-1' }, changes: [{ id: 'one' }] }, findings: [{ id: 'problem', key: 'urgent', evidence: [{ id: 'one' }] }] };
     saveReviewQueue(board, env, appendReview(null, review));
     const recovered = readReviewQueue(board, env);
+    const interrupted = { ...recovered, attempt: 'model-run' };
+    const result = { cursor: recovered.cursor, token: 'model-run', generated: review.generated };
+    assert.deepEqual(acknowledgeReview(interrupted, result).pending, []);
+    assert.deepEqual(acknowledgeReview(interrupted, { ...result, token: 'other' }), interrupted);
     assert.equal(recovered.cursor, 'cursor-1'); assert.equal(recovered.pending.length, 1);
     const next = appendReview(recovered, { ...review, sources: { cursor: { next: 'cursor-2' }, changes: [{ id: 'one' }, { id: 'two' }] } });
     saveReviewQueue(board, env, next);
