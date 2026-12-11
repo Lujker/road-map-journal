@@ -9,8 +9,9 @@ import sqlite3
 import subprocess
 import tempfile
 
-from codex_model import AGENT, EFFORT, MODEL, MODEL_LABEL
+from codex_model import AGENT, EFFORT, MODEL, MODEL_LABEL, CodexModel
 from continuity import prepare
+from host_capabilities import host_capabilities
 from workspace_records import lookup, workspace_root
 from worker import bind_project, status as worker_receipts
 from pathlib import Path
@@ -236,6 +237,8 @@ class Engine:
                     'workspace_access': 'read-only records', 'entry_points': ['README.md', 'START-HERE.md']}
                 if getattr(self.model, 'continuity_enabled', False):
                     audit = {'reason': 'first native session', 'model': MODEL, 'effort': EFFORT}
+                if isinstance(self.model, CodexModel):
+                    self.model.turn_usage.clear()
                 rotation = prepare(c, conversation_id, self.model, native, model_context, self.progress, audit)
                 if rotation:
                     model_context['handoff'] = json.loads(rotation[1])
@@ -259,6 +262,9 @@ class Engine:
                             value = self._portfolio_status() if action == 'portfolio_status' else lookup(action, result)
                         except (ValueError, OSError, subprocess.SubprocessError) as exc:
                             value = {'error': f'Записи недоступны ({type(exc).__name__}). Проверьте путь или уточните запрос.'}
+                    elif action == 'host_capabilities':
+                        self.progress('🧰 Проверяю skills и настройки MCP на хосте')
+                        value = host_capabilities()
                     elif action == 'project_status':
                         name = result.get('project') or current_project
                         if name is None or (isinstance(name, str) and (name == current_project or name.casefold() in text.casefold() or name == Path(self.project).name)):
@@ -377,6 +383,12 @@ class Engine:
             if len(response) > 3000:
                 response = self._output(response)
             if audit is not None:
+                if isinstance(self.model, CodexModel):
+                    usages = self.model.turn_usage
+                    audit['usage'] = {key: (sum(usage[key] for usage in usages)
+                                            if usages and all(isinstance(usage, dict) and type(usage.get(key)) is int
+                                                              and usage[key] >= 0 for usage in usages) else None)
+                                      for key in ('input_tokens', 'cached_input_tokens', 'output_tokens')}
                 mode = 'handoff' if rotation else ('resume' if previous_native else 'start')
                 c.execute('INSERT INTO session_transitions VALUES (?,?,?,?,?,?,?)',
                           (conversation_id, channel, message_id, previous_native, native, mode, json.dumps(audit)))

@@ -1,14 +1,44 @@
 import json
 import subprocess
+import sqlite3
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
 from codex_model import CodexModel, EFFORT, MODEL, MODEL_LABEL
+from engine import Engine
 
 
 class ModelIdentityTest(unittest.TestCase):
+    def test_usage_covers_handoff_and_reads_with_missing_cache_unknown(self):
+        session, fresh = str(uuid4()), str(uuid4())
+        responses = [
+            ({'action': 'reply', 'reply': 'one'}, session, {'input_tokens': 10, 'cached_input_tokens': 4, 'output_tokens': 2}),
+            ({'action': 'reply', 'reply': json.dumps({'goal': 'goal', 'decisions': [], 'open_items': '', 'sources': ''})}, session, {'input_tokens': 20, 'cached_input_tokens': 5, 'output_tokens': 3}),
+            ({'action': 'workspace_list', 'path': 'projects'}, fresh, {'input_tokens': 30, 'output_tokens': 4}),
+            ({'action': 'reply', 'reply': 'done'}, fresh, {'input_tokens': 40, 'cached_input_tokens': 7, 'output_tokens': 5}),
+        ]
+
+        def run(argv, **kwargs):
+            reply, native, usage = responses.pop(0)
+            Path(argv[argv.index('-o') + 1]).write_text(json.dumps(reply))
+            events = [{'type': 'thread.started', 'thread_id': native}, {'type': 'turn.completed', 'usage': usage}]
+            return subprocess.CompletedProcess(argv, 0, '\n'.join(map(json.dumps, events)))
+
+        with tempfile.TemporaryDirectory() as directory, patch('codex_model.subprocess.run', side_effect=run), patch('continuity.TURN_LIMIT', 1), patch('engine.lookup', return_value=[]):
+            db = str(Path(directory) / 'db')
+            engine = Engine(db, directory, CodexModel())
+            engine._road = lambda *args: []
+            engine.handle('tui', 'owner', '1', 'hello', 'source:1')
+            engine.handle('tui', 'owner', '2', 'next', 'source:2')
+            with sqlite3.connect(db) as connection:
+                rows = connection.execute('SELECT mode,basis FROM session_transitions ORDER BY rowid').fetchall()
+            self.assertEqual(json.loads(rows[0][1])['usage'], {'input_tokens': 10, 'cached_input_tokens': 4, 'output_tokens': 2})
+            self.assertEqual(rows[1][0], 'handoff')
+            self.assertEqual(json.loads(rows[1][1])['usage'], {'input_tokens': 90, 'cached_input_tokens': None, 'output_tokens': 12})
+
     def test_new_and_resumed_calls_use_displayed_profile(self):
         session = str(uuid4())
 
