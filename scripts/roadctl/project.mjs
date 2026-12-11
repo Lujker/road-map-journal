@@ -10,6 +10,7 @@ import { boardCardSelection, portfolioSelection } from './portfolio.mjs';
 import { serveLiveness } from './serve.mjs';
 import { readRuns, readJsonl, ledgerPaths, hostName } from './run-store.mjs';
 import { readConductor } from './launch.mjs';
+import { stateDir } from './state.mjs';
 
 export const PROJECT_SNAPSHOT_VERSION = 1;
 const sha = (value) => `sha256-v1:${crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex')}`;
@@ -128,6 +129,20 @@ async function command(ctx) {
   if (flags.all && typeof flags.since === 'string' && flags.since.startsWith('events-v1:')) throw new Error('a cursor belongs to one board; query it without --all');
   const boards = flags.all && sub === 'snapshot' ? loadBoards(flags, env, api, (message) => ctx.io.err(`${message}\n`)) : [api.loadBoard(dir)];
   const board = boards[0];
+  if (sub === 'review' && args.length === 3 && ['run', 'show'].includes(args[2])) {
+    const file = path.join(stateDir(env), 'project-reviews', `${crypto.createHash('sha256').update(fs.realpathSync(board.dir)).digest('hex')}.json`);
+    if (args[2] === 'run') {
+      const snapshot = projectSnapshot(board, { api, env, consumer: 'review', since: flags.since });
+      const review = { review: 1, project: snapshot.project, generated: snapshot.generated, sources: { board: board.dir, cursor: snapshot.cursor }, findings: [] };
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, `${JSON.stringify(review, null, 2)}\n`);
+      out(JSON.stringify(review, null, 2));
+    } else {
+      if (!fs.existsSync(file)) throw new Error('no saved project review');
+      out(fs.readFileSync(file, 'utf8').trimEnd());
+    }
+    return 0;
+  }
   if (sub === 'snapshot') {
     if (args.length !== 2) throw new Error('usage: roadctl project snapshot [--consumer NAME] [--since ISO_OR_CURSOR] [--view skill|telegram|tui] --json');
     let check = null;

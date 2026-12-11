@@ -35,6 +35,16 @@ function rig() {
 
 const bytes = (dir) => fs.readdirSync(dir, { recursive: true, withFileTypes: true }).filter((x) => x.isFile()).map((x) => { const file = path.join(x.parentPath ?? x.path, x.name); return [path.relative(dir, file), fs.readFileSync(file, 'utf8')]; }).sort();
 
+test('project review saves and shows an empty dated result', () => {
+  const r = rig();
+  assert.notEqual(r.run(['project', 'review', 'show']).status, 0);
+  const review = r.json(['project', 'review', 'run']);
+  assert.ok(Number.isFinite(Date.parse(review.generated)));
+  assert.equal(review.sources.board, r.board);
+  assert.deepEqual(review.findings, []);
+  assert.deepEqual(r.json(['project', 'review', 'show']), review);
+});
+
 test('routine diagnostics agree across next, show, list and project snapshot', () => {
   const r = rig();
   r.env.ROADCTL_NOW = '2026-12-02T08:00:00Z';
