@@ -156,6 +156,10 @@ Local continuity trial (P5.36): Codex and DSH recovered the updated owner decisi
 
 Real-dialogue handoff trial (P5.36): retrieval restored metric labels lost in a short handoff, but a summary misattributed a suggested threshold to the owner. Preserve decision status, author and source, verify disputed claims against the original turn, and include handoff generation in cost comparisons.
 
+**Continuity acceptance before the pilot.** Use the P5.57 interruption as the P5.63 → P5.64 fixture. Stop a worker after edits and before commit/report. Resume from a fresh chat after checking the latest owner instruction, assignment and claim, worktree diff, revision and test evidence. Preserve unfinished work and surface disagreements between the report and board. In P5.64 exercise the minimum conversation path from P5.36 before pilot entry: one free question, one confirmed assignment and one clarification after adapter restart across Telegram and TUI. Keep clarification receipt distinct from worker acknowledgement, including with two active assignments and duplicate delivery. After compaction or a harness switch, recover an owner's decision with its author, status and original turn, or report that confirmation is missing.
+
+During P5.62 reviews and the P5.18 pilot, record owner restatements, repeated completed steps and elapsed time to the first useful action after resumption. Compare resume and fresh sessions per harness including handoff creation and available cache telemetry. Start with roadctl records, native session IDs and the tested local SQLite queue pattern. Reference large outputs by artifact, revision and excerpt. Revisit full-text or semantic recall, a memory service, a graph, another orchestration framework or a background summarizer after the pilot against concrete unanswered questions and measured costs.
+
 ### Delivery stages (2026-12-10)
 
 | Stage | State | Deliverables |
