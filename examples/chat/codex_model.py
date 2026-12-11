@@ -70,7 +70,8 @@ class CodexModel:
                 if personal else INSTRUCTIONS)
             prompt = instructions + json.dumps({'owner_message': text, 'context': context}, ensure_ascii=False)
             result = subprocess.run(cmd, input=prompt,
-                cwd=Path.home() if personal else directory, env=env, text=True, capture_output=True, timeout=180)
+                cwd=Path.home() if personal else directory, env=env, text=True, capture_output=True,
+                timeout=None if personal else 180)
             if result.returncode:
                 raise RuntimeError(f'Codex conversation failed (exit {result.returncode})')
             session_id = native_session_id

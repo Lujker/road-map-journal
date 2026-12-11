@@ -15,6 +15,7 @@ class ModelIdentityTest(unittest.TestCase):
     def test_personal_uses_normal_config_and_treats_output_as_text(self):
         session = str(uuid4())
         def run(argv, **kwargs):
+            self.assertIsNone(kwargs['timeout'])
             self.assertNotIn('--ignore-user-config', argv)
             self.assertNotIn('--ignore-rules', argv)
             self.assertEqual(argv[argv.index('-m') + 1], MODEL)
@@ -32,6 +33,7 @@ class ModelIdentityTest(unittest.TestCase):
     def test_personal_summary_remains_restricted(self):
         session = str(uuid4())
         def run(argv, **kwargs):
+            self.assertEqual(kwargs['timeout'], 180)
             self.assertIn('--ignore-user-config', argv)
             self.assertIn('read-only', argv)
             self.assertIn('shell_tool', argv)
