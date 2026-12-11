@@ -48,6 +48,10 @@ test('project review saves and shows an empty dated result', () => {
   assert.equal(updated.sources.changes.length, 1);
   assert.ok(updated.findings.some((x) => x.key === 'disk'));
   assert.deepEqual(r.json(['project', 'review', 'run']).sources.changes, []);
+  fs.appendFileSync(path.join(r.board, 'cards', 'A.md'), '- 2026-12-02 [worker] continuity {"owner_restatements":1,"repeated_steps":0,"resumed_at":"2026-12-02T08:00:00Z","first_action_at":"2026-12-02T08:01:30Z"}\n');
+  const continuity = r.json(['project', 'review', 'run']).continuity;
+  assert.equal(continuity.summary.owner_restatements, 1);
+  assert.equal(continuity.observations[0].first_action_seconds, 90);
 });
 
 test('routine diagnostics agree across next, show, list and project snapshot', () => {

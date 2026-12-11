@@ -11,6 +11,7 @@ import { serveLiveness } from './serve.mjs';
 import { readRuns, readJsonl, ledgerPaths, hostName } from './run-store.mjs';
 import { readConductor } from './launch.mjs';
 import { acquireLock, stateDir } from './state.mjs';
+import { reviewContinuity } from './review-continuity.mjs';
 
 export const PROJECT_SNAPSHOT_VERSION = 1;
 const sha = (value) => `sha256-v1:${crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex')}`;
@@ -135,16 +136,17 @@ async function command(ctx) {
       const lock = acquireLock(`${file}.lock`, { staleMs: 30000, waitMs: 3000, strict: true });
       if (!lock.ok) throw new Error(`project review lock: ${lock.reason}`);
       try {
-      const previous = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null;
-      const baseline = projectSnapshot(board, { api, env, consumer: 'review', since: flags.since ?? previous?.sources.cursor.next });
-      const snapshot = !previous && !flags.since ? projectSnapshot(board, { api, env, consumer: 'review', since: baseline.cursor.next }) : baseline;
-      const changed = new Set(snapshot.changes.map((event) => `${event.kind}:${event.target}`));
-      const review = { review: 1, project: snapshot.project, generated: snapshot.generated, sources: { board: board.dir, cursor: snapshot.cursor, changes: snapshot.changes }, findings: snapshot.problems.filter((problem) => changed.has(problem.source)) };
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      const tmp = `${file}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, `${JSON.stringify(review, null, 2)}\n`);
-      fs.renameSync(tmp, file);
-      out(JSON.stringify(review, null, 2));
+        const previous = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null;
+        const baseline = projectSnapshot(board, { api, env, consumer: 'review', since: flags.since ?? previous?.sources.cursor.next });
+        const snapshot = !previous && !flags.since ? projectSnapshot(board, { api, env, consumer: 'review', since: baseline.cursor.next }) : baseline;
+        const changed = new Set(snapshot.changes.map((event) => `${event.kind}:${event.target}`));
+        const entries = [...(board.cards ?? []), ...(board.routines ?? [])].flatMap((item) => (item.log ?? []).map((line) => line.text));
+        const review = { review: 1, project: snapshot.project, generated: snapshot.generated, sources: { board: board.dir, cursor: snapshot.cursor, changes: snapshot.changes }, findings: snapshot.problems.filter((problem) => changed.has(problem.source)), continuity: reviewContinuity(entries) };
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        const tmp = `${file}.${process.pid}.tmp`;
+        fs.writeFileSync(tmp, `${JSON.stringify(review, null, 2)}\n`);
+        fs.renameSync(tmp, file);
+        out(JSON.stringify(review, null, 2));
       } finally { lock.release(); }
     } else {
       if (!fs.existsSync(file)) throw new Error('no saved project review');
@@ -176,4 +178,4 @@ async function command(ctx) {
   throw new Error('usage: roadctl project snapshot | project propose FILE');
 }
 
-export default { name: 'project', commands: { project: { group: 'Look', effect: 'read', hidden: true, summary: 'canonical project snapshot and typed proposal preview', purpose: 'Read project status or preview a typed request. --check explicitly refreshes the named agent limits without starting a task.', usage: ['roadctl project snapshot [--all] [--agent AGENT --check] --json', 'roadctl project snapshot --agent AGENT --consumer telegram --since ISO_OR_CURSOR --view telegram --json', 'roadctl project propose FILE --json'], flags: [['--all', 'read all known project boards'], ['--check', 'refresh the named agent limits, without starting tasks'], ['--diagnostics', 'include trigger timing for every-only routines'], ['--agent NAME', 'executor whose START permissions the portfolio snapshot evaluates'], ['--consumer NAME', 'independent caller cursor name'], ['--since ISO_OR_CURSOR', 'closed and delivered history after this time'], ['--view NAME', 'skill, telegram or tui projection']], examples: ['roadctl project snapshot --agent orchestrator@host --consumer session --view skill --json'], changes: 'Only --check may update the local limits cache; action gates are separate commands.', exits: '0 success; 2 invalid input', run: command } } };
+export default { name: 'project', commands: { project: { group: 'Look', effect: 'write', hidden: true, summary: 'project snapshot, local review and typed proposal preview', purpose: 'Read project status or preview a typed request. --check explicitly refreshes the named agent limits without starting a task.', usage: ['roadctl project snapshot [--all] [--agent AGENT --check] --json', 'roadctl project snapshot --agent AGENT --consumer telegram --since ISO_OR_CURSOR --view telegram --json', 'roadctl project propose FILE --json', 'roadctl project review run|show --json'], flags: [['--all', 'read all known project boards'], ['--check', 'refresh the named agent limits, without starting tasks'], ['--diagnostics', 'include trigger timing for every-only routines'], ['--agent NAME', 'executor whose START permissions the portfolio snapshot evaluates'], ['--consumer NAME', 'independent caller cursor name'], ['--since ISO_OR_CURSOR', 'closed and delivered history after this time'], ['--view NAME', 'skill, telegram or tui projection']], examples: ['roadctl project snapshot --agent orchestrator@host --consumer session --view skill --json'], changes: 'Review run saves local state; --check may update the local limits cache; action gates are separate commands.', exits: '0 success; 2 invalid input', run: command } } };
