@@ -1,12 +1,16 @@
 """Durable conversation turns shared by local chat adapters."""
 import fcntl
 import hashlib
+import platform
+import os
 import json
 import re
 import sqlite3
 import subprocess
 import tempfile
 
+from codex_model import MODEL
+from workspace_records import lookup, workspace_root
 from worker import bind_project, status as worker_receipts
 from pathlib import Path
 
@@ -25,6 +29,24 @@ class Engine:
     def _road(self, *args):
         result = subprocess.run(['node', str(self.cli), 'assignment', *args], cwd=self.project, text=True, capture_output=True, check=True)
         return json.loads(result.stdout)
+
+    def _portfolio_status(self):
+        # The full set of snapshots can exceed the CLI pipe buffer on exit.
+        with tempfile.TemporaryFile() as output:
+            subprocess.run(['node', str(self.cli), 'project', 'snapshot', '--all',
+                            '--consumer', 'owner-chat', '--json'], cwd=self.project,
+                           stdout=output, stderr=subprocess.PIPE, check=True)
+            output.seek(0)
+            boards = json.load(output)
+        rows = []
+        for board in boards:
+            active = board['active']
+            rows.append({'project': board['project'],
+                         'doing': [c['title'] for c in active if c['status'] == 'doing'],
+                         'review': sum(c['status'] == 'review' for c in active),
+                         'blocked': sum(c['status'] == 'blocked' for c in active),
+                         'next': [c['title'] for c in board['next'][:2]]})
+        return rows
 
     def _project_status(self, name):
         if name is not None and (not isinstance(name, str) or not re.fullmatch(r'[\w][\w. -]{0,127}', name)):
@@ -187,11 +209,22 @@ class Engine:
                 model_context = {'history': history, 'pending': pending, 'source': source, 'channel': channel,
                                  'assignments': assignments, 'project': current_project, 'card': current_card,
                                  'selected_assignment': selected[0] if selected else None, 'reads': []}
+                model_context['runtime'] = {
+                    'role': 'Road-map Journal owner chat', 'harness': 'Codex CLI', 'model': MODEL,
+                    'host': platform.node(), 'os': platform.system(), 'kernel': platform.release(),
+                    'distribution': os.getenv('WSL_DISTRO_NAME'), 'service_checkout': str(self.cli.parents[1]),
+                    'channel': channel, 'bound_project': self.project, 'workspace': str(workspace_root()),
+                    'workspace_access': 'read-only records', 'entry_points': ['README.md', 'START-HERE.md']}
                 result, native = self.model(text, model_context, native)
-                for _ in range(4):
+                for read_index in range(8):
                     action = result.get('action')
                     value = None
-                    if action == 'project_status':
+                    if action in ('workspace_list', 'workspace_search', 'workspace_read', 'portfolio_status'):
+                        try:
+                            value = self._portfolio_status() if action == 'portfolio_status' else lookup(action, result)
+                        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+                            value = {'error': f'Записи недоступны ({type(exc).__name__}). Проверьте путь или уточните запрос.'}
+                    elif action == 'project_status':
                         name = result.get('project') or current_project
                         if name is None or (isinstance(name, str) and (name == current_project or name.casefold() in text.casefold() or name == Path(self.project).name)):
                             value = self._project_status(None if name == Path(self.project).name else name)
@@ -233,7 +266,7 @@ class Engine:
                     if len(encoded) > 8000:
                         value = encoded[:8000] + '…'
                     model_context['reads'].append({'action': action, 'result': value})
-                    model_context.update(project=current_project, card=current_card)
+                    model_context.update(project=current_project, card=current_card, reads_remaining=7 - read_index)
                     result, native = self.model(text, model_context, native)
                     if result.get('action') in ('propose', 'propose_instruction', 'confirm'):
                         result = {'action': 'reply', 'reply': 'Уточните действие отдельным сообщением.'}

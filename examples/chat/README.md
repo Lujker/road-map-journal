@@ -28,7 +28,9 @@ displayed confirmation text.
 
 Telegram and the terminal share the same local conversation. SQLite stores
 processed turns, replies, pending confirmations, the native Codex session ID,
-and Telegram delivery state. The current project and card carry across the two adapters. The bot resumes that ID and supplies a bounded
+and Telegram delivery state. The owner can ask for workspace records by path, search text notes, list project directories, and compare the current local boards. Workspace reads are limited to the configured agent-workspace; they do not enable writes or follow symlinks. The runtime supplies the assistant role, actual host, bound project and channel.
+
+The current project and card carry across the two adapters. The bot resumes that ID and supplies a bounded
 window of recent completed turns. It has no application-level automatic summary,
 new-session handoff, or semantic memory index.
 

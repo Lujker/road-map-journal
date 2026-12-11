@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -88,6 +89,17 @@ class EngineTest(unittest.TestCase):
         token = proposal.rsplit(' ', 1)[-1]
         self.engine.handle('tui', 'owner', '3', 'подтверждаю ' + token, 'tui:3')
         self.assertEqual(self.road[-1], ('instruct', target, '--by', 'owner', '--source', 'telegram:2', '--note', 'Новая деталь'))
+
+    def test_workspace_question_grounded_in_records_and_runtime(self):
+        path = Path(self.tmp.name) / 'portfolio.md'
+        path.write_text('Решение владельца на сегодня')
+        self.responses.extend([{'action': 'workspace_read', 'path': path.name}, {'action': 'reply', 'reply': 'Готово'}])
+        with patch.dict(os.environ, {'ROADCTL_WORKSPACE': self.tmp.name}):
+            self.engine.handle('telegram', 'owner', '1', 'Что записано в portfolio.md?', 's:1')
+        context = self.calls[-1][1]
+        self.assertEqual(context['reads'][0]['result']['items'][0]['text'], path.read_text())
+        self.assertEqual(context['runtime']['workspace'], self.tmp.name)
+        self.assertEqual(context['runtime']['channel'], 'telegram')
 
     def test_four_reads_then_answer_and_reject_write_after_read(self):
         self.responses.extend([{'action': 'list'}] * 4 + [{'action': 'reply', 'reply': 'Готово'}])
