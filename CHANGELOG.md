@@ -4,6 +4,8 @@ Skill versions follow `metadata.version` in `skills/road-map-journal/SKILL.md`. 
 
 ## Unreleased
 
+- P5.31: the core release candidate identifies itself as roadctl 0.20.0-rc1. Board version comparison ignores the prerelease suffix, so boards requiring 0.20.0 remain compatible.
+
 - P5.63 connects saved always-on assignments to board status, fresh-session recovery and project takeover. A saved assignment can be read while its executor is offline.
 
 - P5.62 adds saved project reviews, scheduled scans, journal continuity measurements and owner or mandate routing for findings. Use `roadctl project review settings` to inspect the local configuration.

@@ -69,6 +69,7 @@ test('parseVersion and compareVersions are tolerant: v prefix, missing parts, pr
   assert.equal(compareVersions('0.10.0', '0.2.0'), 1);
   assert.equal(compareVersions('1', '1.0.0'), 0);
   assert.equal(compareVersions('v0.2', '0.2.0-beta'), 0);
+  assert.equal(compareVersions('0.20.0-rc1', '0.20.0'), 0);
   assert.equal(compareVersions('0.2.0', 'banana'), null);
   assert.notEqual(parseVersion(VERSION), null, 'the version of roadctl itself is readable by the comparison');
 });
@@ -79,6 +80,7 @@ test('boardRequires: an older copy (version parameter) is refused with a one-lin
   assert.doesNotMatch(older, /\n/);
   assert.equal(boardRequires({ requires: '0.3.0' }, '0.3.0'), null);
   assert.equal(boardRequires({ requires: '0.3.0' }, '0.10.0'), null);
+  assert.equal(boardRequires({ requires: '0.20.0' }, VERSION), null);
   assert.equal(boardRequires({ requires: '0.10.0' }, '0.9.9') !== null, true);
   assert.equal(boardRequires({ requires: 1 }, '0.9.0') !== null, true, 'a JSON number is read as a version too');
   assert.equal(boardRequires({}, '0.0.1'), null, 'a board without requires is never refused (old boards behave as before)');
@@ -226,7 +228,7 @@ test('P5.57: a board that requires 0.20.0 refuses a copy without the service-pol
   fs.rmSync(path.join(dir, 'roadctl', 'service-policy.mjs'));
   fs.rmSync(path.join(dir, 'roadctl', 'service-policy.test.mjs'), { force: true });
   const index = path.join(dir, 'roadctl', 'index.mjs');
-  fs.writeFileSync(index, fs.readFileSync(index, 'utf8').replace("import servicePolicy from './service-policy.mjs';\n", '').replace(', takeover, servicePolicy]', ', takeover]'));
+  fs.writeFileSync(index, fs.readFileSync(index, 'utf8').replace("import servicePolicy from './service-policy.mjs';\n", '').replace(', servicePolicy,', ','));
   const r = rig();
   r.routine('my-app');
   r.setRequires('my-app', '0.20.0');
