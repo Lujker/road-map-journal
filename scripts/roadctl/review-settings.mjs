@@ -1,0 +1,50 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { acquireLock, stateDir } from './state.mjs';
+
+const defaults = { enabled: false, profile: null, model: null, host: null, every: '1d', urgent: [], periodic: false };
+function location(board, env) {
+  const dir = fs.realpathSync(board.dir);
+  const projects = path.dirname(path.dirname(dir));
+  const workspace = path.basename(projects) === 'projects' ? projects : env.ROADCTL_WORKSPACE || projects;
+  const tag = crypto.createHash('sha256').update(path.resolve(workspace)).digest('hex');
+  return { dir, file: path.join(stateDir(env), 'project-reviews', tag + '.settings.json') };
+}
+function read(file) {
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); }
+  catch (error) { if (error.code === 'ENOENT') return { common: {}, boards: {} }; throw error; }
+}
+function effective(data, dir) {
+  return { ...defaults, ...data.common, ...data.boards[dir], sources: ['board', 'plan', 'journal'], inherited: !Object.hasOwn(data.boards[dir] ?? {}, 'enabled') };
+}
+export function reviewSettings(board, env) {
+  const { dir, file } = location(board, env);
+  return effective(read(file), dir);
+}
+export function setReviewSettings(board, env, { all = false, ...options }) {
+  const patch = Object.fromEntries(Object.entries(options).filter(([, value]) => value !== undefined));
+  for (const [key, value] of Object.entries(patch)) {
+    if (!Object.hasOwn(defaults, key)) throw new Error('unknown review setting: ' + key);
+    if (['periodic', 'enabled'].includes(key) && typeof value !== 'boolean') throw new Error(key + ' must be boolean');
+    if (['profile', 'model', 'host'].includes(key) && !(typeof value === 'string' && /^[a-z0-9][a-z0-9@._:/-]{0,127}$/i.test(value))) throw new Error('invalid review ' + key);
+    if (key === 'urgent' && !(Array.isArray(value) && value.every(item => typeof item === 'string' && /^[a-z0-9._:-]{1,128}$/i.test(item)))) throw new Error('invalid urgent review keys');
+    if (key === 'every') {
+      const match = /^(\d+)(m|h|d)$/.exec(value);
+      const minutes = match && Number(match[1]) * { m: 1, h: 60, d: 1440 }[match[2]];
+      if (minutes < 5 || minutes > 43200) throw new Error('review interval must be between 5m and 30d');
+    }
+  }
+  const { dir, file } = location(board, env);
+  const lock = acquireLock(file + '.lock', { strict: true, staleMs: 30000, waitMs: 5000 });
+  if (!lock.ok) throw new Error('review settings lock: ' + lock.reason);
+  const tmp = file + '.' + process.pid + '.tmp';
+  try {
+    const data = read(file);
+    if (all) Object.assign(data.common, patch);
+    else data.boards[dir] = { ...data.boards[dir], ...patch };
+    fs.writeFileSync(tmp, JSON.stringify(data) + '\n', { mode: 0o600 });
+    fs.renameSync(tmp, file);
+    return effective(data, dir);
+  } finally { fs.rmSync(tmp, { force: true }); lock.release(); }
+}
