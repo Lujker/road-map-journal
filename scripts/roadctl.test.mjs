@@ -1241,7 +1241,7 @@ test('P5.61: takeover requires the version that understands its gate', () => {
   assert.equal(fs.existsSync(path.join(legacy.bd(legacy.a), 'takeover.json')), false);
   const p = pair({ takeover: true }), old = path.join(p.base, 'old');
   fs.mkdirSync(old);
-  fs.writeFileSync(path.join(old, 'roadctl.mjs'), fs.readFileSync(SELF, 'utf8').replace("export const VERSION = '0.20.0';", "export const VERSION = '0.19.0';"));
+  fs.writeFileSync(path.join(old, 'roadctl.mjs'), fs.readFileSync(SELF, 'utf8').replace(/^export const VERSION = '[^']+';/m, "export const VERSION = '0.19.0';"));
   fs.cpSync(path.join(here, 'roadctl'), path.join(old, 'roadctl'), { recursive: true });
   const result = spawnSync(process.execPath, [path.join(old, 'roadctl.mjs'), 'tick', '--as', CODEX, '--no-pull', '--board', p.bd(p.a)], { cwd: p.a, encoding: 'utf8', env: { ...process.env, ...env, XDG_STATE_HOME: path.join(p.base, 'old-state') } });
   assert.match(result.stdout, /requires roadctl 0\.20\.0 or newer/);

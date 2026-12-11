@@ -111,3 +111,5 @@ node scripts/update-installed.mjs --apply                # the installed skill o
 ```
 
 Run `roadctl doctor` afterwards. Reinstalling can overwrite local edits; `update-installed.mjs` refuses to overwrite a locally modified skill copy, or a launcher it did not write, without `--force`.
+
+For the roadctl core RC, use the [operator acceptance runbook](../../../docs/rc-acceptance-runbook.md) in the source checkout for the two-host version check, short recovery checks and rollback.
