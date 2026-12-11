@@ -29,13 +29,16 @@ class Engine:
         text = json.dumps(value, ensure_ascii=False)
         if len(text) <= 3000:
             return text
+        return self._artifact(text) + '\nВыдержка: ' + text[:1000]
+
+    def _artifact(self, text):
         revision = hashlib.sha256(text.encode()).hexdigest()
         folder = Path(self.db + '.artifacts')
         folder.mkdir(mode=0o700, exist_ok=True)
         artifact = folder / (revision + '.json')
         artifact.write_text(text, encoding='utf-8')
         artifact.chmod(0o600)
-        return f'Артефакт: {artifact} revision sha256:{revision}\nВыдержка: {text[:1000]}'
+        return f'Артефакт: {artifact} revision sha256:{revision}'
 
     def _describe(self, item):
         assignment_id = item['id']
@@ -55,10 +58,17 @@ class Engine:
             summary.append('Получено исполнителем.' if acknowledged else 'Получение этой инструкции пока не подтверждено.')
         if receipts:
             last = receipts[-1]
-            summary.extend([f"Результат по {last['source']}: {last['result']}", f"Основание: {last['basis']}"])
+            summary.extend([f"Источник результата: {last['source']}", f"Результат: {last['result']}", f"Основание: {last['basis']}"])
         else:
             summary.append('Результат DSH пока не зарегистрирован.')
-        return '\n'.join(summary)
+        full = '\n'.join(summary)
+        if len(full) <= 2100:
+            return full
+        # Reserve a separate excerpt for every fact, including the result and its basis.
+        excerpts = [line if len(line) <= 180 else line[:179] + '…' for line in summary]
+        return '\n'.join(excerpts + [self._artifact(json.dumps(
+            {'assignment': item, 'worker_receipts': receipts}, ensure_ascii=False))])
+
 
     def handle(self, channel, conversation_id, message_id, text, source):
         with open(self.db + '.lock', 'a') as lock:

@@ -11,6 +11,22 @@ from engine import Engine
 
 
 class ConversationTest(unittest.TestCase):
+    def test_large_status_keeps_receipt_result_and_basis_visible(self):
+        with tempfile.TemporaryDirectory() as directory:
+            engine = Engine(Path(directory) / 'chat.db', directory, None)
+            instruction = {'source': 'telegram:7:5', 'text': 'x' * 500}
+            item = {'id': 'assignment', 'created': 'today', 'executor': 'worker',
+                    'outcome': 'y' * 500, 'instruction': instruction}
+            receipts = [{'source': instruction['source'], 'instruction': instruction['text'],
+                         'result': 'BLUE', 'basis': 'read fixture.txt ' + 'z' * 5000}]
+            with patch('engine.worker_receipts', return_value=receipts):
+                output = engine._describe(item)
+            for fact in ('Получено исполнителем', 'Результат: BLUE', 'Основание: read fixture.txt', 'sha256:'):
+                self.assertIn(fact, output)
+            self.assertLess(len(output), 3000)
+            artifact, = Path(engine.db + '.artifacts').glob('*.json')
+            self.assertEqual(json.loads(artifact.read_text())['worker_receipts'], receipts)
+
     def test_scoped_instruction_after_restart_and_repeated_confirmation(self):
         with tempfile.TemporaryDirectory() as directory:
             project = Path(directory)
