@@ -353,7 +353,7 @@ export function boardRequires(config, version = VERSION) {
   return null;
 }
 const WHO_REQUIRES = '0.14.0'; // the first roadctl that reads profiles and orchestrator/profile pairs in --as and --to
-const REQUIRES_MODULE = [['0.6.0', 'approval-hash'], ['0.8.0', 'mandate'], ['0.12.0', 'outcome-policy'], ['0.13.0', 'owner-questions'], ['0.15.0', 'rule-acceptance'], ['0.15.0', 'milestone'], ['0.17.0', 'course'], ['0.18.0', 'plan'], ['0.19.0', 'calendar'], ['0.20.0', 'takeover']]; // required modules for board format versions
+const REQUIRES_MODULE = [['0.6.0', 'approval-hash'], ['0.8.0', 'mandate'], ['0.12.0', 'outcome-policy'], ['0.13.0', 'owner-questions'], ['0.15.0', 'rule-acceptance'], ['0.15.0', 'milestone'], ['0.17.0', 'course'], ['0.18.0', 'plan'], ['0.19.0', 'calendar'], ['0.20.0', 'takeover'], ['0.20.0', 'service-policy']]; // required modules for board format versions
 
 const statusOf = (board, card) => {
   const s = card.header.status ?? '';
@@ -3796,11 +3796,13 @@ function routineFindings(r) {
 /** seam (P5.28): reasons a module gives for a routine that would not run: [{ text, lint, module }]. Called from routineRows, the one place `tick`, `routine list`, `status`, `brief`, `digest` and `lint` read. */
 function moduleRoutineReasons(board, r, ms, env, facts, reasons) {
   const out = [];
+  const waive = [];
   for (const h of MODULE_REG.callHook('routine-reasons', { board, routine: { file: `routines/${r.name}`, header: { ...r.header } }, facts, reasons: [...reasons], now: ms, env, api: moduleApi() })) {
     const lint = ['warning', 'error', 'none'].includes(h.value?.lint) ? h.value.lint : 'warning';
     for (const text of Array.isArray(h.value?.reasons) ? h.value.reasons : []) if (typeof text === 'string' && text.trim()) out.push({ text: sanitize(text, 100), lint, module: h.module, ...(h.value?.immediate === true ? { immediate: true } : {}) });
+    for (const w of Array.isArray(h.value?.waive) ? h.value.waive : []) if (typeof w === 'string' && w.trim()) waive.push(sanitize(w, 40)); // P5.57 a4: the only waivable gate is the hours window (an explicit night policy or an unexpired night override)
   }
-  return out;
+  return { reasons: out, waive };
 }
 
 /** The later of the routine's git last_run and the last quiet observation of this machine (observe --heartbeat); a bad git value is left for lint. */
@@ -3825,6 +3827,25 @@ const manualDueFile = (board, id, env) => path.join(tickStateDir(env), 'routine-
 
 let manualRunStore = null;
 try { manualRunStore = await import('./roadctl/run-store.mjs'); } catch (e) { if (e.code !== 'ERR_MODULE_NOT_FOUND') throw e; }
+let servicePolicyStore = null;
+try { servicePolicyStore = await import('./roadctl/service-policy.mjs'); } catch (e) { if (e.code !== 'ERR_MODULE_NOT_FOUND') throw e; } // P5.57: the approved fallbacks of a routine (a copy without the modules folder keeps the old single-agent rule)
+
+/**
+ * Who may record a run of this routine (P5.57 a2): its own agent, or an executor whose contract is pre-approved
+ * (`execution_contract`/`execution_fallbacks` with a matching `execution_approval` hash) or covered by an unexpired
+ * temporary fallback override. The matched fallback contract becomes the provenance of the run.
+ */
+function routineExecutor(r, as) {
+  const h = r.header;
+  if (h.agent === as) return { ok: true, primary: true };
+  const temp = servicePolicyStore?.fallbackOverride?.(h) ?? null;
+  const c = servicePolicyStore?.routineContracts ? servicePolicyStore.routineContracts(h) : null;
+  const hit = temp && temp.contract?.agent === as ? { contract: temp.contract, reason: `${temp.reason ?? 'temporary fallback'} (until ${temp.until})` } : (c?.ok ? c.fallbacks.find((f) => f.contract?.agent === as) : null);
+  if (hit) return { ok: true, fallback: true, contract: hit.contract, reason: hit.reason ?? 'approved fallback', expected: c?.ok ? c.primary : null };
+  const suffix = c?.ok && c.fallbacks.length ? ' (approved fallbacks exist; they run with the model and environment of their contract)' : '';
+  return { ok: false, reason: `only the routine's agent (${h.agent ?? '-'}) may record a run, not ${as}${suffix}` };
+}
+
 const manualRuns = (board, id, env) => manualRunStore ? [...manualRunStore.readRuns(env).values()].filter((r) => r.kind === 'routine' && r.project === path.basename(board.project) && r.id === id) : [];
 
 function withManualLock(board, id, env, fn) {
@@ -3847,9 +3868,13 @@ function requestRoutineDue(board, r, env, origin = 'manual') {
   });
 }
 
-function manualDue(board, id, lastRun, env) {
+function manualDue(board, id, lastRun, env, now = nowMs()) {
   try {
     const state = JSON.parse(fs.readFileSync(manualDueFile(board, id, env), 'utf8'));
+    if (state.v === 1 && state.until !== undefined) { // a run-once override always carries its expiry; the owner's plain `routine due` has none and stays as before
+      const until = Date.parse(state.until ?? '');
+      if (!Number.isFinite(until) || until <= now) return false;
+    }
     if (state.v === 1 && state.during_run) {
       const runs = manualRuns(board, id, env);
       const i = runs.findIndex((r) => r.run_id === state.during_run);
@@ -3897,7 +3922,7 @@ export function routineRows(board, ms = nowMs(), env = process.env, { diagnostic
     const calendar = h.calendar && CALENDAR ? CALENDAR.calendarSignal(h.calendar, { lastRun: base, now: ms }) : null;
     if (calendar?.error) reasons.push(`invalid calendar: ${calendar.error}`);
     if (calendar?.due) due = true;
-    const manual = manualDue(board, h.id, lastRun, env);
+    const manual = manualDue(board, h.id, lastRun, env, ms);
     due ||= manual;
     if (h.calendar || h.once_at || h.observe_from || manual) {
       const recent = manualRuns(board, h.id, env).findLast((run) => run.outcome !== 'skipped');
@@ -3917,7 +3942,8 @@ export function routineRows(board, ms = nowMs(), env = process.env, { diagnostic
     if (manual) times.push(ms);
     const diagnostic = { triggers, next_due: times.length ? new Date(Math.min(...times)).toISOString() : null, coalescing: 'one check; signals during a run request one recheck', ...(calendar ? { calendar } : {}) };
     const extra = moduleRoutineReasons(board, r, ms, env, { id: h.id ?? null, agent: h.agent ?? null, model: h.model ?? null, env: h.env ?? null, enabled, approved: scopesOf(h.approved), due }, reasons); // seam (P5.28): after the core reasons
-    for (const x of extra) reasons.push(x.text);
+    for (const x of extra.reasons) reasons.push(x.text);
+    for (const w of extra.waive) { const i = reasons.indexOf(w); if (i >= 0 && w === 'outside hours') reasons.splice(i, 1); } // P5.57 a4: exactly this one core gate may be waived, and only by the policy (night: run) or a night override
     if (diagnostics || h.calendar || h.once_at || h.observe_from || manual) {
       const paused = machinePause(env);
       const lastSkip = manualRuns(board, h.id, env).findLast((run) => run.outcome === 'skipped' && ['limits', 'unreachable'].includes(run.reason));
@@ -3925,13 +3951,24 @@ export function routineRows(board, ms = nowMs(), env = process.env, { diagnostic
       diagnostic.not_checked = ['limits', 'environment'];
       diagnostic.last_skip = lastSkip ? { reason: lastSkip.reason, at: lastSkip.finished ?? lastSkip.started } : null;
     }
-    return { ...(extra.length ? { module_reasons: extra } : {}), id: h.id ?? null, title: h.title ?? '', enabled, every: h.every ?? null, ...(h.calendar ? { calendar: h.calendar } : {}), ...(h.hours ? { hours: h.hours } : {}), agent: h.agent ?? null, model: h.model ?? null, env: h.env ?? null, approved: scopesOf(h.approved), last_run: lastRun ?? null, ...(skippedAt ? { skipped_at: skippedAt } : {}), last_result: h.last_result ?? null, due, run_now: reasons.length === 0 && due, reasons, file: `routines/${r.name}`, ...((diagnostics || h.calendar || h.once_at || h.observe_from || manual) ? { diagnostic } : {}) };
+    return { ...(extra.reasons.length ? { module_reasons: extra.reasons } : {}), id: h.id ?? null, title: h.title ?? '', enabled, every: h.every ?? null, ...(h.calendar ? { calendar: h.calendar } : {}), ...(h.hours ? { hours: h.hours } : {}), agent: h.agent ?? null, model: h.model ?? null, env: h.env ?? null, approved: scopesOf(h.approved), last_run: lastRun ?? null, ...(skippedAt ? { skipped_at: skippedAt } : {}), last_result: h.last_result ?? null, due, run_now: reasons.length === 0 && due, reasons, file: `routines/${r.name}`, ...((diagnostics || h.calendar || h.once_at || h.observe_from || manual) ? { diagnostic } : {}) };
   });
 }
 
 export function routineCounts(rows) {
   return { total: rows.length, enabled: rows.filter((r) => r.enabled).length, due: rows.filter((r) => r.run_now).length };
 }
+
+/** P5.57 review: the one begin gate of a routine run, shared by `run begin` and `policy begin` — the same reasons tick, routine list and status show (disabled, not approved, HOLD, hours, policy gates, a live supervised run), plus the machine pause. `answers` (the run carries --owner-answers) waives exactly the waiting-owner-question gate, as tick's item promises. Returns the reasons (refuse) or null when there is no such routine. */
+export function routineBeginGate(board, id, now = nowMs(), env = process.env, { answers = false } = {}) {
+  const row = routineRows(board, now, env).find((x) => x.id === id);
+  if (!row) return null;
+  const reasons = row.reasons.filter((x) => !(answers === true && x === 'waiting for owner answer'));
+  const paused = machinePause(env);
+  if (paused) reasons.push(`paused: ${paused.paused.reason ?? 'no reason given'}`);
+  return reasons;
+}
+
 
 export function formatRoutineRow(r, prefix = '') {
   const last = (r.last_run ? `${sanitize(r.last_run, 25)} ${sanitize(r.last_result ?? '-', 10)}` : 'never run') + (r.skipped_at ? ` (skipped ${sanitize(r.skipped_at, 25)})` : '');
@@ -4079,7 +4116,9 @@ export function outcomePolicy(h, result, { source = null, outcome = null, reason
     else next = fails + 1;
   } else {
     lastReason = reason ?? 'failed';
-    next = fails + 1;
+    if (reason === 'permanent') hold = 'permanent failure'; // P5.57 a5: a permanent failure is never retried; the owner decides (routine resume)
+    else if (reason === 'unknown') hold = 'unknown outcome'; // P5.57 a5: an unknown outcome is never retried (P5.11 a4); the trigger that asks again does not lift it
+    else next = fails + 1; // transient or unclassified: counted, HOLD_AFTER consecutive failures hold
   }
   if (!hold && next >= HOLD_AFTER) hold = `after ${next} failed runs in a row`;
   return { fails: next, hold, lastReason };
@@ -4126,7 +4165,9 @@ function routineDoneUnlocked(board, id, { as, result, text, timeout = netTimeout
   const r = findRoutine(board, id);
   const miss = ['agent', 'model', 'env'].filter((k) => !r.header[k]);
   if (miss.length) return { status: 'refused', message: `${id} has no ${miss.join(', ')}; a routine without agent, model and environment never runs` };
-  if (r.header.agent !== as) return { status: 'refused', message: `only the routine's agent (${r.header.agent}) may record a run, not ${as}` };
+  const executor = routineExecutor(r, as); // P5.57 a2: the routine's own agent, or a pre-approved fallback
+  if (!executor.ok) return { status: 'refused', message: executor.reason };
+  if (executor.fallback) headers = { ...headers, last_execution: `expected=${executor.expected ? `${executor.expected.agent}/${executor.expected.model}/${executor.expected.environment}` : `${r.header.agent}/${r.header.model}/${r.header.env}`} actual=${executor.contract.agent}/${executor.contract.model}/${executor.contract.environment} via=fallback (${executor.reason})` }; // P5.57 a2: the provenance of a fallback run
   if (board.routines.filter((x) => x.header.id === id).length > 1) return { status: 'refused', message: `${id} is a duplicate routine id; run roadctl lint` };
   if (quiet) return { id, status: 'recorded-local', quiet: true, message: 'the problem set is unchanged: the run is kept in machine state only (no board commit)' }; // P5.6 a7: the caller (observe) keeps last_run locally
   const ctx = syncContext(board);
@@ -4865,7 +4906,7 @@ TICK_KINDS.push(...Object.keys(MODULE_REG.tickKinds));
 export const ALL_COMMANDS = { ...COMMANDS, ...MODULE_REG.commands };
 /** The helpers a module may use (modules do not import this file). Extending this list is an edit of the shared file. */
 const moduleApi = () => Object.freeze({ VERSION, findBoard, loadBoard, parseCard, parseHours, withinHours, criteriaProblems, readyMilestones, milestoneSummary, milestoneLine, ruleStale, workBasisStale, checkpointWorkBasis, depMet, startCandidate, autonomyOf, autonomyRows, withRepoLock, repoLockDead, knownBoards, hasBoardSources, loadRegistry, sanitize, today, lint, appendLog,
-  boardRequires, compareVersions, nowMs, delegationInfo, approvalBasis, scopesOf, eligibility, claimable, claimCard, formatDelegate, leaseExpired, ownerUpdateContext, publishOwnerUpdate, publishPendingOwnerUpdate, returnTakeoverCard, retryTakeoverReturn, workspaceRoots, userBoardsFile, registryPath, syncContext, syncState, pullBoard, saveBoard, routineRows, providerTable, resolveTarget, splitCommand, hostOfAgent, limitsCachePath, tickLedgerPath, routineDoneWithHooks, checkLimits, reserveFor, evaluateLimits,
+  boardRequires, compareVersions, nowMs, delegationInfo, approvalBasis, scopesOf, eligibility, claimable, claimCard, formatDelegate, leaseExpired, ownerUpdateContext, publishOwnerUpdate, publishPendingOwnerUpdate, returnTakeoverCard, retryTakeoverReturn, workspaceRoots, userBoardsFile, registryPath, syncContext, syncState, pullBoard, saveBoard, routineRows, routineBeginGate, providerTable, resolveTarget, splitCommand, hostOfAgent, limitsCachePath, tickLedgerPath, routineDoneWithHooks, checkLimits, reserveFor, evaluateLimits,
   async tickSnapshot(agent, boardDirs, env, io) {
     let snapshot = null;
     const code = await tickCommand({ as: agent, _boardDirs: boardDirs }, ['tick'], io, env, (t) => {
@@ -4944,13 +4985,13 @@ function parse(argv) {
   withValue.add('--auto-profile');
   withValue.add('--liveness-max-age');
   const repeated = new Set(['--did', '--decision', '--problem']); // seam (P5.13): summary fields; a repeated flag collects its values in an array
-  const moduleValue = new Set(['--ask', '--not-checked', '--since-state', '--timeout', '--card', '--profile', '--hash', '--since', '--accept-from', '--role', '--needs', '--consumer', '--view']); // seam (P5.13); --timeout, --card: P5.2; --profile: P5.7; --hash: P5.33; --since, --accept-from: P5.27; --consumer, --view: P5.55
+  const moduleValue = new Set(['--ask', '--not-checked', '--since-state', '--timeout', '--card', '--profile', '--hash', '--since', '--accept-from', '--role', '--needs', '--consumer', '--view', '--service', '--stale-after', '--night', '--effect', '--model-when', '--fallback', '--fallback-reason', '--kind', '--idempotency', '--goal', '--roadmap', '--title', '--found']); // seam (P5.13); --timeout, --card: P5.2; --profile: P5.7; --hash: P5.33; --since, --accept-from: P5.27; --consumer, --view: P5.55; the P5.57 policy flags
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--') { o.rest = argv.slice(i + 1); break; } // P5.2: what follows `--` is a command line for `supervise`, not flags
     if (a.startsWith('--')) {
       if (repeated.has(a)) (o.flags[a.slice(2)] ??= []).push(argv[++i]);
-      else if (moduleValue.has(a) || withValue.has(a) || (a === '--check' && argv[0] === 'limits') || (a === '--orchestrator' && ['orchestrator', 'candidates'].includes(argv[0]))) o.flags[a.slice(2)] = argv[++i]; // P5.41 slice 3: `--orchestrator ID` takes a value only here; `supervise --orchestrator` stays a switch
+      else if (moduleValue.has(a) || withValue.has(a) || (a === '--check' && ['limits', 'policy'].includes(argv[0])) || (a === '--orchestrator' && ['orchestrator', 'candidates'].includes(argv[0]))) o.flags[a.slice(2)] = argv[++i]; // P5.41 slice 3: `--orchestrator ID` takes a value only here; `supervise --orchestrator` stays a switch
       else o.flags[a.slice(2)] = true;
     } else o._.push(a);
   }

@@ -215,3 +215,47 @@ test('the version is what `roadctl version` prints and the docs speak of it', ()
   assert.match(docs, /requires/);
   assert.match(docs, /new values in old fields/i);
 });
+
+// ---------------------------------------------------------------- P5.57: requires 0.20.0 needs the service-policy module (review 2026-12-11)
+
+test('P5.57: a board that requires 0.20.0 refuses a copy without the service-policy module; there the policy keys are unknown keys', () => {
+  // a copy of this checkout whose module list drops service-policy (a copy that never shipped it), everything else present
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rc-nosvc-'));
+  fs.cpSync(path.join(scripts, 'roadctl'), path.join(dir, 'roadctl'), { recursive: true });
+  fs.copyFileSync(SELF, path.join(dir, 'roadctl.mjs'));
+  fs.rmSync(path.join(dir, 'roadctl', 'service-policy.mjs'));
+  fs.rmSync(path.join(dir, 'roadctl', 'service-policy.test.mjs'), { force: true });
+  const index = path.join(dir, 'roadctl', 'index.mjs');
+  fs.writeFileSync(index, fs.readFileSync(index, 'utf8').replace("import servicePolicy from './service-policy.mjs';\n", '').replace(', takeover, servicePolicy]', ', takeover]'));
+  const r = rig();
+  r.routine('my-app');
+  r.setRequires('my-app', '0.20.0');
+  const file = path.join(r.boards['my-app'], 'routines', 'mr-status.md');
+  fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(/^every: /m, 'service: standard\nevery: '));
+  r.ok(['routine', 'on', 'mr-status', '--by', 'Owner', '--source', 'chat 2026-11-12', '--board', r.boards['my-app']]); // the policy key is in the approval hash: approve the routine again
+  const stripped = (args) => spawnSync(process.execPath, [path.join(dir, 'roadctl.mjs'), ...args, '--board', r.boards['my-app']], { cwd: r.ws, encoding: 'utf8', env: r.env });
+  const lint = stripped(['lint']);
+  assert.equal(lint.status, 1);
+  assert.match(lint.stdout, /board requires the module service-policy \(roadctl 0\.20\.0, scripts\/roadctl\/\), which this copy does not have; install the whole roadctl folder/);
+  assert.match(lint.stdout, /unknown key service/, 'without the module the policy keys are unknown keys');
+  const rows = JSON.parse(stripped(['routine', 'list', '--json']).stdout);
+  assert.match((rows.find((x) => x.id === 'mr-status')?.reasons ?? []).join('; '), /requires the module service-policy/, 'the routine is refused, and tick and list show the same reason');
+  const refused = stripped(['tick', '--as', AGENT, '--no-pull']);
+  assert.match(refused.stdout, /requires: my-app: board requires the module service-policy/);
+  assert.notEqual(refused.status, 0, 'no RUN leaves such a copy');
+  // the same board passes on this full copy: the refusal is about the copy, not about the board
+  const own = r.run(['lint'], path.join(r.ws, 'projects', 'my-app'));
+  assert.equal(own.status, 1, 'only the pre-existing example findings remain');
+  assert.doesNotMatch(own.stdout, /requires the module service-policy/);
+});
+
+test('P5.57: a lone roadctl.mjs without its modules folder refuses a 0.20.0 board as a whole (the loader cannot start: same rule, first missing module named)', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rc-coreonly-'));
+  fs.copyFileSync(SELF, path.join(dir, 'roadctl.mjs'));
+  const r = rig();
+  r.routine('my-app');
+  r.setRequires('my-app', '0.20.0');
+  const core = (args) => spawnSync(process.execPath, [path.join(dir, 'roadctl.mjs'), ...args, '--board', r.boards['my-app']], { cwd: r.ws, encoding: 'utf8', env: r.env });
+  const lint = core(['lint']);
+  assert.match(lint.stdout, /board requires the module approval-hash \(roadctl 0\.6\.0, scripts\/roadctl\/\), which this copy does not have; install the whole roadctl folder/);
+});

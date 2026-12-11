@@ -79,9 +79,16 @@ function runBegin({ flags, args, out, env, api }) {
   const explicit = flags.run ?? (RUN_ID_RE.test(env.ROADCTL_RUN_ID ?? '') ? env.ROADCTL_RUN_ID : undefined);
   const r = routineOf(board, id);
   let p;
+  let ownerAnswerIds = [];
   if (r) {
     if (r.header.agent !== as) {
       process.stderr.write(`roadctl run begin: refused: only the routine's agent (${cleanText(r.header.agent ?? '-', 60)}) may begin its run, not ${cleanText(as, 60)}\n`);
+      return 1;
+    }
+    ownerAnswerIds = routineAnswerIds(flags['owner-answers'], board, id, api);
+    const refusal = api.routineBeginGate?.(board, id, now, env, { answers: ownerAnswerIds.length > 0 });
+    if (refusal?.length) {
+      process.stderr.write(`roadctl run begin: refused: ${cleanText(refusal.join('; '), 300)} (the gates of tick and routine list decide this; an override or the owner's routine on/resume opens them)\n`);
       return 1;
     }
     p = { kind: 'routine', project: projectOf(board), id, agent: as, model: r.header.model ?? null, anchor: r.header.last_run ?? null, deadlineMs: now + timeoutMs(r.header.timeout) };
@@ -92,7 +99,6 @@ function runBegin({ flags, args, out, env, api }) {
     const until = taskUntil(card);
     p = { kind: 'task', project: projectOf(board), id, agent: as, model: null, anchor: taskAnchor(card), deadlineMs: Number.isFinite(until) && until > now ? until : now + DEFAULT_TIMEOUT_MS };
   }
-  const ownerAnswerIds = routineAnswerIds(flags['owner-answers'], board, id, api);
   const res = beginRun(env, { ...p, runId: explicit, now, version: api.VERSION, ownerAnswerIds });
   if (res.status === 'unavailable') {
     process.stderr.write(`roadctl run begin: warning: ${res.reason}; this run is not recorded (it can still go on)\n`);
