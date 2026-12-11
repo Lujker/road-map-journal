@@ -14,8 +14,8 @@ export function assignmentApproval(board, card, api) {
 }
 
 export function nextCriterion(card, delegation) {
-  return card.criteria.find(criterion => criterion.mark === ' ' &&
-    (!delegation || delegation.criteria === 'all' || delegation.criteria?.includes(criterion.id)));
+  return delegation && card.criteria.find(criterion => criterion.mark === ' ' &&
+    (delegation.criteria === 'all' || delegation.criteria?.includes(criterion.id)));
 }
 
 export function resumeAssignment(board, id, api, readAssignment) {
@@ -55,4 +55,3 @@ export function resumeAssignment(board, id, api, readAssignment) {
   });
   return { assignment, owner_instruction: assignment.instructions?.at(-1) ?? (assignment.instruction ? { ...assignment.instruction, by: assignment.by, at: assignment.created } : null), cards, note: 'Board log and evidence are recorded claims, not independently verified test results; untracked file contents are not included in the diff.' };
 }
-

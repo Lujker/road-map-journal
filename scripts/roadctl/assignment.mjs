@@ -47,7 +47,10 @@ function status(board, item, api, env) {
   let takeover = null;
   try { takeover = JSON.parse(fs.readFileSync(path.join(board.dir, 'takeover.json'), 'utf8')); } catch (e) { if (e.code !== 'ENOENT') takeover = { state: 'unreadable' }; }
   const pending = cards.flatMap(card => {
-    const next = !card.missing && nextCriterion(card, card.delegation);
+    if (card.missing) return [`${card.id}: locate the assigned card.`];
+    if (!card.delegation || card.delegation.state === 'reported') return [`${card.id}: reconcile the delegation and handoff before further work.`];
+    if (card.delegation.state !== 'claimed' || card.claim?.agent !== item.executor || api.leaseExpired(card.claim)) return [`${card.id}: verify the assigned executor and claim before further work.`];
+    const next = nextCriterion(card, card.delegation);
     if (!next) return [];
     return [card.approval ? `${card.id}: ${next.id}: ${next.text}` : `${card.id}: confirm implementation approval or the current mandate before continuing.`];
   });
