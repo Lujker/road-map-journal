@@ -10,9 +10,8 @@ def dispatch(engine, channel, conversation, message_id, text, source):
     if command == '/new':
         return 'Опишите задачу: что сделать, какой результат нужен и кому поручить. Перед сохранением вы увидите предложение и сможете его подтвердить.'
     if command in ('/start', '/help'):
-        return ('Опишите работу обычными словами. Команды: /status ИМЯ — сводка проекта, /list — поручения, '
-                '/show [номер или название] — состояние, /use [номер или название] — выбрать, '
-                '/clarify текст — уточнить выбранное поручение. Изменения требуют подтверждения.')
+        return ('Напишите вопрос о проекте или расскажите, что хотите поручить. '
+                'Например: «Что сейчас происходит в проекте?» Для сводки по имени есть /status ИМЯ.')
     if command not in ('/list', '/show', '/use', '/clarify'):
         if re.fullmatch(r'(?:confirm|подтверждаю) [0-9a-f]{8}', text.strip().lower()):
             return engine.handle(channel, conversation, message_id, text, source, commands=True)
@@ -37,8 +36,6 @@ def dispatch(engine, channel, conversation, message_id, text, source):
                      for i, item in enumerate(page_items, 1)]
             if len(items) > page * 10:
                 lines.append(f'Следующая страница: /list {page + 1}')
-            if lines and channel == 'telegram':
-                lines.append('Чтобы открыть поручение, отправьте его номер.')
             return '\n'.join(lines) or 'На этой странице поручений нет.'
         if argument:
             if argument.isdecimal():

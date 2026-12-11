@@ -2,31 +2,14 @@
 import fcntl
 import json
 import os
-import re
 import sqlite3
 import subprocess
 import sys
+import threading
 import urllib.error
 import urllib.request
 
 from channels import dispatch
-
-
-MENU = {
-    'Мои поручения': '/list',
-    'Новое поручение': '/new',
-    'Открытое поручение': '/show',
-    'Уточнить': '/clarify',
-    'Справка': '/help',
-}
-
-
-def keyboard(response):
-    rows = [['Мои поручения', 'Новое поручение'], ['Открытое поручение', 'Уточнить'], ['Справка']]
-    confirmation = re.search(r'\nПодтвердите: (подтверждаю [0-9a-f]{8})$', response)
-    if confirmation:
-        rows.insert(0, [confirmation.group(1)])
-    return {'keyboard': rows, 'resize_keyboard': True}
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -79,11 +62,21 @@ class Telegram:
                                "WHERE status IN ('queued', 'ready') ORDER BY update_id").fetchall()
         for update_id, chat_id, message_id, text, response, status in rows:
             if status == 'queued':
-                command = MENU.get(text, text)
-                if text.isascii() and text.isdecimal():
-                    command = '/use ' + text
-                response = handle_turn(self.engine, 'telegram', self.conversation, str(message_id),
-                                       command, f'telegram:{chat_id}:{message_id}')
+                stop = threading.Event()
+                def typing(stop=stop, chat_id=chat_id):
+                    while not stop.is_set():
+                        try:
+                            self.api('sendChatAction', {'chat_id': chat_id, 'action': 'typing'})
+                        except Exception:
+                            pass
+                        if stop.wait(4):
+                            break
+                threading.Thread(target=typing, daemon=True).start()
+                try:
+                    response = handle_turn(self.engine, 'telegram', self.conversation, str(message_id),
+                                           text, f'telegram:{chat_id}:{message_id}')
+                finally:
+                    stop.set()
                 with self.db:
                     self.db.execute("UPDATE telegram_inbox SET response=?, status='ready' WHERE update_id=?",
                                     (response, update_id))
@@ -95,7 +88,7 @@ class Telegram:
             try:
                 self.api('sendMessage', {
                     'chat_id': chat_id, 'text': response,
-                    'reply_markup': keyboard(response),
+                    'reply_markup': {'remove_keyboard': True},
                 })
             except Exception:
                 with self.db:

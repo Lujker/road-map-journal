@@ -19,11 +19,18 @@ python3 examples/chat/client.py --project "$project" --db "$db" telegram
 
 Use a dedicated database for this project and bot. The SQLite file holds owner messages and replies. The terminal is for the same trusted local user as the bot process. The Telegram adapter checks both the sender and private chat, and binds the bot identity on first use. Both commands default to the conversation `owner`. Ctrl-C stops the foreground adapter.
 
-The terminal opens the assignment list. In Telegram send `/start` for the owner menu.
-Both adapters use the same project, conversation and SQLite file. List assignments,
-select one, then open its details from either interface. Type `/clarify TEXT` for
-a clarification and confirm the preview. Saved, accepted, started and result delivery
-are distinct states. The Telegram keyboard offers the exact confirmation when one is pending.
+Type naturally in either interface. For example, ask for a project status, then
+ask why one of its cards is paused. The model can ask the local engine for board
+records and explain them in its reply. Telegram displays a typing indicator and
+the interactive terminal shows activity while waiting. Use `/start` for help or
+`/status PROJECT` for a direct snapshot. Confirm proposals by typing their
+displayed confirmation text.
+
+Telegram and the terminal share the same local conversation. SQLite stores
+processed turns, replies, pending confirmations, the native Codex session ID,
+and Telegram delivery state. The current project and card carry across the two adapters. The bot resumes that ID and supplies a bounded
+window of recent completed turns. It has no application-level automatic summary,
+new-session handoff, or semantic memory index.
 
 A channel adapter exports `run(engine, conversation)` and registers that function in
 `client.ADAPTERS`. It authenticates its sender and maps input and delivery to its

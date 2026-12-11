@@ -1,5 +1,6 @@
 import pathlib
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -40,23 +41,46 @@ class TelegramTests(unittest.TestCase):
             self.bot.ingest([update(4), duplicate])
             self.bot.drain()
         self.assertEqual(self.engine.calls, [('telegram', 'owner', '104', 'hello', 'telegram:7:104')])
-        api.assert_called_once()
-        method, payload = api.call_args.args
+        sends = [call for call in api.call_args_list if call.args[0] == 'sendMessage']
+        self.assertEqual(len(sends), 1)
+        method, payload = sends[0].args
         self.assertEqual((method, payload['chat_id'], payload['text']), ('sendMessage', 7, 'reply'))
-        self.assertIn('Мои поручения', payload['reply_markup']['keyboard'][0])
+        self.assertEqual(payload['reply_markup'], {'remove_keyboard': True})
         self.assertEqual(self.bot.db.execute("SELECT value FROM telegram_meta WHERE key='offset'").fetchone()[0], 6)
 
-    def test_owner_keyboard_and_confirmation(self):
+    def test_text_passes_unchanged_and_typing_failure_does_not_block_reply(self):
         message = update(1)
-        message['message']['text'] = 'Мои поручения'
+        message['message']['text'] = '  12  '
         self.bot.ingest([message])
         preview = 'Проверьте поручение.\nПодтвердите: подтверждаю deadbeef'
+        def api_call(method, payload):
+            if method == 'sendChatAction':
+                raise OSError('typing unavailable')
+            return {}
         with mock.patch.object(client, 'dispatch', return_value=preview) as dispatch, \
-                mock.patch.object(self.bot, 'api', return_value={}) as api:
+                mock.patch.object(self.bot, 'api', side_effect=api_call) as api:
             self.bot.drain()
-        self.assertEqual(dispatch.call_args.args[4], '/list')
-        keyboard = api.call_args.args[1]['reply_markup']['keyboard']
-        self.assertEqual(keyboard[0], ['подтверждаю deadbeef'])
+        self.assertEqual(dispatch.call_args.args[4], '  12  ')
+        self.assertTrue(any(call.args[0] == 'sendChatAction' for call in api.call_args_list))
+        self.assertTrue(any(call.args[0] == 'sendMessage' for call in api.call_args_list))
+
+    def test_typing_refreshes_during_slow_processing(self):
+        self.bot.ingest([update(1)])
+        refreshed = threading.Event()
+        actions = []
+        def api_call(method, payload):
+            if method == 'sendChatAction':
+                actions.append(method)
+                if len(actions) == 2:
+                    refreshed.set()
+            return {}
+        def slow_dispatch(*args):
+            self.assertTrue(refreshed.wait(6))
+            return 'reply'
+        with mock.patch.object(client, 'dispatch', side_effect=slow_dispatch), \
+             mock.patch.object(self.bot, 'api', side_effect=api_call):
+            self.bot.drain()
+        self.assertEqual(len(actions), 2)
 
     def test_ambiguous_send_never_retries_and_is_reported(self):
         self.bot.ingest([update(1)])

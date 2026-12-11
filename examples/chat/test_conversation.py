@@ -37,7 +37,8 @@ class ConversationTest(unittest.TestCase):
                 return actions.pop(0), 'native-session'
 
             def run(channel, seq, text, action):
-                actions.append(action)
+                if action.get('action') != 'confirm':
+                    actions.append(action)
                 return Engine(db, project, model).handle(channel, 'owner', str(seq), text, f'{channel}:{seq}')
 
             def propose(card, seq):
@@ -48,7 +49,6 @@ class ConversationTest(unittest.TestCase):
 
             confirm = propose('W-3', 1)
             engine = Engine(db, project, model)
-            actions.append({'action': 'confirm'})
             with patch.object(engine, '_output', side_effect=RuntimeError('after roadctl save')):
                 with self.assertRaises(RuntimeError):
                     engine.handle('tui', 'owner', '2', confirm, 'tui:2')
@@ -63,7 +63,8 @@ class ConversationTest(unittest.TestCase):
             self.assertEqual(engine.handle('telegram', 'owner', '8', reply, 'telegram:8'), saved)
             self.assertEqual(len(engine._road('show', first)['instructions']), 1)
             self.assertFalse(engine._road('show', second).get('instructions'))
-            summary = run('tui', 9, first, {'action': 'show', 'assignment_id': first})
+            actions.extend([{'action': 'show', 'assignment_id': first}, {'action': 'reply', 'reply': 'telegram:7 telegram:8 не подтверждено'}])
+            summary = Engine(db, project, model).handle('tui', 'owner', '9', first, 'tui:9')
             self.assertIn('telegram:7', summary)
             self.assertIn('telegram:8', summary)
             self.assertIn('не подтверждено', summary)

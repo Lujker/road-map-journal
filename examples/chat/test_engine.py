@@ -38,6 +38,7 @@ class EngineTest(unittest.TestCase):
             self.engine.handle('telegram', 'owner', '1', '/status road-map-journal', 't:1')
         engine = self.make_engine()
         with patch.object(engine, '_card_details', return_value='Пилот возобновления рутин') as show:
+            self.responses.extend([{'action': 'card_details', 'card': 'P5.18'}, {'action': 'reply', 'reply': 'Пилот возобновления рутин'}])
             reply = engine.handle('tui', 'owner', '2', 'А можешь поподробнее про P5.18?', 't:2')
             self.assertIn('Пилот', reply)
             show.assert_called_once_with('road-map-journal', 'P5.18')
@@ -47,9 +48,10 @@ class EngineTest(unittest.TestCase):
     def test_named_project_status_and_assignment_status_are_distinct(self):
         with patch.object(self.engine, '_project_status', return_value='сводка') as snapshot:
             for i, query in enumerate(['Какой статус по проекту akv-vpn сейчас?', '/status akv-vpn']):
+                if not query.startswith('/'):
+                    self.responses.extend([{'action': 'project_status', 'project': 'akv-vpn'}, {'action': 'reply', 'reply': 'сводка'}])
                 self.assertEqual(self.engine.handle('telegram', 'owner', str(i), query, str(i)), 'сводка')
                 snapshot.assert_called_with('akv-vpn')
-            self.assertFalse(self.calls)
             self.responses.append({'action': 'reply', 'reply': 'поручение'})
             self.assertEqual(self.engine.handle('telegram', 'owner', '3', 'Статус поручения?', '3'), 'поручение')
             self.assertEqual(snapshot.call_count, 2)
@@ -60,10 +62,8 @@ class EngineTest(unittest.TestCase):
         self.assertIn('Результат', proposal)
         token = proposal.rsplit(' ', 1)[-1]
         self.engine = self.make_engine()
-        self.responses.append({'action': 'confirm', 'reply': ''})
         result = self.engine.handle('tui', 'owner', '2', 'подтверждаю ' + token, 'tui:2')
         self.assertEqual(json.loads(result)['instruction']['source'], 'telegram:1')
-        self.assertEqual(self.calls[-1][2], 'session-1')
         self.assertEqual(self.engine.handle('tui', 'owner', '2', 'подтверждаю ' + token, 'tui:2'), result)
         self.assertEqual(len(self.road), 1)
 
@@ -73,10 +73,8 @@ class EngineTest(unittest.TestCase):
         first = self.engine.handle('tui', 'owner', '1', 'one', 'tui:1').rsplit(' ', 1)[-1]
         self.responses.append({'action': 'propose', 'assignment': dict(assignment, outcome='two')})
         second = self.engine.handle('telegram', 'owner', '2', 'two', 'telegram:2').rsplit(' ', 1)[-1]
-        self.responses.append({'action': 'confirm'})
         self.assertIn('не совпало', self.engine.handle('tui', 'owner', '3', 'подтверждаю ' + first, 'tui:3'))
         self.assertFalse(self.road)
-        self.responses.append({'action': 'confirm'})
         saved = json.loads(self.engine.handle('tui', 'owner', '4', 'подтверждаю ' + second, 'tui:4'))
         self.assertNotEqual(saved['id'], 'injected')
         self.assertEqual(saved['instruction'], {'text': 'two', 'source': 'telegram:2'})
@@ -88,9 +86,16 @@ class EngineTest(unittest.TestCase):
         self.responses.append({'action': 'propose_instruction', 'assignment_id': target, 'note': 'Новая деталь', 'reply': ''})
         proposal = self.engine.handle('telegram', 'owner', '2', target, 'telegram:2')
         token = proposal.rsplit(' ', 1)[-1]
-        self.responses.append({'action': 'confirm'})
         self.engine.handle('tui', 'owner', '3', 'подтверждаю ' + token, 'tui:3')
         self.assertEqual(self.road[-1], ('instruct', target, '--by', 'owner', '--source', 'telegram:2', '--note', 'Новая деталь'))
+
+    def test_four_reads_then_answer_and_reject_write_after_read(self):
+        self.responses.extend([{'action': 'list'}] * 4 + [{'action': 'reply', 'reply': 'Готово'}])
+        self.assertEqual(self.engine.handle('tui', 'owner', '1', 'Что известно?', 's:1'), 'Готово')
+        self.assertEqual(len(self.calls[-1][1]['reads']), 4)
+        self.responses.extend([{'action': 'list'}, {'action': 'propose', 'assignment': {}}])
+        self.assertIn('отдельным сообщением', self.engine.handle('tui', 'owner', '2', 'Создай', 's:2'))
+        self.assertFalse(self.road)
 
     def test_uncertain_turn_is_not_replayed(self):
         def fail(*args):

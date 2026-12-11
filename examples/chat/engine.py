@@ -19,17 +19,18 @@ class Engine:
         with sqlite3.connect(self.db) as c:
             c.executescript('''CREATE TABLE IF NOT EXISTS turns (conversation TEXT, channel TEXT, message TEXT, input TEXT, source TEXT, response TEXT, PRIMARY KEY(conversation,channel,message));
             CREATE TABLE IF NOT EXISTS sessions (conversation TEXT PRIMARY KEY, native TEXT, pending TEXT);
-            CREATE TABLE IF NOT EXISTS decisions (conversation TEXT, proposal TEXT, assignment TEXT, source TEXT, PRIMARY KEY(conversation, proposal));''')
+            CREATE TABLE IF NOT EXISTS decisions (conversation TEXT, proposal TEXT, assignment TEXT, source TEXT, PRIMARY KEY(conversation, proposal));
+            CREATE TABLE IF NOT EXISTS chat_context (conversation TEXT PRIMARY KEY, project TEXT, card TEXT);''')
 
     def _road(self, *args):
         result = subprocess.run(['node', str(self.cli), 'assignment', *args], cwd=self.project, text=True, capture_output=True, check=True)
         return json.loads(result.stdout)
 
     def _project_status(self, name):
-        if not isinstance(name, str) or not re.fullmatch(r'[\w][\w.-]{0,127}', name):
+        if name is not None and (not isinstance(name, str) or not re.fullmatch(r'[\w][\w. -]{0,127}', name)):
             return 'Укажите имя проекта, например /status akv-vpn.'
         result = subprocess.run(
-            ['node', str(self.cli), '--project', name, 'project', 'snapshot',
+            ['node', str(self.cli), *(['--project', name] if name else []), 'project', 'snapshot',
              '--consumer', 'owner-chat', '--view', 'skill', '--json'],
             cwd=self.project, text=True, capture_output=True)
         if result.returncode:
@@ -63,7 +64,7 @@ class Engine:
         paragraphs = [part.strip() for part in data['sections'].get('Goal', '').split('\n\n')
                       if part.strip() and not part.strip().startswith('Пункт ')]
         if paragraphs:
-            lines.append(paragraphs[0][:420])
+            lines.extend(part[:500] for part in paragraphs[:3])
         criteria = data['criteria']
         lines.append(f"Отмечено выполненными: {sum(item['mark'] == 'x' for item in criteria)} из {len(criteria)}.")
         notes = [part.strip('- ') for part in data['sections'].get('Evidence', '').splitlines() if part.strip()]
@@ -162,30 +163,88 @@ class Engine:
                 assignments = [{k: item.get(k) for k in ('id', 'outcome', 'state')} for item in self._road('list')]
             except (subprocess.CalledProcessError, OSError):
                 assignments = None
-            status_query = re.fullmatch(
-                r'(?:какой\s+|покажи\s+)?статус\s+(?:по\s+)?проект[уа]\s+'
-                r'[«"]?([\w][\w.-]*?)[»"]?(?:\s+сейчас)?[?!.]*', text.strip(), re.I)
-            card_query = re.fullmatch(
-                r'(?:/card\s+|(?:(?:а\s+)?(?:можешь\s+)?(?:расскажи\s+)?(?:подробнее|поподробнее)'
-                r'(?:\s+(?:про|о))?|покажи(?:\s+карточку)?)\s+)([\w]+(?:[.-][\w-]+)+)[?!.]*', text.strip(), re.I)
+            context_row = c.execute('SELECT project,card FROM chat_context WHERE conversation=?', (conversation_id,)).fetchone()
+            current_project, current_card = context_row if context_row else (None, None)
+            # Migrate context from older conversations, where status was rendered directly.
+            if not current_project:
+                previous = c.execute("SELECT response FROM turns WHERE conversation=? AND response LIKE 'По локальной доске %' ORDER BY rowid DESC LIMIT 1", (conversation_id,)).fetchone()
+                match = previous and re.match(r'^По локальной доске ([\w][\w.-]*):', previous[0])
+                current_project = match[1] if match else None
             selected_instruction = commands and text.startswith('/clarify ')
             if text.strip().split(maxsplit=1)[:1] == ['/status']:
                 result = {'action': 'project_status', 'project': text.strip()[7:].strip()}
-            elif status_query:
-                result = {'action': 'project_status', 'project': status_query[1]}
-            elif card_query:
-                result = {'action': 'card_details', 'card': card_query[1].rstrip('.')}
+            elif text.strip().split(maxsplit=1)[:1] == ['/card']:
+                result = {'action': 'card_details', 'card': text.strip()[5:].strip()}
             elif selected_instruction:
                 selected = c.execute('SELECT assignment FROM chat_selection WHERE project=? AND conversation=?', (self.project, conversation_id)).fetchone()
-                if selected:
-                    result = {'action': 'propose_instruction', 'assignment_id': selected[0], 'note': text[len('/clarify '):].strip()}
-                else:
-                    result = {'action': 'reply', 'reply': 'Выберите поручение через /use.'}
-            elif commands and re.fullmatch(r'(?:confirm|подтверждаю) [0-9a-f]{8}', text.strip().lower()):
+                result = ({'action': 'propose_instruction', 'assignment_id': selected[0], 'note': text[len('/clarify '):].strip()}
+                          if selected else {'action': 'reply', 'reply': 'Выберите поручение через /use.'})
+            elif re.fullmatch(r'(?:confirm|подтверждаю) [0-9a-f]{8}', text.strip().lower()):
                 result = {'action': 'confirm'}
             else:
-                result, native = self.model(text, {'history': history, 'pending': pending, 'source': source, 'channel': channel, 'assignments': assignments}, native)
+                selected = c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='chat_selection'").fetchone()
+                selected = c.execute('SELECT assignment FROM chat_selection WHERE project=? AND conversation=?', (self.project, conversation_id)).fetchone() if selected else None
+                model_context = {'history': history, 'pending': pending, 'source': source, 'channel': channel,
+                                 'assignments': assignments, 'project': current_project, 'card': current_card,
+                                 'selected_assignment': selected[0] if selected else None, 'reads': []}
+                result, native = self.model(text, model_context, native)
+                for _ in range(4):
+                    action = result.get('action')
+                    value = None
+                    if action == 'project_status':
+                        name = result.get('project') or current_project
+                        if name is None or (isinstance(name, str) and (name == current_project or name.casefold() in text.casefold() or name == Path(self.project).name)):
+                            value = self._project_status(None if name == Path(self.project).name else name)
+                            if value.startswith('По локальной доске '):
+                                resolved = value.split('\n', 1)[0][len('По локальной доске '):-1]
+                                if resolved != current_project:
+                                    current_card = None
+                                current_project = resolved
+                    elif action == 'card_details':
+                        card = result.get('card') or result.get('card_id') or current_card
+                        if isinstance(card, str) and re.fullmatch(r'[\w]+(?:[.-][\w-]+)+', card) and (card == current_card or card.casefold() in text.casefold() or any(card.casefold() in str(read).casefold() for read in model_context['reads'])):
+                            value = self._card_details(current_project if current_project != Path(self.project).name else None, card)
+                            if not value.startswith('Не удалось'):
+                                current_card = card
+                    elif action in ('find', 'list'):
+                        if not current_project or current_project == Path(self.project).name:
+                            try:
+                                value = self._road('find', result.get('query', '')) if action == 'find' else self._road('list')
+                            except (OSError, subprocess.SubprocessError, ValueError, KeyError):
+                                value = 'Не удалось прочитать данные поручений.'
+                        else:
+                            value = 'Поручения доступны только для подключённого проекта.'
+                    elif action == 'show':
+                        target = result.get('assignment_id') or (selected[0] if selected else None)
+                        known = any(item['id'] == target for item in (assignments or []))
+                        if current_project and current_project != Path(self.project).name:
+                            value = 'Поручения доступны только для подключённого проекта.'
+                        elif target and (target in text or (selected and target == selected[0]) or known):
+                            try:
+                                value = self._describe(self._road('show', target))
+                            except (OSError, subprocess.SubprocessError, ValueError, KeyError):
+                                value = 'Не удалось прочитать поручение.'
+                    else:
+                        break
+                    if value is None:
+                        result = {'action': 'reply', 'reply': 'Уточните проект, карточку или поручение.'}
+                        break
+                    encoded = json.dumps(value, ensure_ascii=False)
+                    if len(encoded) > 8000:
+                        value = encoded[:8000] + '…'
+                    model_context['reads'].append({'action': action, 'result': value})
+                    model_context.update(project=current_project, card=current_card)
+                    result, native = self.model(text, model_context, native)
+                    if result.get('action') in ('propose', 'propose_instruction', 'confirm'):
+                        result = {'action': 'reply', 'reply': 'Уточните действие отдельным сообщением.'}
+                        break
+                else:
+                    if result.get('action') != 'reply':
+                        result = {'action': 'reply', 'reply': 'Достигнут предел чтений; уточните вопрос.'}
+                c.execute('INSERT INTO chat_context VALUES (?,?,?) ON CONFLICT(conversation) DO UPDATE SET project=excluded.project,card=excluded.card', (conversation_id, current_project, current_card))
             action, response = result.get('action', 'reply'), result.get('reply', '')
+            if action in ('propose', 'propose_instruction') and current_project and current_project != Path(self.project).name:
+                action, response = 'reply', 'Изменения доступны только в подключённом проекте.'
             if action in ('propose', 'propose_instruction'):
                 if action == 'propose':
                     raw = result['assignment']
@@ -211,44 +270,21 @@ class Engine:
                     response = (self._output(preview) if len(preview) > 2500 else preview)
                     response += '\nПодтвердите: подтверждаю ' + pending['token']
             elif action == 'project_status':
-                name = result.get('project')
-                if isinstance(name, str) and name and re.search(r'(?<![\w.-])' + re.escape(name) + r'(?![\w-])', text, re.I):
-                    response = self._project_status(name)
-                else:
-                    response = 'Для сводки укажите имя проекта: /status ИМЯ.'
+                name = result.get('project') or current_project
+                response = self._project_status(None if name == Path(self.project).name else name)
+                if response.startswith('По локальной доске '):
+                    resolved = response.split('\n', 1)[0][len('По локальной доске '):-1]
+                    c.execute('INSERT OR REPLACE INTO chat_context VALUES (?,?,?)',
+                              (conversation_id, resolved, current_card if resolved == current_project else None))
             elif action == 'card_details':
                 card = result.get('card', '')
                 if isinstance(card, str) and re.fullmatch(r'[\w]+(?:[.-][\w-]+)+', card) and card.casefold() in text.casefold():
-                    previous = c.execute(
-                        "SELECT input,response FROM turns WHERE conversation=? AND response LIKE 'По локальной доске %' ORDER BY rowid DESC LIMIT 1",
-                        (conversation_id,)).fetchone()
-                    match = previous and re.match(r'^По локальной доске ([\w][\w.-]*):\n', previous[1])
-                    project = match[1] if match else None
-                    explicit = re.search(r'\bпроект(?:а|е|у)?\s+[«"]?([\w][\w.-]*)', text, re.I)
-                    if explicit:
-                        project = explicit[1].rstrip('.')
-                    response = self._card_details(project, card)
+                    response = self._card_details(current_project if current_project != Path(self.project).name else None, card)
+                    project = current_project
+                    if not response.startswith('Не удалось'):
+                        c.execute('INSERT INTO chat_context VALUES (?,?,?) ON CONFLICT(conversation) DO UPDATE SET project=excluded.project,card=excluded.card', (conversation_id, project, card))
                 else:
                     response = 'Укажите номер карточки, например /card P5.18.'
-            elif action == 'find':
-                found = self._road('find', result['query'])['matches']
-                response = ('\n'.join(f"{item['id']} — {item['title']}" for item in found[:10])
-                            or 'На текущей доске совпадений по описанию нет.')
-            elif action == 'show':
-                assignment_id = result.get('assignment_id')
-                if not assignment_id:
-                    items = self._road('list')
-                    assignment_id = items[0]['id'] if len(items) == 1 else None
-                if not assignment_id or (result.get('assignment_id') and assignment_id not in text):
-                    response = 'Укажите ID поручения.'
-                else:
-                    item = self._road('show', assignment_id)
-                    response = self._describe(item)
-                    decision = c.execute(
-                        'SELECT source FROM decisions WHERE conversation=? AND assignment=? ORDER BY rowid DESC LIMIT 1',
-                        (conversation_id, assignment_id)).fetchone()
-                    if decision:
-                        response = f'Подтверждение владельца: {decision[0]}\n' + response
             elif action == 'confirm' and pending and text.strip().lower() in ('confirm ' + pending['token'], 'подтверждаю ' + pending['token']):
                 if pending['kind'] == 'instruction':
                     saved = self._road('instruct', pending['assignment_id'], '--by', 'owner', '--source', pending['source'], '--note', pending['note'])
