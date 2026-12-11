@@ -112,7 +112,7 @@ test('P5.60 a4: killed parent leaves deferred assignment for reconciliation', DE
     assert.ok(await wait(() => fs.existsSync(queued)));
     const group = sidecarOf(r).pgid;
     parent.child.kill('SIGKILL'); await parent.done; process.kill(-group, 'SIGKILL');
-    purgeDeferred(r.env, r.state, { staleMs: 0, now: Date.now() + 1000 });
+    purgeDeferred(r.env, r.state, { staleMs: 0, now: wallClock() + 1000 });
     assert.equal(fs.existsSync(ran), false);
     assert.equal(fs.readdirSync(r.state).filter((name) => name.startsWith('deferred-')).length, 1);
   } finally { r.cleanup(); }
