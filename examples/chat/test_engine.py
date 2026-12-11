@@ -33,6 +33,17 @@ class EngineTest(unittest.TestCase):
         e._road = road
         return e
 
+    def test_card_followup_reads_last_named_project_after_restart(self):
+        with patch.object(self.engine, '_project_status', return_value='По локальной доске road-map-journal:\nВ работе: 2.'):
+            self.engine.handle('telegram', 'owner', '1', '/status road-map-journal', 't:1')
+        engine = self.make_engine()
+        with patch.object(engine, '_card_details', return_value='Пилот возобновления рутин') as show:
+            reply = engine.handle('tui', 'owner', '2', 'А можешь поподробнее про P5.18?', 't:2')
+            self.assertIn('Пилот', reply)
+            show.assert_called_once_with('road-map-journal', 'P5.18')
+            engine.handle('tui', 'other', '3', '/card P5.18', 't:3')
+            self.assertEqual(show.call_args.args, (None, 'P5.18'))
+
     def test_named_project_status_and_assignment_status_are_distinct(self):
         with patch.object(self.engine, '_project_status', return_value='сводка') as snapshot:
             for i, query in enumerate(['Какой статус по проекту akv-vpn сейчас?', '/status akv-vpn']):

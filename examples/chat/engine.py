@@ -50,6 +50,32 @@ class Engine:
             lines.append('Нет в текущей выборке.')
         return '\n'.join(lines)
 
+    def _card_details(self, project, card):
+        args = ['node', str(self.cli)]
+        if project:
+            args.extend(['--project', project])
+        result = subprocess.run([*args, 'show', card, '--json'], cwd=self.project, text=True, capture_output=True)
+        if result.returncode:
+            return f'Не удалось открыть карточку {card} на доске {project or "текущего проекта"}.'
+        data = json.loads(result.stdout)
+        header = data['header']
+        lines = [f"{header['id']} — {header['title']} ({project or 'текущий проект'})"]
+        paragraphs = [part.strip() for part in data['sections'].get('Goal', '').split('\n\n')
+                      if part.strip() and not part.strip().startswith('Пункт ')]
+        if paragraphs:
+            lines.append(paragraphs[0][:420])
+        criteria = data['criteria']
+        lines.append(f"Отмечено выполненными: {sum(item['mark'] == 'x' for item in criteria)} из {len(criteria)}.")
+        notes = [part.strip('- ') for part in data['sections'].get('Evidence', '').splitlines() if part.strip()]
+        handoff = data['sections'].get('Handoff', '').strip()
+        if handoff or notes:
+            lines.append('По карточке: ' + (handoff or notes[-1])[:650])
+        elif data['log']:
+            last = data['log'][-1]
+            lines.append(f"Последняя запись ({last['date']}): {last['text'][:600]}")
+        lines.extend(f"• {item['text'][:180]}" for item in [i for i in criteria if i['mark'] == ' '][:3])
+        return '\n'.join(lines)
+
     def _output(self, value):
         text = json.dumps(value, ensure_ascii=False)
         if len(text) <= 3000:
@@ -139,11 +165,16 @@ class Engine:
             status_query = re.fullmatch(
                 r'(?:какой\s+|покажи\s+)?статус\s+(?:по\s+)?проект[уа]\s+'
                 r'[«"]?([\w][\w.-]*?)[»"]?(?:\s+сейчас)?[?!.]*', text.strip(), re.I)
+            card_query = re.fullmatch(
+                r'(?:/card\s+|(?:(?:а\s+)?(?:можешь\s+)?(?:расскажи\s+)?(?:подробнее|поподробнее)'
+                r'(?:\s+(?:про|о))?|покажи(?:\s+карточку)?)\s+)([\w]+(?:[.-][\w-]+)+)[?!.]*', text.strip(), re.I)
             selected_instruction = commands and text.startswith('/clarify ')
             if text.strip().split(maxsplit=1)[:1] == ['/status']:
                 result = {'action': 'project_status', 'project': text.strip()[7:].strip()}
             elif status_query:
                 result = {'action': 'project_status', 'project': status_query[1]}
+            elif card_query:
+                result = {'action': 'card_details', 'card': card_query[1].rstrip('.')}
             elif selected_instruction:
                 selected = c.execute('SELECT assignment FROM chat_selection WHERE project=? AND conversation=?', (self.project, conversation_id)).fetchone()
                 if selected:
@@ -185,8 +216,24 @@ class Engine:
                     response = self._project_status(name)
                 else:
                     response = 'Для сводки укажите имя проекта: /status ИМЯ.'
+            elif action == 'card_details':
+                card = result.get('card', '')
+                if isinstance(card, str) and re.fullmatch(r'[\w]+(?:[.-][\w-]+)+', card) and card.casefold() in text.casefold():
+                    previous = c.execute(
+                        "SELECT input,response FROM turns WHERE conversation=? AND response LIKE 'По локальной доске %' ORDER BY rowid DESC LIMIT 1",
+                        (conversation_id,)).fetchone()
+                    match = previous and re.match(r'^По локальной доске ([\w][\w.-]*):\n', previous[1])
+                    project = match[1] if match else None
+                    explicit = re.search(r'\bпроект(?:а|е|у)?\s+[«"]?([\w][\w.-]*)', text, re.I)
+                    if explicit:
+                        project = explicit[1].rstrip('.')
+                    response = self._card_details(project, card)
+                else:
+                    response = 'Укажите номер карточки, например /card P5.18.'
             elif action == 'find':
-                response = self._output(self._road('find', result['query']))
+                found = self._road('find', result['query'])['matches']
+                response = ('\n'.join(f"{item['id']} — {item['title']}" for item in found[:10])
+                            or 'На текущей доске совпадений по описанию нет.')
             elif action == 'show':
                 assignment_id = result.get('assignment_id')
                 if not assignment_id:
