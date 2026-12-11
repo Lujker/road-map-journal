@@ -1,6 +1,10 @@
 """One conversational Codex turn. The engine is responsible for owner actions."""
 import json
 import os
+import re
+import selectors
+import shlex
+import signal
 import subprocess
 import tempfile
 from pathlib import Path
@@ -11,6 +15,51 @@ AGENT = 'Codex CLI'
 MODEL = 'gpt-6.1-terra'
 EFFORT = 'low'
 MODEL_LABEL = f'{AGENT} · {MODEL} · effort {EFFORT}'
+
+
+class CodexCancelled(RuntimeError):
+    pass
+
+
+def activity(event):
+    """Describe tool activity without disclosing prompts, commands or arguments."""
+    if event.get('type') not in ('item.started', 'item.completed'):
+        return None
+    item = event.get('item')
+    if not isinstance(item, dict):
+        return None
+    kind = item.get('type')
+    phase = 'начало' if event['type'] == 'item.started' else 'завершено'
+    if item.get('status') in ('failed', 'errored') or item.get('exit_code') not in (0, None):
+        phase = 'ошибка'
+    if kind == 'command_execution':
+        try:
+            words = shlex.split(str(item.get('command', ''))[:4096])
+            if len(words) >= 3 and Path(words[0]).name in ('sh', 'bash') and words[1] in ('-c', '-lc'):
+                words = shlex.split(words[2])
+        except ValueError:
+            words = []
+        programs = {'rg': 'поиск', 'cat': 'чтение файла', 'git': 'Git', 'roadctl': 'доска',
+                    'claude': 'Claude Code', 'dsh': 'DSH', 'codex': 'Codex CLI', 'pytest': 'тесты'}
+        command = programs.get(Path(words[0]).name) if words else None
+        return f'🖥 {command or "Shell"} · {phase}'
+    if kind == 'mcp_tool_call':
+        names = [name for name in (item.get('server'), item.get('tool'))
+                 if isinstance(name, str) and re.fullmatch(r'[\w.-]{1,80}', name)]
+        return '🧰 ' + ' · '.join(['MCP', *names, phase])
+    if kind in ('collab_tool_call', 'collaboration_tool_call'):
+        operation = item.get('tool')
+        labels = {'spawn_agent': 'запуск агента', 'wait': 'ожидание агента', 'wait_agent': 'ожидание агента',
+                  'send_input': 'сообщение агенту', 'close_agent': 'остановка агента'}
+        label = labels.get(operation, 'работа с агентом')
+        details = []
+        for key in ('agent', 'model', 'reasoning_effort'):
+            value = item.get(key)
+            if isinstance(value, str) and re.fullmatch(r'[\w.:-]{1,60}', value):
+                details.append(value)
+        suffix = ' · ' + ' · '.join(details) if details else ''
+        return f'🤝 {label}{suffix} · {phase}'
+    return None
 
 
 INSTRUCTIONS = """You are the conversational assistant for one local RMJ project.
@@ -39,6 +88,77 @@ class CodexModel:
     def __init__(self, personal=False):
         self.personal = personal
         self.turn_usage = []
+        self.progress = lambda label: None
+        self.cancel_event = None
+
+    def _personal_events(self, cmd, prompt, env):
+        events = []
+        with tempfile.TemporaryFile(mode='w+', encoding='utf-8') as input_file:
+            input_file.write(prompt)
+            input_file.seek(0)
+            process = subprocess.Popen(cmd, stdin=input_file, stdout=subprocess.PIPE,
+                                       stderr=subprocess.DEVNULL, cwd=Path.home(), env=env,
+                                       start_new_session=True)
+            completed = False
+            try:
+                with selectors.DefaultSelector() as selector:
+                    selector.register(process.stdout, selectors.EVENT_READ)
+                    pending = b''
+                    oversized = False
+                    while True:
+                        if self.cancel_event is not None and self.cancel_event.is_set():
+                            raise CodexCancelled('Codex conversation cancelled')
+                        ready = selector.select(0.2)
+                        if not ready:
+                            if process.poll() is not None:
+                                break
+                            continue
+                        chunk = os.read(process.stdout.fileno(), 65536)
+                        if not chunk:
+                            selector.unregister(process.stdout)
+                            continue
+                        for part in chunk.splitlines(keepends=True):
+                            if not oversized:
+                                pending += part
+                                if len(pending) > 1024 * 1024:
+                                    pending = b''
+                                    oversized = True
+                            if part.endswith(b'\n'):
+                                if not oversized:
+                                    try:
+                                        event = json.loads(pending)
+                                    except (ValueError, UnicodeDecodeError):
+                                        event = None
+                                    if isinstance(event, dict):
+                                        if event.get('type') in ('thread.started', 'turn.completed'):
+                                            events = [old for old in events if old.get('type') != event['type']]
+                                            events.append(event)
+                                        label = activity(event)
+                                        if label:
+                                            self.progress(f'{MODEL_LABEL} · {label}')
+                                pending = b''
+                                oversized = False
+                returncode = process.wait()
+                if returncode:
+                    raise RuntimeError(f'Codex conversation failed (exit {returncode})')
+                completed = True
+                return events
+            finally:
+                if not completed:
+                    try:
+                        os.killpg(process.pid, signal.SIGTERM)
+                        process.wait(timeout=2)
+                    except ProcessLookupError:
+                        pass
+                    except subprocess.TimeoutExpired:
+                        pass
+                    finally:
+                        try:
+                            os.killpg(process.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        process.wait()
+                process.stdout.close()
 
     def __call__(self, text, context, native_session_id):
         return self._call(text, context, native_session_id, personal=self.personal)
@@ -69,14 +189,16 @@ class CodexModel:
                 "Reply naturally in the owner's language.\n"
                 if personal else INSTRUCTIONS)
             prompt = instructions + json.dumps({'owner_message': text, 'context': context}, ensure_ascii=False)
-            result = subprocess.run(cmd, input=prompt,
-                cwd=Path.home() if personal else directory, env=env, text=True, capture_output=True,
-                timeout=None if personal else 180)
-            if result.returncode:
-                raise RuntimeError(f'Codex conversation failed (exit {result.returncode})')
+            if personal:
+                events = self._personal_events(cmd, prompt, env)
+            else:
+                result = subprocess.run(cmd, input=prompt, cwd=directory, env=env, text=True,
+                                        capture_output=True, timeout=180)
+                if result.returncode:
+                    raise RuntimeError(f'Codex conversation failed (exit {result.returncode})')
+                events = (json.loads(line) for line in result.stdout.splitlines())
             session_id = native_session_id
-            for line in result.stdout.splitlines():
-                event = json.loads(line)
+            for event in events:
                 if event.get('type') == 'thread.started':
                     session_id = str(UUID(event['thread_id']))
                 elif event.get('type') == 'turn.completed' and isinstance(event.get('usage'), dict):
