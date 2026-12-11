@@ -135,7 +135,15 @@ async function command(ctx) {
   const boards = flags.all && sub === 'snapshot' ? loadBoards(flags, env, api, (message) => ctx.io.err(`${message}\n`)) : [api.loadBoard(dir)];
   const board = boards[0];
   if (sub === 'review' && args.length === 3 && ['settings', 'on', 'off'].includes(args[2])) {
-    if (args[2] === 'settings') out(JSON.stringify(reviewSettings(board, env), null, 2));
+    if (args[2] === 'settings') {
+      const settings = reviewSettings(board, env);
+      const conductor = readConductor(env).conductor;
+      const profile = settings.profile ?? conductor?.service?.profile ?? null;
+      const file = path.join(stateDir(env), 'project-reviews', crypto.createHash('sha256').update(reviewBoardIdentity(board.dir, env)).digest('hex') + '.json');
+      const saved = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null;
+      out(JSON.stringify({ ...settings, profile, model: settings.model ?? conductor?.profiles?.[profile]?.model ?? null,
+        source_paths: { board: board.dir, plan: saved?.sources?.files?.plan?.path ?? 'board cards and course', journal: saved?.sources?.files?.journal?.path ?? 'card and routine logs' } }, null, 2));
+    }
     else {
       if (typeof flags.by !== 'string' || flags.by.length > 60 || /[\u0000-\u001f\u007f\[\]]/.test(flags.by) || !flags.by.trim()) throw new Error('project review on/off needs --by OWNER');
       if (flags.periodic && flags['no-periodic']) throw new Error('choose --periodic or --no-periodic');
@@ -270,10 +278,11 @@ async function command(ctx) {
           const name = flags[flag] ?? previous?.sources.files?.[kind]?.path;
           if (name === undefined) continue;
           if (typeof name !== 'string') throw new Error(`--${flag} needs a path`);
-          const source = path.resolve(name), data = fs.readFileSync(source, 'utf8');
-          if (Buffer.byteLength(data) > 1048576) throw new Error(`${kind} source is too large`);
-          const hash = sha(data);
-          files[kind] = { path: source, hash, changed: previous?.sources.files?.[kind]?.hash !== hash };
+          const source = path.resolve(name);
+          const info = fs.statSync(source);
+          if (!info.isFile() || info.size > 1048576) throw new Error(`${kind} source is too large`);
+          const data = fs.readFileSync(source, 'utf8'), hash = sha(data);
+          files[kind] = { path: source, hash, excerpt: kind === 'journal' ? data.slice(-2000) : data.slice(0, 2000), changed: previous?.sources.files?.[kind]?.hash !== hash };
           if (kind === 'journal') entries.push(...data.split(/\r?\n/));
         }
         const findings = previous?.findings ?? [];
@@ -290,7 +299,7 @@ async function command(ctx) {
             }
           }
         }
-        const review = { review: 1, basis, project: snapshot.project, generated: snapshot.generated, sources: { board: reviewBoardIdentity(board.dir, env), cursor: snapshot.cursor, changes: snapshot.changes, files }, findings, continuity: reviewContinuity(entries), analysis: previous?.analysis ?? null, ...explicitReviewAnalysis(board, flags, env, api) };
+        const review = { review: 1, basis, project: snapshot.project, generated: snapshot.generated, sources: { board: reviewBoardIdentity(board.dir, env), cursor: snapshot.cursor, changes: snapshot.changes, files }, plan: { course: snapshot.course, milestone: snapshot.milestone, active: snapshot.active.map(card => card.id), next: snapshot.next.map(card => card.id) }, findings, continuity: reviewContinuity(entries), analysis: previous?.analysis ?? null, ...explicitReviewAnalysis(board, flags, env, api) };
         if (!flags.preview) {
           fs.mkdirSync(path.dirname(file), { recursive: true });
           const tmp = `${file}.${process.pid}.tmp`;

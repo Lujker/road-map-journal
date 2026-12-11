@@ -65,5 +65,15 @@ test('serve scans enabled inherited reviews on an idle isolated workspace', asyn
     const show = run('project', 'review', 'show', '--json', '--board', board); assert.equal(show.status, 0, show.stderr);
     assert.equal(JSON.parse(show.stdout).analysis.text, 'reviewed');
     assert.equal(readReviewQueue(board, env).pending.length, 0);
+    r = runAt('2026-01-01T12:09:00Z', 'project', 'review', 'on', '--no-periodic', '--urgent', 'disk', '--by', 'Owner', '--board', board);
+    assert.equal(r.status, 0, r.stderr);
+    r = runAt('2026-01-01T12:09:00Z', 'log', 'W-1', 'REPORT: did: checked | problem: unknown: disk: space needed [run=r-123456789ab2 host=test]', '--author', 'worker', '--board', board);
+    assert.equal(r.status, 0, r.stderr);
+    r = runAt('2026-01-01T12:09:00Z', 'serve', '--once', '--json');
+    assert.equal(r.status, 0, r.stderr + r.stdout);
+    assert.deepEqual(JSON.parse(r.stdout).started, [['REVIEW', 'one', 'urgent']]);
+    r = runAt('2026-01-01T12:10:00Z', 'serve', '--once', '--json');
+    assert.equal(r.status, 0, r.stderr + r.stdout);
+    assert.deepEqual(JSON.parse(r.stdout).started, []);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
