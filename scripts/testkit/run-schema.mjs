@@ -41,6 +41,9 @@ const CHECKS = {
   execution_expected: (v) => v === null || isObj(v),
   execution_actual: (v) => v === null || isObj(v),
   execution_reason: strOrNull,
+  board_id: (v) => v === null || (typeof v === 'string' && /^[a-f0-9]{64}$/.test(v)),
+  process_started: isoOrNull,
+  assignment_id: (v) => v === null || (typeof v === 'string' && /^a-[a-f0-9]{32}$/.test(v)),
 };
 
 export function runRecordProblems(r) {
