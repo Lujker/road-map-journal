@@ -222,12 +222,33 @@ class TelegramTests(unittest.TestCase):
             with ThreadPoolExecutor(max_workers=1) as pool:
                 work = pool.submit(self.bot._drain_pending)
                 self.assertTrue(started.wait(5))
-                self.bot.ingest([update(2)])
+                queued = update(2)
+                queued['message']['text'] = '/queue next'
+                self.bot.ingest([queued])
                 self.bot.acknowledge()
                 work.result()
             self.bot.drain()
         self.assertEqual(len(sends), 2)
         self.assertEqual(self.bot.db.execute("SELECT COUNT(*) FROM telegram_inbox WHERE status='sent'").fetchone()[0], 2)
+
+    def test_queue_arm_survives_restart_commands_and_duplicate_updates(self):
+        def message(number, text):
+            value = update(number)
+            value['message']['text'] = text
+            return value
+        arm, help_message, first, second = (message(1, '/queue'), message(2, '/help'),
+                                             message(3, 'first'), message(4, '/queue second'))
+        self.bot.ingest([arm, arm, help_message])
+        self.bot.db.close()
+        self.bot = client.Telegram('secret', 7, self.path, self.engine, self.tmp.name)
+        self.bot.ingest([arm, first, first, second])
+        with mock.patch.object(self.bot, 'api', return_value={'message_id': 55}) as api:
+            self.bot.drain()
+        self.assertEqual([call[3] for call in self.engine.calls], ['first', 'second'])
+        self.assertEqual([call[2] for call in self.engine.calls], ['103', '104'])
+        sends = [call.args[1]['text'] for call in api.call_args_list if call.args[0] == 'sendMessage']
+        self.assertTrue(any('Следующее обычное' in text for text in sends))
+        self.assertEqual(sum('Поставлено в очередь' in text for text in sends), 2)
 
     def test_second_poller_cannot_bind_or_drain(self):
         with open(self.path + '.telegram.lock', 'a') as lock:

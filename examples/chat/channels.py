@@ -6,6 +6,27 @@ import sqlite3
 from chat_commands import quick_reply
 
 
+def queue_message(db, channel, conversation, text):
+    """Return (text to execute, acknowledgement); caller commits with its inbox."""
+    db.execute('CREATE TABLE IF NOT EXISTS chat_queue_arm (channel TEXT, conversation TEXT, PRIMARY KEY(channel, conversation))')
+    parts = text.strip().split(maxsplit=1)
+    explicit = bool(parts and parts[0] == '/queue')
+    if explicit and len(parts) == 1:
+        db.execute('INSERT OR IGNORE INTO chat_queue_arm VALUES (?,?)', (channel, conversation))
+        return None, 'Следующее обычное сообщение поставлю в очередь.'
+    request = parts[1] if explicit else text
+    normalized = request.strip().lower()
+    control = normalized in ('остановись', 'что уже нашёл?', 'что уже нашел?')
+    confirmation = re.fullmatch(r'(?:confirm|подтверждаю) [0-9a-f]{8}', normalized)
+    if explicit and (control or confirmation or normalized.startswith('/')):
+        return None, 'Для очереди напишите задачу своими словами. Служебную команду отправьте отдельно.'
+    if normalized and not normalized.startswith('/') and not control and not confirmation:
+        consumed = db.execute('DELETE FROM chat_queue_arm WHERE channel=? AND conversation=?', (channel, conversation)).rowcount
+        if explicit or consumed:
+            return request, 'Поставлено в очередь; выполню после текущей работы.'
+    return text, None
+
+
 def dispatch(engine, channel, conversation, message_id, text, source):
     reply = quick_reply(engine, conversation, text)
     if reply is not None:

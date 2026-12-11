@@ -8,12 +8,26 @@ import threading
 import time
 import uuid
 
-from channels import dispatch
+from channels import dispatch, queue_message
 from chat_commands import quick_reply
 from controls import controls
 
 
+def prepare(engine, conversation, text):
+    if not hasattr(engine, 'db'):
+        return text
+    with sqlite3.connect(engine.db, timeout=30) as db:
+        queued_text, acknowledgement = queue_message(db, 'tui', conversation, text)
+    if acknowledgement:
+        print(acknowledgement, flush=True)
+    return queued_text
+
+
 def run(engine, conversation):
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        print('Чат с агентом · Telegram и терминал используют один разговор.\n'
+              'Введите вопрос после > и нажмите Enter. Например: /status akv-vpn\n'
+              '/start — как работать, /activity — ход задачи, Ctrl+D в пустой строке — выход.', flush=True)
     if getattr(getattr(engine, 'model', None), 'personal', False):
         return run_personal(engine, conversation)
     while True:
@@ -22,6 +36,9 @@ def run(engine, conversation):
         except (EOFError, KeyboardInterrupt):
             break
         if not text.strip():
+            continue
+        text = prepare(engine, conversation, text)
+        if text is None:
             continue
         message_id = str(uuid.uuid4())
         stop = threading.Event()
@@ -76,6 +93,9 @@ def run_personal(engine, conversation):
             except (EOFError, KeyboardInterrupt):
                 break
             if not text.strip():
+                continue
+            text = prepare(engine, conversation, text)
+            if text is None:
                 continue
             response = manager.command(conversation, text)
             if response is None:

@@ -65,7 +65,12 @@ questions. Native interactive CLI permission dialogs are not relayed to the chat
 ### Command menu
 
 At startup the bot registers slash commands for the owner's private Telegram
-chat. Type `/` to open the menu. The terminal accepts the same commands.
+chat. Type `/` to open the menu. The terminal accepts the same commands. In an interactive terminal type a question
+at the `>` prompt and press Enter. Use Ctrl+D on an empty line to finish input.
+For an independent follow-up use `/queue TEXT`, or send `/queue` followed by
+the request in your next message in the same channel. An assignment is a
+project-board record with an executor and expected outcome; chat questions and
+queued requests do not require creating an assignment.
 `/help` lists them, `/who` shows the configured agent and board, and `/usage`
 reads the last recorded parent-model token counts for this conversation.
 Cached input is included in total input. These lookups run locally without a

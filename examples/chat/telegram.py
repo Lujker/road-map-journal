@@ -13,7 +13,7 @@ import threading
 import urllib.error
 import urllib.request
 
-from channels import dispatch
+from channels import dispatch, queue_message
 from controls import controls
 from chat_commands import quick_reply
 from chat_commands import COMMANDS
@@ -125,6 +125,13 @@ class Telegram:
                 with self.db:
                     inserted = self.db.execute('INSERT OR IGNORE INTO telegram_inbox (update_id,chat_id,message_id,text,response,status) VALUES (?,?,?,?,NULL,?)',
                         (update_id, chat['id'], message['message_id'], text, 'handling' if fast else 'queued')).rowcount
+                    if inserted:
+                        queued_text, acknowledgement = queue_message(self.db, 'telegram', self.conversation, text)
+                        if acknowledgement:
+                            self.db.execute('UPDATE telegram_inbox SET text=?, response=?, status=? WHERE update_id=?',
+                                            (queued_text if queued_text is not None else text, acknowledgement,
+                                             'fastready' if queued_text is None else 'queued', update_id))
+                            fast = False
                 if inserted and fast:
                     response = self.controls.command(self.conversation, text)
                     if response is None:
@@ -146,7 +153,7 @@ class Telegram:
                 self.db.execute("UPDATE telegram_inbox SET status='sending' WHERE update_id=?", (update_id,))
             try:
                 result = self.api('sendMessage', {
-                    'chat_id': chat_id, 'text': render_response(response) if status == 'fastready' else self._status('Принято', 0),
+                    'chat_id': chat_id, 'text': render_response(response) if status == 'fastready' or response else self._status('Принято', 0),
                     'parse_mode': 'HTML',
                 })
                 status_message = result['message_id']
