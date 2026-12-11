@@ -1553,6 +1553,7 @@ for (const first of [0, 1]) test(`P5.61: takeover changes recipient after writer
     fs.writeFileSync(writers[first].release, 'go'); await writers[first].done;
     let request = out(run(c, ['takeover', 'show']));
     const old = request;
+    fs.renameSync(writers[first].file, `${writers[first].file}.hidden`);
     const change = ['takeover', 'change', '--to', 'new-owner', '--by', 'owner', '--hash', old.hash];
     assert.equal(run(c, change).status, 0);
     assert.equal(run(c, change).status, 0, 'change retry');
@@ -1568,6 +1569,8 @@ for (const first of [0, 1]) test(`P5.61: takeover changes recipient after writer
     assert.equal(cp.status, 0, cp.stderr + cp.stdout);
     fs.writeFileSync(active.release, 'go'); await active.done;
     request = out(run(c, ['takeover', 'show']));
+    assert.equal(run(c, ['takeover', 'accept', '--as', 'new-owner', '--hash', request.hash]).status, 1, 'confirmed result unavailable');
+    fs.renameSync(`${writers[first].file}.hidden`, writers[first].file);
     fs.renameSync(writers[1].file, `${writers[1].file}.hidden`);
     assert.equal(run(c, ['takeover', 'accept', '--as', 'new-owner', '--hash', request.hash]).status, 1, 'both final results must be accessible');
     fs.renameSync(`${writers[1].file}.hidden`, writers[1].file);
