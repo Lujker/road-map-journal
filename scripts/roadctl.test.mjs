@@ -1330,6 +1330,17 @@ test('P5.61: retry publishes an offline request without other board changes', ()
 const liveTakeover = (recipientChanged, directStage = false, offlinePush = false, changeAfterProof = false) => async () => {
   const p = pair({ takeover: true }), env = { ROADCTL_REGISTRY: NOREG, ROADCTL_NOW: T0, XDG_STATE_HOME: path.join(p.base, 'state-a') };
   const run = (w, args, extra = {}) => p.run(w, args, '', { ...env, XDG_STATE_HOME: path.join(p.base, `state-${path.basename(w)}`), ...extra });
+  const assignmentExample = !recipientChanged && !directStage && !offlinePush && !changeAfterProof;
+  let assignmentId;
+  if (assignmentExample) {
+    const file = path.join(p.base, 'assignment.json');
+    fs.writeFileSync(file, JSON.stringify({ outcome: 'CSV export', executor: CODEX, cards: ['W-3'], completion: 'CSV output checked' }));
+    const saved = run(p.a, ['assignment', 'save', file, '--by', 'Owner']);
+    assert.equal(saved.status, 0, saved.stderr);
+    assignmentId = out(saved).id;
+    const accepted = run(p.a, ['assignment', 'accept', assignmentId, '--as', CODEX]);
+    assert.equal(accepted.status, 0, accepted.stderr);
+  }
   const standby = path.join(p.bd(p.a), 'cards', 'W-5-filtr-sklad.md');
   fs.writeFileSync(standby, fs.readFileSync(standby, 'utf8').replace('status: ready', 'status: doing').replace('depends_on: W-2', 'approved: Owner, 2026-11-10, scope=implementation'));
   assert.equal(run(p.a, ['delegate', 'W-3', '--to', 'worker', '--by', ME]).status, 0);
@@ -1345,6 +1356,15 @@ const liveTakeover = (recipientChanged, directStage = false, offlinePush = false
   try {
     for (let i = 0; i < 200 && !fs.existsSync(ready); i++) await new Promise((resolve) => setTimeout(resolve, 20));
     assert.ok(fs.existsSync(ready), 'supervised writer started');
+    if (assignmentExample) {
+      const active = out(run(p.a, ['assignment', 'show', assignmentId]));
+      assert.equal(active.state, 'started');
+      assert.ok(active.runs.some(run => run.assignment_id === assignmentId));
+      const fresh = run(p.b, ['assignment', 'show', assignmentId]);
+      assert.equal(fresh.status, 0, fresh.stderr);
+      assert.deepEqual(out(fresh).cards, ['W-3']);
+      assert.equal(out(fresh).completion, 'CSV output checked');
+    }
     assert.equal(run(p.b, ['takeover', 'request', '--to', 'owner', '--by', 'owner']).status, 0);
     const request = out(run(p.b, ['takeover', 'show']));
     const checkpoint = run(p.a, ['takeover', 'checkpoint', '--card', 'W-3', '--as', CODEX, '--hash', request.hash, '--file', result, '--did', 'partial work', '--not-checked', 'tests pending', '--note', 'writer still running']);
@@ -1427,7 +1447,9 @@ const liveTakeover = (recipientChanged, directStage = false, offlinePush = false
     }
     g(p.b, 'remote', 'set-url', 'origin', path.join(p.base, 'unreachable.git'));
     assert.equal(run(p.b, ['takeover', 'return', '--card', 'W-3', '--as', 'owner', '--hash', assigned.hash]).status, 1);
-    assert.match(out(run(p.b, ['show', 'W-3', '--json'])).header.delegate, /state=claimed/, 'offline return leaves the claim intact');
+    const offlineCard = run(p.b, ['show', 'W-3', '--json']);
+    assert.equal(offlineCard.status, 0, offlineCard.stderr);
+    assert.match(out(offlineCard).header.delegate, /state=claimed/, 'offline return leaves the claim intact');
     g(p.b, 'remote', 'set-url', 'origin', p.server);
     const returned = run(p.b, ['takeover', 'return', '--card', 'W-3', '--as', 'owner', '--hash', assigned.hash]);
     assert.equal(returned.status, 0, returned.stderr + returned.stdout);
@@ -1443,6 +1465,12 @@ const liveTakeover = (recipientChanged, directStage = false, offlinePush = false
     assert.equal(run(p.b, ['pause', '--by', 'Owner', '--reason', 'independent']).status, 0);
     const stage = run(p.b, ['takeover', 'return', '--stage', '--as', 'owner', '--hash', cardReturn.hash]);
     assert.equal(stage.status, 0, stage.stderr + stage.stdout);
+    if (assignmentExample) {
+      const resumed = out(run(p.b, ['assignment', 'show', assignmentId]));
+      assert.equal(resumed.id, assignmentId);
+      assert.equal(resumed.outcome, 'CSV export');
+      assert.deepEqual(resumed.cards, ['W-3']);
+    }
     assert.equal(out(run(p.b, ['takeover', 'show'])).state, 'returned');
     assert.deepEqual(out(run(p.b, ['brief', '--json'])).autonomy.queue, queueBefore);
     const marker = path.join(p.base, 'after-return');

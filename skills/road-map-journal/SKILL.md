@@ -49,6 +49,15 @@ For work that spans several items, agents or sessions, has a budget, or where th
 
 When delegation is explicitly enabled by applicable owner or project instructions, apply the per-field rules and selection guidance in [Handing work over](references/handoff.md), including for work requested in chat. Do not infer permission to delegate from this skill alone. When a card goes to another agent on a board with these roadctl commands, use `roadctl handoff`, a worktree per card (`roadctl worktree`), and the shared test lock (`roadctl lock`); follow that reference. Without them, use the portable handoff protocol in [Long-running work](references/long-running.md) and the project's own isolation and test conventions.
 
+For an always-on assignment, use four rules.
+
+1. Agree on the expected outcome, executor and completion condition. Clarify a choice that changes scope or authority.
+2. On entering a chat, read the saved assignment and current board state before starting. Honor a manual takeover and verify the writer has stopped.
+3. Let the executor choose implementation details. Keep the agreed card list fixed. Record a new task, dependency or material scope change only on an owner instruction or within a current mandate. Working hours belong to the machine.
+4. Leave the result location, actual checks and first unfinished step. If progress needs an owner decision, record one precise question with the assignment.
+
+See the [always-on handoff example](references/handoff.md#continue-an-always-on-assignment) for saving work, returning from a new chat and handing a stage back.
+
 For taking over active background work, follow the takeover steps in [Handing work over](references/handoff.md). A request or checkpoint alone is not confirmation that writers have stopped; accept only after the recorded stop proofs and access to every result have been checked.
 
 On a roadctl 0.16.0 board where the owner has explicitly set `"close_reviewed": true`, `accept ID --rule` may close an ordinary approved card or a card admitted by a current mandate. Close only the exact revision whose tests pass and whose final independent review, from a different known canonical model, has no blockers; every criterion still needs evidence and every dependency and approval basis must still be current. For a criterion requiring a personal owner check, record the owner’s actual result. Mark cards reserving the final decision for the owner with `owner_acceptance: required`; milestone decisions remain owner-only. A board without the opt-in keeps the review-then-owner-acceptance workflow. See [Handing work over](references/handoff.md) and `docs/roadctl.md`.

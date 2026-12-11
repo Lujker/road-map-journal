@@ -4,6 +4,8 @@ Skill versions follow `metadata.version` in `skills/road-map-journal/SKILL.md`. 
 
 ## Unreleased
 
+- P5.63 connects saved always-on assignments to board status, fresh-session recovery and project takeover. A saved assignment can be read while its executor is offline.
+
 - P5.62 adds saved project reviews, scheduled scans, journal continuity measurements and owner or mandate routing for findings. Use `roadctl project review settings` to inspect the local configuration.
 
 - P5.61: takeover records require roadctl 0.20.0; skill 0.4.4 describes the cooperative handoff. The CLI records supervised checkpoints and stop proofs, confirms accessible results, and returns claims without changing the queue or independent local pause. Upgrade every writer before raising the board's `requires`: older `tick` refuses the board, but older direct commands may not enforce the version gate. Working files are not transported; the receiver must be able to read each recorded path.

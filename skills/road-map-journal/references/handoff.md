@@ -52,3 +52,19 @@ Return the work only for: (1) a violated criterion of the card, (2) a failing te
 - Questions about code: `codegraph explore "<symbol or question>"` before reading files, where it is installed.
 - Output of git, gh and tests through `rtk` (`rtk git diff`, `rtk test <command>`), where it is installed; run without it when it hides what you need.
 - A searched answer beats a rewritten one: look for the symbol, read that part, change that part.
+
+## Continue an always-on assignment
+
+Suppose an owner asks for a CSV export with an acceptance check on card W-3. Use `roadctl assignment find "CSV"` to locate the existing W-3 as the target and record exactly what will satisfy the owner. Save this file as `export.json`:
+
+```json
+{"outcome":"Export inventory to CSV","cards":["W-3"],"executor":"codex@home","completion":"CSV matches the inventory fixture","instruction":{"text":"Verify the CSV against the inventory fixture.","source":"owner conversation, turn 2"}}
+```
+
+Run `roadctl assignment save export.json --by OWNER`, keep the returned ID, then `roadctl save "Record CSV assignment"` to share it. The owner can close the chat. The executor acknowledges with `roadctl assignment accept ID --as codex@home`. Save that acknowledgement to share it too. Existing approvals, the queue and launch gates govern when a worker starts.
+
+In a fresh session, use `roadctl pull` and `roadctl assignment show ID` to read the assignment and its linked cards. For “continue”, run `roadctl assignment resume ID`. Compare the latest owner instruction with the saved scope, executor and claim. Inspect the claimed worktree, revision, diff, result path and recorded checks. A worker message alone cannot prove a commit, a passing test or a reported delegation. Preserve unfinished edits. Identify the first unfinished check or action before resuming.
+
+To take W-3 over, request the receiving session using `roadctl takeover request --to RECEIVER --by OWNER`. While writers checkpoint and stop, read `roadctl takeover show`. The receiver verifies access to every result and runs `roadctl takeover accept --as RECEIVER --hash CURRENT_HASH`. Read a fresh hash before returning work. Use `roadctl takeover return --card W-3 --as RECEIVER --hash CURRENT_HASH` to return the card under the project pause, or `--stage` on an explicit request to resume the agreed stage.
+
+During setup the owner can defer background work. Inspect `roadctl machine preview --json` for the configured projects, eligible starts, machine window and executor. Use `roadctl project snapshot --json` to check the first recorded service turn. Configuration and an actual turn are separate observations. Read the report from the assignment; delivery to a named destination is a separate action.
