@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { readConductor } from './launch.mjs';
+import { boardEvents } from './digest.mjs';
 import { nowMs } from './run-store.mjs';
 import { acquireLock, stateDir } from './state.mjs';
 
@@ -28,13 +29,13 @@ function read(file) {
   catch (error) { if (error.code === 'ENOENT') return { common: {}, boards: {} }; throw error; }
 }
 function effective(data, dir) {
-  return { ...defaults, connected_at: null, ...data.common, ...data.boards[dir], sources: ['board', 'plan', 'journal'], inherited: !Object.hasOwn(data.boards[dir] ?? {}, 'enabled') };
+  return { ...defaults, connected_at: null, connected_cursor: data.baselines?.[dir] ?? null, ...data.common, ...data.boards[dir], sources: ['board', 'plan', 'journal'], inherited: !Object.hasOwn(data.boards[dir] ?? {}, 'enabled') };
 }
 export function reviewSettings(board, env) {
   const { dir, file } = location(board, env);
   return effective(read(file), dir);
 }
-export function setReviewSettings(board, env, { all = false, ...options }) {
+export function setReviewSettings(board, env, { all = false, ...options }, boards = [board]) {
   const patch = Object.fromEntries(Object.entries(options).filter(([, value]) => value !== undefined));
   for (const [key, value] of Object.entries(patch)) {
     if (!Object.hasOwn(defaults, key)) throw new Error('unknown review setting: ' + key);
@@ -55,6 +56,17 @@ export function setReviewSettings(board, env, { all = false, ...options }) {
     const data = read(file);
     const prior = all ? data.common : effective(data, dir);
     if (patch.enabled === true) {
+      const cursor = (target, identity) => {
+        const seen = boardEvents(target, env).map((event) => event.sig);
+        return 'events-v1:' + Buffer.from(JSON.stringify({ board: identity, consumer: 'review', seen })).toString('base64url');
+      };
+      if (all && !prior.enabled) {
+        data.baselines = {};
+        for (const target of boards) {
+          const other = location(target, env);
+          if (other.file === file) data.baselines[other.dir] = cursor(target, other.dir);
+        }
+      } else if (!all) patch.connected_cursor = prior.enabled && prior.connected_cursor || cursor(board, dir);
       patch.connected_at = prior.enabled && prior.connected_at ? prior.connected_at : new Date(nowMs(env)).toISOString();
     }
     if (all) Object.assign(data.common, patch);
