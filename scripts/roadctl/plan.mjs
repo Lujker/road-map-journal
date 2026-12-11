@@ -65,6 +65,8 @@ function currentBasis(board, mandate) {
   return course && mandate ? { mandate: mandate.hash, course: course.revision, generation: course.generation } : null;
 }
 
+export { currentBasis };
+
 function basisProblem(plan, basis) {
   const b = plan?.basis;
   if (!b || !hashRe.test(b.mandate ?? '') || !hashRe.test(b.course ?? '') || !Number.isSafeInteger(b.generation) || b.generation < 1) return 'plan apply needs basis.mandate, basis.course and a positive basis.generation';
@@ -82,9 +84,11 @@ function reviewProblem(plan, registry) {
 }
 
 function cardText(raw, checked, id, deps, basis, proposed, date) {
-  const criteria = raw.criteria.map((c, i) => `- [ ] ${str(c.id) || `a${i + 1}`}: ${clean(c.text, 500)}`).join('\n');
+  const criteria = raw.criteria.map((c, i) => `- [ ] ${str(c.id) || `a${i+1}`}: ${clean(c.text, 500)}`).join('\n');
+  const checks = raw.criteria.map((c) => str(c.check)).filter(Boolean).map((x) => clean(x, 200)).join('; ');
+  const delegation = [defined(raw.env) ? `- Environment: ${clean(raw.env, 80)}` : null, defined(raw.role) ? `- Role: ${clean(raw.role, 40)}` : null, checks ? `- Checks: ${checks}` : null].filter(Boolean).join('\n');
   const questions = Array.isArray(raw.questions) && raw.questions.length ? `\n## Planner questions\n${raw.questions.map((q, i) => `- q${i + 1}: ${clean(q.prompt, 300)} — recommendation: ${clean(q.recommendation, 300)}`).join('\n')}\n` : '';
-  return `---\nid: ${id}\ntitle: ${clean(raw.title, 120)}\nstatus: ${checked.result === 'in-mandate' ? 'ready' : 'idea'}\nkind: ${clean(raw.kind, 20)}\nsize: ${clean(raw.size, 5)}\nenv: ${clean(raw.env, 80)}\nrole: ${clean(raw.role, 40)}\nplan_mandate: ${basis.mandate}\nplan_course: ${basis.course}\nplan_generation: ${basis.generation}\n${proposed ? `proposed: ${basis.mandate}\n` : ''}${deps.length ? `depends_on: ${deps.join(', ')}\n` : ''}as_of: ${date}\n---\n\n## Goal\n${clean(raw.goal, 1000)}\n\n## Acceptance\n${criteria}\n\n## Delegation\n- Allowed effects: ${clean(raw.effects, 500)}\n- Stop conditions: ${clean(raw.stop_conditions, 500)}\n${questions}`;
+  return `---\nid: ${id}\ntitle: ${clean(raw.title, 120)}\nstatus: ${checked.result === 'in-mandate' ? 'ready' : 'idea'}\nkind: ${clean(raw.kind, 20)}\nsize: ${clean(raw.size, 5)}\nenv: ${clean(raw.env, 80)}\nrole: ${clean(raw.role, 40)}\nplan_mandate: ${basis.mandate}\nplan_course: ${basis.course}\nplan_generation: ${basis.generation}\n${proposed ? `proposed: ${basis.mandate}\n` : ''}${deps.length ? `depends_on: ${deps.join(', ')}\n` : ''}as_of: ${date}\n---\n\n## Goal\n${clean(raw.goal, 1000)}\n\n## Acceptance\n${criteria}\n\n## Delegation\n${delegation ? `${delegation}\n` : ''}- Allowed changes: ${clean(raw.effects, 500)}\n- Stop conditions: ${clean(raw.stop_conditions, 500)}\n${questions}`;
 }
 
 function milestoneText(m, id, cards, basis, generation) {
