@@ -34,6 +34,7 @@ export function ownerCall(cmd, entry, args, flags) {
   const o = entry?.owner;
   if (!o) return null;
   const sub = args[1] ?? '';
+  if ((o.sub ?? []).includes(`${sub} ${args[2]}`)) return { label: `${cmd} ${sub} ${args[2]}`, target: args[3] };
   if (o === true) {
     if (!entry.ownerReads) return { label: cmd, target: args[1] };
     return entry.ownerReads.includes(sub) ? null : sub ? { label: `${cmd} ${sub}`, target: args[2] } : { label: cmd, target: undefined };

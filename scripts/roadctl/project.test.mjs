@@ -51,8 +51,16 @@ test('project review saves and shows an empty dated result', () => {
   assert.deepEqual(unchanged.sources.changes, []);
   assert.ok(unchanged.findings.some((x) => x.key === 'disk' && x.evidence.length));
   const finding = unchanged.findings.find((x) => x.key === 'disk');
-  r.json(['project', 'review', 'decide', finding.id, 'defer']);
+  const stale = r.json(['project', 'review', 'run', '--preview']);
+  r.json(['project', 'review', 'decide', finding.id, 'defer', '--by', 'Owner']);
+  fs.writeFileSync(r.file, JSON.stringify(stale));
+  assert.notEqual(r.run(['project', 'review', 'save', '--file', r.file]).status, 0, 'a stale preview cannot erase a decision');
   assert.equal(r.json(['project', 'review', 'show']).findings.find((x) => x.id === finding.id).decision.action, 'defer');
+  const cardResult = r.json(['project', 'review', 'decide', finding.id, 'card', 'R-1', 'Investigate disk', '--by', 'Owner']);
+  assert.equal(cardResult.decision.card, 'R-1');
+  assert.match(fs.readFileSync(path.join(r.board, 'cards', 'R-1-investigate-disk.md'), 'utf8'), /REVIEW finding/);
+  assert.equal(r.json(['project', 'review', 'decide', finding.id, 'card', 'R-1', 'Investigate disk', '--by', 'Owner']).decision.card, 'R-1');
+  assert.notEqual(r.run(['project', 'review', 'decide', finding.id, 'card', 'R-2', 'Duplicate', '--by', 'Owner']).status, 0);
   fs.appendFileSync(path.join(r.board, 'cards', 'A.md'), '- 2026-12-02 [worker] continuity {"owner_restatements":1,"repeated_steps":0,"resumed_at":"2026-12-02T08:00:00Z","first_action_at":"2026-12-02T08:01:30Z"}\n');
   const continuity = r.json(['project', 'review', 'run']).continuity;
   assert.equal(continuity.summary.owner_restatements, 1);
@@ -61,10 +69,13 @@ test('project review saves and shows an empty dated result', () => {
 
 test('review settings retain choices and explicit sources detect changes', () => {
   const r = rig();
-  const settings = r.json(['project', 'review', 'on', '--profile', 'worker', '--model', 'test', '--host', 'home', '--every', '2h']);
+  r.env.ROADCTL_UNATTENDED = '1';
+  assert.notEqual(r.run(['project', 'review', 'on', '--by', 'Owner']).status, 0);
+  delete r.env.ROADCTL_UNATTENDED;
+  const settings = r.json(['project', 'review', 'on', '--by', 'Owner', '--profile', 'worker', '--model', 'test', '--host', 'home', '--every', '2h']);
   assert.equal(settings.enabled, true);
-  r.json(['project', 'review', 'off']);
-  assert.equal(r.json(['project', 'review', 'on']).model, 'test');
+  r.json(['project', 'review', 'off', '--by', 'Owner']);
+  assert.equal(r.json(['project', 'review', 'on', '--by', 'Owner']).model, 'test');
   const plan = path.join(r.dir, 'plan.md'), journal = path.join(r.dir, 'journal.md');
   fs.writeFileSync(plan, 'Plan');
   fs.writeFileSync(journal, 'continuity {"owner_restatements":0,"repeated_steps":1}\n');
@@ -84,6 +95,21 @@ test('review settings retain choices and explicit sources detect changes', () =>
   assert.equal(r.json(['project', 'review', 'run']).analysis.cursor, saved.sources.cursor.next);
   fs.writeFileSync(r.file, JSON.stringify({ cursor: 'stale', analysis: 'Old' }));
   assert.notEqual(r.run(['project', 'review', 'result', '--file', r.file]).status, 0);
+});
+
+test('review finding uses checked mandate plan and cannot apply a second card', () => {
+  const r = rig();
+  const review = r.json(['project', 'review', 'run', '--since', '2020-01-01']);
+  const finding = review.findings.find((item) => item.key === 'old-risk');
+  const course = r.json(['course', 'show']).course.current;
+  const key = `review-${finding.id.slice('sha256-v1:'.length, 'sha256-v1:'.length + 24)}`;
+  const plan = { plan: 1, source: 'mandate', review_finding: finding.id, basis: { mandate: course.mandate, course: course.revision, generation: course.generation }, cards: [{ key, title: 'Investigate old risk', goal: `Investigate ${finding.id}`, criteria: [{ id: 'a1', text: 'Risk checked', check: 'inspect: risk evidence' }], kind: 'fix', size: 'S', env: 'Local', role: 'worker', effects: 'scripts only', stop_conditions: 'stop on failure', mandate_goal: 'G1' }] };
+  fs.writeFileSync(r.file, JSON.stringify({ ...plan, cards: [{ ...plan.cards[0], kind: 'feature' }] }));
+  assert.notEqual(r.run(['project', 'review', 'apply', finding.id, '--file', r.file, '--as', 'worker@home']).status, 0);
+  fs.writeFileSync(r.file, JSON.stringify(plan));
+  assert.equal(r.json(['project', 'review', 'apply', finding.id, '--file', r.file, '--as', 'worker@home']).decision.card, key);
+  assert.equal(r.json(['project', 'review', 'apply', finding.id, '--file', r.file, '--as', 'worker@home']).decision.card, key);
+  assert.equal(fs.readdirSync(path.join(r.board, 'cards')).filter((name) => name.startsWith(key)).length, 1);
 });
 
 test('routine diagnostics agree across next, show, list and project snapshot', () => {
@@ -260,4 +286,16 @@ test('snapshot cursors retain new same-day events and isolate consumers without 
   assert.notEqual(r.run(['project', 'snapshot', '--consumer', 'telegram', '--since', one.cursor.next]).status, 0);
   assert.notEqual(r.run(['project', 'snapshot', '--since', 'events-v1:invalid']).status, 0);
   assert.deepEqual(bytes(r.dir), before);
+});
+
+test('review batch retains distinct problems and their matching report evidence', t => {
+  const r = rig();
+  t.after(() => fs.rmSync(r.dir, { recursive: true, force: true }));
+  r.json(['project', 'review', 'run']);
+  const target = path.join(r.board, 'cards', 'A.md');
+  fs.appendFileSync(target, '\n- 2026-12-02 [worker] REPORT: did: first | problem: unknown: disk: space [run=r-123456789ab2 host=test]\n- 2026-12-02 [worker] REPORT: did: second | problem: unknown: network: connection [run=r-123456789ab3 host=test]\n');
+  const review = r.json(['project', 'review', 'run']);
+  assert.deepEqual(review.findings.map(row => [row.key, row.evidence.map(event => event.id.split('|').at(-1))]), [
+    ['disk', ['r-123456789ab2']], ['network', ['r-123456789ab3']],
+  ]);
 });

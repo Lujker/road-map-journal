@@ -122,6 +122,7 @@ const OWNER_CALLS = [
   ['milestone', 'continue', 'M-1', '--by', OWNER], ['milestone', 'move', 'M-1', '--to', '2026-12-01', '--by', OWNER], ['milestone', 'done', 'M-1', '--hash', 'x', '--by', OWNER], ['milestone', 'return', 'M-1', '--cards', 'M-1', '--reason', 'x', '--hash', 'x', '--by', OWNER],
   ['routine', 'on', 'r1', '--by', OWNER, '--source', 'chat'], ['routine', 'off', 'r1', '--by', OWNER], ['routine', 'resume', 'r1'], ['routine', 'promote', 'r1'],
   ['policy', 'set', 'r1', '--service', 'critical', '--by', OWNER], ['policy', 'approve', 'r1', '--by', OWNER], ['policy', 'override', 'r1', '--kind', 'pause', '--for', '30m', '--by', OWNER], // P5.57: the policy commands of the owner
+  ['project', 'review', 'on', '--by', OWNER], ['project', 'review', 'off', '--by', OWNER], ['project', 'review', 'decide', 'finding', 'skip', '--by', OWNER],
   ['autonomy', 'on', '--by', OWNER], ['autonomy', 'off'], ['autonomy', 'routines', 'on', '--by', OWNER],
   ['limits', '--confirm', 'claude', '--by', OWNER],
   ['boards', 'add', '/nonexistent'], ['boards', 'remove', 'x'],
@@ -133,7 +134,7 @@ const READ_CALLS = [['status'], ['pause', 'status'], ['machine', 'preview'], ['m
 test('P5.3 a1: every owner call is refused with exit 1 in an unattended run (ROADCTL_UNATTENDED, ROADCTL_RUN_ID); reads are not; without the mode the gate says nothing; the list is the `owner` entries', () => {
   const r = rig();
   const owners = Object.entries(rc.ALL_COMMANDS).filter(([, c]) => c.owner).map(([n]) => n).sort();
-  assert.deepEqual(owners, ['agents-install', 'agents-uninstall', 'answer', 'approve', 'auto', 'autonomy', 'boards', 'course', 'done', 'hook-install', 'hook-uninstall', 'inbox', 'instructions-install', 'instructions-uninstall', 'limits', 'machine', 'mandate', 'milestone', 'pause', 'policy', 'queue', 'resume', 'routine', 'supervise', 'undo']);
+  assert.deepEqual(owners, ['agents-install', 'agents-uninstall', 'answer', 'approve', 'auto', 'autonomy', 'boards', 'course', 'done', 'hook-install', 'hook-uninstall', 'inbox', 'instructions-install', 'instructions-uninstall', 'limits', 'machine', 'mandate', 'milestone', 'pause', 'policy', 'project', 'queue', 'resume', 'routine', 'supervise', 'undo']);
   // every call of the table is an owner call by the entries, every read call is not
   const parse = (a) => ({ args: a.filter((x, i) => !x.startsWith('--') && !(i && a[i - 1].startsWith('--') && !['--git', '--claude', '--apply'].includes(a[i - 1]))), flags: Object.fromEntries(a.filter((x) => x.startsWith('--')).map((x) => [x.slice(2), true])) });
   for (const a of OWNER_CALLS) { const { args, flags } = parse(a); assert.ok(ownerCall(args[0], rc.ALL_COMMANDS[args[0]], args, flags), a.join(' ')); }

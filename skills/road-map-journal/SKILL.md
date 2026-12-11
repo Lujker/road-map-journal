@@ -22,7 +22,7 @@ Identify the project root and read its instructions. Locate existing roadmaps, q
 
 On a compatible board, use `roadctl project snapshot --consumer session --view skill --json` for a status or continue request. It is the canonical read-only model: keep its cursor for this consumer, but never confuse viewing or delivery with resolving an item. Translate a request to change course, plan or an owner-gated item into `roadctl project propose FILE --json`; free text itself performs no write, and the resulting preview names the separate existing gate.
 
-For a saved local project review, use `roadctl project review show --json`; `run` makes a new mechanical review. A continuity observation can be recorded in a card or routine Log as `continuity {"owner_restatements":1,"repeated_steps":0,"resumed_at":"2026-12-11T09:00:00Z","first_action_at":"2026-12-11T09:01:30Z","note":"Owner repeated the task boundaries"}`. Record one observation per return; omit unknown fields rather than guessing, and preserve known zeroes.
+For a saved local project review, use `roadctl project review show --json`; `run` makes a new mechanical review. Use `--deep` for dependency analysis and `--compare PROJECT[,PROJECT...]` only when comparison is requested. A continuity observation can be recorded in a card or routine Log as `continuity {"owner_restatements":1,"repeated_steps":0,"resumed_at":"2026-12-11T09:00:00Z","first_action_at":"2026-12-11T09:01:30Z","note":"Owner repeated the task boundaries"}`. Record one observation per return; omit unknown fields rather than guessing, and preserve known zeroes.
 
 Select the mode implied by the request:
 

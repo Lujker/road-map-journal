@@ -176,6 +176,7 @@ function applyPlan(ctx, file, plan) {
       if (state.packages.some((p) => p.hash === packageHash)) { out(`plan apply ${path.basename(file)}: already applied`); return 0; }
       const checked = checkPlan(plan, { board, mandate, reg: registryView(api, env) });
       if (checked.result === 'refused') throw new Error(`plan refused: ${[...checked.file_reasons, ...checked.cards.flatMap((c) => c.reasons)].map((x) => x.code).join(', ')}`);
+      if (ctx.requireInMandate && checked.cards.some((c) => c.result !== 'in-mandate')) throw new Error('review plan is not admitted by the current mandate');
       for (const [i, c] of checked.cards.entries()) if (c.result === 'proposed') {
         const q = plan.cards[i].questions;
         if (!Array.isArray(q) || !q.length || q.some((x) => !defined(x?.prompt) || !defined(x?.recommendation))) throw new Error(`proposed card ${c.key} needs questions with recommendations for the grilling interview`);

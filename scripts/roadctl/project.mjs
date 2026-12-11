@@ -13,6 +13,8 @@ import { readConductor } from './launch.mjs';
 import { acquireLock, stateDir } from './state.mjs';
 import { reviewContinuity } from './review-continuity.mjs';
 import { reviewBoardIdentity, reviewSettings, setReviewSettings } from './review-settings.mjs';
+import planModule, { planPackageHash } from './plan.mjs';
+import { explicitReviewAnalysis } from './review-analysis.mjs';
 
 export const PROJECT_SNAPSHOT_VERSION = 1;
 const sha = (value) => `sha256-v1:${crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex')}`;
@@ -135,13 +137,54 @@ async function command(ctx) {
   if (sub === 'review' && args.length === 3 && ['settings', 'on', 'off'].includes(args[2])) {
     if (args[2] === 'settings') out(JSON.stringify(reviewSettings(board, env), null, 2));
     else {
+      if (typeof flags.by !== 'string' || flags.by.length > 60 || /[\u0000-\u001f\u007f\[\]]/.test(flags.by) || !flags.by.trim()) throw new Error('project review on/off needs --by OWNER');
       if (flags.periodic && flags['no-periodic']) throw new Error('choose --periodic or --no-periodic');
       const options = { enabled: args[2] === 'on', all: flags.all === true, profile: flags.profile, model: flags.model, host: flags.host, every: flags.every, urgent: typeof flags.urgent === 'string' ? flags.urgent.split(',').filter(Boolean) : undefined, periodic: flags.periodic ? true : flags['no-periodic'] ? false : undefined };
-      out(JSON.stringify(setReviewSettings(board, env, options), null, 2));
+      const allBoards = flags.all ? loadBoards({ ...flags, all: true }, env, api, (message) => ctx.io.err(`${message}\n`)) : [board];
+      if (!allBoards.some((item) => item.dir === board.dir)) allBoards.push(board);
+      out(JSON.stringify(setReviewSettings(board, env, options, allBoards), null, 2));
     }
     return 0;
   }
-  if (sub === 'review' && args.length === 5 && args[2] === 'decide' && ['skip', 'defer'].includes(args[4])) {
+  if (sub === 'review' && args.length === 4 && args[2] === 'apply') {
+    if (typeof flags.file !== 'string' || typeof flags.as !== 'string') throw new Error('review apply needs --file PLAN --as AGENT');
+    const input = path.resolve(flags.file);
+    if (fs.statSync(input).size > 1048576) throw new Error('plan too large');
+    const raw = fs.readFileSync(input, 'utf8'), plan = JSON.parse(raw);
+    const id = `review-${args[3].replace(/^sha256-v1:/, '').slice(0, 24)}`;
+    if (plan?.source !== 'mandate' || plan.review_finding !== args[3] || !Array.isArray(plan.cards) || plan.cards.length !== 1 || plan.cards[0].key !== id || !String(plan.cards[0].goal ?? '').includes(args[3]) || (plan.changes?.length ?? 0) || (plan.milestones?.length ?? 0)) throw new Error('plan must contain exactly one linked review finding card and no other changes');
+    const file = path.join(stateDir(env), 'project-reviews', `${crypto.createHash('sha256').update(reviewBoardIdentity(board.dir, env)).digest('hex')}.json`);
+    const lock = acquireLock(`${file}.lock`, { staleMs: 30000, waitMs: 3000, strict: true });
+    if (!lock.ok) throw new Error(`project review lock: ${lock.reason}`);
+    const tempPlan = `${file}.${process.pid}.plan.json`, tempReview = `${file}.${process.pid}.tmp`;
+    try {
+      const review = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const finding = review.findings.find((item) => item.id === args[3]);
+      if (!finding) throw new Error('unknown review finding');
+      const hash = planPackageHash(plan);
+      if (finding.decision?.action === 'card') {
+        if (finding.decision.card === id && finding.decision.package === hash) { out(JSON.stringify(finding, null, 2)); return 0; }
+        throw new Error('finding already has a card');
+      }
+      fs.writeFileSync(tempPlan, raw, { mode: 0o600 });
+      let checked = '';
+      const planCtx = { ...ctx, requireInMandate: true, args: ['plan', 'check', tempPlan], flags: { ...flags, board: board.dir, json: true }, out: (value) => { checked += value; } };
+      let applied = false;
+      try { applied = JSON.parse(fs.readFileSync(path.join(board.dir, 'plan.json'), 'utf8')).packages.some((item) => item.hash === hash && item.cards.includes(id)) && board.cards.some((item) => item.header.id === id); } catch { /* no prior application */ }
+      if (!applied) {
+        if (planModule.commands.plan.run(planCtx) !== 0 || JSON.parse(checked).cards[0]?.result !== 'in-mandate') throw new Error('review plan is not admitted by the current mandate');
+        const code = planModule.commands.plan.run({ ...planCtx, args: ['plan', 'apply', tempPlan], out: () => {} });
+        if (code !== 0) return code;
+      }
+      finding.decision = { action: 'card', card: id, package: hash, by: flags.as, at: new Date(api.nowMs(env)).toISOString() };
+      fs.writeFileSync(tempReview, `${JSON.stringify(review, null, 2)}\n`, { mode: 0o600 });
+      fs.renameSync(tempReview, file);
+      out(JSON.stringify(finding, null, 2));
+    } finally { fs.rmSync(tempPlan, { force: true }); fs.rmSync(tempReview, { force: true }); lock.release(); }
+    return 0;
+  }
+  if (sub === 'review' && args[2] === 'decide' && ((args.length === 5 && ['skip', 'defer'].includes(args[4])) || (args.length === 7 && args[4] === 'card'))) {
+    if (typeof flags.by !== 'string' || flags.by.length > 60 || /[\u0000-\u001f\u007f\[\]]/.test(flags.by) || !flags.by.trim()) throw new Error('project review decide needs --by OWNER');
     const file = path.join(stateDir(env), 'project-reviews', `${crypto.createHash('sha256').update(reviewBoardIdentity(board.dir, env)).digest('hex')}.json`);
     const lock = acquireLock(`${file}.lock`, { staleMs: 30000, waitMs: 3000, strict: true });
     if (!lock.ok) throw new Error(`project review lock: ${lock.reason}`);
@@ -150,7 +193,19 @@ async function command(ctx) {
       const review = JSON.parse(fs.readFileSync(file, 'utf8'));
       const finding = review.findings.find((item) => item.id === args[3]);
       if (!finding) throw new Error('unknown review finding');
-      finding.decision = { action: args[4], at: new Date(api.nowMs(env)).toISOString() };
+      if (finding.decision?.action === 'card' && (args[4] !== 'card' || finding.decision.card !== args[5])) throw new Error('finding already has a card');
+      if (args[4] === 'card') {
+        const [id, title] = args.slice(5);
+        const marker = `REVIEW finding ${finding.id}`;
+        const existing = board.cards.find((item) => item.header.id === id);
+        if (existing && !(existing.header.title === title && existing.log.some((line) => line.text.startsWith(marker)))) throw new Error('card id already exists');
+        if (!existing) {
+          const created = api.newCard(board, id, title, 'idea');
+          try { api.appendLog(api.loadBoard(board.dir), id, `${marker}: ${finding.text}`, { author: flags.by, loose: true }); }
+          catch (error) { fs.rmSync(created, { force: true }); throw error; }
+        }
+      }
+      finding.decision = { action: args[4], ...(args[4] === 'card' ? { card: args[5] } : {}), by: flags.by, at: new Date(api.nowMs(env)).toISOString() };
       fs.writeFileSync(tmp, `${JSON.stringify(review, null, 2)}\n`, { mode: 0o600 });
       fs.renameSync(tmp, file);
       out(JSON.stringify(finding, null, 2));
@@ -190,7 +245,8 @@ async function command(ctx) {
     const tmp = `${file}.${process.pid}.tmp`;
     try {
       const previous = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null;
-      if (previous && review.sources.cursor.after !== previous.sources.cursor.next) throw new Error('review cursor changed; refresh the preview');
+      if (review.basis !== (previous ? sha(previous) : null)) throw new Error('review changed; refresh the preview');
+      if (flags['expected-cursor'] !== undefined && flags['expected-cursor'] !== previous?.sources.cursor.next) throw new Error('review cursor changed; refresh the preview');
       fs.writeFileSync(tmp, `${JSON.stringify(review, null, 2)}\n`, { mode: 0o600 });
       fs.renameSync(tmp, file);
       out(JSON.stringify(review, null, 2));
@@ -204,9 +260,10 @@ async function command(ctx) {
       if (!lock.ok) throw new Error(`project review lock: ${lock.reason}`);
       try {
         const previous = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null;
+        const basis = previous ? sha(previous) : null;
         const baseline = projectSnapshot(board, { api, env, consumer: 'review', since: flags.since ?? previous?.sources.cursor.next });
         const snapshot = !previous && !flags.since ? projectSnapshot(board, { api, env, consumer: 'review', since: baseline.cursor.next }) : baseline;
-        const changed = new Set(snapshot.changes.map((event) => `${event.kind}:${event.target}`));
+        const changed = new Map(snapshot.changes.map((event) => [event.id, event]));
         const entries = [...(board.cards ?? []), ...(board.routines ?? [])].flatMap((item) => (item.log ?? []).map((line) => line.text));
         const files = {};
         for (const [kind, flag] of [['plan', 'roadmap'], ['journal', 'journal']]) {
@@ -220,14 +277,20 @@ async function command(ctx) {
           if (kind === 'journal') entries.push(...data.split(/\r?\n/));
         }
         const findings = previous?.findings ?? [];
-        for (const problem of snapshot.problems.filter((item) => changed.has(item.source))) {
-          const id = sha([problem.source, problem.key]);
-          const evidence = snapshot.changes.filter((event) => `${event.kind}:${event.target}` === problem.source);
-          const existing = findings.find((item) => item.id === id);
-          if (existing) { Object.assign(existing, problem); existing.evidence.push(...evidence.filter((event) => !existing.evidence.some((old) => old.id === event.id))); }
-          else findings.push({ ...problem, id, evidence, decision: null });
+        for (const event of boardEvents(board, env)) {
+          const evidence = changed.get(event.sig);
+          if (!evidence) continue;
+          for (const problem of eventProblems([event])) {
+            const id = sha([problem.source, problem.key]);
+            const existing = findings.find((item) => item.id === id);
+            if (!existing) findings.push({ ...problem, id, evidence: [evidence], decision: null });
+            else {
+              Object.assign(existing, problem);
+              if (!existing.evidence.some((old) => old.id === evidence.id)) existing.evidence.push(evidence);
+            }
+          }
         }
-        const review = { review: 1, project: snapshot.project, generated: snapshot.generated, sources: { board: reviewBoardIdentity(board.dir, env), cursor: snapshot.cursor, changes: snapshot.changes, files }, findings, continuity: reviewContinuity(entries), analysis: previous?.analysis ?? null };
+        const review = { review: 1, basis, project: snapshot.project, generated: snapshot.generated, sources: { board: reviewBoardIdentity(board.dir, env), cursor: snapshot.cursor, changes: snapshot.changes, files }, findings, continuity: reviewContinuity(entries), analysis: previous?.analysis ?? null, ...explicitReviewAnalysis(board, flags, env, api) };
         if (!flags.preview) {
           fs.mkdirSync(path.dirname(file), { recursive: true });
           const tmp = `${file}.${process.pid}.tmp`;
@@ -266,4 +329,4 @@ async function command(ctx) {
   throw new Error('usage: roadctl project snapshot | project propose FILE');
 }
 
-export default { name: 'project', commands: { project: { group: 'Look', effect: 'write', hidden: true, summary: 'project snapshot, local review and typed proposal preview', purpose: 'Read project status or preview a typed request. --check explicitly refreshes the named agent limits without starting a task.', usage: ['roadctl project snapshot [--all] [--agent AGENT --check] --json', 'roadctl project snapshot --agent AGENT --consumer telegram --since ISO_OR_CURSOR --view telegram --json', 'roadctl project propose FILE --json', 'roadctl project review run|show --json'], flags: [['--all', 'read all known project boards'], ['--check', 'refresh the named agent limits, without starting tasks'], ['--diagnostics', 'include trigger timing for every-only routines'], ['--agent NAME', 'executor whose START permissions the portfolio snapshot evaluates'], ['--consumer NAME', 'independent caller cursor name'], ['--since ISO_OR_CURSOR', 'closed and delivered history after this time'], ['--view NAME', 'skill, telegram or tui projection']], examples: ['roadctl project snapshot --agent orchestrator@host --consumer session --view skill --json'], changes: 'Review run saves local state; --check may update the local limits cache; action gates are separate commands.', exits: '0 success; 2 invalid input', run: command } } };
+export default { name: 'project', commands: { project: { group: 'Look', effect: 'write', hidden: true, owner: { sub: ['review on', 'review off', 'review decide'] }, summary: 'project snapshot, local review and typed proposal preview', purpose: 'Read project status or preview a typed request. --check explicitly refreshes the named agent limits without starting a task.', usage: ['roadctl project snapshot [--all] [--agent AGENT --check] --json', 'roadctl project snapshot --agent AGENT --consumer telegram --since ISO_OR_CURSOR --view telegram --json', 'roadctl project propose FILE --json', 'roadctl project review settings|show --json', 'roadctl project review on|off --by OWNER [--all] [--profile NAME --model NAME --host NAME --every SPAN] [--periodic|--no-periodic] [--urgent KEYS]', 'roadctl project review run [--preview] [--since ISO_OR_CURSOR] [--roadmap PATH] [--journal PATH] [--deep] [--compare PROJECTS] --json', 'roadctl project review decide FINDING skip|defer --by OWNER', 'roadctl project review decide FINDING card ID TITLE --by OWNER', 'roadctl project review apply FINDING --file PLAN --as AGENT', 'roadctl project review save|result --file PATH --json'], flags: [['--all', 'read all known project boards'], ['--check', 'refresh the named agent limits, without starting tasks'], ['--diagnostics', 'include trigger timing for every-only routines'], ['--agent NAME', 'executor whose START permissions the portfolio snapshot evaluates'], ['--consumer NAME', 'independent caller cursor name'], ['--since ISO_OR_CURSOR', 'closed and delivered history after this time'], ['--view NAME', 'skill, telegram or tui projection']], examples: ['roadctl project snapshot --agent orchestrator@host --consumer session --view skill --json'], changes: 'Review run saves local state; --check may update the local limits cache; action gates are separate commands.', exits: '0 success; 2 invalid input', run: command } } };
