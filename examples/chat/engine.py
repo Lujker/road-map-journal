@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 
 from codex_model import MODEL
+from continuity import prepare
 from workspace_records import lookup, workspace_root
 from worker import bind_project, status as worker_receipts
 from pathlib import Path
@@ -19,18 +20,22 @@ class Engine:
     def __init__(self, db, project, model):
         self.db, self.project, self.model = str(Path(db).resolve()), str(Path(project).resolve()), model
         bind_project(self.db, self.project)
+        self.progress = lambda stage: None
         self.cli = Path(__file__).resolve().parents[2] / 'scripts' / 'roadctl.mjs'
         with sqlite3.connect(self.db) as c:
             c.executescript('''CREATE TABLE IF NOT EXISTS turns (conversation TEXT, channel TEXT, message TEXT, input TEXT, source TEXT, response TEXT, PRIMARY KEY(conversation,channel,message));
             CREATE TABLE IF NOT EXISTS sessions (conversation TEXT PRIMARY KEY, native TEXT, pending TEXT);
             CREATE TABLE IF NOT EXISTS decisions (conversation TEXT, proposal TEXT, assignment TEXT, source TEXT, PRIMARY KEY(conversation, proposal));
-            CREATE TABLE IF NOT EXISTS chat_context (conversation TEXT PRIMARY KEY, project TEXT, card TEXT);''')
+            CREATE TABLE IF NOT EXISTS chat_context (conversation TEXT PRIMARY KEY, project TEXT, card TEXT);
+            CREATE TABLE IF NOT EXISTS chat_continuity (conversation TEXT PRIMARY KEY, boundary INTEGER, handoff TEXT);''')
 
     def _road(self, *args):
+        self.progress('📋 roadctl · ' + {'save': 'сохраняю поручение', 'instruct': 'сохраняю уточнение'}.get(args[0], 'читаю поручения'))
         result = subprocess.run(['node', str(self.cli), 'assignment', *args], cwd=self.project, text=True, capture_output=True, check=True)
         return json.loads(result.stdout)
 
     def _portfolio_status(self):
+        self.progress('📊 roadctl · сверяю доски проектов')
         # The full set of snapshots can exceed the CLI pipe buffer on exit.
         with tempfile.TemporaryFile() as output:
             subprocess.run(['node', str(self.cli), 'project', 'snapshot', '--all',
@@ -49,6 +54,7 @@ class Engine:
         return rows
 
     def _project_status(self, name):
+        self.progress('📊 roadctl · читаю статус проекта')
         if name is not None and (not isinstance(name, str) or not re.fullmatch(r'[\w][\w. -]{0,127}', name)):
             return 'Укажите имя проекта, например /status akv-vpn.'
         result = subprocess.run(
@@ -74,6 +80,7 @@ class Engine:
         return '\n'.join(lines)
 
     def _card_details(self, project, card):
+        self.progress(f'📄 roadctl · открываю карточку {card}')
         args = ['node', str(self.cli)]
         if project:
             args.extend(['--project', project])
@@ -179,7 +186,14 @@ class Engine:
             row = c.execute('SELECT native,pending FROM sessions WHERE conversation=?', (conversation_id,)).fetchone()
             native, pending_json = row if row else (None, None)
             pending = json.loads(pending_json) if pending_json else None
-            history = c.execute('SELECT channel,message,input,source,response FROM turns WHERE conversation=? AND response IS NOT NULL ORDER BY rowid DESC LIMIT 20', (conversation_id,)).fetchall()[::-1]
+            # Keep only the recent tail from before the last handoff in subsequent prompts.
+            history = c.execute("""
+                SELECT channel,message,input,source,response FROM turns
+                WHERE conversation=? AND response IS NOT NULL AND rowid>=coalesce((
+                    SELECT t.rowid FROM turns t JOIN chat_continuity cc ON cc.conversation=t.conversation
+                    WHERE t.conversation=? AND t.response IS NOT NULL AND t.rowid<=cc.boundary
+                    ORDER BY t.rowid DESC LIMIT 1 OFFSET 3), 0)
+                ORDER BY rowid DESC LIMIT 20""", (conversation_id, conversation_id)).fetchall()[::-1]
             history = [tuple(str(part)[:1000] for part in turn) for turn in history]
             try:
                 assignments = [{k: item.get(k) for k in ('id', 'outcome', 'state')} for item in self._road('list')]
@@ -192,6 +206,7 @@ class Engine:
                 previous = c.execute("SELECT response FROM turns WHERE conversation=? AND response LIKE 'По локальной доске %' ORDER BY rowid DESC LIMIT 1", (conversation_id,)).fetchone()
                 match = previous and re.match(r'^По локальной доске ([\w][\w.-]*):', previous[0])
                 current_project = match[1] if match else None
+            rotation = None
             selected_instruction = commands and text.startswith('/clarify ')
             if text.strip().split(maxsplit=1)[:1] == ['/status']:
                 result = {'action': 'project_status', 'project': text.strip()[7:].strip()}
@@ -215,12 +230,26 @@ class Engine:
                     'distribution': os.getenv('WSL_DISTRO_NAME'), 'service_checkout': str(self.cli.parents[1]),
                     'channel': channel, 'bound_project': self.project, 'workspace': str(workspace_root()),
                     'workspace_access': 'read-only records', 'entry_points': ['README.md', 'START-HERE.md']}
+                rotation = prepare(c, conversation_id, self.model, native, model_context, self.progress)
+                if rotation:
+                    model_context['handoff'] = json.loads(rotation[1])
+                    model_context['history'] = history[-4:]
+                    native = None
+                self.progress('✦ Terra · обдумываю запрос')
                 result, native = self.model(text, model_context, native)
                 for read_index in range(8):
                     action = result.get('action')
                     value = None
-                    if action in ('workspace_list', 'workspace_search', 'workspace_read', 'portfolio_status'):
+                    if action == 'conversation_source':
+                        ref = result.get('source')
+                        original = c.execute(
+                            'SELECT input,response FROM turns WHERE conversation=? AND source=? AND response IS NOT NULL ORDER BY rowid LIMIT 1',
+                            (conversation_id, ref)).fetchone() if isinstance(ref, str) else None
+                        value = {'owner': original[0][:3500], 'assistant': original[1][:3500], 'source': ref} if original else 'В этой беседе источник не найден.'
+                    elif action in ('workspace_list', 'workspace_search', 'workspace_read', 'portfolio_status'):
                         try:
+                            if action.startswith('workspace_'):
+                                self.progress('📚 agent-workspace · ' + {'workspace_list': 'смотрю каталог', 'workspace_search': 'ищу записи', 'workspace_read': 'читаю запись'}[action])
                             value = self._portfolio_status() if action == 'portfolio_status' else lookup(action, result)
                         except (ValueError, OSError, subprocess.SubprocessError) as exc:
                             value = {'error': f'Записи недоступны ({type(exc).__name__}). Проверьте путь или уточните запрос.'}
@@ -267,6 +296,7 @@ class Engine:
                         value = encoded[:8000] + '…'
                     model_context['reads'].append({'action': action, 'result': value})
                     model_context.update(project=current_project, card=current_card, reads_remaining=7 - read_index)
+                    self.progress('✦ Terra · готовлю ответ')
                     result, native = self.model(text, model_context, native)
                     if result.get('action') in ('propose', 'propose_instruction', 'confirm'):
                         result = {'action': 'reply', 'reply': 'Уточните действие отдельным сообщением.'}
@@ -340,6 +370,8 @@ class Engine:
                 response = 'Подтверждение не совпало с текущим предложением и его кодом.'
             if len(response) > 3000:
                 response = self._output(response)
+            if rotation:
+                c.execute('INSERT INTO chat_continuity VALUES (?,?,?) ON CONFLICT(conversation) DO UPDATE SET boundary=excluded.boundary,handoff=excluded.handoff', (conversation_id, *rotation))
             c.execute('INSERT INTO sessions VALUES (?,?,?) ON CONFLICT(conversation) DO UPDATE SET native=excluded.native,pending=excluded.pending', (conversation_id, native, json.dumps(pending, ensure_ascii=False) if pending else None))
             c.execute('UPDATE turns SET response=? WHERE conversation=? AND channel=? AND message=?', (response, conversation_id, channel, message_id))
             c.commit()

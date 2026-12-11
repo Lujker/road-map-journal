@@ -34,7 +34,7 @@ class TelegramTests(unittest.TestCase):
         self.bot.ingest([update(1, sender=8), update(2, chat=8), update(3, kind='group'), update(4)])
         self.bot.db.close()
         self.bot = client.Telegram('secret', 7, self.path, self.engine, self.tmp.name)
-        with mock.patch.object(self.bot, 'api', return_value={}) as api:
+        with mock.patch.object(self.bot, 'api', return_value={'message_id': 55}) as api:
             self.bot.drain()
             duplicate = update(5)
             duplicate['message']['message_id'] = 104
@@ -44,43 +44,38 @@ class TelegramTests(unittest.TestCase):
         sends = [call for call in api.call_args_list if call.args[0] == 'sendMessage']
         self.assertEqual(len(sends), 1)
         method, payload = sends[0].args
-        self.assertEqual((method, payload['chat_id'], payload['text']), ('sendMessage', 7, 'reply'))
-        self.assertEqual(payload['reply_markup'], {'remove_keyboard': True})
+        self.assertEqual((method, payload['chat_id']), ('sendMessage', 7))
+        self.assertIn('Принято', payload['text'])
+        final = [call.args[1] for call in api.call_args_list if call.args[0] == 'editMessageText'][-1]
+        self.assertEqual((final['message_id'], final['text']), (55, '💬 <b>Ответ</b>\n\nreply'))
+        self.assertNotIn('reply_markup', payload)
         self.assertEqual(self.bot.db.execute("SELECT value FROM telegram_meta WHERE key='offset'").fetchone()[0], 6)
 
-    def test_text_passes_unchanged_and_typing_failure_does_not_block_reply(self):
+    def test_progress_refresh_and_safe_html(self):
         message = update(1)
         message['message']['text'] = '  12  '
         self.bot.ingest([message])
-        preview = 'Проверьте поручение.\nПодтвердите: подтверждаю deadbeef'
-        def api_call(method, payload):
-            if method == 'sendChatAction':
-                raise OSError('typing unavailable')
-            return {}
-        with mock.patch.object(client, 'dispatch', return_value=preview) as dispatch, \
-                mock.patch.object(self.bot, 'api', side_effect=api_call) as api:
-            self.bot.drain()
-        self.assertEqual(dispatch.call_args.args[4], '  12  ')
-        self.assertTrue(any(call.args[0] == 'sendChatAction' for call in api.call_args_list))
-        self.assertTrue(any(call.args[0] == 'sendMessage' for call in api.call_args_list))
-
-    def test_typing_refreshes_during_slow_processing(self):
-        self.bot.ingest([update(1)])
         refreshed = threading.Event()
-        actions = []
+        original = lambda label: None
+        self.engine.progress = original
         def api_call(method, payload):
-            if method == 'sendChatAction':
-                actions.append(method)
-                if len(actions) == 2:
-                    refreshed.set()
+            if method == 'sendMessage':
+                return {'message_id': 55}
+            if '&lt;stage&gt;' in payload['text']:
+                refreshed.set()
             return {}
         def slow_dispatch(*args):
-            self.assertTrue(refreshed.wait(6))
-            return 'reply'
-        with mock.patch.object(client, 'dispatch', side_effect=slow_dispatch), \
-             mock.patch.object(self.bot, 'api', side_effect=api_call):
+            self.engine.progress('<stage>')
+            self.assertTrue(refreshed.wait(3))
+            return '<reply> & text'
+        with mock.patch.object(client, 'dispatch', side_effect=slow_dispatch) as dispatch, \
+             mock.patch.object(self.bot, 'api', side_effect=api_call) as api:
             self.bot.drain()
-        self.assertEqual(len(actions), 2)
+        self.assertEqual(dispatch.call_args.args[4], '  12  ')
+        self.assertIs(self.engine.progress, original)
+        edits = [call.args[1] for call in api.call_args_list if call.args[0] == 'editMessageText']
+        self.assertTrue(all(edit['message_id'] == 55 for edit in edits))
+        self.assertEqual(edits[-1]['text'], '💬 <b>Ответ</b>\n\n&lt;reply&gt; &amp; text')
 
     def test_ambiguous_send_never_retries_and_is_reported(self):
         self.bot.ingest([update(1)])
@@ -89,11 +84,65 @@ class TelegramTests(unittest.TestCase):
         self.bot.db.close()
         self.bot = client.Telegram('secret', 7, self.path, self.engine, self.tmp.name)
         self.bot.ingest([update(1), update(2)])
-        with mock.patch.object(self.bot, 'api', return_value={}) as api:
+        with mock.patch.object(self.bot, 'api', return_value={'message_id': 55}) as api:
             self.bot.drain()
-        self.assertEqual(len(self.engine.calls), 2)
+        self.assertEqual(len(self.engine.calls), 1)
         self.assertEqual(self.bot.db.execute('SELECT status FROM telegram_inbox WHERE update_id=1').fetchone()[0], 'unknown')
         self.assertIn('Неизвестен исход доставки ответов: 1', api.call_args.args[1]['text'])
+
+    def test_restart_resumes_existing_status_message(self):
+        self.bot.ingest([update(1)])
+        with self.bot.db:
+            self.bot.db.execute("UPDATE telegram_inbox SET status_message=55")
+        self.bot.db.close()
+        self.bot = client.Telegram('secret', 7, self.path, self.engine, self.tmp.name)
+        with mock.patch.object(self.bot, 'api', return_value={}) as api:
+            self.bot.drain()
+        self.assertEqual([call.args[0] for call in api.call_args_list], ['editMessageText'])
+        self.assertEqual(api.call_args.args[1]['message_id'], 55)
+        self.assertEqual(self.bot.db.execute('SELECT status FROM telegram_inbox').fetchone()[0], 'sent')
+
+    def test_safe_markdown_formatting(self):
+        formatted = client.render_response('# Title <x>\n- **bold** and `a<b`\n```python\n<b>&\n```\nподтверждаю deadbeef')
+        self.assertIn('<b>Title &lt;x&gt;</b>', formatted)
+        self.assertIn('• <b>bold</b> and <code>a&lt;b</code>', formatted)
+        self.assertIn('<pre>&lt;b&gt;&amp;\n</pre>', formatted)
+        self.assertIn('подтверждаю deadbeef', formatted)
+
+    def test_final_edit_failure_retries_after_restart(self):
+        self.bot.ingest([update(1)])
+        def fail_edit(method, payload):
+            if method == 'sendMessage':
+                return {'message_id': 55}
+            raise OSError('lost response')
+        with mock.patch.object(self.bot, 'api', side_effect=fail_edit):
+            self.bot.drain()
+        self.assertEqual(self.bot.db.execute('SELECT status FROM telegram_inbox').fetchone()[0], 'ready')
+        self.bot.db.close()
+        self.bot = client.Telegram('secret', 7, self.path, self.engine, self.tmp.name)
+        with mock.patch.object(self.bot, 'api', return_value={}) as api:
+            self.bot.drain()
+        self.assertEqual(api.call_args.args[0], 'editMessageText')
+        self.assertEqual(len(self.engine.calls), 1)
+
+    def test_restart_recovers_interrupted_final_edit(self):
+        self.bot.ingest([update(1)])
+        with self.bot.db:
+            self.bot.db.execute("UPDATE telegram_inbox SET status='sending', response='reply', status_message=55")
+        with mock.patch.object(self.bot, 'api', return_value={'id': 42}):
+            self.bot.bind()
+        with mock.patch.object(self.bot, 'api', return_value={}) as api:
+            self.bot.drain()
+        self.assertEqual(api.call_args.args[0], 'editMessageText')
+        self.assertEqual(self.bot.db.execute('SELECT status FROM telegram_inbox').fetchone()[0], 'sent')
+
+    def test_message_not_modified_is_success(self):
+        import io
+        error = client.urllib.error.HTTPError('url', 400, 'bad request', {},
+                                               io.BytesIO(b'{"description":"Bad Request: message is not modified"}'))
+        with mock.patch('urllib.request.build_opener') as opener:
+            opener.return_value.open.side_effect = error
+            self.assertTrue(self.bot.api('editMessageText', {}))
 
     def test_restart_after_crash_during_send(self):
         self.bot.ingest([update(1)])
@@ -120,6 +169,35 @@ class TelegramTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'identity mismatch'):
                     other.bind()
             other.db.close()
+
+    def test_second_request_acknowledged_while_first_is_processing(self):
+        started = threading.Event()
+        second_ack = threading.Event()
+        sends = []
+        def slow(*args):
+            started.set()
+            self.assertTrue(second_ack.wait(5))
+            return 'готово'
+        def api(adapter, method, data):
+            if method == 'sendMessage':
+                sends.append(40 + len(sends))
+                if len(sends) == 2:
+                    second_ack.set()
+                return {'message_id': sends[-1]}
+            return {}
+        from concurrent.futures import ThreadPoolExecutor
+        with mock.patch.object(client.Telegram, 'api', api), mock.patch.object(client, 'dispatch', side_effect=slow):
+            self.bot.ingest([update(1)])
+            self.bot.acknowledge()
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                work = pool.submit(self.bot._drain_pending)
+                self.assertTrue(started.wait(5))
+                self.bot.ingest([update(2)])
+                self.bot.acknowledge()
+                work.result()
+            self.bot.drain()
+        self.assertEqual(len(sends), 2)
+        self.assertEqual(self.bot.db.execute("SELECT COUNT(*) FROM telegram_inbox WHERE status='sent'").fetchone()[0], 2)
 
     def test_second_poller_cannot_bind_or_drain(self):
         with open(self.path + '.telegram.lock', 'a') as lock:
