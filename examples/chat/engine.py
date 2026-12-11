@@ -1,0 +1,165 @@
+"""Durable conversation turns shared by local chat adapters."""
+import fcntl
+import hashlib
+import json
+import re
+import sqlite3
+import subprocess
+import tempfile
+
+from worker import bind_project, status as worker_receipts
+from pathlib import Path
+
+
+class Engine:
+    def __init__(self, db, project, model):
+        self.db, self.project, self.model = str(Path(db).resolve()), str(Path(project).resolve()), model
+        bind_project(self.db, self.project)
+        self.cli = Path(__file__).resolve().parents[2] / 'scripts' / 'roadctl.mjs'
+        with sqlite3.connect(self.db) as c:
+            c.executescript('''CREATE TABLE IF NOT EXISTS turns (conversation TEXT, channel TEXT, message TEXT, input TEXT, source TEXT, response TEXT, PRIMARY KEY(conversation,channel,message));
+            CREATE TABLE IF NOT EXISTS sessions (conversation TEXT PRIMARY KEY, native TEXT, pending TEXT);
+            CREATE TABLE IF NOT EXISTS decisions (conversation TEXT, proposal TEXT, assignment TEXT, source TEXT, PRIMARY KEY(conversation, proposal));''')
+
+    def _road(self, *args):
+        result = subprocess.run(['node', str(self.cli), 'assignment', *args], cwd=self.project, text=True, capture_output=True, check=True)
+        return json.loads(result.stdout)
+
+    def _output(self, value):
+        text = json.dumps(value, ensure_ascii=False)
+        if len(text) <= 3000:
+            return text
+        revision = hashlib.sha256(text.encode()).hexdigest()
+        folder = Path(self.db + '.artifacts')
+        folder.mkdir(mode=0o700, exist_ok=True)
+        artifact = folder / (revision + '.json')
+        artifact.write_text(text, encoding='utf-8')
+        artifact.chmod(0o600)
+        return f'Артефакт: {artifact} revision sha256:{revision}\nВыдержка: {text[:1000]}'
+
+    def _describe(self, item):
+        assignment_id = item['id']
+        latest = (item.get('instructions') or [item.get('instruction')])[-1]
+        receipts = worker_receipts(self.db, assignment_id)
+        acknowledged = latest and any(
+            row['source'] == latest['source'] and row['instruction'] == latest['text']
+            for row in receipts)
+        summary = [f"Поручение {assignment_id}: {item['outcome']}",
+                   f"Сохранено: {item['created']}. Исполнитель: {item['executor']}."]
+        if item.get('accepted'):
+            summary.append(f"Поручение принято исполнителем: {item['accepted']['at']}.")
+        if item.get('runs'):
+            summary.append(f"Запуск подтверждён: {item['runs'][0]['run_id']}.")
+        if latest:
+            summary.append(f"Инструкция {latest['source']}: {latest['text']}")
+            summary.append('Получено исполнителем.' if acknowledged else 'Получение этой инструкции пока не подтверждено.')
+        if receipts:
+            last = receipts[-1]
+            summary.extend([f"Результат по {last['source']}: {last['result']}", f"Основание: {last['basis']}"])
+        else:
+            summary.append('Результат DSH пока не зарегистрирован.')
+        return '\n'.join(summary)
+
+    def handle(self, channel, conversation_id, message_id, text, source):
+        with open(self.db + '.lock', 'a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            return self._handle(channel, conversation_id, message_id, text, source)
+
+    def _handle(self, channel, conversation_id, message_id, text, source):
+        with sqlite3.connect(self.db, timeout=30) as c:
+            c.execute('BEGIN IMMEDIATE')
+            row = c.execute('SELECT input,source,response FROM turns WHERE conversation=? AND channel=? AND message=?', (conversation_id, channel, message_id)).fetchone()
+            if row:
+                if row[:2] != (text, source):
+                    raise ValueError('message key reused with different content')
+                return row[2] if row[2] is not None else 'Исход обработки неизвестен; проверьте состояние поручения перед повтором.'
+            c.execute('INSERT INTO turns VALUES (?,?,?,?,?,NULL)', (conversation_id, channel, message_id, text, source))
+            c.commit()
+            if text.startswith('/source '):
+                reference = text[len('/source '):].strip()
+                turn = c.execute('SELECT input FROM turns WHERE conversation=? AND source=? AND response IS NOT NULL ORDER BY rowid LIMIT 1',
+                                 (conversation_id, reference)).fetchone()
+                if turn:
+                    confirmed = c.execute('SELECT assignment FROM decisions WHERE conversation=? AND source=?',
+                                          (conversation_id, reference)).fetchone()
+                    role = 'Подтверждение поручения ' + confirmed[0] if confirmed else 'Реплика владельца'
+                    response = f'{role} ({reference}): {turn[0]}'
+                    if len(response) > 3000:
+                        response = self._output(response)
+                else:
+                    response = 'Источник не найден в этой беседе.'
+                c.execute('UPDATE turns SET response=? WHERE conversation=? AND channel=? AND message=?',
+                          (response, conversation_id, channel, message_id))
+                c.commit()
+                return response
+            row = c.execute('SELECT native,pending FROM sessions WHERE conversation=?', (conversation_id,)).fetchone()
+            native, pending_json = row if row else (None, None)
+            pending = json.loads(pending_json) if pending_json else None
+            history = c.execute('SELECT channel,message,input,source,response FROM turns WHERE conversation=? AND response IS NOT NULL ORDER BY rowid DESC LIMIT 20', (conversation_id,)).fetchall()[::-1]
+            history = [tuple(str(part)[:1000] for part in turn) for turn in history]
+            try:
+                assignments = [{k: item.get(k) for k in ('id', 'outcome', 'state')} for item in self._road('list')]
+            except (subprocess.CalledProcessError, OSError):
+                assignments = None
+            result, native = self.model(text, {'history': history, 'pending': pending, 'source': source, 'channel': channel, 'assignments': assignments}, native)
+            action, response = result.get('action', 'reply'), result.get('reply', '')
+            if action in ('propose', 'propose_instruction'):
+                if action == 'propose':
+                    raw = result['assignment']
+                    item = {key: raw[key] for key in ('outcome', 'executor', 'completion', 'cards', 'stage') if key in raw}
+                    item['instruction'] = {'text': item['outcome'], 'source': source}
+                    pending = {'kind': 'assignment', 'item': item}
+                elif set(re.findall(r'(?<![\w-])a-[0-9a-f]{32}(?![\w-])', text)) != {result['assignment_id']}:
+                    pending = None
+                    response = 'Укажите ID поручения для уточнения.'
+                else:
+                    pending = {'kind': 'instruction', 'assignment_id': result['assignment_id'], 'note': result['note'], 'source': source}
+                if pending:
+                    pending['token'] = hashlib.sha256((conversation_id + '\0' + channel + '\0' + message_id).encode()).hexdigest()[:8]
+                    if pending['kind'] == 'assignment':
+                        details = pending['item']
+                        scope = details.get('stage') or ', '.join(details.get('cards', []))
+                        preview = (f"Работа: {details['outcome']}\nКарточки или этап: {scope}\n"
+                                   f"Исполнитель: {details['executor']}\nГотово, когда: {details['completion']}")
+                    else:
+                        preview = f"Уточнение к {pending['assignment_id']}: {pending['note']}"
+                    response = (self._output(preview) if len(preview) > 2500 else preview)
+                    response += '\nПодтвердите: подтверждаю ' + pending['token']
+            elif action == 'find':
+                response = self._output(self._road('find', result['query']))
+            elif action == 'show':
+                assignment_id = result.get('assignment_id')
+                if not assignment_id:
+                    items = self._road('list')
+                    assignment_id = items[0]['id'] if len(items) == 1 else None
+                if not assignment_id or (result.get('assignment_id') and assignment_id not in text):
+                    response = 'Укажите ID поручения.'
+                else:
+                    item = self._road('show', assignment_id)
+                    response = self._describe(item)
+                    decision = c.execute(
+                        'SELECT source FROM decisions WHERE conversation=? AND assignment=? ORDER BY rowid DESC LIMIT 1',
+                        (conversation_id, assignment_id)).fetchone()
+                    if decision:
+                        response = f'Подтверждение владельца: {decision[0]}\n' + response
+            elif action == 'confirm' and pending and text.strip().lower() in ('confirm ' + pending['token'], 'подтверждаю ' + pending['token']):
+                if pending['kind'] == 'instruction':
+                    saved = self._road('instruct', pending['assignment_id'], '--by', 'owner', '--source', pending['source'], '--note', pending['note'])
+                else:
+                    item = pending['item']
+                    # roadctl derives its stable ID from the proposal and source.
+                    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8') as f:
+                        json.dump(item, f, ensure_ascii=False)
+                        f.flush()
+                        saved = self._road('save', f.name, '--by', 'owner')
+                c.execute('INSERT OR IGNORE INTO decisions VALUES (?, ?, ?, ?)',
+                          (conversation_id, pending['token'], saved['id'], source))
+                response, pending = self._output(saved), None
+            elif action == 'confirm':
+                response = 'Подтверждение не совпало с текущим предложением и его кодом.'
+            if len(response) > 3000:
+                response = self._output(response)
+            c.execute('INSERT INTO sessions VALUES (?,?,?) ON CONFLICT(conversation) DO UPDATE SET native=excluded.native,pending=excluded.pending', (conversation_id, native, json.dumps(pending, ensure_ascii=False) if pending else None))
+            c.execute('UPDATE turns SET response=? WHERE conversation=? AND channel=? AND message=?', (response, conversation_id, channel, message_id))
+            c.commit()
+            return response

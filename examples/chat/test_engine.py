@@ -1,0 +1,85 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from engine import Engine
+
+
+class EngineTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.db = str(Path(self.tmp.name) / 'chat.db')
+        self.responses = []
+        self.calls = []
+        self.road = []
+        self.engine = self.make_engine()
+
+    def make_engine(self):
+        def model(text, context, native):
+            self.calls.append((text, context, native))
+            return self.responses.pop(0), 'session-1'
+        e = Engine(self.db, self.tmp.name, model)
+        def road(*args):
+            if args[0] == 'list':
+                return []
+            self.road.append(args)
+            if args[0] == 'save':
+                with open(args[1], encoding='utf-8') as f:
+                    return {'id': 'a-test', **json.load(f)}
+            return {'state': 'saved', 'id': args[1]}
+        e._road = road
+        return e
+
+    def test_cross_channel_confirmation_and_replay(self):
+        self.responses.append({'action': 'propose', 'reply': 'Проверьте', 'assignment': {'outcome': 'Результат', 'executor': 'worker', 'completion': 'готово', 'cards': ['P1']}})
+        proposal = self.engine.handle('telegram', 'owner', '1', 'Сделай', 'telegram:1')
+        self.assertIn('Результат', proposal)
+        token = proposal.rsplit(' ', 1)[-1]
+        self.engine = self.make_engine()
+        self.responses.append({'action': 'confirm', 'reply': ''})
+        result = self.engine.handle('tui', 'owner', '2', 'подтверждаю ' + token, 'tui:2')
+        self.assertEqual(json.loads(result)['instruction']['source'], 'telegram:1')
+        self.assertEqual(self.calls[-1][2], 'session-1')
+        self.assertEqual(self.engine.handle('tui', 'owner', '2', 'подтверждаю ' + token, 'tui:2'), result)
+        self.assertEqual(len(self.road), 1)
+
+    def test_stale_confirmation_and_untrusted_fields(self):
+        assignment = {'outcome': 'one', 'executor': 'worker', 'completion': 'done', 'cards': ['P1'], 'id': 'injected', 'instruction': {'text': 'bad', 'source': 'bad'}}
+        self.responses.append({'action': 'propose', 'assignment': assignment})
+        first = self.engine.handle('tui', 'owner', '1', 'one', 'tui:1').rsplit(' ', 1)[-1]
+        self.responses.append({'action': 'propose', 'assignment': dict(assignment, outcome='two')})
+        second = self.engine.handle('telegram', 'owner', '2', 'two', 'telegram:2').rsplit(' ', 1)[-1]
+        self.responses.append({'action': 'confirm'})
+        self.assertIn('не совпало', self.engine.handle('tui', 'owner', '3', 'подтверждаю ' + first, 'tui:3'))
+        self.assertFalse(self.road)
+        self.responses.append({'action': 'confirm'})
+        saved = json.loads(self.engine.handle('tui', 'owner', '4', 'подтверждаю ' + second, 'tui:4'))
+        self.assertNotEqual(saved['id'], 'injected')
+        self.assertEqual(saved['instruction'], {'text': 'two', 'source': 'telegram:2'})
+
+    def test_instruction_requires_explicit_id(self):
+        target = 'a-' + '1' * 32
+        self.responses.append({'action': 'propose_instruction', 'assignment_id': target, 'note': 'Новая деталь', 'reply': ''})
+        self.assertIn('ID', self.engine.handle('telegram', 'owner', '1', 'Уточни', 'telegram:1'))
+        self.responses.append({'action': 'propose_instruction', 'assignment_id': target, 'note': 'Новая деталь', 'reply': ''})
+        proposal = self.engine.handle('telegram', 'owner', '2', target, 'telegram:2')
+        token = proposal.rsplit(' ', 1)[-1]
+        self.responses.append({'action': 'confirm'})
+        self.engine.handle('tui', 'owner', '3', 'подтверждаю ' + token, 'tui:3')
+        self.assertEqual(self.road[-1], ('instruct', target, '--by', 'owner', '--source', 'telegram:2', '--note', 'Новая деталь'))
+
+    def test_uncertain_turn_is_not_replayed(self):
+        def fail(*args):
+            raise RuntimeError('interrupted')
+        self.engine.model = fail
+        with self.assertRaises(RuntimeError):
+            self.engine.handle('tui', 'owner', '1', 'hello', 'tui:1')
+        self.assertIn('неизвестен', self.make_engine().handle('tui', 'owner', '1', 'hello', 'tui:1'))
+        with self.assertRaises(ValueError):
+            self.engine.handle('tui', 'owner', '1', 'different', 'tui:1')
+
+
+if __name__ == '__main__':
+    unittest.main()

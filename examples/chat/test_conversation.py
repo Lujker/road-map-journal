@@ -1,0 +1,61 @@
+"""Cross-channel recovery against the actual assignment CLI on an isolated board."""
+import json
+import shutil
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from engine import Engine
+
+
+class ConversationTest(unittest.TestCase):
+    def test_scoped_instruction_after_restart_and_repeated_confirmation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory)
+            shutil.copytree(Path(__file__).resolve().parents[1] / 'board-example/board', project / 'board')
+            db = project / 'chat.db'
+            actions = []
+            def model(text, context, native):
+                return actions.pop(0), 'native-session'
+
+            def run(channel, seq, text, action):
+                actions.append(action)
+                return Engine(db, project, model).handle(channel, 'owner', str(seq), text, f'{channel}:{seq}')
+
+            def propose(card, seq):
+                proposal = run('telegram', seq, 'read ' + card, {
+                    'action': 'propose', 'assignment': {'outcome': 'Read ' + card, 'completion': 'quote',
+                                                        'executor': 'dsh', 'cards': [card]}})
+                return 'подтверждаю ' + proposal.rsplit(' ', 1)[-1]
+
+            confirm = propose('W-3', 1)
+            engine = Engine(db, project, model)
+            actions.append({'action': 'confirm'})
+            with patch.object(engine, '_output', side_effect=RuntimeError('after roadctl save')):
+                with self.assertRaises(RuntimeError):
+                    engine.handle('tui', 'owner', '2', confirm, 'tui:2')
+            first = json.loads(run('tui', 3, confirm, {'action': 'confirm'}))['id']
+            self.assertEqual(len(engine._road('list')), 1)
+            second = json.loads(run('tui', 5, propose('W-5', 4), {'action': 'confirm'}))['id']
+            note = {'action': 'propose_instruction', 'assignment_id': first, 'note': 'Only UTF-8'}
+            self.assertIn('Укажите ID', run('telegram', 6, first + ' ' + second, note))
+            proposal = run('telegram', 7, first + ' Only UTF-8', note)
+            reply = 'подтверждаю ' + proposal.rsplit(' ', 1)[-1]
+            saved = run('telegram', 8, reply, {'action': 'confirm'})
+            self.assertEqual(engine.handle('telegram', 'owner', '8', reply, 'telegram:8'), saved)
+            self.assertEqual(len(engine._road('show', first)['instructions']), 1)
+            self.assertFalse(engine._road('show', second).get('instructions'))
+            summary = run('tui', 9, first, {'action': 'show', 'assignment_id': first})
+            self.assertIn('telegram:7', summary)
+            self.assertIn('telegram:8', summary)
+            self.assertIn('не подтверждено', summary)
+            self.assertEqual(sqlite3.connect(db).execute('SELECT count(*) FROM turns').fetchone()[0], 9)
+            decision = engine.handle('tui', 'owner', '10', '/source telegram:8', 'tui:10')
+            self.assertIn(reply, decision)
+            self.assertIn(first, decision)
+            missing = engine.handle('tui', 'other', '10', '/source telegram:8', 'tui:other10')
+            self.assertIn('не найден', missing)
+            with self.assertRaisesRegex(ValueError, 'project'):
+                Engine(db, project / 'other', model)

@@ -1,0 +1,39 @@
+# Owner chat for one project
+
+Run the terminal and Telegram adapters from the same checkout on the same machine. They share the project directory, SQLite file and conversation ID. The project needs an existing roadctl board. Use Python 3, Node, an authenticated Codex CLI supporting `exec --json` and `exec resume`, and a separate BotFather bot for this adapter. The examples below use Linux or WSL.
+
+```sh
+umask 077
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/rmj-owner-chat"
+mkdir -p "$state_dir"
+project=/absolute/path/to/your/project
+db="$state_dir/project.sqlite"
+python3 examples/chat/client.py --project "$project" --db "$db" tui
+```
+
+For Telegram, give the adapter process `TELEGRAM_BOT_TOKEN` and `TELEGRAM_OWNER_ID` through your local secret store. The owner ID is the numeric user ID. Start the bot in its private chat, then run the foreground adapter in a separate terminal:
+
+```sh
+python3 examples/chat/client.py --project "$project" --db "$db" telegram
+```
+
+Use a dedicated database for this project and bot. The SQLite file holds owner messages and replies. The terminal is for the same trusted local user as the bot process. The Telegram adapter checks both the sender and private chat, and binds the bot identity on first use. Both commands default to the conversation `owner`. Ctrl-C stops the foreground adapter.
+
+1. Ask a free question or describe a task. Give the existing card ID, executor, expected outcome and completion condition when asked. Inspect the proposal and confirm as directed.
+2. Keep the returned assignment ID. In the other interface, ask for the result for that ID. A saved assignment, an acknowledgement by the executor, a supervisor start and a worker result are separate records.
+3. Restart either interface with the same arguments. To clarify one of two assignments, include its full ID and the new instruction. Check the displayed target and confirm. Read the status of that ID again to see which instruction the worker actually received. Enter `/source REF` in either interface to open the original owner turn or its confirmation in this conversation.
+4. To inspect an interrupted Telegram reply, run `python3 examples/chat/client.py --project "$project" --db "$db" status`. A send with an unknown outcome is recorded for reconciliation. Replaying a processed incoming update does not repeat the turn.
+
+The board holds the assignment and instruction sources. The local database binds channels to the native Codex session and holds transport receipts. Use ordinary roadctl admission for worker starts. Access to the owner's chat does not change approvals, claims, working hours or capacity.
+
+## DSH worker
+
+Use a DSH worker entry from the machine registry and an existing approved card with an open delegation to that executor. Choose its real headless model in the local conductor profile. Configure that executor's launch template in the machine's private conductor configuration. Its argument vector is:
+
+```json
+["python3", "/absolute/checkout/examples/chat/worker.py", "--db", "/absolute/state/project.sqlite", "--project", "/absolute/project"]
+```
+
+The executor acknowledges the assignment with `roadctl assignment accept ASSIGNMENT_ID --as EXECUTOR`. From the project directory, `roadctl supervise --card CARD_ID --auto-profile PROFILE` applies the existing card admission rules. Use the CLI from this checkout if the installed version predates assignments. The worker locates the assignment through the supervisor run ID. A local receipt records the exact instruction source, worker result and basis. Open the same assignment in the terminal to read it. An instruction saved during a run can be newer than the last receipt. Keep the two sources visible until the executor has received that instruction.
+
+The machine-local worker receipt can exist before a card report. For a supervised task to finish successfully, the worker workflow must record its checked evidence and issue the ordinary `roadctl report` as the claimant. Configure a headless DSH profile with the tools needed for the assigned task and the model recorded in the conductor profile.
