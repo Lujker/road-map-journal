@@ -19,9 +19,20 @@ python3 examples/chat/client.py --project "$project" --db "$db" telegram
 
 Use a dedicated database for this project and bot. The SQLite file holds owner messages and replies. The terminal is for the same trusted local user as the bot process. The Telegram adapter checks both the sender and private chat, and binds the bot identity on first use. Both commands default to the conversation `owner`. Ctrl-C stops the foreground adapter.
 
+The terminal opens the assignment list. In Telegram send `/start` for the owner menu.
+Both adapters use the same project, conversation and SQLite file. List assignments,
+select one, then open its details from either interface. Type `/clarify TEXT` for
+a clarification and confirm the preview. Saved, accepted, started and result delivery
+are distinct states. The Telegram keyboard offers the exact confirmation when one is pending.
+
+A channel adapter exports `run(engine, conversation)` and registers that function in
+`client.ADAPTERS`. It authenticates its sender and maps input and delivery to its
+transport. Pass each turn to `channels.dispatch` with a channel name, stable message
+ID and source. Assignment changes and confirmation stay in the shared engine.
+
 1. Ask a free question or describe a task. Give the existing card ID, executor, expected outcome and completion condition when asked. Inspect the proposal and confirm as directed.
 2. Keep the returned assignment ID. In the other interface, ask for the result for that ID. A saved assignment, an acknowledgement by the executor, a supervisor start and a worker result are separate records.
-3. Restart either interface with the same arguments. To clarify one of two assignments, include its full ID and the new instruction. Check the displayed target and confirm. Read the status of that ID again to see which instruction the worker actually received. Enter `/source REF` in either interface to open the original owner turn or its confirmation in this conversation.
+3. Restart either interface with the same arguments. To clarify one of two assignments, select it from the list, then send the new instruction with `/clarify TEXT`. Check the displayed target and confirm. Open the assignment again to see which instruction the worker actually received. Enter `/source REF` in either interface to open the original owner turn or its confirmation in this conversation.
 4. To inspect an interrupted Telegram reply, run `python3 examples/chat/client.py --project "$project" --db "$db" status`. A send with an unknown outcome is recorded for reconciliation. Replaying a processed incoming update does not repeat the turn.
 
 The board holds the assignment and instruction sources. The local database binds channels to the native Codex session and holds transport receipts. Use ordinary roadctl admission for worker starts. Access to the owner's chat does not change approvals, claims, working hours or capacity.

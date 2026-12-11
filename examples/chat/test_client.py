@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-import client
+import telegram as client
 
 
 class Engine:
@@ -40,8 +40,23 @@ class TelegramTests(unittest.TestCase):
             self.bot.ingest([update(4), duplicate])
             self.bot.drain()
         self.assertEqual(self.engine.calls, [('telegram', 'owner', '104', 'hello', 'telegram:7:104')])
-        api.assert_called_once_with('sendMessage', {'chat_id': 7, 'text': 'reply'})
+        api.assert_called_once()
+        method, payload = api.call_args.args
+        self.assertEqual((method, payload['chat_id'], payload['text']), ('sendMessage', 7, 'reply'))
+        self.assertIn('Мои поручения', payload['reply_markup']['keyboard'][0])
         self.assertEqual(self.bot.db.execute("SELECT value FROM telegram_meta WHERE key='offset'").fetchone()[0], 6)
+
+    def test_owner_keyboard_and_confirmation(self):
+        message = update(1)
+        message['message']['text'] = 'Мои поручения'
+        self.bot.ingest([message])
+        preview = 'Проверьте поручение.\nПодтвердите: подтверждаю deadbeef'
+        with mock.patch.object(client, 'dispatch', return_value=preview) as dispatch, \
+                mock.patch.object(self.bot, 'api', return_value={}) as api:
+            self.bot.drain()
+        self.assertEqual(dispatch.call_args.args[4], '/list')
+        keyboard = api.call_args.args[1]['reply_markup']['keyboard']
+        self.assertEqual(keyboard[0], ['подтверждаю deadbeef'])
 
     def test_ambiguous_send_never_retries_and_is_reported(self):
         self.bot.ingest([update(1)])

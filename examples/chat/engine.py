@@ -47,7 +47,7 @@ class Engine:
         acknowledged = latest and any(
             row['source'] == latest['source'] and row['instruction'] == latest['text']
             for row in receipts)
-        summary = [f"Поручение {assignment_id}: {item['outcome']}",
+        summary = [f"{item['outcome']}\nПоручение {assignment_id}",
                    f"Сохранено: {item['created']}. Исполнитель: {item['executor']}."]
         if item.get('accepted'):
             summary.append(f"Поручение принято исполнителем: {item['accepted']['at']}.")
@@ -60,7 +60,7 @@ class Engine:
             last = receipts[-1]
             summary.extend([f"Источник результата: {last['source']}", f"Результат: {last['result']}", f"Основание: {last['basis']}"])
         else:
-            summary.append('Результат DSH пока не зарегистрирован.')
+            summary.append('Результат исполнителя пока не зарегистрирован.')
         full = '\n'.join(summary)
         if len(full) <= 2100:
             return full
@@ -70,12 +70,12 @@ class Engine:
             {'assignment': item, 'worker_receipts': receipts}, ensure_ascii=False))])
 
 
-    def handle(self, channel, conversation_id, message_id, text, source):
+    def handle(self, channel, conversation_id, message_id, text, source, *, commands=False):
         with open(self.db + '.lock', 'a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            return self._handle(channel, conversation_id, message_id, text, source)
+            return self._handle(channel, conversation_id, message_id, text, source, commands)
 
-    def _handle(self, channel, conversation_id, message_id, text, source):
+    def _handle(self, channel, conversation_id, message_id, text, source, commands):
         with sqlite3.connect(self.db, timeout=30) as c:
             c.execute('BEGIN IMMEDIATE')
             row = c.execute('SELECT input,source,response FROM turns WHERE conversation=? AND channel=? AND message=?', (conversation_id, channel, message_id)).fetchone()
@@ -111,7 +111,17 @@ class Engine:
                 assignments = [{k: item.get(k) for k in ('id', 'outcome', 'state')} for item in self._road('list')]
             except (subprocess.CalledProcessError, OSError):
                 assignments = None
-            result, native = self.model(text, {'history': history, 'pending': pending, 'source': source, 'channel': channel, 'assignments': assignments}, native)
+            selected_instruction = commands and text.startswith('/clarify ')
+            if selected_instruction:
+                selected = c.execute('SELECT assignment FROM chat_selection WHERE project=? AND conversation=?', (self.project, conversation_id)).fetchone()
+                if selected:
+                    result = {'action': 'propose_instruction', 'assignment_id': selected[0], 'note': text[len('/clarify '):].strip()}
+                else:
+                    result = {'action': 'reply', 'reply': 'Выберите поручение через /use.'}
+            elif commands and re.fullmatch(r'(?:confirm|подтверждаю) [0-9a-f]{8}', text.strip().lower()):
+                result = {'action': 'confirm'}
+            else:
+                result, native = self.model(text, {'history': history, 'pending': pending, 'source': source, 'channel': channel, 'assignments': assignments}, native)
             action, response = result.get('action', 'reply'), result.get('reply', '')
             if action in ('propose', 'propose_instruction'):
                 if action == 'propose':
@@ -119,7 +129,7 @@ class Engine:
                     item = {key: raw[key] for key in ('outcome', 'executor', 'completion', 'cards', 'stage') if key in raw}
                     item['instruction'] = {'text': item['outcome'], 'source': source}
                     pending = {'kind': 'assignment', 'item': item}
-                elif set(re.findall(r'(?<![\w-])a-[0-9a-f]{32}(?![\w-])', text)) != {result['assignment_id']}:
+                elif not selected_instruction and set(re.findall(r'(?<![\w-])a-[0-9a-f]{32}(?![\w-])', text)) != {result['assignment_id']}:
                     pending = None
                     response = 'Укажите ID поручения для уточнения.'
                 else:
@@ -132,7 +142,9 @@ class Engine:
                         preview = (f"Работа: {details['outcome']}\nКарточки или этап: {scope}\n"
                                    f"Исполнитель: {details['executor']}\nГотово, когда: {details['completion']}")
                     else:
-                        preview = f"Уточнение к {pending['assignment_id']}: {pending['note']}"
+                        target = pending['assignment_id']
+                        title = next((a['outcome'] for a in (assignments or []) if a['id'] == target), None)
+                        preview = f"Уточнение к {title or target}: {pending['note']}"
                     response = (self._output(preview) if len(preview) > 2500 else preview)
                     response += '\nПодтвердите: подтверждаю ' + pending['token']
             elif action == 'find':
@@ -164,7 +176,12 @@ class Engine:
                         saved = self._road('save', f.name, '--by', 'owner')
                 c.execute('INSERT OR IGNORE INTO decisions VALUES (?, ?, ?, ?)',
                           (conversation_id, pending['token'], saved['id'], source))
-                response, pending = self._output(saved), None
+                if commands:
+                    response = (f"Уточнение сохранено для «{saved['outcome']}». Получение можно проверить в карточке поручения."
+                                if pending['kind'] == 'instruction' else f"Поручение сохранено: {saved['outcome']}. Исполнитель: {saved['executor']}.")
+                else:
+                    response = self._output(saved)
+                pending = None
             elif action == 'confirm':
                 response = 'Подтверждение не совпало с текущим предложением и его кодом.'
             if len(response) > 3000:

@@ -170,7 +170,7 @@ During P5.62 reviews and the P5.18 pilot, record owner restatements, repeated co
 | 4 · User workflows | Open | P5.61 takeover after status, handoff and machine settings. P5.57 routine policy after triggers. P5.62 reviews after policy and machine settings. P5.63 joins both paths. |
 | Release candidate | Accepted | P5.31 includes P5.63, the two-host rollout, short functional checks and the rollback drill. |
 | Pilot preparation | Open | P5.64 delivers a minimal owner Telegram chat and terminal chat after P5.63, in parallel with the core RC. Verify a real Codex conversation, a confirmed DSH assignment and cross-channel follow-up before pilot entry. |
-| Operator interfaces | Next | P5.65 builds on P5.64: find assignments, see progress, clarify and read the result in Telegram or the TUI. Ship both as first-party channel adapters on a shared contract for future channels. The owner explicitly decides when Telegram and the TUI are complete. |
+| Operator interfaces | Owner preview | P5.65 builds on P5.64: find assignments, see progress, clarify and read the result in Telegram or the TUI. Ship both as first-party channel adapters on a shared contract for future channels. The owner explicitly decides when Telegram and the TUI are complete. |
 | Pilot | Setup paused | P5.31 and P5.64 are accepted; real use waits for P5.65. During the seven-day pilot on two machines, the owner assigns work in Telegram, continues in the TUI and checks the result and delivery. |
 | Later interfaces | Optional | The full portfolio TUI P6.1 and expanded Telegram adapter P5.26 build on the pilot chat after P5.18. Channel actions P5.32 and requests P5.36 follow their adapter dependencies. Evaluate MCP separately under P6.3. |
 
