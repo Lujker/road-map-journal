@@ -12,6 +12,7 @@ import { readRuns, readJsonl, ledgerPaths, hostName } from './run-store.mjs';
 import { readConductor } from './launch.mjs';
 import { acquireLock, stateDir } from './state.mjs';
 import { reviewContinuity } from './review-continuity.mjs';
+import { reviewBoardIdentity, reviewSettings, setReviewSettings } from './review-settings.mjs';
 
 export const PROJECT_SNAPSHOT_VERSION = 1;
 const sha = (value) => `sha256-v1:${crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex')}`;
@@ -44,11 +45,12 @@ function eventProblems(events) {
 
 export function projectSnapshot(board, { api, env, consumer = 'session', since, agent = null, diagnostics = false } = {}) {
   if (!/^[A-Za-z0-9._-]{1,40}$/.test(consumer)) throw new Error('consumer must be 1-40 letters, digits, dot, underscore or dash');
+  const identity = consumer === 'review' ? reviewBoardIdentity(board.dir, env) : path.resolve(board.dir);
   let seen = null;
   if (typeof since === 'string' && since.startsWith('events-v1:')) {
     let cursor;
     try { cursor = JSON.parse(Buffer.from(since.slice(10), 'base64url').toString('utf8')); } catch { throw new Error('invalid event cursor'); }
-    if (!cursor || cursor.board !== path.resolve(board.dir) || cursor.consumer !== consumer || !Array.isArray(cursor.seen) || cursor.seen.some((id) => typeof id !== 'string')) throw new Error('invalid event cursor for this board or consumer');
+    if (!cursor || ![identity, path.resolve(board.dir)].includes(cursor.board) || cursor.consumer !== consumer || !Array.isArray(cursor.seen) || cursor.seen.some((id) => typeof id !== 'string')) throw new Error('invalid event cursor for this board or consumer');
     seen = new Set(cursor.seen);
   }
   const now = api.nowMs(env), generated = new Date(now).toISOString(), after = seen ? since : iso(since, new Date(now - 2 * 864e5).toISOString());
@@ -87,7 +89,7 @@ export function projectSnapshot(board, { api, env, consumer = 'session', since, 
     generated,
     liveness: { health: serveLiveness(env, now), overdue_obligations: overdue, delivery: { consumer, pending: delivery, meaning: 'not yet printed by digest; no external acknowledgement' } },
     execution: { action: run ? `${run.kind}:${run.id}` : null, reason: run?.reason ?? run?.execution_reason ?? null, machine: run?.host ?? null, local_machine: hostName(env), assigned: run?.execution_expected ?? (run?.kind === 'orchestrator' && profile ? { agent: profile.agent, model: profile.model } : null), actual: run ? { agent: run.agent, model: run.model, contract: run.execution_actual ?? null } : null, limits, source: run ? 'local run ledger' : 'unavailable', observed_at: timestamp, age_seconds: timestamp ? Math.max(0, Math.floor((now - Date.parse(timestamp)) / 1000)) : null, last_contact: timestamp, first_turn: serveLiveness(env, now).first },
-    cursor: { consumer, after, next: `events-v1:${Buffer.from(JSON.stringify({ board: path.resolve(board.dir), consumer, seen: allEvents.map((event) => event.sig) })).toString('base64url')}` },
+    cursor: { consumer, after, next: `events-v1:${Buffer.from(JSON.stringify({ board: identity, consumer, seen: allEvents.map((event) => event.sig) })).toString('base64url')}` },
     course: course ? { objective: course.objective, revision: course.revision, generation: course.generation, added: course.added, deferred: course.deferred } : null,
     milestone: currentMilestone ? { id: currentMilestone.header.id, title: currentMilestone.header.title ?? currentMilestone.header.id, cards: String(currentMilestone.header.cards ?? '').split(',').map((x) => x.trim()).filter(Boolean), waiting: currentMilestone.header.milestone_waiting === 'true' } : null,
     active,
@@ -130,8 +132,73 @@ async function command(ctx) {
   if (flags.all && typeof flags.since === 'string' && flags.since.startsWith('events-v1:')) throw new Error('a cursor belongs to one board; query it without --all');
   const boards = flags.all && sub === 'snapshot' ? loadBoards(flags, env, api, (message) => ctx.io.err(`${message}\n`)) : [api.loadBoard(dir)];
   const board = boards[0];
+  if (sub === 'review' && args.length === 3 && ['settings', 'on', 'off'].includes(args[2])) {
+    if (args[2] === 'settings') out(JSON.stringify(reviewSettings(board, env), null, 2));
+    else {
+      if (flags.periodic && flags['no-periodic']) throw new Error('choose --periodic or --no-periodic');
+      const options = { enabled: args[2] === 'on', all: flags.all === true, profile: flags.profile, model: flags.model, host: flags.host, every: flags.every, urgent: typeof flags.urgent === 'string' ? flags.urgent.split(',').filter(Boolean) : undefined, periodic: flags.periodic ? true : flags['no-periodic'] ? false : undefined };
+      out(JSON.stringify(setReviewSettings(board, env, options), null, 2));
+    }
+    return 0;
+  }
+  if (sub === 'review' && args.length === 5 && args[2] === 'decide' && ['skip', 'defer'].includes(args[4])) {
+    const file = path.join(stateDir(env), 'project-reviews', `${crypto.createHash('sha256').update(reviewBoardIdentity(board.dir, env)).digest('hex')}.json`);
+    const lock = acquireLock(`${file}.lock`, { staleMs: 30000, waitMs: 3000, strict: true });
+    if (!lock.ok) throw new Error(`project review lock: ${lock.reason}`);
+    const tmp = `${file}.${process.pid}.tmp`;
+    try {
+      const review = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const finding = review.findings.find((item) => item.id === args[3]);
+      if (!finding) throw new Error('unknown review finding');
+      finding.decision = { action: args[4], at: new Date(api.nowMs(env)).toISOString() };
+      fs.writeFileSync(tmp, `${JSON.stringify(review, null, 2)}\n`, { mode: 0o600 });
+      fs.renameSync(tmp, file);
+      out(JSON.stringify(finding, null, 2));
+    } finally { fs.rmSync(tmp, { force: true }); lock.release(); }
+    return 0;
+  }
+  if (sub === 'review' && args.length === 3 && args[2] === 'result') {
+    if (typeof flags.file !== 'string') throw new Error('project review result needs --file PATH');
+    const inputFile = path.resolve(flags.file);
+    if (fs.statSync(inputFile).size > 1048576) throw new Error('review result too large');
+    const result = JSON.parse(fs.readFileSync(inputFile, 'utf8'));
+    if (!result || typeof result.cursor !== 'string' || typeof result.analysis !== 'string' || (result.token !== undefined && typeof result.token !== 'string')) throw new Error('review result needs cursor and analysis strings');
+    const file = path.join(stateDir(env), 'project-reviews', `${crypto.createHash('sha256').update(reviewBoardIdentity(board.dir, env)).digest('hex')}.json`);
+    const lock = acquireLock(`${file}.lock`, { staleMs: 30000, waitMs: 3000, strict: true });
+    if (!lock.ok) throw new Error(`project review lock: ${lock.reason}`);
+    const tmp = `${file}.${process.pid}.tmp`;
+    try {
+      const review = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (review.sources.cursor.next !== result.cursor) throw new Error('review cursor changed; refresh the analysis');
+      review.analysis = { text: result.analysis, cursor: result.cursor, token: result.token ?? null, generated: new Date(api.nowMs(env)).toISOString() };
+      fs.writeFileSync(tmp, `${JSON.stringify(review, null, 2)}\n`, { mode: 0o600 });
+      fs.renameSync(tmp, file);
+      out(JSON.stringify(review, null, 2));
+    } finally { fs.rmSync(tmp, { force: true }); lock.release(); }
+    return 0;
+  }
+  if (sub === 'review' && args.length === 3 && args[2] === 'save') {
+    if (typeof flags.file !== 'string') throw new Error('project review save needs --file PATH');
+    const inputFile = path.resolve(flags.file);
+    if (fs.statSync(inputFile).size > 1048576) throw new Error('review too large');
+    const review = JSON.parse(fs.readFileSync(inputFile, 'utf8'));
+    if (review?.review !== 1 || review.sources?.board !== reviewBoardIdentity(board.dir, env) && review.sources?.board !== board.dir || !Array.isArray(review.findings) || typeof review.sources?.cursor?.next !== 'string') throw new Error('invalid review');
+    projectSnapshot(board, { api, env, consumer: 'review', since: review.sources.cursor.next });
+    const file = path.join(stateDir(env), 'project-reviews', `${crypto.createHash('sha256').update(reviewBoardIdentity(board.dir, env)).digest('hex')}.json`);
+    const lock = acquireLock(`${file}.lock`, { staleMs: 30000, waitMs: 3000, strict: true });
+    if (!lock.ok) throw new Error(`project review lock: ${lock.reason}`);
+    const tmp = `${file}.${process.pid}.tmp`;
+    try {
+      const previous = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null;
+      if (previous && review.sources.cursor.after !== previous.sources.cursor.next) throw new Error('review cursor changed; refresh the preview');
+      fs.writeFileSync(tmp, `${JSON.stringify(review, null, 2)}\n`, { mode: 0o600 });
+      fs.renameSync(tmp, file);
+      out(JSON.stringify(review, null, 2));
+    } finally { fs.rmSync(tmp, { force: true }); lock.release(); }
+    return 0;
+  }
   if (sub === 'review' && args.length === 3 && ['run', 'show'].includes(args[2])) {
-    const file = path.join(stateDir(env), 'project-reviews', `${crypto.createHash('sha256').update(fs.realpathSync(board.dir)).digest('hex')}.json`);
+    const file = path.join(stateDir(env), 'project-reviews', `${crypto.createHash('sha256').update(reviewBoardIdentity(board.dir, env)).digest('hex')}.json`);
     if (args[2] === 'run') {
       const lock = acquireLock(`${file}.lock`, { staleMs: 30000, waitMs: 3000, strict: true });
       if (!lock.ok) throw new Error(`project review lock: ${lock.reason}`);
@@ -141,11 +208,32 @@ async function command(ctx) {
         const snapshot = !previous && !flags.since ? projectSnapshot(board, { api, env, consumer: 'review', since: baseline.cursor.next }) : baseline;
         const changed = new Set(snapshot.changes.map((event) => `${event.kind}:${event.target}`));
         const entries = [...(board.cards ?? []), ...(board.routines ?? [])].flatMap((item) => (item.log ?? []).map((line) => line.text));
-        const review = { review: 1, project: snapshot.project, generated: snapshot.generated, sources: { board: board.dir, cursor: snapshot.cursor, changes: snapshot.changes }, findings: snapshot.problems.filter((problem) => changed.has(problem.source)), continuity: reviewContinuity(entries) };
-        fs.mkdirSync(path.dirname(file), { recursive: true });
-        const tmp = `${file}.${process.pid}.tmp`;
-        fs.writeFileSync(tmp, `${JSON.stringify(review, null, 2)}\n`);
-        fs.renameSync(tmp, file);
+        const files = {};
+        for (const [kind, flag] of [['plan', 'roadmap'], ['journal', 'journal']]) {
+          const name = flags[flag] ?? previous?.sources.files?.[kind]?.path;
+          if (name === undefined) continue;
+          if (typeof name !== 'string') throw new Error(`--${flag} needs a path`);
+          const source = path.resolve(name), data = fs.readFileSync(source, 'utf8');
+          if (Buffer.byteLength(data) > 1048576) throw new Error(`${kind} source is too large`);
+          const hash = sha(data);
+          files[kind] = { path: source, hash, changed: previous?.sources.files?.[kind]?.hash !== hash };
+          if (kind === 'journal') entries.push(...data.split(/\r?\n/));
+        }
+        const findings = previous?.findings ?? [];
+        for (const problem of snapshot.problems.filter((item) => changed.has(item.source))) {
+          const id = sha([problem.source, problem.key]);
+          const evidence = snapshot.changes.filter((event) => `${event.kind}:${event.target}` === problem.source);
+          const existing = findings.find((item) => item.id === id);
+          if (existing) { Object.assign(existing, problem); existing.evidence.push(...evidence.filter((event) => !existing.evidence.some((old) => old.id === event.id))); }
+          else findings.push({ ...problem, id, evidence, decision: null });
+        }
+        const review = { review: 1, project: snapshot.project, generated: snapshot.generated, sources: { board: reviewBoardIdentity(board.dir, env), cursor: snapshot.cursor, changes: snapshot.changes, files }, findings, continuity: reviewContinuity(entries), analysis: previous?.analysis ?? null };
+        if (!flags.preview) {
+          fs.mkdirSync(path.dirname(file), { recursive: true });
+          const tmp = `${file}.${process.pid}.tmp`;
+          try { fs.writeFileSync(tmp, `${JSON.stringify(review, null, 2)}\n`, { mode: 0o600 }); fs.renameSync(tmp, file); }
+          finally { fs.rmSync(tmp, { force: true }); }
+        }
         out(JSON.stringify(review, null, 2));
       } finally { lock.release(); }
     } else {

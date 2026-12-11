@@ -47,11 +47,43 @@ test('project review saves and shows an empty dated result', () => {
   const updated = r.json(['project', 'review', 'run']);
   assert.equal(updated.sources.changes.length, 1);
   assert.ok(updated.findings.some((x) => x.key === 'disk'));
-  assert.deepEqual(r.json(['project', 'review', 'run']).sources.changes, []);
+  const unchanged = r.json(['project', 'review', 'run']);
+  assert.deepEqual(unchanged.sources.changes, []);
+  assert.ok(unchanged.findings.some((x) => x.key === 'disk' && x.evidence.length));
+  const finding = unchanged.findings.find((x) => x.key === 'disk');
+  r.json(['project', 'review', 'decide', finding.id, 'defer']);
+  assert.equal(r.json(['project', 'review', 'show']).findings.find((x) => x.id === finding.id).decision.action, 'defer');
   fs.appendFileSync(path.join(r.board, 'cards', 'A.md'), '- 2026-12-02 [worker] continuity {"owner_restatements":1,"repeated_steps":0,"resumed_at":"2026-12-02T08:00:00Z","first_action_at":"2026-12-02T08:01:30Z"}\n');
   const continuity = r.json(['project', 'review', 'run']).continuity;
   assert.equal(continuity.summary.owner_restatements, 1);
   assert.equal(continuity.observations[0].first_action_seconds, 90);
+});
+
+test('review settings retain choices and explicit sources detect changes', () => {
+  const r = rig();
+  const settings = r.json(['project', 'review', 'on', '--profile', 'worker', '--model', 'test', '--host', 'home', '--every', '2h']);
+  assert.equal(settings.enabled, true);
+  r.json(['project', 'review', 'off']);
+  assert.equal(r.json(['project', 'review', 'on']).model, 'test');
+  const plan = path.join(r.dir, 'plan.md'), journal = path.join(r.dir, 'journal.md');
+  fs.writeFileSync(plan, 'Plan');
+  fs.writeFileSync(journal, 'continuity {"owner_restatements":0,"repeated_steps":1}\n');
+  const first = r.json(['project', 'review', 'run', '--roadmap', plan, '--journal', journal]);
+  assert.equal(first.continuity.summary.repeated_steps, 1);
+  fs.writeFileSync(plan, 'New plan');
+  const preview = r.json(['project', 'review', 'run', '--preview']);
+  assert.equal(preview.sources.files.plan.changed, true);
+  assert.equal(r.json(['project', 'review', 'show']).sources.files.plan.hash, first.sources.files.plan.hash);
+  assert.equal(r.json(['project', 'review', 'run']).sources.files.plan.hash, preview.sources.files.plan.hash);
+  const next = r.json(['project', 'review', 'run', '--preview']);
+  fs.writeFileSync(r.file, JSON.stringify(next));
+  assert.equal(r.json(['project', 'review', 'save', '--file', r.file]).sources.cursor.next, next.sources.cursor.next);
+  const saved = r.json(['project', 'review', 'show']);
+  fs.writeFileSync(r.file, JSON.stringify({ cursor: saved.sources.cursor.next, analysis: 'Review complete' }));
+  assert.equal(r.json(['project', 'review', 'result', '--file', r.file]).analysis.text, 'Review complete');
+  assert.equal(r.json(['project', 'review', 'run']).analysis.cursor, saved.sources.cursor.next);
+  fs.writeFileSync(r.file, JSON.stringify({ cursor: 'stale', analysis: 'Old' }));
+  assert.notEqual(r.run(['project', 'review', 'result', '--file', r.file]).status, 0);
 });
 
 test('routine diagnostics agree across next, show, list and project snapshot', () => {

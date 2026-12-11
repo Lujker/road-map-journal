@@ -4984,6 +4984,7 @@ function parse(argv) {
   withValue.add('--owner-answers'); // P5.48: the snapshot supplied at routine startup
   withValue.add('--auto-profile');
   withValue.add('--liveness-max-age');
+  withValue.add('--urgent').add('--journal');
   const repeated = new Set(['--did', '--decision', '--problem']); // seam (P5.13): summary fields; a repeated flag collects its values in an array
   const moduleValue = new Set(['--ask', '--not-checked', '--since-state', '--timeout', '--card', '--profile', '--hash', '--since', '--accept-from', '--role', '--needs', '--consumer', '--view', '--service', '--stale-after', '--night', '--effect', '--model-when', '--fallback', '--fallback-reason', '--kind', '--idempotency', '--goal', '--roadmap', '--title', '--found']); // seam (P5.13); --timeout, --card: P5.2; --profile: P5.7; --hash: P5.33; --since, --accept-from: P5.27; --consumer, --view: P5.55; the P5.57 policy flags
   for (let i = 0; i < argv.length; i++) {
