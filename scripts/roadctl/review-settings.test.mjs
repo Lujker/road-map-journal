@@ -32,3 +32,20 @@ test('future boards inherit review defaults and existing project choices survive
   assert.equal(settings.model, 'new');
   assert.throws(() => setReviewSettings(first, env, { every: 'bogus' }));
 });
+
+test('the configured service clone reads the owner settings without changing machine selection', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'roadctl-review-pair-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const owner = path.join(root, 'owner'), workspace = path.join(root, 'service');
+  const board = dir => ({ dir: path.join(dir, 'projects', 'example', 'board') });
+  const env = { XDG_STATE_HOME: root, XDG_CONFIG_HOME: path.join(root, 'config') };
+  const config = path.join(env.XDG_CONFIG_HOME, 'road-map-journal', 'conductor.json');
+  fs.mkdirSync(path.dirname(config), { recursive: true });
+  const settings = JSON.stringify({ service: { owner_clone: owner, workspace, projects: ['example'] } });
+  fs.writeFileSync(config, settings, { mode: 0o600 });
+  for (const dir of [owner, workspace, path.join(root, 'other')]) fs.mkdirSync(board(dir).dir, { recursive: true });
+  setReviewSettings(board(owner), env, { enabled: true, model: 'light' });
+  assert.equal(reviewSettings(board(workspace), env).enabled, true);
+  assert.equal(reviewSettings(board(path.join(root, 'other')), env).enabled, false);
+  assert.equal(fs.readFileSync(config, 'utf8'), settings);
+});

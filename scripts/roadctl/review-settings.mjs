@@ -1,12 +1,23 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { readConductor } from './launch.mjs';
 import { nowMs } from './run-store.mjs';
 import { acquireLock, stateDir } from './state.mjs';
 
 const defaults = { enabled: false, profile: null, model: null, host: null, every: '1d', urgent: [], periodic: false };
+// Only the explicitly paired service clone shares settings and results with its owner clone.
+export function reviewBoardIdentity(boardDir, env) {
+  const dir = fs.realpathSync(boardDir);
+  const projects = path.dirname(path.dirname(dir));
+  if (path.basename(projects) !== 'projects' || path.basename(dir) !== 'board') return dir;
+  const service = readConductor(env).conductor?.service;
+  if (!service?.owner_clone || !fs.existsSync(service.workspace) || !fs.existsSync(service.owner_clone)) return dir;
+  if (path.dirname(projects) !== fs.realpathSync(service.workspace)) return dir;
+  return path.join(fs.realpathSync(service.owner_clone), 'projects', path.basename(path.dirname(dir)), 'board');
+}
 function location(board, env) {
-  const dir = fs.realpathSync(board.dir);
+  const dir = reviewBoardIdentity(board.dir, env);
   const projects = path.dirname(path.dirname(dir));
   const workspace = path.basename(projects) === 'projects' ? projects : env.ROADCTL_WORKSPACE || projects;
   const tag = crypto.createHash('sha256').update(path.resolve(workspace)).digest('hex');
