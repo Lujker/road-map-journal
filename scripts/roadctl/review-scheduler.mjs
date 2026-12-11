@@ -24,10 +24,15 @@ export function saveReviewQueue(board, env, state) {
   finally { fs.rmSync(tmp, { force: true }); }
 }
 
-export function appendReview(queue, review) {
+export function appendReview(queue, review, baselineFiles = queue?.review?.sources.files) {
   const changes = new Map((queue?.pending ?? []).map(item => [item.id, item]));
   for (const item of review.sources.changes) changes.set(item.id, item);
-  for (const [kind, file] of Object.entries(review.sources.files ?? {})) if (queue?.review ? queue.review.sources.files?.[kind]?.hash !== file.hash : file.changed) { const id = `${kind}:${file.hash}`; changes.set(id, { id, kind, path: file.path, hash: file.hash }); }
+  for (const [kind, file] of Object.entries(review.sources.files ?? {})) {
+    const prior = baselineFiles?.[kind];
+    if (baselineFiles ? prior?.path === file.path && prior?.hash === file.hash : !file.changed) continue;
+    const id = `${kind}:${file.hash}`;
+    changes.set(id, { id, kind, path: file.path, hash: file.hash });
+  }
   const findings = new Map((queue?.findings ?? []).map(item => [item.id, item]));
   for (const item of review.findings) {
     if (item.evidence?.some(event => changes.has(event.id))) findings.set(item.id, item);

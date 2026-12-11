@@ -10,9 +10,9 @@ import { boardCardSelection, portfolioSelection } from './portfolio.mjs';
 import { serveLiveness } from './serve.mjs';
 import { readRuns, readJsonl, ledgerPaths, hostName } from './run-store.mjs';
 import { readConductor } from './launch.mjs';
-import { acquireLock, stateDir } from './state.mjs';
+import { acquireLock } from './state.mjs';
 import { reviewContinuity } from './review-continuity.mjs';
-import { reviewBoardIdentity, reviewSettings, setReviewSettings } from './review-settings.mjs';
+import { readReviewSource, savedReviewPath, reviewBoardIdentity, reviewSettings, setReviewSettings } from './review-settings.mjs';
 import planModule, { planPackageHash } from './plan.mjs';
 import { readReviewQueue } from './review-scheduler.mjs';
 import { explicitReviewAnalysis } from './review-analysis.mjs';
@@ -140,7 +140,7 @@ async function command(ctx) {
       const settings = reviewSettings(board, env);
       const conductor = readConductor(env).conductor;
       const profile = settings.profile ?? conductor?.service?.profile ?? null;
-      const file = path.join(stateDir(env), 'project-reviews', crypto.createHash('sha256').update(reviewBoardIdentity(board.dir, env)).digest('hex') + '.json');
+      const file = savedReviewPath(board.dir, env);
       const saved = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null;
       out(JSON.stringify({ ...settings, profile, model: settings.model ?? conductor?.profiles?.[profile]?.model ?? null,
         source_paths: { board: board.dir, plan: saved?.sources?.files?.plan?.path ?? 'board cards and course', journal: saved?.sources?.files?.journal?.path ?? 'card and routine logs' } }, null, 2));
@@ -162,7 +162,7 @@ async function command(ctx) {
     const raw = fs.readFileSync(input, 'utf8'), plan = JSON.parse(raw);
     const id = `review-${args[3].replace(/^sha256-v1:/, '').slice(0, 24)}`;
     if (plan?.source !== 'mandate' || plan.review_finding !== args[3] || !Array.isArray(plan.cards) || plan.cards.length !== 1 || plan.cards[0].key !== id || !String(plan.cards[0].goal ?? '').includes(args[3]) || (plan.changes?.length ?? 0) || (plan.milestones?.length ?? 0)) throw new Error('plan must contain exactly one linked review finding card and no other changes');
-    const file = path.join(stateDir(env), 'project-reviews', `${crypto.createHash('sha256').update(reviewBoardIdentity(board.dir, env)).digest('hex')}.json`);
+    const file = savedReviewPath(board.dir, env);
     const lock = acquireLock(`${file}.lock`, { staleMs: 30000, waitMs: 3000, strict: true });
     if (!lock.ok) throw new Error(`project review lock: ${lock.reason}`);
     const tempPlan = `${file}.${process.pid}.plan.json`, tempReview = `${file}.${process.pid}.tmp`;
@@ -195,7 +195,7 @@ async function command(ctx) {
   }
   if (sub === 'review' && args[2] === 'decide' && ((args.length === 5 && ['skip', 'defer'].includes(args[4])) || (args.length === 7 && args[4] === 'card'))) {
     if (typeof flags.by !== 'string' || flags.by.length > 60 || /[\u0000-\u001f\u007f\[\]]/.test(flags.by) || !flags.by.trim()) throw new Error('project review decide needs --by OWNER');
-    const file = path.join(stateDir(env), 'project-reviews', `${crypto.createHash('sha256').update(reviewBoardIdentity(board.dir, env)).digest('hex')}.json`);
+    const file = savedReviewPath(board.dir, env);
     const lock = acquireLock(`${file}.lock`, { staleMs: 30000, waitMs: 3000, strict: true });
     if (!lock.ok) throw new Error(`project review lock: ${lock.reason}`);
     const tmp = `${file}.${process.pid}.tmp`;
@@ -228,13 +228,13 @@ async function command(ctx) {
     if (fs.statSync(inputFile).size > 1048576) throw new Error('review result too large');
     const result = JSON.parse(fs.readFileSync(inputFile, 'utf8'));
     if (!result || typeof result.cursor !== 'string' || typeof result.analysis !== 'string' || (result.token !== undefined && typeof result.token !== 'string')) throw new Error('review result needs cursor and analysis strings');
-    const file = path.join(stateDir(env), 'project-reviews', `${crypto.createHash('sha256').update(reviewBoardIdentity(board.dir, env)).digest('hex')}.json`);
+    const file = savedReviewPath(board.dir, env);
     const lock = acquireLock(`${file}.lock`, { staleMs: 30000, waitMs: 3000, strict: true });
     if (!lock.ok) throw new Error(`project review lock: ${lock.reason}`);
     const tmp = `${file}.${process.pid}.tmp`;
     try {
       const review = JSON.parse(fs.readFileSync(file, 'utf8'));
-      if (result.revision !== review.revision || review.sources.cursor.next !== result.cursor) throw new Error('review changed; refresh the analysis');
+      if (typeof result.revision !== 'string' || result.revision !== review.revision || review.sources.cursor.next !== result.cursor) throw new Error('review changed; refresh the analysis');
       if (result.token !== undefined && readReviewQueue(board.dir, env)?.attempt !== result.token) throw new Error('review attempt is stale');
       review.analysis = { revision: result.revision, text: result.analysis, cursor: result.cursor, token: result.token ?? null, generated: new Date(api.nowMs(env)).toISOString() };
       fs.writeFileSync(tmp, `${JSON.stringify(review, null, 2)}\n`, { mode: 0o600 });
@@ -250,7 +250,7 @@ async function command(ctx) {
     const review = JSON.parse(fs.readFileSync(inputFile, 'utf8'));
     if (review?.review !== 1 || review.sources?.board !== reviewBoardIdentity(board.dir, env) && review.sources?.board !== board.dir || !Array.isArray(review.findings) || typeof review.sources?.cursor?.next !== 'string') throw new Error('invalid review');
     projectSnapshot(board, { api, env, consumer: 'review', since: review.sources.cursor.next });
-    const file = path.join(stateDir(env), 'project-reviews', `${crypto.createHash('sha256').update(reviewBoardIdentity(board.dir, env)).digest('hex')}.json`);
+    const file = savedReviewPath(board.dir, env);
     const lock = acquireLock(`${file}.lock`, { staleMs: 30000, waitMs: 3000, strict: true });
     if (!lock.ok) throw new Error(`project review lock: ${lock.reason}`);
     const tmp = `${file}.${process.pid}.tmp`;
@@ -258,6 +258,18 @@ async function command(ctx) {
       const previous = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null;
       if (review.basis !== (previous ? sha(previous) : null)) throw new Error('review changed; refresh the preview');
       if (flags['expected-cursor'] !== undefined && flags['expected-cursor'] !== previous?.sources.cursor.next) throw new Error('review cursor changed; refresh the preview');
+      // Preview publication cannot create, revoke or replace owner decisions.
+      const published = new Map((previous?.findings ?? []).map(item => [item.id, item]));
+      const seen = new Set();
+      for (const finding of review.findings) {
+        if (!finding || typeof finding.id !== 'string' || seen.has(finding.id)) throw new Error('invalid or duplicate finding');
+        seen.add(finding.id);
+        finding.decision = published.get(finding.id)?.decision ?? null;
+        published.delete(finding.id);
+      }
+      review.findings.push(...published.values());
+      review.analysis = previous?.analysis ?? null;
+      review.revision = crypto.randomUUID();
       fs.writeFileSync(tmp, `${JSON.stringify(review, null, 2)}\n`, { mode: 0o600 });
       fs.renameSync(tmp, file);
       out(JSON.stringify(review, null, 2));
@@ -265,7 +277,7 @@ async function command(ctx) {
     return 0;
   }
   if (sub === 'review' && args.length === 3 && ['run', 'show'].includes(args[2])) {
-    const file = path.join(stateDir(env), 'project-reviews', `${crypto.createHash('sha256').update(reviewBoardIdentity(board.dir, env)).digest('hex')}.json`);
+    const file = savedReviewPath(board.dir, env);
     if (args[2] === 'run') {
       const lock = acquireLock(`${file}.lock`, { staleMs: 30000, waitMs: 3000, strict: true });
       if (!lock.ok) throw new Error(`project review lock: ${lock.reason}`);
@@ -282,9 +294,7 @@ async function command(ctx) {
           if (name === undefined) continue;
           if (typeof name !== 'string') throw new Error(`--${flag} needs a path`);
           const source = path.resolve(name);
-          const info = fs.statSync(source);
-          if (!info.isFile() || info.size > 1048576) throw new Error(`${kind} source is too large`);
-          const data = fs.readFileSync(source, 'utf8'), hash = sha(data);
+          const { data, hash } = readReviewSource(source);
           files[kind] = { path: source, hash, excerpt: kind === 'journal' ? data.slice(-2000) : data.slice(0, 2000), changed: previous?.sources.files?.[kind]?.hash !== hash };
           if (kind === 'journal') entries.push(...data.split(/\r?\n/));
         }

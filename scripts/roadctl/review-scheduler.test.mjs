@@ -23,7 +23,8 @@ test('scheduled cursor and pending batch survive restart together and deduplicat
     assert.deepEqual(readReviewQueue(board, env).pending.map(item => item.id), ['one', 'two']);
     assert.equal(readReviewQueue(board, env).cursor, 'cursor-2');
     const manual = { ...review, sources: { ...review.sources, files: { journal: { path: '/journal', hash: 'changed', changed: false } } } };
-    assert.ok(appendReview(recovered, manual).pending.some(change => change.id === 'journal:changed'));
+    assert.ok(appendReview(null, manual, { journal: { path: '/journal', hash: 'original' } }).pending.some(change => change.id === 'journal:changed'));
+    assert.ok(appendReview(recovered, manual, {}).pending.some(change => change.id === 'journal:changed'));
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -40,9 +41,14 @@ test('serve scans enabled inherited reviews on an idle isolated workspace', asyn
     fs.writeFileSync(path.join(config, 'conductor.json'), JSON.stringify({ templates: { 'worker@test': { argv: ['false'] } }, profiles: { service: { agent: 'worker@test', model: 'fake', attempt: { timeout: '1m' } } }, service: { workspace, profile: 'service' } }), { mode: 0o600 });
     const env = { ...process.env, HOME: root, XDG_CONFIG_HOME: path.join(root, 'config'), XDG_STATE_HOME: path.join(root, 'state'), XDG_CACHE_HOME: path.join(root, 'cache'), ROADCTL_REGISTRY: path.join(root, 'no-registry'), ROADCTL_HOST: 'test', ROADCTL_WORKSPACE: workspace, ROADCTL_NOW: '2026-01-01T12:00:00Z' };
     const run = (...args) => spawnSync(process.execPath, [cli, ...args], { cwd: root, env, encoding: 'utf8' });
+    const journal = path.join(root, 'journal.md');
+    fs.writeFileSync(journal, 'initial journal');
+    assert.equal(run('project', 'review', 'run', '--journal', journal, '--board', board).status, 0);
     let r = run('project', 'review', 'on', '--all', '--by', 'Owner', '--board', board); assert.equal(r.status, 0, r.stderr);
+    fs.writeFileSync(journal, 'updated journal');
+    assert.equal(run('project', 'review', 'run', '--board', board).status, 0);
     r = run('serve', '--once', '--json'); assert.equal(r.status, 0, r.stderr + r.stdout);
-    assert.ok(readReviewQueue(board, env)?.cursor);
+    assert.ok(readReviewQueue(board, env)?.pending.some(change => change.kind === 'journal'));
     const other = path.join(workspace, 'projects', 'two', 'board'); fs.cpSync(example, other, { recursive: true });
     r = run('serve', '--once', '--json'); assert.equal(r.status, 0, r.stderr + r.stdout);
     assert.ok(readReviewQueue(other, env)?.cursor, 'new board inherits common setting');

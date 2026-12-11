@@ -331,6 +331,7 @@ async function serveCommand(ctx) {
         if (expected) args.push('--expected-cursor', expected);
         const saved = child(args, { env, cwd: service.workspace });
         if (saved.status !== 0) throw new Error(`scheduled review save refused: ${clean(saved.stderr || saved.stdout)}`);
+        return json(saved);
       } finally { fs.rmSync(file, { force: true }); }
     };
     for (const dir of boards) {
@@ -350,13 +351,14 @@ async function serveCommand(ctx) {
       const scan = child(args, { env, cwd: service.workspace });
       const review = json(scan);
       if (scan.status !== 0 || !review?.sources?.cursor?.next || !Array.isArray(review.sources.changes)) throw new Error(`scheduled review scan refused: ${clean(scan.stderr || scan.stdout)}`);
-      const queue = { ...appendReview(previous, review), connected_at: settings.connected_at };
+      const baselineFiles = previous?.connected_at === settings.connected_at ? previous.review?.sources.files : settings.connected_files;
+      const queue = { ...appendReview(previous, review, baselineFiles ?? {}), connected_at: settings.connected_at };
       const findings = new Map(review.findings.map(item => [item.id, item]));
       for (const item of queue.findings) if (!findings.has(item.id)) findings.set(item.id, item);
       review.findings = [...findings.values()];
       queue.review = review;
       saveReviewQueue(dir, env, queue);
-      saveReview(dir, review, current?.sources?.cursor?.next);
+      queue.review = saveReview(dir, review, current?.sources?.cursor?.next);
       reviews.push({ dir, board, settings, queue });
     }
     let result;

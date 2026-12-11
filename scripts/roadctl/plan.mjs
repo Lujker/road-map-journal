@@ -151,6 +151,7 @@ function writeTransaction(journal, entries, env) {
 }
 
 function applyPlan(ctx, file, plan) {
+  if (Object.hasOwn(plan, 'review_finding') && !ctx.requireInMandate) throw new Error('use project review apply for a review finding');
   const { api, env, flags, out } = ctx;
   if (!/^[A-Za-z0-9@._:-]+$/.test(flags.as ?? '')) throw new Error('plan apply needs --as AGENT');
   const dir = api.findBoard(process.cwd(), typeof flags.board === 'string' ? flags.board : undefined, env);

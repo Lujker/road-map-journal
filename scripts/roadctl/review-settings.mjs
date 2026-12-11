@@ -17,6 +17,22 @@ export function reviewBoardIdentity(boardDir, env) {
   if (path.dirname(projects) !== fs.realpathSync(service.workspace)) return dir;
   return path.join(fs.realpathSync(service.owner_clone), 'projects', path.basename(path.dirname(dir)), 'board');
 }
+export function savedReviewPath(dir, env) {
+  const identity = reviewBoardIdentity(dir, env);
+  return path.join(stateDir(env), 'project-reviews', crypto.createHash('sha256').update(identity).digest('hex') + '.json');
+}
+export function readReviewSource(source) {
+  const info = fs.statSync(source);
+  if (!info.isFile() || info.size > 1048576) throw new Error('review source needs a regular file of at most 1 MiB');
+  const data = fs.readFileSync(source, 'utf8');
+  return { data, hash: 'sha256-v1:' + crypto.createHash('sha256').update(JSON.stringify(data)).digest('hex') };
+}
+function connectionFiles(dir, env) {
+  const file = savedReviewPath(dir, env);
+  if (!fs.existsSync(file)) return {};
+  const sources = JSON.parse(fs.readFileSync(file, 'utf8')).sources.files ?? {};
+  return Object.fromEntries(Object.entries(sources).map(([kind, source]) => [kind, { path: source.path, hash: readReviewSource(source.path).hash }]));
+}
 function location(board, env) {
   const dir = reviewBoardIdentity(board.dir, env);
   const projects = path.dirname(path.dirname(dir));
@@ -29,7 +45,7 @@ function read(file) {
   catch (error) { if (error.code === 'ENOENT') return { common: {}, boards: {} }; throw error; }
 }
 function effective(data, dir) {
-  return { ...defaults, connected_at: null, connected_cursor: data.baselines?.[dir] ?? null, ...data.common, ...data.boards[dir], sources: ['board', 'plan', 'journal'], inherited: !Object.hasOwn(data.boards[dir] ?? {}, 'enabled') };
+  return { ...defaults, connected_at: null, connected_files: data.fileBaselines?.[dir] ?? {}, connected_cursor: data.baselines?.[dir] ?? null, ...data.common, ...data.boards[dir], sources: ['board', 'plan', 'journal'], inherited: !Object.hasOwn(data.boards[dir] ?? {}, 'enabled') };
 }
 export function reviewSettings(board, env) {
   const { dir, file } = location(board, env);
@@ -62,11 +78,18 @@ export function setReviewSettings(board, env, { all = false, ...options }, board
       };
       if (all && !prior.enabled) {
         data.baselines = {};
+        data.fileBaselines = {};
         for (const target of boards) {
           const other = location(target, env);
-          if (other.file === file) data.baselines[other.dir] = cursor(target, other.dir);
+          if (other.file === file) {
+            data.baselines[other.dir] = cursor(target, other.dir);
+            data.fileBaselines[other.dir] = connectionFiles(target.dir, env);
+          }
         }
-      } else if (!all) patch.connected_cursor = prior.enabled && prior.connected_cursor || cursor(board, dir);
+      } else if (!all) {
+        patch.connected_cursor = prior.enabled && prior.connected_cursor || cursor(board, dir);
+        patch.connected_files = prior.enabled ? prior.connected_files : connectionFiles(board.dir, env);
+      }
       patch.connected_at = prior.enabled && prior.connected_at ? prior.connected_at : new Date(nowMs(env)).toISOString();
     }
     if (all) Object.assign(data.common, patch);
