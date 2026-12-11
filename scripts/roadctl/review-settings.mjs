@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { nowMs } from './run-store.mjs';
 import { acquireLock, stateDir } from './state.mjs';
 
 const defaults = { enabled: false, profile: null, model: null, host: null, every: '1d', urgent: [], periodic: false };
@@ -16,7 +17,7 @@ function read(file) {
   catch (error) { if (error.code === 'ENOENT') return { common: {}, boards: {} }; throw error; }
 }
 function effective(data, dir) {
-  return { ...defaults, ...data.common, ...data.boards[dir], sources: ['board', 'plan', 'journal'], inherited: !Object.hasOwn(data.boards[dir] ?? {}, 'enabled') };
+  return { ...defaults, connected_at: null, ...data.common, ...data.boards[dir], sources: ['board', 'plan', 'journal'], inherited: !Object.hasOwn(data.boards[dir] ?? {}, 'enabled') };
 }
 export function reviewSettings(board, env) {
   const { dir, file } = location(board, env);
@@ -41,6 +42,10 @@ export function setReviewSettings(board, env, { all = false, ...options }) {
   const tmp = file + '.' + process.pid + '.tmp';
   try {
     const data = read(file);
+    const prior = all ? data.common : effective(data, dir);
+    if (patch.enabled === true) {
+      patch.connected_at = prior.enabled && prior.connected_at ? prior.connected_at : new Date(nowMs(env)).toISOString();
+    }
     if (all) Object.assign(data.common, patch);
     else data.boards[dir] = { ...data.boards[dir], ...patch };
     fs.writeFileSync(tmp, JSON.stringify(data) + '\n', { mode: 0o600 });
