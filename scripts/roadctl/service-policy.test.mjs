@@ -590,7 +590,8 @@ test('P5.57 review 2 a7: two routines with one key and two boards with one basen
   assert.match(fs.readFileSync(fileW, 'utf8'), /"key": "obs-watch-shared"/, 'the card identity carries the routine');
   assert.match(fs.readFileSync(fileS, 'utf8'), /"key": "obs-second-shared"/);
   const twin = twinBoard(r);
-  assert.equal(path.basename(twin.board), path.basename(r.board), 'the two boards share the basename');
+  assert.equal(path.basename(path.dirname(twin.board)), path.basename(path.dirname(r.board)), 'the two boards share the project basename; only their real paths differ');
+  assert.notEqual(fs.realpathSync(twin.board), fs.realpathSync(r.board));
   assert.equal(twin.run(['routine', 'new', 'watch', 'disk watch', '--agent', ME, '--model', 'none', '--env', 'laptop', '--every', '30m']).status, 0);
   assert.equal(twin.run(['routine', 'on', 'watch', '--by', 'Owner', '--source', 'test']).status, 0);
   assert.equal(twin.run(['policy', 'observation', 'watch'], { stdin: JSON.stringify({ key: 'shared', text: 'twin saw it' }) }).status, 0);
