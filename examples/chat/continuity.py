@@ -34,7 +34,7 @@ def prepare(connection, conversation, model, native, context, progress, audit=No
     progress(f'✦ {MODEL_LABEL} · готовлю передачу контекста')
     try:
         summary_context = {'history': context['history'], 'previous_handoff': json.loads(previous) if previous else None}
-        result, returned_native = model(prompt, summary_context, native)
+        result, returned_native = getattr(model, 'summarize', model)(prompt, summary_context, native)
         handoff = json.loads(result.get('reply', ''))
         if (returned_native != native or result.get('action') != 'reply' or not isinstance(handoff, dict)
                 or set(handoff) != set(FIELDS) or any(not isinstance(handoff[k], str) for k in ('goal', 'open_items', 'sources'))

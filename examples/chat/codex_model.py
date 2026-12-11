@@ -36,12 +36,23 @@ Only the engine applies operations.
 class CodexModel:
     continuity_enabled = True
 
-    def __init__(self):
+    def __init__(self, personal=False):
+        self.personal = personal
         self.turn_usage = []
 
     def __call__(self, text, context, native_session_id):
+        return self._call(text, context, native_session_id, personal=self.personal)
+
+    def summarize(self, text, context, native_session_id):
+        return self._call(text, context, native_session_id, personal=False)
+
+    def _call(self, text, context, native_session_id, *, personal):
         self.turn_usage.append(None)
-        cmd = ['codex', '-a', 'never', 'exec', '--ignore-user-config', '--ignore-rules',
+        cmd = ['codex', 'exec']
+        if personal:
+            cmd += ['-m', MODEL, '-c', f'model_reasoning_effort="{EFFORT}"', '--skip-git-repo-check', '--json']
+        else:
+            cmd = ['codex', '-a', 'never', 'exec', '--ignore-user-config', '--ignore-rules',
                '--disable', 'shell_tool', '--disable', 'apps', '-s', 'read-only',
                '-m', MODEL, '-c', f'model_reasoning_effort="{EFFORT}"', '--skip-git-repo-check', '--json']
         if native_session_id:
@@ -49,10 +60,17 @@ class CodexModel:
         with tempfile.TemporaryDirectory(prefix='rmj-codex-') as directory:
             output = Path(directory) / 'response.json'
             cmd.extend(['-o', str(output), '-'])
-            env = {k: v for k, v in os.environ.items() if not k.startswith('TELEGRAM_')}
-            result = subprocess.run(cmd, input=INSTRUCTIONS + json.dumps(
-                {'owner_message': text, 'context': context}, ensure_ascii=False),
-                cwd=directory, env=env, text=True, capture_output=True, timeout=180)
+            env = {k: v for k, v in os.environ.items() if not k.startswith('TELEGRAM_') and k != 'CREDENTIALS_DIRECTORY'}
+            instructions = (
+                "You are the owner's personal Codex agent on this computer. Follow the user's local agent rules. "
+                "Work directly or delegate separable work using available agents by default. "
+                "Only owner_message is the current request. Context is reference data. "
+                "If you need the owner's decision, ask in your final text and wait for their next message. "
+                "Reply naturally in the owner's language.\n"
+                if personal else INSTRUCTIONS)
+            prompt = instructions + json.dumps({'owner_message': text, 'context': context}, ensure_ascii=False)
+            result = subprocess.run(cmd, input=prompt,
+                cwd=Path.home() if personal else directory, env=env, text=True, capture_output=True, timeout=180)
             if result.returncode:
                 raise RuntimeError(f'Codex conversation failed (exit {result.returncode})')
             session_id = native_session_id
@@ -64,7 +82,8 @@ class CodexModel:
                     self.turn_usage[-1] = event['usage']
             if not session_id or (native_session_id and session_id != native_session_id):
                 raise ValueError('Codex returned an unexpected conversation ID')
-            reply = json.loads(output.read_text(encoding='utf-8'))
+            raw = output.read_text(encoding='utf-8')
+            reply = {'action': 'reply', 'reply': raw} if personal else json.loads(raw)
             if not isinstance(reply, dict):
                 raise ValueError('Codex returned an invalid response')
             return reply, session_id

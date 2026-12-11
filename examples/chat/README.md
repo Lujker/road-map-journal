@@ -44,6 +44,24 @@ ID and source. Assignment changes and confirmation stay in the shared engine.
 
 The board holds the assignment and instruction sources. The local database binds channels to the native Codex session and holds transport receipts. Use ordinary roadctl admission for worker starts. Access to the owner's chat does not change approvals, claims, working hours or capacity.
 
+## Personal agent on the owner's computer
+
+Pass `--personal` to **both** adapters and give them a dedicated SQLite file. The
+agent runs in the service user's home directory with their Codex configuration,
+skills, MCP servers, shell permissions and delegation rules. The project still
+selects the board for built-in commands. Free text goes directly to Codex.
+For example:
+
+```sh
+python3 examples/chat/client.py --personal --project "$project" --db "$state_dir/personal.sqlite" tui
+```
+
+Use the same arguments with `telegram` on the owner-only bot. Stop the previous
+poller before switching. Access to the owner's private Telegram conversation can
+now trigger actions as the service user. The host profile controls permissions.
+The adapter passes plain-text replies back to the owner and supports follow-up
+questions. Native interactive CLI permission dialogs are not relayed to the chat.
+
 ## DSH worker
 
 Use a DSH worker entry from the machine registry and an existing approved card with an open delegation to that executor. Choose its real headless model in the local conductor profile. Configure that executor's launch template in the machine's private conductor configuration. Its argument vector is:

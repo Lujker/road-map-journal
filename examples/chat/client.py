@@ -21,6 +21,7 @@ def main():
     parser.add_argument('--db', required=True, help='SQLite database path shared by both interfaces')
     parser.add_argument('--project', required=True, help='project directory')
     parser.add_argument('--conversation', default='owner', help='shared conversation ID')
+    parser.add_argument('--personal', action='store_true', help='use personal Codex configuration and user permissions')
     parser.add_argument('mode', choices=[*ADAPTERS, 'status'])
     args = parser.parse_args()
     if args.mode == 'status':
@@ -37,7 +38,7 @@ def main():
             if not rows:
                 print('No unknown Telegram deliveries')
         return
-    engine = Engine(args.db, args.project, CodexModel())
+    engine = Engine(args.db, args.project, CodexModel(personal=args.personal))
     try:
         ADAPTERS[args.mode](engine, args.conversation)
     except KeyboardInterrupt:

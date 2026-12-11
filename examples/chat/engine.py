@@ -235,6 +235,9 @@ class Engine:
                     'distribution': os.getenv('WSL_DISTRO_NAME'), 'service_checkout': str(self.cli.parents[1]),
                     'channel': channel, 'bound_project': self.project, 'workspace': str(workspace_root()),
                     'workspace_access': 'read-only records', 'entry_points': ['README.md', 'START-HERE.md']}
+                personal = getattr(self.model, 'personal', False)
+                if personal:
+                    model_context['runtime']['workspace_access'] = 'user permissions'
                 if getattr(self.model, 'continuity_enabled', False):
                     audit = {'reason': 'first native session', 'model': MODEL, 'effort': EFFORT}
                 if isinstance(self.model, CodexModel):
@@ -244,7 +247,7 @@ class Engine:
                     model_context['handoff'] = json.loads(rotation[1])
                     model_context['history'] = history[-4:]
                     native = None
-                self.progress(f'✦ {MODEL_LABEL} · обдумываю запрос')
+                self.progress(f'✦ {MODEL_LABEL}{" · personal" if personal else ""} · обдумываю запрос')
                 result, native = self.model(text, model_context, native)
                 for read_index in range(8):
                     action = result.get('action')

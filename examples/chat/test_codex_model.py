@@ -12,6 +12,34 @@ from engine import Engine
 
 
 class ModelIdentityTest(unittest.TestCase):
+    def test_personal_uses_normal_config_and_treats_output_as_text(self):
+        session = str(uuid4())
+        def run(argv, **kwargs):
+            self.assertNotIn('--ignore-user-config', argv)
+            self.assertNotIn('--ignore-rules', argv)
+            self.assertEqual(argv[argv.index('-m') + 1], MODEL)
+            self.assertNotIn('-s', argv)
+            self.assertNotIn('-a', argv)
+            self.assertEqual(kwargs['cwd'], Path.home())
+            self.assertNotIn('TELEGRAM_BOT_TOKEN', kwargs['env'])
+            self.assertNotIn('CREDENTIALS_DIRECTORY', kwargs['env'])
+            Path(argv[argv.index('-o') + 1]).write_text('{"action":"confirm"}')
+            return subprocess.CompletedProcess(argv, 0, json.dumps({'type': 'thread.started', 'thread_id': session}))
+        with patch.dict('os.environ', {'TELEGRAM_BOT_TOKEN': 'secret', 'CREDENTIALS_DIRECTORY': '/secret'}), patch('codex_model.subprocess.run', side_effect=run):
+            result, _ = CodexModel(personal=True)('hello', {}, None)
+        self.assertEqual(result, {'action': 'reply', 'reply': '{"action":"confirm"}'})
+
+    def test_personal_summary_remains_restricted(self):
+        session = str(uuid4())
+        def run(argv, **kwargs):
+            self.assertIn('--ignore-user-config', argv)
+            self.assertIn('read-only', argv)
+            self.assertIn('shell_tool', argv)
+            Path(argv[argv.index('-o') + 1]).write_text('{"action":"reply","reply":"{}"}')
+            return subprocess.CompletedProcess(argv, 0, json.dumps({'type': 'thread.started', 'thread_id': session}))
+        with patch('codex_model.subprocess.run', side_effect=run):
+            CodexModel(personal=True).summarize('summary', {}, session)
+
     def test_usage_covers_handoff_and_reads_with_missing_cache_unknown(self):
         session, fresh = str(uuid4()), str(uuid4())
         responses = [
