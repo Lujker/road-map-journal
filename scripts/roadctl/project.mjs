@@ -260,9 +260,13 @@ async function command(ctx) {
       if (flags['expected-cursor'] !== undefined && flags['expected-cursor'] !== previous?.sources.cursor.next) throw new Error('review cursor changed; refresh the preview');
       // Preview publication cannot create, revoke or replace owner decisions.
       const published = new Map((previous?.findings ?? []).map(item => [item.id, item]));
+      const known = new Set(published.keys());
+      for (const event of boardEvents(board, env)) {
+        for (const problem of eventProblems([event])) known.add(sha([problem.source, problem.key]));
+      }
       const seen = new Set();
       for (const finding of review.findings) {
-        if (!finding || typeof finding.id !== 'string' || seen.has(finding.id)) throw new Error('invalid or duplicate finding');
+        if (!finding || finding.id !== sha([finding.source, finding.key]) || !known.has(finding.id) || seen.has(finding.id)) throw new Error('unknown, renamed or duplicate finding');
         seen.add(finding.id);
         finding.decision = published.get(finding.id)?.decision ?? null;
         published.delete(finding.id);

@@ -116,9 +116,17 @@ test('review finding uses checked mandate plan and cannot apply a second card', 
       const refused = declined.run(['project', 'review', 'apply', finding.id, '--file', declined.file, '--as', 'worker@home']);
       assert.match(refused.stderr, /owner decision/);
       assert.match(declined.run(['plan', 'apply', declined.file, '--as', 'worker@home']).stderr, /project review apply/);
+      const stripped = { ...plan };
+      delete stripped.review_finding;
+      const directFile = path.join(declined.dir, 'direct.json');
+      fs.writeFileSync(directFile, JSON.stringify(stripped));
+      assert.match(declined.run(['plan', 'apply', directFile, '--as', 'worker@home']).stderr, /project review apply/);
       const edited = declined.json(['project', 'review', 'run', '--preview']);
-      edited.findings = [];
       const previewFile = path.join(declined.dir, 'edited.json');
+      edited.findings[0].id += '-copy';
+      fs.writeFileSync(previewFile, JSON.stringify(edited));
+      assert.match(declined.run(['project', 'review', 'save', '--file', previewFile]).stderr, /renamed/);
+      edited.findings = [];
       fs.writeFileSync(previewFile, JSON.stringify(edited));
       const saved = declined.json(['project', 'review', 'save', '--file', previewFile]);
       assert.equal(saved.findings.find(row => row.id === finding.id).decision.action, decision);
