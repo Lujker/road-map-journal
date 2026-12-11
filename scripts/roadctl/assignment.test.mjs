@@ -39,6 +39,7 @@ test('fixed assignment is durable, idempotent and distinguishes acceptance from 
   const replay = json('assignment', 'save', input, '--by', 'Owner');
   assert.equal(replay.instructions.at(-1).text, 'Continue with second instruction');
   assert.equal(replay.instructions.length, 2);
+  assert.equal(json('assignment', 'resume', id).owner_instruction.source, 'chat:2');
   assert.notEqual(run('assignment', 'instruct', id, '--by', 'Other', '--source', 'chat:3', '--note', 'Change').status, 0);
   assert.equal(json('assignment', 'save', input, '--by', 'Owner').id, id);
   assert.equal(run('assignment', 'accept', id, '--as', 'other').status, 2);
@@ -59,6 +60,15 @@ test('fixed assignment is durable, idempotent and distinguishes acceptance from 
   fs.writeFileSync(input, JSON.stringify({ id, outcome: 'Other', cards: ['A'], executor: 'worker@home', completion: 'criterion a1' }));
   assert.notEqual(run('assignment', 'save', input, '--by', 'Owner').status, 0);
   assert.notEqual(run('assignment', 'show', '../escape').status, 0);
+  fs.mkdirSync(path.join(board, 'milestones'));
+  const stageFile = path.join(board, 'milestones', 'ship.md');
+  fs.writeFileSync(stageFile, '---\nid: ship\ncards: A\n---\n');
+  fs.writeFileSync(input, JSON.stringify({ outcome: 'Ship stage', stage: 'ship', executor: 'worker@home', completion: 'stage accepted' }));
+  const stage = json('assignment', 'save', input, '--by', 'Owner');
+  assert.equal(stage.scope, 'stage');
+  fs.writeFileSync(stageFile, '---\nid: ship\ncards: A, B\n---\n');
+  assert.equal(json('assignment', 'save', input, '--by', 'Owner').id, stage.id);
+  assert.deepEqual(json('assignment', 'show', stage.id).cards, ['A']);
   env.ROADCTL_UNATTENDED = '1';
   assert.notEqual(run('assignment', 'save', input, '--by', 'Owner').status, 0);
 });

@@ -10,6 +10,12 @@ import { serveLiveness } from './serve.mjs';
 const validInstruction = (value) => value === undefined || (value && text(value.text) && text(value.source));
 const validId = (id) => /^a-[a-f0-9]{32}$/.test(id ?? '');
 const text = (value) => typeof value === 'string' && value.trim() === value && value.length > 0 && value.length <= 500 && !/[\x00-\x1f\x7f]/.test(value);
+const stageId = (id) => typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(id);
+function stageMembers(board, stage, api) {
+  const milestone = api.parseCard(path.join(board.dir, 'milestones', stage + '.md'));
+  if (milestone.errors.length || !milestone.header.cards) throw new Error('stage needs a milestone with existing cards');
+  return milestone.header.cards.split(',').map(id => id.trim());
+}
 const fileOf = (board, id) => {
   if (!validId(id)) throw new Error('invalid assignment id');
   return path.join(board.dir, 'assignments', `${id}.json`);
@@ -17,7 +23,7 @@ const fileOf = (board, id) => {
 export function readAssignment(board, id) {
   try {
     const item = JSON.parse(fs.readFileSync(fileOf(board, id), 'utf8'));
-    if (item.version !== 1 || item.id !== id || !text(item.outcome) || !text(item.executor) || !text(item.completion) || !text(item.by) || !validInstruction(item.instruction) || (item.instructions !== undefined && (!Array.isArray(item.instructions) || item.instructions.some((v) => !validInstruction(v) || v.by !== item.by || !Number.isFinite(Date.parse(v.at))))) || !Number.isFinite(Date.parse(item.created)) || !Array.isArray(item.cards) || !item.cards.length || item.cards.some((c) => !text(c)) || new Set(item.cards).size !== item.cards.length || !(item.accepted === null || (item.accepted?.as === item.executor && Number.isFinite(Date.parse(item.accepted.at))))) throw new Error('invalid assignment');
+    if (item.version !== 1 || item.id !== id || (item.stage !== undefined && !stageId(item.stage)) || !text(item.outcome) || !text(item.executor) || !text(item.completion) || !text(item.by) || !validInstruction(item.instruction) || (item.instructions !== undefined && (!Array.isArray(item.instructions) || item.instructions.some((v) => !validInstruction(v) || v.by !== item.by || !Number.isFinite(Date.parse(v.at))))) || !Number.isFinite(Date.parse(item.created)) || !Array.isArray(item.cards) || !item.cards.length || item.cards.some((c) => !text(c)) || new Set(item.cards).size !== item.cards.length || !(item.accepted === null || (item.accepted?.as === item.executor && Number.isFinite(Date.parse(item.accepted.at))))) throw new Error('invalid assignment');
     return item;
   } catch (e) { if (e.code === 'ENOENT') return null; throw e; }
 }
@@ -34,12 +40,12 @@ function status(board, item, api, env) {
   const runs = [...readRuns(env).values()].filter((r) => r.kind === 'task' && r.project === path.basename(board.project) && item.cards.includes(r.id) && r.agent === item.executor && r.source === 'supervisor' && r.board_id === boardId && r.assignment_id === item.id && r.process_started).sort((a, b) => String(b.started).localeCompare(String(a.started)));
   const cards = item.cards.map((id) => {
     const card = board.cards.find((c) => c.header.id === id);
-    return card ? { id, title: card.header.title, status: card.header.status, file: card.file, claim: api.delegationInfo(card).claim, criteria: card.criteria, evidence: card.sections.Evidence?.trim() ?? '', journal: card.log, reports: card.log.filter((entry) => /\bREPORT:/.test(entry.text)) } : { id, missing: true };
+    return card ? { id, title: card.header.title, status: card.header.status, file: card.file, claim: api.delegationInfo(card).claim, criteria: card.criteria, handoff: card.sections.Handoff?.trim() ?? '', approval: card.header.approved ?? card.header.by_mandate ?? null, evidence: card.sections.Evidence?.trim() ?? '', journal: card.log, reports: card.log.filter((entry) => /\bREPORT:/.test(entry.text)) } : { id, missing: true };
   });
   let takeover = null;
   try { takeover = JSON.parse(fs.readFileSync(path.join(board.dir, 'takeover.json'), 'utf8')); } catch (e) { if (e.code !== 'ENOENT') takeover = { state: 'unreadable' }; }
   const pending = cards.flatMap((card) => (card.criteria ?? []).filter((criterion) => criterion.mark === ' ').map((criterion) => `${card.id}: ${criterion.id}: ${criterion.text}`));
-  return { ...item, takeover, state: runs.length ? 'started' : item.accepted ? 'accepted' : 'saved', cards_current: cards, runs, evidence_scope: 'assignment-bound starts in the local supervisor ledger; older, ambiguous and remote runs may be unknown', machine_first_cycle: serveLiveness(env, api.nowMs(env)).first, next: pending[0] ?? 'Review the result and acceptance evidence.', freshness: 'current local board; pull separately to refresh from remote' };
+  return { ...item, scope: item.stage ? 'stage' : item.cards.length === 1 ? 'task' : 'group', takeover, state: runs.length ? 'started' : item.accepted ? 'accepted' : 'saved', cards_current: cards, runs, evidence_scope: 'assignment-bound starts in the local supervisor ledger; older, ambiguous and remote runs may be unknown', machine_first_cycle: serveLiveness(env, api.nowMs(env)).first, next: pending[0] ?? 'Review the result and acceptance evidence.', freshness: 'current local board; pull separately to refresh from remote' };
 }
 function command({ args, flags, api, env, out }) {
   const op = args[1];
@@ -79,14 +85,19 @@ function command({ args, flags, api, env, out }) {
     }
     if (op === 'save') {
       const input = JSON.parse(fs.readFileSync(args[2], 'utf8'));
-      if (!input || !text(input.outcome) || !text(input.executor) || !text(input.completion) || !text(flags.by) || !validInstruction(input.instruction) || !Array.isArray(input.cards) || !input.cards.length || input.cards.some((id) => !text(id) || !current.cards.some((c) => c.header.id === id)) || new Set(input.cards).size !== input.cards.length) throw new Error('assignment needs outcome, executor, completion, owner and distinct existing card ids');
-      const id = input.id ?? `a-${crypto.randomBytes(16).toString('hex')}`;
+      if (!input || !text(input.outcome) || !text(input.executor) || !text(input.completion) || !text(flags.by) || !validInstruction(input.instruction)) throw new Error('assignment needs outcome, executor, completion and owner');
+      if (input.stage !== undefined && (!stageId(input.stage) || input.cards !== undefined)) throw new Error('choose a milestone stage or explicit cards');
+      // Identical submissions (including a retry after the reply was lost) reopen the same assignment.
+      const request = [flags.by, input.outcome, input.executor, input.completion, input.stage ?? null, input.cards ?? null, input.instruction?.text ?? null, input.instruction?.source ?? null];
+      const id = input.id ?? 'a-' + crypto.createHash('sha256').update(JSON.stringify(request)).digest('hex').slice(0, 32);
       const file = fileOf(current, id), existing = readAssignment(current, id);
+      const cards = input.stage ? existing?.cards ?? stageMembers(current, input.stage, api) : input.cards;
+      if (!Array.isArray(cards) || !cards.length || cards.some(id => !text(id) || (!existing && !current.cards.some(c => c.header.id === id))) || new Set(cards).size !== cards.length) throw new Error('assignment needs distinct existing card ids');
       if (existing) {
-        if (existing.outcome !== input.outcome || existing.executor !== input.executor || existing.completion !== input.completion || existing.by !== flags.by || JSON.stringify(existing.instruction) !== JSON.stringify(input.instruction) || JSON.stringify(existing.cards) !== JSON.stringify(input.cards)) throw new Error('assignment id already used for different work');
+        if (existing.outcome !== input.outcome || existing.executor !== input.executor || existing.completion !== input.completion || existing.by !== flags.by || existing.stage !== input.stage || existing.instruction?.text !== input.instruction?.text || existing.instruction?.source !== input.instruction?.source || JSON.stringify(existing.cards) !== JSON.stringify(cards)) throw new Error('assignment id already used for different work');
         out(JSON.stringify(status(current, existing, api, env))); return 0;
       }
-      const item = { version: 1, id, outcome: input.outcome, cards: input.cards, executor: input.executor, completion: input.completion, by: flags.by, ...(input.instruction ? { instruction: input.instruction } : {}), created: new Date(api.nowMs(env)).toISOString(), accepted: null };
+      const item = { version: 1, id, outcome: input.outcome, cards, ...(input.stage ? { stage: input.stage } : {}), executor: input.executor, completion: input.completion, by: flags.by, ...(input.instruction ? { instruction: input.instruction } : {}), created: new Date(api.nowMs(env)).toISOString(), accepted: null };
       fs.mkdirSync(path.dirname(file), { recursive: true });
       const tmp = `${file}.${process.pid}.tmp`;
       try { fs.writeFileSync(tmp, `${JSON.stringify(item)}\n`, { flag: 'wx', mode: 0o600 }); fs.linkSync(tmp, file); } finally { fs.rmSync(tmp, { force: true }); }

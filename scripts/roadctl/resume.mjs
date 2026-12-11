@@ -1,3 +1,4 @@
+import { takeoverPending } from './takeover.mjs';
 import { spawnSync } from 'node:child_process';
 
 function git(workdir, args) {
@@ -9,6 +10,7 @@ function git(workdir, args) {
 export function resumeAssignment(board, id, api, readAssignment) {
   const assignment = readAssignment(board, id);
   if (!assignment) throw new Error('assignment not found');
+  const paused = takeoverPending(board);
   const cards = assignment.cards.map((id) => {
     const card = board.cards.find((c) => c.header.id === id);
     if (!card) return { id, error: 'card unavailable', next: 'locate the card before continuing' };
@@ -24,15 +26,18 @@ export function resumeAssignment(board, id, api, readAssignment) {
     const checks = card.log.filter((l) => /\b(test|tests|pytest|провер\w*|тест\w*)/iu.test(l.text));
     const first = card.criteria.find((c) => c.mark === ' ');
     const conflicts = card.criteria.filter((c) => c.mark !== 'x' && reports.some((r) => new RegExp(`\\b${c.id}\\b`, 'i').test(r.text))).map((c) => c.id);
+    let gate = null;
+    if (paused) gate = 'Check the project takeover and the receiving session before continuing.';
+    else if (!info.claim || info.delegate?.state !== 'claimed' || api.leaseExpired(info.claim) || info.claim.agent !== assignment.executor) gate = 'Reconcile the current delegation and claim before resuming the edits.';
     return {
       id, source: card.file, status: card.header.status, approval: card.header.approved ?? null,
       owner_log_claims: card.log.filter((l) => /\bowner\b|владел|решени[ея] владельца/iu.test(`${l.author} ${l.text}`)),
       delegation: info.delegate, claim: info.claim, delegation_errors: info.errors, work,
       reports, checks, board_evidence: card.sections.Evidence?.trim() ?? '',
       criteria: card.criteria, discrepancy: conflicts.length ? `Report mentions ${conflicts.join(', ')} while those criteria are unchecked on the board; reconcile the report and evidence.` : reports.length ? 'Compare reported claims with board criteria and evidence; neither establishes unrecorded checks.' : 'No report is recorded on the board.',
-      next: (work?.error || work?.diff_error) ? 'Locate the claimed workdir and reconcile its state before continuing.' : work?.status ? `Preserve and inspect the existing changes; reconcile reported checks and board evidence before continuing${first ? ` with ${first.id}: ${first.text}` : '.'}` : first ? `Reconcile reported checks and board evidence, then continue with ${first.id}: ${first.text}` : 'Reconcile evidence and review the remaining handoff or acceptance.',
+      next: gate ?? ((work?.error || work?.diff_error) ? 'Locate the claimed workdir and reconcile its state before continuing.' : work?.status ? `Preserve and inspect the existing changes; reconcile reported checks and board evidence before continuing${first ? ` with ${first.id}: ${first.text}` : '.'}` : first ? `Reconcile reported checks and board evidence, then continue with ${first.id}: ${first.text}` : 'Reconcile evidence and review the remaining handoff or acceptance.'),
     };
   });
-  return { assignment, owner_instruction: assignment.instruction ?? null, cards, note: 'Board log and evidence are recorded claims, not independently verified test results; untracked file contents are not included in the diff.' };
+  return { assignment, owner_instruction: assignment.instructions?.at(-1) ?? (assignment.instruction ? { ...assignment.instruction, by: assignment.by, at: assignment.created } : null), cards, note: 'Board log and evidence are recorded claims, not independently verified test results; untracked file contents are not included in the diff.' };
 }
 
