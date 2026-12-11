@@ -177,13 +177,15 @@ export default {
           if (op === 'change' && previous.value.checkpoint) {
             const checkpoints = previous.value.checkpoints ?? { [previous.value.checkpoint.card]: previous.value.checkpoint };
             const proofs = previous.value.stop_proofs ?? { [previous.value.checkpoint.card]: previous.value.stop_proof };
-            const confirmed = Object.entries(checkpoints).every(([id, cp]) => {
+            const confirmed = Object.entries(checkpoints).filter(([id, cp]) => {
               const info = current.cards.find((c) => c.header.id === id), claim = info && api.delegationInfo(info).claim, proof = proofs[id];
-              return claim && claim.agent === cp.agent && claim.at === cp.claim_at && claim.workdir === cp.workdir && proof?.run === cp.run && proof.nonce === previous.value.nonce;
+              if (!claim || claim.agent !== cp.agent || claim.at !== cp.claim_at || claim.workdir !== cp.workdir || proof?.run !== cp.run || proof.nonce !== previous.value.nonce || proof.claim_at !== cp.claim_at || proof.workdir !== cp.workdir) return false;
+              try { return digestFile(cp.file) === proof.digest; } catch { return false; }
             });
-            if (confirmed) {
-              value.checkpoint = previous.value.checkpoint; value.checkpoints = checkpoints;
-              value.stop_proofs = Object.fromEntries(Object.entries(proofs).map(([id, proof]) => [id, { ...proof, nonce: value.nonce }]));
+            if (confirmed.length) {
+              value.checkpoints = Object.fromEntries(confirmed);
+              value.checkpoint = value.checkpoints[previous.value.checkpoint.card] ?? confirmed[0][1];
+              value.stop_proofs = Object.fromEntries(confirmed.map(([id]) => [id, { ...proofs[id], nonce: value.nonce }]));
               value.stop_proof = value.stop_proofs[value.checkpoint.card];
             }
           }

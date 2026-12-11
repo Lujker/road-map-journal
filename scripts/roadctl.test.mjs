@@ -1526,7 +1526,7 @@ test('P5.61: stage return preserves a nonempty approved queue and independent pa
   assert.ok(out(tick).items.some((item) => item.kind === 'START' && item.id === 'W-5'), tick.stderr + tick.stdout);
 });
 
-test('P5.61: takeover waits for two supervised writers and both results', async () => {
+for (const first of [0, 1]) test(`P5.61: takeover changes recipient after writer ${first + 1} stops`, async () => {
   const p = pair({ takeover: true }), env = { ROADCTL_REGISTRY: NOREG, ROADCTL_NOW: T0 };
   const run = (w, args) => p.run(w, args, '', { ...env, XDG_STATE_HOME: path.join(p.base, `state-${path.basename(w)}`) });
   const standby = path.join(p.bd(p.a), 'cards', 'W-5-filtr-sklad.md');
@@ -1550,16 +1550,33 @@ test('P5.61: takeover waits for two supervised writers and both results', async 
       const cp = run(w.w, ['takeover', 'checkpoint', '--card', w.id, '--as', CODEX, '--hash', request.hash, '--file', w.file, '--did', 'partial', '--not-checked', 'pending', '--note', 'waiting']);
       assert.equal(cp.status, 0, cp.stderr + cp.stdout);
     }
-    fs.writeFileSync(writers[0].release, 'go'); await writers[0].done;
+    fs.writeFileSync(writers[first].release, 'go'); await writers[first].done;
     let request = out(run(c, ['takeover', 'show']));
-    assert.equal(run(c, ['takeover', 'accept', '--as', 'owner', '--hash', request.hash]).status, 1);
-    fs.writeFileSync(writers[1].release, 'go'); await writers[1].done;
+    const old = request;
+    const change = ['takeover', 'change', '--to', 'new-owner', '--by', 'owner', '--hash', old.hash];
+    assert.equal(run(c, change).status, 0);
+    assert.equal(run(c, change).status, 0, 'change retry');
+    request = out(run(c, ['takeover', 'show']));
+    assert.equal(request.checkpoint.card, writers[first].id);
+    assert.equal(request.stop_proofs[writers[first].id].nonce, request.nonce);
+    assert.equal(request.checkpoint.claim_at, old.checkpoints[writers[first].id].claim_at);
+    assert.equal(request.stop_proof.digest, old.stop_proofs[writers[first].id].digest);
+    assert.equal(run(c, ['takeover', 'accept', '--as', 'new-owner', '--hash', request.hash]).status, 1);
+    assert.equal(run(writers[first].w, ['takeover', 'reconcile', '--card', writers[first].id, '--as', CODEX, '--hash', request.hash]).status, 1, 'old nonce proof refused');
+    const active = writers[1 - first];
+    const cp = run(active.w, ['takeover', 'checkpoint', '--card', active.id, '--as', CODEX, '--hash', request.hash, '--file', active.file, '--did', 'partial', '--not-checked', 'pending', '--note', 'waiting']);
+    assert.equal(cp.status, 0, cp.stderr + cp.stdout);
+    fs.writeFileSync(active.release, 'go'); await active.done;
     request = out(run(c, ['takeover', 'show']));
     fs.renameSync(writers[1].file, `${writers[1].file}.hidden`);
-    assert.equal(run(c, ['takeover', 'accept', '--as', 'owner', '--hash', request.hash]).status, 1, 'both final results must be accessible');
+    assert.equal(run(c, ['takeover', 'accept', '--as', 'new-owner', '--hash', request.hash]).status, 1, 'both final results must be accessible');
     fs.renameSync(`${writers[1].file}.hidden`, writers[1].file);
-    const accepted = run(c, ['takeover', 'accept', '--as', 'owner', '--hash', request.hash]);
+    fs.appendFileSync(writers[first].file, 'changed');
+    assert.equal(run(c, ['takeover', 'accept', '--as', 'new-owner', '--hash', request.hash]).status, 1, 'changed confirmed result refused');
+    fs.writeFileSync(writers[first].file, 'final');
+    const accepted = run(c, ['takeover', 'accept', '--as', 'new-owner', '--hash', request.hash]);
     assert.equal(accepted.status, 0, accepted.stderr + accepted.stdout);
+    assert.equal(run(c, ['takeover', 'accept', '--as', 'new-owner', '--hash', request.hash]).status, 0, 'accept retry');
     assert.ok(writers.every((w) => fs.readFileSync(w.file, 'utf8') === 'final'));
     assert.ok(writers.every((w) => !g(p.server, 'ls-tree', '-r', '--name-only', 'main').includes(`${w.id}.txt`)));
     const assigned = out(run(c, ['takeover', 'show']));
@@ -1567,13 +1584,14 @@ test('P5.61: takeover waits for two supervised writers and both results', async 
     const changedCard = path.join(p.bd(c), 'cards', 'W-5-filtr-sklad.md'), originalCard = fs.readFileSync(changedCard, 'utf8');
     fs.writeFileSync(changedCard, originalCard.replace(/^claim: (.*) at=\S+/m, 'claim: $1 at=2026-11-10T10:01:00Z'));
     g(c, 'add', '--', changedCard); g(c, 'commit', '-qm', 'change one claim'); g(c, 'push', '-q');
-    assert.equal(run(c, ['takeover', 'return', '--stage', '--as', 'owner', '--hash', assigned.hash]).status, 1);
+    assert.equal(run(c, ['takeover', 'return', '--stage', '--as', 'new-owner', '--hash', assigned.hash]).status, 1);
     assert.match(out(run(c, ['show', 'W-3', '--json'])).header.delegate, /state=claimed/, 'no partial return');
     assert.equal(out(run(c, ['takeover', 'show'])).state, 'accepted');
     fs.writeFileSync(changedCard, originalCard);
     g(c, 'add', '--', changedCard); g(c, 'commit', '-qm', 'restore test claim'); g(c, 'push', '-q');
-    const returned = run(c, ['takeover', 'return', '--stage', '--as', 'owner', '--hash', assigned.hash]);
+    const returned = run(c, ['takeover', 'return', '--stage', '--as', 'new-owner', '--hash', assigned.hash]);
     assert.equal(returned.status, 0, returned.stderr + returned.stdout);
+    assert.equal(run(c, ['takeover', 'return', '--stage', '--as', 'new-owner', '--hash', assigned.hash]).status, 0, 'return retry');
     assert.equal(out(run(c, ['takeover', 'show'])).state, 'returned');
     assert.deepEqual(out(run(c, ['brief', '--json'])).autonomy.queue, queue);
     for (const w of writers) {
