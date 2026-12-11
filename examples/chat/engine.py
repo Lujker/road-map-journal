@@ -25,6 +25,31 @@ class Engine:
         result = subprocess.run(['node', str(self.cli), 'assignment', *args], cwd=self.project, text=True, capture_output=True, check=True)
         return json.loads(result.stdout)
 
+    def _project_status(self, name):
+        if not isinstance(name, str) or not re.fullmatch(r'[\w][\w.-]{0,127}', name):
+            return 'Укажите имя проекта, например /status akv-vpn.'
+        result = subprocess.run(
+            ['node', str(self.cli), '--project', name, 'project', 'snapshot',
+             '--consumer', 'owner-chat', '--view', 'skill', '--json'],
+            cwd=self.project, text=True, capture_output=True)
+        if result.returncode:
+            if 'unknown project ' in result.stderr:
+                return f'Доска проекта «{name}» не найдена.'
+            return f'Не удалось прочитать доску проекта «{name}».'
+        board = json.loads(result.stdout)
+        active = board['active']
+        lines = [f"По локальной доске {board['project']}:"]
+        for state, label in [('doing', 'В работе'), ('review', 'На проверке'), ('blocked', 'Заблокировано')]:
+            cards = [card for card in active if card['status'] == state]
+            lines.append(f'{label}: {len(cards)}.')
+            for card in cards[:2]:
+                lines.append(f"• {card['id']} — {card['title'][:180]}")
+        lines.append('Ближайшие готовые задачи:')
+        lines.extend(f"• {card['id']} — {card['title'][:180]}" for card in board['next'][:3])
+        if not board['next']:
+            lines.append('Нет в текущей выборке.')
+        return '\n'.join(lines)
+
     def _output(self, value):
         text = json.dumps(value, ensure_ascii=False)
         if len(text) <= 3000:
@@ -111,8 +136,15 @@ class Engine:
                 assignments = [{k: item.get(k) for k in ('id', 'outcome', 'state')} for item in self._road('list')]
             except (subprocess.CalledProcessError, OSError):
                 assignments = None
+            status_query = re.fullmatch(
+                r'(?:какой\s+|покажи\s+)?статус\s+(?:по\s+)?проект[уа]\s+'
+                r'[«"]?([\w][\w.-]*?)[»"]?(?:\s+сейчас)?[?!.]*', text.strip(), re.I)
             selected_instruction = commands and text.startswith('/clarify ')
-            if selected_instruction:
+            if text.strip().split(maxsplit=1)[:1] == ['/status']:
+                result = {'action': 'project_status', 'project': text.strip()[7:].strip()}
+            elif status_query:
+                result = {'action': 'project_status', 'project': status_query[1]}
+            elif selected_instruction:
                 selected = c.execute('SELECT assignment FROM chat_selection WHERE project=? AND conversation=?', (self.project, conversation_id)).fetchone()
                 if selected:
                     result = {'action': 'propose_instruction', 'assignment_id': selected[0], 'note': text[len('/clarify '):].strip()}
@@ -147,6 +179,12 @@ class Engine:
                         preview = f"Уточнение к {title or target}: {pending['note']}"
                     response = (self._output(preview) if len(preview) > 2500 else preview)
                     response += '\nПодтвердите: подтверждаю ' + pending['token']
+            elif action == 'project_status':
+                name = result.get('project')
+                if isinstance(name, str) and name and re.search(r'(?<![\w.-])' + re.escape(name) + r'(?![\w-])', text, re.I):
+                    response = self._project_status(name)
+                else:
+                    response = 'Для сводки укажите имя проекта: /status ИМЯ.'
             elif action == 'find':
                 response = self._output(self._road('find', result['query']))
             elif action == 'show':

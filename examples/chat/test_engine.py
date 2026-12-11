@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from engine import Engine
@@ -31,6 +32,16 @@ class EngineTest(unittest.TestCase):
             return {'state': 'saved', 'id': args[1]}
         e._road = road
         return e
+
+    def test_named_project_status_and_assignment_status_are_distinct(self):
+        with patch.object(self.engine, '_project_status', return_value='сводка') as snapshot:
+            for i, query in enumerate(['Какой статус по проекту akv-vpn сейчас?', '/status akv-vpn']):
+                self.assertEqual(self.engine.handle('telegram', 'owner', str(i), query, str(i)), 'сводка')
+                snapshot.assert_called_with('akv-vpn')
+            self.assertFalse(self.calls)
+            self.responses.append({'action': 'reply', 'reply': 'поручение'})
+            self.assertEqual(self.engine.handle('telegram', 'owner', '3', 'Статус поручения?', '3'), 'поручение')
+            self.assertEqual(snapshot.call_count, 2)
 
     def test_cross_channel_confirmation_and_replay(self):
         self.responses.append({'action': 'propose', 'reply': 'Проверьте', 'assignment': {'outcome': 'Результат', 'executor': 'worker', 'completion': 'готово', 'cards': ['P1']}})
