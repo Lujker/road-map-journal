@@ -27,7 +27,7 @@ export function saveReviewQueue(board, env, state) {
 export function appendReview(queue, review) {
   const changes = new Map((queue?.pending ?? []).map(item => [item.id, item]));
   for (const item of review.sources.changes) changes.set(item.id, item);
-  for (const [kind, file] of Object.entries(review.sources.files ?? {})) if (file.changed) { const id = `${kind}:${file.hash}`; changes.set(id, { id, kind, path: file.path, hash: file.hash }); }
+  for (const [kind, file] of Object.entries(review.sources.files ?? {})) if (queue?.review ? queue.review.sources.files?.[kind]?.hash !== file.hash : file.changed) { const id = `${kind}:${file.hash}`; changes.set(id, { id, kind, path: file.path, hash: file.hash }); }
   const findings = new Map((queue?.findings ?? []).map(item => [item.id, item]));
   for (const item of review.findings) {
     if (item.evidence?.some(event => changes.has(event.id))) findings.set(item.id, item);

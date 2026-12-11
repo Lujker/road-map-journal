@@ -22,6 +22,8 @@ test('scheduled cursor and pending batch survive restart together and deduplicat
     saveReviewQueue(board, env, next);
     assert.deepEqual(readReviewQueue(board, env).pending.map(item => item.id), ['one', 'two']);
     assert.equal(readReviewQueue(board, env).cursor, 'cursor-2');
+    const manual = { ...review, sources: { ...review.sources, files: { journal: { path: '/journal', hash: 'changed', changed: false } } } };
+    assert.ok(appendReview(recovered, manual).pending.some(change => change.id === 'journal:changed'));
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -56,7 +58,7 @@ test('serve scans enabled inherited reviews on an idle isolated workspace', asyn
     const cfg = path.join(board, 'config.json'), boardConfig = JSON.parse(fs.readFileSync(cfg, 'utf8'));
     boardConfig.autonomy = { enabled: true, routines: false, agents: ['worker@test'], queue: [] }; fs.writeFileSync(cfg, JSON.stringify(boardConfig));
     const worker = path.join(root, 'worker.cjs');
-    fs.writeFileSync(worker, `const fs=require('fs'),cp=require('child_process'); let p=''; process.stdin.setEncoding('utf8'); process.stdin.on('data', x=>p+=x); process.stdin.on('end',()=>{ const cursor=p.match(/cursor must be "([^"]+)"/)[1]; const token=p.match(/token must be "([^"]+)"/)[1]; const file=${JSON.stringify(path.join(root, 'result.json'))}; fs.writeFileSync(file,JSON.stringify({cursor,token,analysis:'reviewed'})); let r=cp.spawnSync(process.execPath,[${JSON.stringify(cli)},'project','review','result','--file',file,'--board',${JSON.stringify(board)}],{env:process.env,encoding:'utf8'}); if(r.status) {process.stderr.write(r.stderr);process.exit(1)} r=cp.spawnSync(process.execPath,[${JSON.stringify(cli)},'run','done','--as','worker@test','--result','ok','--did','review'],{env:process.env,encoding:'utf8'}); if(r.status){process.stderr.write(r.stderr);process.exit(1)} });`);
+    fs.writeFileSync(worker, `const fs=require('fs'),cp=require('child_process'); let p=''; process.stdin.setEncoding('utf8'); process.stdin.on('data', x=>p+=x); process.stdin.on('end',()=>{ fs.writeFileSync(${JSON.stringify(path.join(root, 'last-prompt.txt'))},p); const revision=p.match(/revision must be "([^"]+)"/)[1]; const cursor=p.match(/cursor must be "([^"]+)"/)[1]; const token=p.match(/token must be "([^"]+)"/)[1]; const file=${JSON.stringify(path.join(root, 'result.json'))}; fs.writeFileSync(file,JSON.stringify({revision,cursor,token,analysis:'reviewed'})); let r=cp.spawnSync(process.execPath,[${JSON.stringify(cli)},'project','review','result','--file',file,'--board',${JSON.stringify(board)}],{env:process.env,encoding:'utf8'}); if(r.status) {process.stderr.write(r.stderr);process.exit(1)} r=cp.spawnSync(process.execPath,[${JSON.stringify(cli)},'run','done','--as','worker@test','--result','ok','--did','review'],{env:process.env,encoding:'utf8'}); if(r.status){process.stderr.write(r.stderr);process.exit(1)} });`);
     const conductorFile = path.join(config, 'conductor.json'), conductor = JSON.parse(fs.readFileSync(conductorFile, 'utf8'));
     conductor.templates['worker@test'].argv = [process.execPath, worker]; fs.writeFileSync(conductorFile, JSON.stringify(conductor));
     r = runAt('2026-01-01T12:02:00Z', 'project', 'review', 'on', '--periodic', '--every', '5m', '--by', 'Owner', '--board', board); assert.equal(r.status, 0, r.stderr);
@@ -72,6 +74,8 @@ test('serve scans enabled inherited reviews on an idle isolated workspace', asyn
     r = runAt('2026-01-01T12:09:00Z', 'serve', '--once', '--json');
     assert.equal(r.status, 0, r.stderr + r.stdout);
     assert.deepEqual(JSON.parse(r.stdout).started, [['REVIEW', 'one', 'urgent']]);
+    const prompt = fs.readFileSync(path.join(root, 'last-prompt.txt'), 'utf8');
+    assert.doesNotMatch(prompt, /"text":"reviewed"/, 'a delivered review does not re-enter the next model prompt');
     r = runAt('2026-01-01T12:10:00Z', 'serve', '--once', '--json');
     assert.equal(r.status, 0, r.stderr + r.stdout);
     assert.deepEqual(JSON.parse(r.stdout).started, []);

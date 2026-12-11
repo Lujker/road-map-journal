@@ -90,9 +90,10 @@ test('review settings retain choices and explicit sources detect changes', () =>
   fs.writeFileSync(r.file, JSON.stringify(next));
   assert.equal(r.json(['project', 'review', 'save', '--file', r.file]).sources.cursor.next, next.sources.cursor.next);
   const saved = r.json(['project', 'review', 'show']);
-  fs.writeFileSync(r.file, JSON.stringify({ cursor: saved.sources.cursor.next, analysis: 'Review complete' }));
+  fs.writeFileSync(r.file, JSON.stringify({ revision: saved.revision, cursor: saved.sources.cursor.next, analysis: 'Review complete' }));
   assert.equal(r.json(['project', 'review', 'result', '--file', r.file]).analysis.text, 'Review complete');
   assert.equal(r.json(['project', 'review', 'run']).analysis.cursor, saved.sources.cursor.next);
+  assert.notEqual(r.run(['project', 'review', 'result', '--file', r.file]).status, 0, 'old analysis on the same board cursor is stale');
   fs.writeFileSync(r.file, JSON.stringify({ cursor: 'stale', analysis: 'Old' }));
   assert.notEqual(r.run(['project', 'review', 'result', '--file', r.file]).status, 0);
 });
@@ -106,6 +107,17 @@ test('review finding uses checked mandate plan and cannot apply a second card', 
   const plan = { plan: 1, source: 'mandate', review_finding: finding.id, basis: { mandate: course.mandate, course: course.revision, generation: course.generation }, cards: [{ key, title: 'Investigate old risk', goal: `Investigate ${finding.id}`, criteria: [{ id: 'a1', text: 'Risk checked', check: 'inspect: risk evidence' }], kind: 'fix', size: 'S', env: 'Local', role: 'worker', effects: 'scripts only', stop_conditions: 'stop on failure', mandate_goal: 'G1' }] };
   fs.writeFileSync(r.file, JSON.stringify({ ...plan, cards: [{ ...plan.cards[0], kind: 'feature' }] }));
   assert.notEqual(r.run(['project', 'review', 'apply', finding.id, '--file', r.file, '--as', 'worker@home']).status, 0);
+  const declined = rig();
+  try {
+    declined.json(['project', 'review', 'run', '--since', '2020-01-01']);
+    fs.writeFileSync(declined.file, JSON.stringify(plan));
+    for (const decision of ['defer', 'skip']) {
+      declined.json(['project', 'review', 'decide', finding.id, decision, '--by', 'Owner']);
+      const refused = declined.run(['project', 'review', 'apply', finding.id, '--file', declined.file, '--as', 'worker@home']);
+      assert.match(refused.stderr, /owner decision/);
+      assert.equal(fs.readdirSync(path.join(declined.board, 'cards')).some(file => file.startsWith(key)), false);
+    }
+  } finally { fs.rmSync(declined.dir, { recursive: true, force: true }); }
   fs.writeFileSync(r.file, JSON.stringify(plan));
   assert.equal(r.json(['project', 'review', 'apply', finding.id, '--file', r.file, '--as', 'worker@home']).decision.card, key);
   assert.equal(r.json(['project', 'review', 'apply', finding.id, '--file', r.file, '--as', 'worker@home']).decision.card, key);

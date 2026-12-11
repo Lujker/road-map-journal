@@ -14,6 +14,7 @@ import { acquireLock, stateDir } from './state.mjs';
 import { reviewContinuity } from './review-continuity.mjs';
 import { reviewBoardIdentity, reviewSettings, setReviewSettings } from './review-settings.mjs';
 import planModule, { planPackageHash } from './plan.mjs';
+import { readReviewQueue } from './review-scheduler.mjs';
 import { explicitReviewAnalysis } from './review-analysis.mjs';
 
 export const PROJECT_SNAPSHOT_VERSION = 1;
@@ -169,6 +170,7 @@ async function command(ctx) {
       const review = JSON.parse(fs.readFileSync(file, 'utf8'));
       const finding = review.findings.find((item) => item.id === args[3]);
       if (!finding) throw new Error('unknown review finding');
+      if (['skip', 'defer'].includes(finding.decision?.action)) throw new Error('owner decision prevents mandate application');
       const hash = planPackageHash(plan);
       if (finding.decision?.action === 'card') {
         if (finding.decision.card === id && finding.decision.package === hash) { out(JSON.stringify(finding, null, 2)); return 0; }
@@ -232,8 +234,9 @@ async function command(ctx) {
     const tmp = `${file}.${process.pid}.tmp`;
     try {
       const review = JSON.parse(fs.readFileSync(file, 'utf8'));
-      if (review.sources.cursor.next !== result.cursor) throw new Error('review cursor changed; refresh the analysis');
-      review.analysis = { text: result.analysis, cursor: result.cursor, token: result.token ?? null, generated: new Date(api.nowMs(env)).toISOString() };
+      if (result.revision !== review.revision || review.sources.cursor.next !== result.cursor) throw new Error('review changed; refresh the analysis');
+      if (result.token !== undefined && readReviewQueue(board.dir, env)?.attempt !== result.token) throw new Error('review attempt is stale');
+      review.analysis = { revision: result.revision, text: result.analysis, cursor: result.cursor, token: result.token ?? null, generated: new Date(api.nowMs(env)).toISOString() };
       fs.writeFileSync(tmp, `${JSON.stringify(review, null, 2)}\n`, { mode: 0o600 });
       fs.renameSync(tmp, file);
       out(JSON.stringify(review, null, 2));
@@ -299,7 +302,7 @@ async function command(ctx) {
             }
           }
         }
-        const review = { review: 1, basis, project: snapshot.project, generated: snapshot.generated, sources: { board: reviewBoardIdentity(board.dir, env), cursor: snapshot.cursor, changes: snapshot.changes, files }, plan: { course: snapshot.course, milestone: snapshot.milestone, active: snapshot.active.map(card => card.id), next: snapshot.next.map(card => card.id) }, findings, continuity: reviewContinuity(entries), analysis: previous?.analysis ?? null, ...explicitReviewAnalysis(board, flags, env, api) };
+        const review = { review: 1, revision: crypto.randomUUID(), basis, project: snapshot.project, generated: snapshot.generated, sources: { board: reviewBoardIdentity(board.dir, env), cursor: snapshot.cursor, changes: snapshot.changes, files }, plan: { course: snapshot.course, milestone: snapshot.milestone, active: snapshot.active.map(card => card.id), next: snapshot.next.map(card => card.id) }, findings, continuity: reviewContinuity(entries), analysis: previous?.analysis ?? null, ...explicitReviewAnalysis(board, flags, env, api) };
         if (!flags.preview) {
           fs.mkdirSync(path.dirname(file), { recursive: true });
           const tmp = `${file}.${process.pid}.tmp`;
