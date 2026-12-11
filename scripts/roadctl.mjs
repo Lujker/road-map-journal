@@ -350,7 +350,7 @@ export function boardRequires(config, version = VERSION) {
   return null;
 }
 const WHO_REQUIRES = '0.14.0'; // the first roadctl that reads profiles and orchestrator/profile pairs in --as and --to
-const REQUIRES_MODULE = [['0.6.0', 'approval-hash'], ['0.8.0', 'mandate'], ['0.12.0', 'outcome-policy'], ['0.13.0', 'owner-questions'], ['0.15.0', 'rule-acceptance'], ['0.15.0', 'milestone'], ['0.17.0', 'course'], ['0.18.0', 'plan'], ['0.19.0', 'calendar']]; // required modules for board format versions
+const REQUIRES_MODULE = [['0.6.0', 'approval-hash'], ['0.8.0', 'mandate'], ['0.12.0', 'outcome-policy'], ['0.13.0', 'owner-questions'], ['0.15.0', 'rule-acceptance'], ['0.15.0', 'milestone'], ['0.17.0', 'course'], ['0.18.0', 'plan'], ['0.19.0', 'calendar'], ['0.20.0', 'service-policy']]; // required modules for board format versions; 0.20.0 (P5.57): the policy gates, the owner gate of the policy commands and the scoped observations live in service-policy — a copy without it refuses such a board instead of running routines whose policy it cannot see
 
 const statusOf = (board, card) => {
   const s = card.header.status ?? '';
@@ -3813,9 +3813,13 @@ function requestRoutineDue(board, r, env, origin = 'manual') {
   });
 }
 
-function manualDue(board, id, lastRun, env) {
+function manualDue(board, id, lastRun, env, now = nowMs()) {
   try {
     const state = JSON.parse(fs.readFileSync(manualDueFile(board, id, env), 'utf8'));
+    if (state.v === 1 && state.until !== undefined) { // a run-once override always carries its expiry; the owner's plain `routine due` has none and stays as before
+      const until = Date.parse(state.until ?? '');
+      if (!Number.isFinite(until) || until <= now) return false;
+    }
     if (state.v === 1 && state.during_run) {
       const runs = manualRuns(board, id, env);
       const i = runs.findIndex((r) => r.run_id === state.during_run);
@@ -3863,7 +3867,7 @@ export function routineRows(board, ms = nowMs(), env = process.env, { diagnostic
     const calendar = h.calendar && CALENDAR ? CALENDAR.calendarSignal(h.calendar, { lastRun: base, now: ms }) : null;
     if (calendar?.error) reasons.push(`invalid calendar: ${calendar.error}`);
     if (calendar?.due) due = true;
-    const manual = manualDue(board, h.id, lastRun, env);
+    const manual = manualDue(board, h.id, lastRun, env, ms);
     due ||= manual;
     if (h.calendar || h.once_at || h.observe_from || manual) {
       const recent = manualRuns(board, h.id, env).findLast((run) => run.outcome !== 'skipped');
@@ -3899,6 +3903,17 @@ export function routineRows(board, ms = nowMs(), env = process.env, { diagnostic
 export function routineCounts(rows) {
   return { total: rows.length, enabled: rows.filter((r) => r.enabled).length, due: rows.filter((r) => r.run_now).length };
 }
+
+/** P5.57 review: the one begin gate of a routine run, shared by `run begin` and `policy begin` — the same reasons tick, routine list and status show (disabled, not approved, HOLD, hours, policy gates, a live supervised run), plus the machine pause. `answers` (the run carries --owner-answers) waives exactly the waiting-owner-question gate, as tick's item promises. Returns the reasons (refuse) or null when there is no such routine. */
+export function routineBeginGate(board, id, now = nowMs(), env = process.env, { answers = false } = {}) {
+  const row = routineRows(board, now, env).find((x) => x.id === id);
+  if (!row) return null;
+  const reasons = row.reasons.filter((x) => !(answers === true && x === 'waiting for owner answer'));
+  const paused = machinePause(env);
+  if (paused) reasons.push(`paused: ${paused.paused.reason ?? 'no reason given'}`);
+  return reasons;
+}
+
 
 export function formatRoutineRow(r, prefix = '') {
   const last = (r.last_run ? `${sanitize(r.last_run, 25)} ${sanitize(r.last_result ?? '-', 10)}` : 'never run') + (r.skipped_at ? ` (skipped ${sanitize(r.skipped_at, 25)})` : '');
@@ -4836,7 +4851,7 @@ TICK_KINDS.push(...Object.keys(MODULE_REG.tickKinds));
 export const ALL_COMMANDS = { ...COMMANDS, ...MODULE_REG.commands };
 /** The helpers a module may use (modules do not import this file). Extending this list is an edit of the shared file. */
 const moduleApi = () => Object.freeze({ VERSION, findBoard, loadBoard, parseCard, parseHours, withinHours, criteriaProblems, readyMilestones, milestoneSummary, milestoneLine, ruleStale, workBasisStale, checkpointWorkBasis, depMet, startCandidate, autonomyOf, autonomyRows, withRepoLock, repoLockDead, knownBoards, hasBoardSources, loadRegistry, sanitize, today, lint, appendLog,
-  boardRequires, compareVersions, nowMs, delegationInfo, approvalBasis, scopesOf, eligibility, claimable, formatDelegate, leaseExpired, ownerUpdateContext, publishOwnerUpdate, workspaceRoots, userBoardsFile, registryPath, syncContext, syncState, saveBoard, routineRows, providerTable, resolveTarget, splitCommand, hostOfAgent, limitsCachePath, tickLedgerPath, routineDoneWithHooks, checkLimits, reserveFor, evaluateLimits,
+  boardRequires, compareVersions, nowMs, delegationInfo, approvalBasis, scopesOf, eligibility, claimable, formatDelegate, leaseExpired, ownerUpdateContext, publishOwnerUpdate, workspaceRoots, userBoardsFile, registryPath, syncContext, syncState, saveBoard, routineRows, routineBeginGate, providerTable, resolveTarget, splitCommand, hostOfAgent, limitsCachePath, tickLedgerPath, routineDoneWithHooks, checkLimits, reserveFor, evaluateLimits,
   async tickSnapshot(agent, boardDirs, env, io) {
     let snapshot = null;
     const code = await tickCommand({ as: agent, _boardDirs: boardDirs }, ['tick'], io, env, (t) => {

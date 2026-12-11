@@ -15,7 +15,8 @@
 // Everything a routine declares is fail closed: a policy gate that cannot be evaluated refuses the run with the reason that
 // names the way out. Overrides live in the machine state (service-policy.json next to runs.jsonl), always carry an expiry
 // and can never change agent, model, environment, scope or approvals, and never lift a HOLD (`routine resume` stays the
-// owner's only way out). Observations live in service-policy-observations.jsonl: a stable key is one episode; repeats update
+// owner's only way out). Observations live in service-policy-observations.jsonl: a stable key is one episode within its board
+// and routine, and a lookup never crosses scopes; repeats update
 // it; confidence is recorded and never read by any gate. Routing a recorded problem goes through the model-free planner
 // check (P5.34): in-mandate is planned, a duplicate creates no card, out-of-mandate stays a proposal for the owner.
 //
@@ -103,7 +104,8 @@ export function fallbackDecision(header, want, temp = null) {
   if (e.fingerprint === a.fingerprint) return { allowed: true, matched: 'primary', expected: c.primary, actual: want, reason: 'primary' };
   const i = c.fallbacks.findIndex((f) => executionFingerprint(f.contract).fingerprint === a.fingerprint);
   if (i >= 0) return { allowed: true, matched: `fallback:${i + 1}`, expected: c.primary, actual: c.fallbacks[i].contract, reason: clean(c.fallbacks[i].reason ?? 'approved fallback', 80), fallback: true };
-  if (temp && executionFingerprint(temp.contract).fingerprint === a.fingerprint && Date.parse(temp.until ?? '') > nowOf()) return { allowed: true, matched: 'fallback:override', expected: c.primary, actual: temp.contract, reason: `${clean(temp.reason ?? 'temporary fallback', 60)} (until ${temp.until})`, fallback: true };
+  const approvedFps = new Set(c.fallbacks.map((f) => executionFingerprint(f.contract).fingerprint)); // a temporary override never widens the approved list (P5.57 review)
+  if (temp && approvedFps.has(executionFingerprint(temp.contract).fingerprint) && executionFingerprint(temp.contract).fingerprint === a.fingerprint && Date.parse(temp.until ?? '') > nowOf()) return { allowed: true, matched: 'fallback:override', expected: c.primary, actual: temp.contract, reason: `${clean(temp.reason ?? 'temporary fallback', 60)} (until ${temp.until})`, fallback: true };
   return { allowed: false, expected: c.primary, actual: want, reason: 'execution fingerprint changed: only a pre-approved fallback may run it' };
 }
 const nowOf = () => nowMs();
@@ -215,20 +217,29 @@ export function readObservations(env = process.env) {
   try {
     lines = fs.readFileSync(observationsPath(env), 'utf8').split('\n').filter((l) => l.trim()).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
   } catch { /* no file yet */ }
+  // One episode per (project, routine, key): observations of different boards or routines never mix, even on the same key (P5.57 review). Legacy
+  // records already carry project and routine on the observation line; a legacy routed/resolution line without them attaches only when exactly one
+  // episode of that key exists — a guess across scopes is never made.
   const episodes = new Map();
+  const bucket = (e) => `${e.project ?? ''}|${e.routine ?? ''}|${e.key}`;
   for (const e of lines) {
     if (!e || typeof e.key !== 'string' || !KEY_RE.test(e.key)) continue;
-    const ep = episodes.get(e.key) ?? { key: e.key, routine: e.routine ?? null, count: 0, first_seen: null, last_seen: null, last: null, resolved: null, routed: null };
+    const sameKey = [...episodes.values()].filter((ep) => ep.key === e.key);
+    const attach = e.event === 'observation' ? null : (e.project !== undefined || e.routine !== undefined ? sameKey.filter((ep) => (ep.project ?? null) === (e.project ?? null) && (ep.routine ?? null) === (e.routine ?? null)) : sameKey);
+    if (e.event !== 'observation' && attach.length !== 1) continue; // ambiguous or orphan event: no cross-scope lookup
+    const scoped = e.event === 'observation' ? bucket(e) : bucket(attach[0]);
+    const ep = episodes.get(scoped) ?? { key: e.key, project: attach ? attach[0].project : e.project ?? null, routine: attach ? attach[0].routine : e.routine ?? null, count: 0, first_seen: null, last_seen: null, last: null, resolved: null, routed: null };
     if (e.event === 'observation') {
       ep.count += 1;
       ep.first_seen = ep.first_seen ?? e.at;
       ep.last_seen = e.at;
       ep.last = { at: e.at, source: e.source, agent: e.agent ?? null, model: e.model ?? null, confidence: e.confidence ?? null, text: e.text ?? '' };
       ep.routine = e.routine ?? ep.routine;
+      ep.project = e.project ?? ep.project;
       ep.resolved = null;
     } else if (e.event === 'resolution') ep.resolved = { at: e.at, by: e.by, note: e.note ?? '' };
-    else if (e.event === 'routed') ep.routed = { at: e.at, title: e.title ?? '', result: e.result ?? '' };
-    episodes.set(e.key, ep);
+    else if (e.event === 'routed') ep.routed = { at: e.at, title: e.title ?? '', result: e.result ?? '', goal: e.goal ?? null, roadmap: e.roadmap ?? null };
+    episodes.set(scoped, ep);
   }
   return { episodes: [...episodes.values()], lines };
 }
@@ -239,9 +250,10 @@ export function recordObservation(env, entry) {
   return appendLine(file, entry);
 }
 
-/** Provenance is stored with every observation; confidence never comes back out of a record into a permission (no gate reads it). */
-export function episodeOf(env, key) {
-  return readObservations(env).episodes.find((e) => e.key === key) ?? null;
+/** Provenance is stored with every observation; confidence never comes back out of a record into a permission (no gate reads it). The lookup is scoped: without a scope only an unambiguous single episode of the key is answered, never one of another board or routine. */
+export function episodeOf(env, key, scope = null) {
+  const hits = readObservations(env).episodes.filter((e) => e.key === key && (!scope?.project || e.project === scope.project) && (!scope?.routine || e.routine === scope.routine));
+  return hits.length === 1 ? hits[0] : null;
 }
 
 // ---------------------------------------------------------------- the module
@@ -262,7 +274,9 @@ function executorContext(header, agent, model, env) {
   const primary = contractOf(header);
   if (String(agent) === String(header.agent)) return { want: { ...primary, ...(model !== undefined ? { model } : {}), ...(env !== undefined ? { environment: env } : {}) }, ambiguity: null };
   const c = routineContracts(header);
-  const named = [...(c?.ok ? c.fallbacks.map((f) => f.contract) : []), ...(fallbackOverride(header) ? [fallbackOverride(header).contract] : [])].filter((x) => String(x.agent) === String(agent));
+  const pool = [...(c?.ok ? c.fallbacks.map((f) => f.contract) : []), ...(fallbackOverride(header) ? [fallbackOverride(header).contract] : [])];
+  const seenFp = new Set(); // an override that names an approved fallback is the same contract, not a second opinion
+  const named = pool.filter((x) => { const fp = executionFingerprint(x).fingerprint; if (seenFp.has(fp)) return false; seenFp.add(fp); return true; }).filter((x) => String(x.agent) === String(agent));
   if (named.length > 1) return { want: null, ambiguity: `${agent} is named by ${named.length} contracts; pass --model and --env of the one you mean` };
   if (named.length === 1) {
     const want = { ...named[0] };
@@ -272,11 +286,14 @@ function executorContext(header, agent, model, env) {
   return { want: { ...primary, agent }, ambiguity: null };
 }
 
-const POLICY_USAGE = 'usage: roadctl policy preview <id> [--json] | set <id> --by NAME [--service critical|standard|background] [--stale-after SPAN] [--night defer|run] [--effect observe|prepare|act] [--model-when TEXT] [--clear] | approve <id> --by NAME [--act --source REF --idempotency KEY] [--fallback "AGENT,MODEL,ENV" --fallback-reason R] | fallback <id> --agent A [--model M] [--env E] [--json] | begin <id> --as AGENT [--model M] [--env E] [--run ID] [--json] | state-check <id> --found TEXT [--as AGENT] | shadow <id> --as AGENT --did TEXT | override <id> --kind K --until ISO|--for SPAN --by NAME [--every SPAN] [--fallback "A,M,E"] [--reason R] [--clear] | observation <id> < observation.json | escalate <key> --title T --goal G|--roadmap R [--check "method: text"] | resolve <key> --by AGENT [--mandate] [--note T]';
+const POLICY_USAGE = 'usage: roadctl policy preview <id> [--json] | set <id> --by NAME [--service critical|standard|background] [--stale-after SPAN] [--night defer|run] [--effect observe|prepare|act] [--model-when TEXT] [--clear] | approve <id> --by NAME [--act --source REF --idempotency KEY] [--fallback "AGENT,MODEL,ENV" --fallback-reason R] | fallback <id> --agent A [--model M] [--env E] [--json] | begin <id> --as AGENT [--model M] [--env E] [--run ID] [--json] | state-check <id> --found TEXT [--as AGENT] | shadow <id> --as AGENT --did TEXT | override <id> --kind K --until ISO|--for SPAN --by NAME [--every SPAN] [--fallback "A,M,E"] [--reason R] [--clear] | observation <id> < observation.json | escalate <key> --title T --goal G|--roadmap R [--check "method: text"] [--routine ID] | resolve <key> --by AGENT [--mandate] [--note T] [--routine ID]';
 
 function writeRoutine(r, { by, message }) {
   return `not committed: run roadctl save; the policy is part of the approval hash, so run roadctl routine on ${r.header.id} --by NAME --source REF again${by ? ` (recorded for ${clean(by, 40)}: ${clean(message, 80)})` : ''}`;
 }
+
+/** The machine-state manual-due file of one routine on this machine: the same file `routine due` and `run-now` write (shared state dir). */
+const dueFileOf = (board, id, env) => path.join(stateDir(env), 'routine-due', `${crypto.createHash('sha256').update(JSON.stringify([fs.realpathSync(board.dir), id])).digest('hex')}.json`);
 
 const setKeys = (t, entries) => {
   for (const [k, v] of Object.entries(entries)) t = changeHeader(t, k, v === null ? null : String(v));
@@ -418,8 +435,8 @@ function policyCommand(ctx) {
     const d = fallbackDecision(r.header, want, temp);
     if (!d.allowed) { ctx.io.err(`roadctl policy begin: refused: ${d.reason}\n`); return 1; }
     if (d.fallback && (str('model') !== undefined && String(str('model')) !== String(d.actual.model) || str('env') !== undefined && String(str('env')) !== String(d.actual.environment))) { ctx.io.err(`roadctl policy begin: refused: the approved fallback runs with model ${d.actual.model} in ${d.actual.environment}; pass no --model/--env, or the values of its contract\n`); return 1; }
-    const gates = policyGates({ board, header: r.header, now, env, api });
-    if (gates.reasons.length) { ctx.io.err(`roadctl policy begin: refused by the policy gates: ${gates.reasons.join('; ')}\n`); return 1; }
+    const refusal = api.routineBeginGate?.(board, r.header.id, now, env) ?? []; // the same gate `run begin` applies: disabled, approval, HOLD, hours, pause and the policy reasons
+    if (refusal.length) { ctx.io.err(`roadctl policy begin: refused by the gates: ${refusal.join('; ')}\n`); return 1; }
     const explicit = flags.run !== undefined && typeof flags.run === 'string' && /^[A-Za-z0-9._:-]{1,64}$/.test(flags.run) ? flags.run : undefined;
     const res = beginRun(env, {
       kind: 'routine', project: path.basename(board.project), id: r.header.id, agent: as, model: want.model, anchor: r.header.last_run ?? null, deadlineMs: now + timeoutMs(r.header.timeout), now, version: api.VERSION,
@@ -471,6 +488,7 @@ function policyCommand(ctx) {
     const key = stateKey(board.project, r.header.id);
     if (flags.clear === true) {
       if (kind === 'fallback') { const t = setKeys(fs.readFileSync(r.file, 'utf8').replace(/\r\n/g, '\n'), { fallback_override: null }); fs.writeFileSync(r.file, t); out(`${id}: fallback override cleared (routine file; roadctl save commits it)`); return 0; }
+      if (kind === 'run-once') { fs.rmSync(dueFileOf(board, id, env), { force: true }); out(`${id}: run-once override cleared (the manual due on this machine is gone)`); return 0; }
       dropOverride(env, key, kind);
       out(`${id}: ${kind} override cleared`);
       return 0;
@@ -479,12 +497,11 @@ function policyCommand(ctx) {
     if (!Number.isFinite(until) || until <= now) throw new Error('an override always has an expiry: --until ISO (in the future) or --for SPAN');
     const iso = new Date(until).toISOString().replace('.000Z', 'Z');
     if (kind === 'run-once') {
-      // the same machine-state due signal `roadctl routine due` writes: one manual due on this machine, ordinary gates still apply
+      // the same machine-state due signal `roadctl routine due` writes: one manual due on this machine, ordinary gates still apply; the expiry is kept (P5.57 review)
       const last = localLastRunCopy(board, r.header, env);
-      const file = path.join(stateDir(env), 'routine-due', `${crypto.createHash('sha256').update(JSON.stringify([fs.realpathSync(board.dir), r.header.id])).digest('hex')}.json`);
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.writeFileSync(file, JSON.stringify({ v: 1, origin: 'override', last_run: last ?? null }), { mode: 0o600 });
-      out(`${id}: run-once: due on this machine (origin override); ordinary gates still apply. Recorded by ${clean(str('by'), 40)}`);
+      fs.mkdirSync(path.dirname(dueFileOf(board, id, env)), { recursive: true });
+      fs.writeFileSync(dueFileOf(board, id, env), JSON.stringify({ v: 1, origin: 'override', last_run: last ?? null, until: iso }), { mode: 0o600 });
+      out(`${id}: run-once: due on this machine until ${iso} (origin override); ordinary gates still apply. Recorded by ${clean(str('by'), 40)}`);
       return 0;
     }
     if (kind === 'fallback') {
@@ -493,6 +510,9 @@ function policyCommand(ctx) {
       requiresGuard(board);
       const contract = buildContract({ agent, model, env: environment, timeout_s: contractOf(r.header).timeout_s });
       if (executionFingerprint(contract).fingerprint === executionFingerprint(contractOf(r.header)).fingerprint) throw new Error('a fallback override must differ from the primary');
+      const c = routineContracts(r.header); // P5.57 review: an override chooses among the approved fallbacks, it never adds a contract outside the approved list
+      if (!c?.ok) throw new Error('a fallback override needs an approved execution contract first: roadctl policy approve ID --by NAME');
+      if (!c.fallbacks.some((f) => executionFingerprint(f.contract).fingerprint === executionFingerprint(contract).fingerprint)) throw new Error('a fallback override may only name a pre-approved fallback of this routine, never a new contract: approve it first (roadctl policy approve ID --fallback "AGENT,MODEL,ENV" --by NAME)');
       const entry = { kind, contract, reason: clean(str('reason') ?? 'temporary fallback', 80), until: iso, by: clean(str('by'), 40), created: isoAt(now) };
       const raw = fs.readFileSync(r.file, 'utf8').replace(/\r\n/g, '\n');
       fs.writeFileSync(r.file, insertLog(setKeys(raw, { fallback_override: b64(entry) }), api.today(env), str('by'), `POLICY fallback override until ${iso}: ${agent}`));
@@ -532,16 +552,20 @@ function policyCommand(ctx) {
     if ('command' in data || (data.observations ?? data.problems ?? []).some?.((p) => p && 'command' in p)) throw new Error('an observation cannot contain a command');
     const entry = { event: 'observation', at: isoAt(now), project: path.basename(board.project), routine: r.header.id, key, source, agent: source === 'model' ? clean(data.agent, 60) : (TOKEN_RE.test(String(data.agent ?? '')) ? clean(data.agent, 60) : r.header.agent ?? null), model: source === 'model' ? clean(data.model, 60) : null, confidence: source === 'model' ? (typeof data.confidence === 'number' ? data.confidence : null) : null, text };
     recordObservation(env, entry);
-    const ep = episodeOf(env, key);
+    const ep = episodeOf(env, key, { project: path.basename(board.project), routine: r.header.id });
     out(`${key}: episode updated (repeats of one episode update the result): seen ${ep.count}x, last ${ep.last.source} at ${ep.last.at}${ep.last.confidence !== null ? `, confidence ${ep.last.confidence}` : ''}${ep.resolved ? ' (resolved)' : ''}`);
     return 0;
   }
   if (sub === 'escalate') {
     const key = args[2];
-    if (!key || !KEY_RE.test(key) || !str('title')) throw new Error('usage: roadctl policy escalate <key> --title T --goal G | --roadmap R [--check "method: text"]; routes one recorded observation through the planner check');
+    if (!key || !KEY_RE.test(key) || !str('title')) throw new Error('usage: roadctl policy escalate <key> --title T --goal G | --roadmap R [--check "method: text"] [--routine ID]; routes one recorded observation through the planner check');
     const board = boardOf();
-    const ep = episodeOf(env, key);
-    if (!ep || !ep.last) throw new Error(`no recorded observation ${key}: policy observation records it first (stable key: repeats update the same episode)`);
+    const project = path.basename(board.project);
+    const routineFilter = str('routine');
+    const hits = readObservations(env).episodes.filter((e) => e.key === key && e.project === project && (!routineFilter || e.routine === routineFilter));
+    if (hits.length > 1) throw new Error(`${key} was recorded by ${hits.length} routines of this board (${hits.map((e) => e.routine ?? 'legacy').join(', ')}): name the routine, roadctl policy escalate ${key} ... --routine ID`);
+    const ep = hits[0] ?? null;
+    if (!ep || !ep.last) throw new Error(`no recorded observation ${key} on this board${routineFilter ? ` for routine ${routineFilter}` : ''}: policy observation records it first (stable key: repeats update the same episode)`);
     if (ep.resolved) throw new Error(`${key} is resolved: record a new observation instead`);
     if (ep.routed) throw new Error(`${key} was already routed at ${ep.routed.at} ("${clean(ep.routed.title, 60)}"): a stable key is one episode, duplicates create no card`);
     const goal = str('goal');
@@ -558,32 +582,47 @@ function policyCommand(ctx) {
     const result = checkPlan(pkg, { board, mandate, reg: registryView(api, env) });
     const card = result.cards[0];
     const verdict = card.result === 'in-mandate' ? 'in-mandate: the planner may plan it (owner approval, or a START admission by an approved L3/L4 mandate, still applies)' : card.result === 'proposed' ? 'proposed: out of mandate, it stays a proposal/question for the owner; nothing is applied' : `refused [${card.reasons.map((x) => x.code).join(', ')}]: no card is created`;
-    recordObservation(env, { event: 'routed', at: isoAt(now), key, title: pkg.cards[0].title, result: card.result });
+    recordObservation(env, { event: 'routed', at: isoAt(now), project, routine: ep.routine, key, title: pkg.cards[0].title, result: card.result, ...(goal ? { goal } : { roadmap }) });
     out(`proposal ${file}\n${key}: ${verdict}${card.result === 'refused' && card.reasons.some((x) => x.code === 'duplicate') ? ' (a duplicate observation never creates a card)' : ''}`);
     return card.result === 'refused' ? 1 : 0;
   }
   if (sub === 'resolve') {
     const key = args[2];
-    if (!key || !str('by')) throw new Error('usage: roadctl policy resolve <key> --by AGENT [--mandate] [--note T]; correction needs card authority or a mandate and spends a development run');
+    if (!key || !str('by')) throw new Error('usage: roadctl policy resolve <key> --by AGENT [--mandate] [--note T] [--routine ID]; correction needs authority over this episode or a mandate and spends a development run');
     const board = boardOf();
-    const ep = episodeOf(env, key);
-    if (!ep || !ep.last) throw new Error(`no recorded observation ${key}`);
+    const project = path.basename(board.project);
+    const routineFilter = str('routine');
+    const hits = readObservations(env).episodes.filter((e) => e.key === key && e.project === project && (!routineFilter || e.routine === routineFilter));
+    if (hits.length > 1) throw new Error(`${key} was recorded by ${hits.length} routines of this board (${hits.map((e) => e.routine ?? 'legacy').join(', ')}): name the routine, roadctl policy resolve ${key} ... --routine ID`);
+    const ep = hits[0] ?? null;
+    if (!ep || !ep.last) throw new Error(`no recorded observation ${key} on this board${routineFilter ? ` for routine ${routineFilter}` : ''}`);
     if (ep.resolved) throw new Error(`${key} is already resolved (${ep.resolved.at} by ${ep.resolved.by})`);
     const by = str('by');
     let authority = null;
-    if (flags.mandate === true) {
-      const m = readMandate(board, api);
-      if (m.state === 'approved' && ['L3', 'L4'].includes(m.level) && !m.problems.length) authority = `mandate ${m.level}`;
+    if (!authority) {
+      const rec = (board.routines ?? []).find((x) => x.header.id === ep.routine); // the agent of the routine that recorded this episode owns its correction
+      if (rec && rec.header.agent === by && api.scopesOf(rec.header.approved).includes('board')) authority = `routine ${rec.header.id}`;
     }
     if (!authority) {
-      const card = (board.routines ?? []).find((x) => x.header.agent === by && api.scopesOf(x.header.approved).includes('board'));
-      if (card) authority = `routine ${card.header.id}`;
+      const card = board.cards.find((c) => c.header.id === `obs-${key}`); // or the worker who holds the card the observation was routed to
+      if (card) {
+        const info = api.delegationInfo(card);
+        const claimOk = info.claim?.agent === by && (!info.claim?.until || Date.parse(info.claim.until) > now);
+        const delegateOk = info.delegate?.to === by && ['open', 'claimed'].includes(info.delegate?.state ?? '');
+        if (claimOk || delegateOk) authority = `card obs-${key}`;
+      }
     }
-    if (!authority) throw new Error(`${by} has no card authority (an approved routine of this board) and no --mandate: correcting a recorded result needs one of them`);
-    const res = beginRun(env, { kind: 'task', project: path.basename(board.project), id: `policy-${key}`, agent: by, model: null, anchor: null, deadlineMs: now + 1800e3, now, version: api.VERSION });
-    if (res.status === 'begun') finishRun(env, { runId: res.run.run_id, plan: res.run, kind: 'task', project: path.basename(board.project), id: `policy-${key}`, agent: by, model: null, outcome: 'ok', fields: { did: [`resolved observation ${key} via ${authority}`], writes: [`observation:${key}`] }, anchor: null, now, version: api.VERSION });
-    recordObservation(env, { event: 'resolution', at: isoAt(now), key, by, note: clean(str('note') ?? '', 200), authority });
-    out(`${key}: resolved by ${by} via ${authority}; a development run was recorded (resources spent): ${res.status === 'begun' ? res.run.run_id : 'ledger unavailable, resolution still recorded'}`);
+    if (!authority && flags.mandate === true) {
+      const m = readMandate(board, api); // a mandate fits only when the problem was routed to a goal of this mandate
+      if (m?.state === 'approved' && ['L3', 'L4'].includes(m.level) && !m.problems.length && ep.routed?.goal && m.goals.some((g) => g.id === ep.routed.goal)) authority = `mandate ${m.level} (goal ${ep.routed.goal})`;
+    }
+    if (!authority) throw new Error(`${by} has no authority over ${key}: the agent of the routine that recorded it, the holder of its card (obs-${key}), or --mandate approved for the goal the problem was routed to`);
+    const res = beginRun(env, { kind: 'task', project, id: `policy-${key}`, agent: by, model: null, anchor: null, deadlineMs: now + 1800e3, now, version: api.VERSION });
+    if (res.status !== 'begun') { ctx.io.err(`roadctl policy resolve: refused: the development run cannot be recorded (${res.status === 'already' ? `run ${res.run.run_id} is already open; do not start another` : res.reason}); a correction is written only together with its recorded development run\n`); return res.status === 'already' ? 5 : 1; }
+    const fin = finishRun(env, { runId: res.run.run_id, plan: res.run, kind: 'task', project, id: `policy-${key}`, agent: by, model: null, outcome: 'ok', fields: { did: [`resolved observation ${key} via ${authority}`], writes: [`observation:${key}`] }, anchor: null, now, version: api.VERSION });
+    if (fin.status !== 'ended') { ctx.io.err(`roadctl policy resolve: refused: the development run ${res.run.run_id} could not be finished in the ledger; the resolution is not recorded\n`); return 1; }
+    recordObservation(env, { event: 'resolution', at: isoAt(now), project, routine: ep.routine, key, by, note: clean(str('note') ?? '', 200), authority });
+    out(`${key}: resolved by ${by} via ${authority}; the development run ${res.run.run_id} is recorded (resources spent)`);
     return 0;
   }
   throw new Error(POLICY_USAGE);
@@ -608,12 +647,13 @@ export default {
   commands: {
     policy: {
       group: 'Synchronize', effect: 'write', hidden: true,
+      owner: { sub: ['set', 'approve', 'override'] }, // P5.57 review: the owner decides these — every call is audited (owner-commands.jsonl), an unattended run is refused
       summary: 'the policy of a routine: preview, set, approve, override, observations, escalate, resolve',
-      purpose: 'The operational policy of a routine obligation (P5.57). preview shows service class, cadence, freshness SLA, hours/night behaviour, effect class and the execution fingerprint. set writes the policy keys (the owner decides; they are part of the approval hash). approve records the exact execution contract with optional pre-approved fallbacks, or the separate narrow Act approval with an idempotency key. fallback asks whether an executor may run the routine (only the primary or an approved fallback). begin starts a recorded run as the primary or an approved fallback, writing expected/actual provenance into the run record. state-check records the fresh current-state check an Act run needs. shadow records a draft run without board writes. override sets an expiring temporary override (pause, snooze, skip-next, run-once, frequency, night, fallback); it never widens permissions and never lifts a HOLD. observation stores a typed observation with provenance (deterministic or model-classified with confidence, which never becomes permission); repeats of one stable key update the episode. escalate routes one recorded observation through the model-free planner check: in-mandate is planned, a duplicate creates no card, out-of-mandate stays a proposal. resolve corrects an episode; it needs card authority or a mandate and records a development run.',
+      purpose: 'The operational policy of a routine obligation (P5.57). preview shows service class, cadence, freshness SLA, hours/night behaviour, effect class and the execution fingerprint. set writes the policy keys (the owner decides; they are part of the approval hash). approve records the exact execution contract with optional pre-approved fallbacks, or the separate narrow Act approval with an idempotency key. fallback asks whether an executor may run the routine (only the primary or an approved fallback). begin starts a recorded run as the primary or an approved fallback, under the same gates as run begin, writing expected/actual provenance into the run record. state-check records the fresh current-state check an Act run needs. shadow records a draft run without board writes. override sets an expiring temporary override (pause, snooze, skip-next, run-once, frequency, night, fallback); it never widens permissions, a fallback override names only a pre-approved fallback, and it never lifts a HOLD. observation stores a typed observation with provenance (deterministic or model-classified with confidence, which never becomes permission); repeats of one stable key update the episode, and episodes are scoped to their board and routine — a lookup never crosses scopes. escalate routes one recorded observation through the model-free planner check: in-mandate is planned, a duplicate creates no card, out-of-mandate stays a proposal. resolve corrects an episode; it needs the recording routine\'s agent, the holder of its card, or a mandate that covers the goal it was routed to — and it records a real development run, refusing without one.',
       usage: [POLICY_USAGE],
-      flags: [['--service S', 'set: critical, standard or background'], ['--stale-after SPAN', 'set: the explicit freshness deadline (30m, 2h, 1d)'], ['--night N', 'set: defer or run (behaviour outside hours)'], ['--effect E', 'set: observe, prepare or act'], ['--model-when TEXT', 'set: the user\'s condition for model analysis of observations'], ['--clear', 'set/override: remove the policy keys or the named override'], ['--act', 'approve: the narrow Act approval instead of the execution contract'], ['--source REF', 'approve --act: where the owner said so'], ['--idempotency KEY', 'approve --act: the idempotency key of the external effect'], ['--fallback "A,M,E"', 'approve/override: one pre-approved fallback AGENT,MODEL,ENV (repeatable for approve)'], ['--fallback-reason R', 'approve: why this fallback exists (provenance)'], ['--agent A / --model M / --env E', 'fallback: the executor to ask about; begin: override the actual context'], ['--as AGENT', 'begin, shadow, state-check: who runs it'], ['--run ID', 'begin: an explicit run id'], ['--kind K', 'override: pause, snooze, skip-next, run-once, frequency, night or fallback'], ['--until ISO / --for SPAN', 'override: the expiry (always required)'], ['--every SPAN', 'override --kind frequency: the temporary minimum interval'], ['--reason R', 'override --kind fallback: why'], ['--by NAME', 'set, approve, override: the owner who decided'], ['--goal G / --roadmap R', 'escalate: the mandate goal or ROADMAP item the problem belongs to'], ['--check TEXT', 'escalate: the checkable criterion (method: text)'], ['--mandate', 'resolve: act on the current mandate\'s authority'], ['--note T', 'resolve: what was corrected'], ['--json', 'machine-readable output']],
+      flags: [['--service S', 'set: critical, standard or background'], ['--stale-after SPAN', 'set: the explicit freshness deadline (30m, 2h, 1d)'], ['--night N', 'set: defer or run (behaviour outside hours)'], ['--effect E', 'set: observe, prepare or act'], ['--model-when TEXT', 'set: the user\'s condition for model analysis of observations'], ['--clear', 'set/override: remove the policy keys or the named override'], ['--act', 'approve: the narrow Act approval instead of the execution contract'], ['--source REF', 'approve --act: where the owner said so'], ['--idempotency KEY', 'approve --act: the idempotency key of the external effect'], ['--fallback "A,M,E"', 'approve/override: one pre-approved fallback AGENT,MODEL,ENV (repeatable for approve)'], ['--fallback-reason R', 'approve: why this fallback exists (provenance)'], ['--agent A / --model M / --env E', 'fallback: the executor to ask about; begin: override the actual context'], ['--as AGENT', 'begin, shadow, state-check: who runs it'], ['--run ID', 'begin: an explicit run id'], ['--kind K', 'override: pause, snooze, skip-next, run-once, frequency, night or fallback'], ['--until ISO / --for SPAN', 'override: the expiry (always required)'], ['--every SPAN', 'override --kind frequency: the temporary minimum interval'], ['--reason R', 'override --kind fallback: why'], ['--by NAME', 'set, approve, override: the owner who decided'], ['--goal G / --roadmap R', 'escalate: the mandate goal or ROADMAP item the problem belongs to'], ['--check TEXT', 'escalate: the checkable criterion (method: text)'], ['--routine ID', 'escalate, resolve: which routine recorded the observation (needed when several routines recorded the same key)'], ['--mandate', 'resolve: act on the current mandate\'s authority'], ['--note T', 'resolve: what was corrected'], ['--json', 'machine-readable output']],
       examples: ['roadctl policy preview mr-status', 'roadctl policy approve mr-status --by NAME --fallback "codex@home-wsl,glm-5,Home-wsl" --fallback-reason reserve', 'roadctl policy begin mr-status --as codex@home-wsl', 'roadctl policy override mr-status --kind night --for 12h --by NAME', 'roadctl policy observation mr-status < obs.json', 'roadctl policy escalate disk-full --title "Free disk on srv-3" --roadmap P4.12'],
-      changes: 'set, approve and the fallback override write the routine file (roadctl save commits). override, state-check and shadow write the machine state or the run ledger. observation, escalate and resolve write the machine state; escalate writes one proposal file there. preview, fallback read.',
+      changes: 'set, approve and the fallback override write the routine file (roadctl save commits) and are owner only: audited on every call, refused in an unattended run. override, state-check and shadow write the machine state or the run ledger. observation, escalate and resolve write the machine state; escalate writes one proposal file there. preview, fallback read.',
       exits: '0 ok; 1 refused (a gate, an unapproved fallback, a duplicate or refused routing); 5 a run is already open; 2 usage error',
       run: policyCommand,
     },
@@ -658,6 +698,10 @@ export default {
       const state = readPolicyState(env);
       const staleList = (state.overrides[key] ?? []).filter((o) => Date.parse(o.until ?? '') <= now);
       if (staleList.length) findings.push({ level: 'warning', text: `expired override(s) ${staleList.map((o) => o.kind).join(', ')}: roadctl policy override ID --kind K --clear` });
+      try {
+        const d = JSON.parse(fs.readFileSync(dueFileOf(board, h.id, env), 'utf8'));
+        if (d.origin === 'override' && d.until && Date.parse(d.until) <= now) findings.push({ level: 'warning', text: 'expired run-once override: roadctl policy override ID --kind run-once --clear' });
+      } catch { /* no manual-due file of this machine */ }
       const fo = h.fallback_override !== undefined ? unb64(h.fallback_override) : null;
       if (fo && Date.parse(fo.until ?? '') <= now) findings.push({ level: 'warning', text: 'expired fallback override: roadctl policy override ID --kind fallback --clear' });
       const fresh = freshness(h);

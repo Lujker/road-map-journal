@@ -92,6 +92,25 @@ test('P5.1 a1: begin and routine done write two linked records with one run_id; 
   assert.match(r.run(['routine', 'done', 'mr-status', '--as', ME, '--result', 'ok', 'x', '--run', 'bad id!']).stderr, /--run is an id of letters/);
 });
 
+test('P5.57 review: run begin refuses a routine whose gates are closed (a draft, a HOLD) and begins once the owner opens them', FAKES_SKIP, () => {
+  const r = rig();
+  const cfg = path.join(r.board, 'config.json');
+  fs.writeFileSync(cfg, JSON.stringify({ ...JSON.parse(fs.readFileSync(cfg, 'utf8')), requires: '0.20.0' }, null, 2)); // the hold keys of P5.4 need requires 0.12.0
+  r.run(['routine', 'new', 'mr-status', 'Collect MR status', '--agent', ME, '--model', 'haiku', '--env', 'laptop', '--every', '2h']);
+  const off = r.run(['run', 'begin', 'mr-status', '--as', ME]);
+  assert.equal(off.status, 1, 'a draft is refused by the same gates tick shows');
+  assert.match(off.stderr, /disabled/);
+  assert.match(off.stderr, /not approved/);
+  assert.equal(fs.existsSync(r.paths.runs), false, 'nothing is recorded');
+  r.ok(['routine', 'on', 'mr-status', '--by', 'Owner', '--source', 'chat 2026-11-12']);
+  r.ok(['autonomy', 'routines', 'on', '--by', 'Owner']);
+  assert.ok(runIdOf(r.ok(['run', 'begin', 'mr-status', '--as', ME])));
+  for (let i = 0; i < 3; i++) r.ok(['routine', 'done', 'mr-status', '--as', ME, '--result', 'failed', '--problem', `transient: probe-${i}: down`, '--did', 'probe'], r.at(i * 5 + 1));
+  const held = r.run(['run', 'begin', 'mr-status', '--as', ME], r.at(20));
+  assert.equal(held.status, 1, 'a HOLD refuses the begin');
+  assert.match(held.stderr, /held:/);
+});
+
 test('P5.1 a7: the Log line of a run has run_id, duration and host and reads back into the same fields (round trip through git-visible text)', FAKES_SKIP, () => {
   const r = rig();
   r.routine();
@@ -486,12 +505,14 @@ test('P5.1 a6: an unavailable ledger does not break routine done, claim, report 
   assert.equal(t.status, 6);
   assert.match(t.stdout, /paused/);
   assert.equal(bad.tick([], { ...broken, XDG_STATE_HOME: path.join(bad.dir, 'a-file', 'x', 'y') }).status, t.status);
-  // the run commands say so and let the work go on
-  const begin = bad.run(['run', 'begin', 'mr-status', '--as', ME], broken);
+  // the run commands say so and let the work go on; the ledger is refused inside a repository, while the pause switch of the machine stays readable
+  execFileSync('git', ['init', '-q', path.join(bad.dir, 'repo')]);
+  const noLedger = { XDG_STATE_HOME: path.join(bad.dir, 'repo', 'state') };
+  const begin = bad.run(['run', 'begin', 'mr-status', '--as', ME], noLedger);
   assert.equal(begin.status, 0);
-  assert.match(begin.stderr, /warning: .*cannot be created.*not recorded/);
-  assert.equal(bad.run(['run', 'note', 'x', '--as', ME], broken).status, 0);
-  assert.equal(bad.run(['runs'], broken).stdout, 'no runs recorded\n');
+  assert.match(begin.stderr, /warning: .*inside a git work tree.*not recorded/);
+  assert.equal(bad.run(['run', 'note', 'x', '--as', ME], noLedger).status, 0);
+  assert.equal(bad.run(['runs'], noLedger).stdout, 'no runs recorded\n');
   assert.equal(fs.existsSync(path.join(bad.dir, 'a-file', 'state')), false);
 });
 
@@ -501,6 +522,8 @@ test('P5.1 a8: runs.jsonl is never inside a git work tree (by default it is unde
   const env = { XDG_STATE_HOME: '', HOME: home }; // the default location
   const def = r.ok(['routine', 'new', 'mr-status', 'T', '--agent', ME, '--model', 'haiku', '--env', 'e', '--every', '2h'], env);
   assert.equal(def.status, 0);
+  r.ok(['routine', 'on', 'mr-status', '--by', 'Owner', '--source', 'chat'], env); // the begin gate of P5.57: only an approved, enabled routine begins
+  r.ok(['autonomy', 'routines', 'on', '--by', 'Owner'], env);
   r.ok(['routine', 'done', 'mr-status', '--as', ME, '--result', 'ok', 'x'], env);
   const where = path.join(home, '.local', 'state', 'road-map-journal', 'runs.jsonl');
   assert.equal(fs.existsSync(where), true);

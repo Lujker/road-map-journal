@@ -122,6 +122,7 @@ test('P5.57 a2: the decision allows the primary and a pre-approved fallback, ref
   r.setup();
   const a = r.run(['policy', 'approve', 'watch', '--by', 'Owner', '--fallback', `${RESERVE},glm-5,Home-wsl`, '--fallback-reason', 'primary away']);
   assert.equal(a.status, 0, a.stderr);
+  assert.equal(r.run(['routine', 'on', 'watch', '--by', 'Owner', '--source', 'test']).status, 0, 'the policy keys are part of the approval hash: the owner approves the routine again');
   assert.equal(r.run(['policy', 'fallback', 'watch', '--agent', ME]).status, 0, 'the primary is allowed');
   const ok = r.run(['policy', 'fallback', 'watch', '--agent', RESERVE]);
   assert.equal(ok.status, 0, ok.stderr);
@@ -149,9 +150,12 @@ test('P5.57 a2: the decision allows the primary and a pre-approved fallback, ref
   assert.match(refused.stderr, /only the routine's agent/);
 });
 
-test('P5.57 a2: an unapproved or changed contract refuses; a temporary fallback override is allowed until it expires', () => {
+test('P5.57 a2: an unapproved or changed contract refuses; a fallback override may only name a pre-approved fallback', () => {
   const r = rig();
   r.setup();
+  const noContract = r.run(['policy', 'override', 'watch', '--kind', 'fallback', '--fallback', `${RESERVE},glm-5,Home-wsl`, '--until', at(30), '--by', 'Owner']);
+  assert.equal(noContract.status, 2, 'without an approved contract there is nothing to fall back to');
+  assert.match(noContract.stderr, /approved execution contract first/);
   const approve = r.run(['policy', 'approve', 'watch', '--by', 'Owner', '--fallback', `${RESERVE},glm-5,Home-wsl`, '--fallback-reason', 'reserve']);
   assert.equal(approve.status, 0, approve.stderr);
   const raw = fs.readFileSync(r.routineFile, 'utf8');
@@ -161,10 +165,14 @@ test('P5.57 a2: an unapproved or changed contract refuses; a temporary fallback 
   assert.match(hash.stdout, /not approved for this exact content/);
   fs.writeFileSync(r.routineFile, raw, 'utf8');
   const t = r.run(['policy', 'override', 'watch', '--kind', 'fallback', '--fallback', `${STRANGER},m-1,Home-wsl`, '--until', at(60), '--reason', 'one-off', '--by', 'Owner']);
-  assert.equal(t.status, 0, t.stderr);
-  assert.equal(r.run(['policy', 'fallback', 'watch', '--agent', STRANGER]).status, 0, 'the temporary fallback is allowed while fresh');
-  const later = r.run(['policy', 'fallback', 'watch', '--agent', STRANGER], { now: at(61) });
-  assert.equal(later.status, 1, 'after the expiry the base policy is back');
+  assert.equal(t.status, 2, 'a fallback override never adds a contract outside the approved list');
+  assert.match(t.stderr, /pre-approved fallback/);
+  assert.equal(r.run(['policy', 'fallback', 'watch', '--agent', STRANGER]).status, 1, 'the stranger stays refused, with and without an override');
+  const pick = r.run(['policy', 'override', 'watch', '--kind', 'fallback', '--fallback', `${RESERVE},glm-5,Home-wsl`, '--until', at(60), '--reason', 'reserve while the primary is away', '--by', 'Owner']);
+  assert.equal(pick.status, 0, pick.stderr);
+  assert.equal(r.run(['policy', 'fallback', 'watch', '--agent', RESERVE]).status, 0, 'the approved fallback runs while the override is fresh');
+  const later = r.run(['policy', 'fallback', 'watch', '--agent', RESERVE], { now: at(61) });
+  assert.equal(later.status, 0, 'after the expiry the approved fallback is the base policy again');
   const lint = r.run(['lint', 'watch'], { now: at(61) });
   assert.match(lint.stdout, /expired fallback override/);
 });
@@ -372,7 +380,7 @@ test('P5.57 a7: one stable key is one episode; in-mandate goes through the plann
   assert.match(noAuth.stderr, /card authority|mandate/);
   const yes = r.run(['policy', 'resolve', 'dns', '--by', ME, '--note', 'resolver moved']);
   assert.equal(yes.status, 0, yes.stderr);
-  assert.match(yes.stdout, /development run was recorded/);
+  assert.match(yes.stdout, /development run \S+ is recorded/);
   const runs = JSON.parse(r.run(['runs', '--json', '-n', '5']).stdout);
   assert.ok(runs.some((x) => x.kind === 'task' && x.id === 'policy-dns' && x.agent === ME), 'the correction is a recorded development run');
   const twice = r.run(['policy', 'resolve', 'dns', '--by', ME]);
@@ -437,4 +445,167 @@ test('P5.57: a board below 0.20.0 refuses a routine with policy keys (fail close
   fs.writeFileSync(r.routineFile, `${fs.readFileSync(r.routineFile, 'utf8').replace('enabled: true', 'enabled: true\nservice: critical')}`);
   const rows = r.run(['routine', 'list', '--json']);
   assert.match(reasonsOf(rows).join('; '), /policy keys need requires 0.20.0/, 'fail closed: the keys never silently do nothing');
+});
+
+// ---------------------------------------------------------------- review 2026-12-11: the one begin gate on both paths
+
+test('P5.57 review: both begin paths refuse a draft, a HOLD, outside hours and a pause; one ledger, one open run', () => {
+  const r = rig();
+  r.run(['routine', 'new', 'watch', 'disk watch', '--agent', ME, '--model', 'none', '--env', 'laptop', '--every', '30m']);
+  for (const args of [['policy', 'begin', 'watch', '--as', ME], ['run', 'begin', 'watch', '--as', ME]]) {
+    const off = r.run(args);
+    assert.equal(off.status, 1, `${args.join(' ')}: a draft is refused`);
+    assert.match(off.stderr, /disabled/);
+    assert.match(off.stderr, /not approved/);
+  }
+  assert.equal(r.run(['routine', 'on', 'watch', '--by', 'Owner', '--source', 'test']).status, 0);
+  assert.equal(r.run(['policy', 'begin', 'watch', '--as', ME]).status, 0, 'enabled and approved: the policy path begins');
+  assert.equal(r.run(['run', 'begin', 'watch', '--as', ME]).status, 5, 'the run is already open: one machine, one open run');
+  for (let i = 0; i < 3; i++) r.run(['routine', 'done', 'watch', '--as', ME, '--result', 'failed', '--problem', `transient: probe-${i}: down`, '--did', 'probe'], { now: at(i * 5 + 1) });
+  const heldPolicy = r.run(['policy', 'begin', 'watch', '--as', ME], { now: at(20) });
+  assert.equal(heldPolicy.status, 1, 'a HOLD refuses the policy path');
+  assert.match(heldPolicy.stderr, /held:/);
+  const heldRun = r.run(['run', 'begin', 'watch', '--as', ME], { now: at(20) });
+  assert.equal(heldRun.status, 1, 'and the same HOLD refuses the run path');
+  assert.match(heldRun.stderr, /held:/);
+  assert.equal(r.run(['routine', 'resume', 'watch', '--by', 'Owner']).status, 0);
+  fs.writeFileSync(r.routineFile, fs.readFileSync(r.routineFile, 'utf8').replace('every: 30m', 'every: 30m\nhours: daily 03:00-04:00'), 'utf8');
+  assert.equal(r.run(['routine', 'on', 'watch', '--by', 'Owner', '--source', 'test']).status, 0);
+  const hours = r.run(['policy', 'begin', 'watch', '--as', ME]);
+  assert.equal(hours.status, 1);
+  assert.match(hours.stderr, /outside hours/);
+  const hoursRun = r.run(['run', 'begin', 'watch', '--as', ME]);
+  assert.equal(hoursRun.status, 1, 'the run path shows the same hours gate');
+  assert.match(hoursRun.stderr, /outside hours/);
+  assert.equal(r.run(['policy', 'override', 'watch', '--kind', 'night', '--for', '1h', '--by', 'Owner']).status, 0);
+  assert.equal(r.run(['policy', 'begin', 'watch', '--as', ME]).status, 0, 'the night override waives exactly the hours gate');
+  assert.equal(r.run(['policy', 'override', 'watch', '--kind', 'pause', '--for', '30m', '--by', 'Owner'], { now: at(1) }).status, 0);
+  const paused = r.run(['policy', 'begin', 'watch', '--as', ME], { now: at(2) });
+  assert.equal(paused.status, 1);
+  assert.match(paused.stderr, /pause override/);
+  const pausedRun = r.run(['run', 'begin', 'watch', '--as', ME], { now: at(2) });
+  assert.equal(pausedRun.status, 1);
+  assert.match(pausedRun.stderr, /pause override/);
+});
+
+// ---------------------------------------------------------------- review 2026-12-11: the owner gate of set/approve/override
+
+test('P5.57 review: policy set, approve and override are owner commands — refused unattended, audited on every call', () => {
+  const r = rig();
+  r.setup();
+  const unattendedRun = (args, now = T0) => spawnSync(process.execPath, [SELF, ...args, '--board', r.board], { encoding: 'utf8', env: { ...process.env, ROADCTL_NOW: now, XDG_STATE_HOME: r.state, ROADCTL_HOST: 'test', ROADCTL_REGISTRY: path.join(r.root, 'registry.json'), ROADCTL_UNATTENDED: '1' } });
+  for (const args of [['policy', 'set', 'watch', '--service', 'critical', '--by', 'Owner'], ['policy', 'approve', 'watch', '--by', 'Owner'], ['policy', 'override', 'watch', '--kind', 'pause', '--for', '30m', '--by', 'Owner']]) {
+    const res = unattendedRun(args);
+    assert.equal(res.status, 1, `${args.join(' ')} unattended`);
+    assert.match(res.stderr, /unattended run/);
+  }
+  assert.equal(unattendedRun(['policy', 'preview', 'watch']).status, 0, 'reads stay open unattended');
+  assert.equal(unattendedRun(['policy', 'fallback', 'watch', '--agent', ME]).status, 0, 'asks stay open unattended');
+  assert.equal(r.run(['policy', 'override', 'watch', '--kind', 'pause', '--for', '30m', '--by', 'Owner']).status, 0, 'the owner in person runs it');
+  const audit = fs.readFileSync(path.join(r.state, 'road-map-journal', 'owner-commands.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const okLine = audit.find((x) => x.command === 'policy override' && x.outcome === 'ok');
+  assert.ok(okLine, 'the owner call is in the audit');
+  assert.equal(okLine.by, 'Owner');
+  const refusedLine = audit.find((x) => x.command === 'policy set' && x.outcome === 'refused');
+  assert.ok(refusedLine && refusedLine.unattended === true, 'the refused unattended call is in the audit too');
+});
+
+// ---------------------------------------------------------------- review 2026-12-11: episodes are scoped per board and routine
+
+test('P5.57 review: episodes are scoped per board and routine; a lookup never crosses scopes; a legacy resolution still attaches', () => {
+  const r = rig();
+  r.setup();
+  const otherBoard = path.join(r.root, 'projects', 'other-app', 'board');
+  fs.cpSync(EXAMPLE_BOARD, otherBoard, { recursive: true });
+  const cfgOther = path.join(otherBoard, 'config.json');
+  fs.writeFileSync(cfgOther, JSON.stringify({ ...JSON.parse(fs.readFileSync(cfgOther, 'utf8')), requires: '0.20.0', autonomy: { enabled: true, routines: true, agents: ['any'], queue: [] } }, null, 2));
+  const runOther = (args, o = {}) => spawnSync(process.execPath, [SELF, ...args, '--board', otherBoard], { encoding: 'utf8', input: o.stdin, env: { ...process.env, ROADCTL_NOW: o.now ?? T0, XDG_STATE_HOME: r.state, ROADCTL_HOST: 'test', ROADCTL_REGISTRY: path.join(r.root, 'registry.json') } });
+  assert.equal(runOther(['routine', 'new', 'watch', 'disk watch', '--agent', ME, '--model', 'none', '--env', 'laptop', '--every', '30m']).status, 0);
+  assert.equal(runOther(['routine', 'on', 'watch', '--by', 'Owner', '--source', 'test']).status, 0);
+  assert.equal(observe(r, 'dup-key', 'disk 95% on board a').status, 0);
+  assert.equal(runOther(['policy', 'observation', 'watch'], { stdin: JSON.stringify({ key: 'dup-key', text: 'disk 95% on board b' }) }).status, 0);
+  const escA = r.run(['policy', 'escalate', 'dup-key', '--title', 'Board A disk', '--roadmap', 'P4.12']);
+  assert.equal(escA.status, 0, escA.stderr);
+  const fileA = escA.stdout.match(/proposal (\S+\.json)/)?.[1];
+  assert.ok(fileA && fs.readFileSync(fileA, 'utf8').includes('disk 95% on board a'), 'the routed text is board a\'s observation, not board b\'s');
+  assert.equal(r.run(['policy', 'resolve', 'dup-key', '--by', ME, '--note', 'fixed on a']).status, 0);
+  const other = runOther(['policy', 'resolve', 'dup-key', '--by', STRANGER]);
+  assert.equal(other.status, 2, 'board b\'s episode is untouched by board a\'s resolution');
+  assert.match(other.stderr, /no authority/);
+  assert.equal(runOther(['policy', 'escalate', 'dup-key', '--title', 'Board B disk', '--roadmap', 'P4.12']).status, 0, 'board b still routes its own episode');
+  const second = path.join(r.board, 'routines', 'second.md');
+  fs.writeFileSync(second, `---\nid: second\ntitle: second\nevery: 1h\nenabled: true\nagent: ${ME}\nmodel: none\nenv: laptop\napproved: Owner, 2026-12-10, scope=read+board, source=test\n---\n\n## Goal\nx\n\n## Log\n`);
+  assert.equal(observe(r, 'same-key', 'watch saw it').status, 0);
+  assert.equal(r.run(['policy', 'observation', 'second'], { stdin: JSON.stringify({ key: 'same-key', text: 'second saw it' }) }).status, 0);
+  const amb = r.run(['policy', 'escalate', 'same-key', '--title', 'Which one']);
+  assert.equal(amb.status, 2);
+  assert.match(amb.stderr, /--routine/);
+  const scoped = r.run(['policy', 'escalate', 'same-key', '--title', 'Second routine issue', '--roadmap', 'P4.12', '--routine', 'second']);
+  assert.equal(scoped.status, 0, scoped.stderr);
+  const fileS = scoped.stdout.match(/proposal (\S+\.json)/)?.[1];
+  assert.ok(fileS && fs.readFileSync(fileS, 'utf8').includes('second saw it'));
+  const obs = path.join(r.state, 'road-map-journal', 'service-policy-observations.jsonl');
+  assert.equal(observe(r, 'legacy-key', 'an old style key').status, 0);
+  fs.appendFileSync(obs, `${JSON.stringify({ event: 'resolution', at: at(1), key: 'legacy-key', by: ME })}\n`); // a record of the first implementation: no project, no routine
+  const legacy = r.run(['policy', 'escalate', 'legacy-key', '--title', 'x', '--roadmap', 'P4.12']);
+  assert.equal(legacy.status, 2);
+  assert.match(legacy.stderr, /is resolved/, 'the legacy resolution attaches to the one episode of its key');
+});
+
+// ---------------------------------------------------------------- review 2026-12-11: resolve authority and real development accounting
+
+test('P5.57 review: resolve needs authority over the episode — the recording routine, the routed card, or a mandate with the goal — and a real development run', () => {
+  const r = rig();
+  r.setup();
+  fs.writeFileSync(path.join(r.board, 'mandate.md'), MANDATE);
+  assert.equal(r.run(['mandate', 'approve', '--by', 'Owner']).status, 0);
+  assert.equal(observe(r, 'goal-key', 'disk 95%').status, 0);
+  assert.equal(r.run(['policy', 'escalate', 'goal-key', '--title', 'Free disk', '--goal', 'G1']).status, 0);
+  assert.equal(r.run(['policy', 'resolve', 'goal-key', '--by', ME]).status, 0, 'the recording routine\'s agent has the authority');
+  assert.equal(observe(r, 'mandate-key', 'disk 96%').status, 0);
+  assert.equal(r.run(['policy', 'escalate', 'mandate-key', '--title', 'Free disk again', '--goal', 'G1']).status, 0);
+  const viaMandate = r.run(['policy', 'resolve', 'mandate-key', '--by', STRANGER, '--mandate']);
+  assert.equal(viaMandate.status, 0, viaMandate.stderr);
+  assert.match(viaMandate.stdout, /mandate L3 \(goal G1\)/);
+  assert.equal(observe(r, 'road-key', 'resolver flapping').status, 0);
+  assert.equal(r.run(['policy', 'escalate', 'road-key', '--title', 'Watch the resolver', '--roadmap', 'P4.12']).status, 0);
+  const road = r.run(['policy', 'resolve', 'road-key', '--by', STRANGER, '--mandate']);
+  assert.equal(road.status, 2, 'a mandate that the problem was not routed to resolves nothing');
+  assert.match(road.stderr, /no authority/);
+  fs.writeFileSync(path.join(r.board, 'cards', 'OBS.md'), `---\nid: obs-road-key\ntitle: Watch the resolver\nstatus: doing\nclaim: ${STRANGER} at=${T0} until=${at(600)}\n---\n\n## Goal\nfix the resolver\n`);
+  const holder = r.run(['policy', 'resolve', 'road-key', '--by', STRANGER]);
+  assert.equal(holder.status, 0, holder.stderr);
+  assert.match(holder.stdout, /card obs-road-key/);
+  const repo = path.join(r.root, 'state-repo');
+  fs.mkdirSync(repo, { recursive: true });
+  assert.equal(spawnSync('git', ['init', '-q', repo]).status, 0);
+  const repoState = path.join(repo, 'state');
+  const runIn = (args, o = {}) => spawnSync(process.execPath, [SELF, ...args, '--board', r.board], { encoding: 'utf8', input: o.stdin, env: { ...process.env, ROADCTL_NOW: T0, XDG_STATE_HOME: repoState, ROADCTL_HOST: 'test', ROADCTL_REGISTRY: path.join(r.root, 'registry.json') } });
+  assert.equal(runIn(['policy', 'observation', 'watch'], { stdin: JSON.stringify({ key: 'ledger-key', text: 'disk 97%' }) }).status, 0);
+  const noLedger = runIn(['policy', 'resolve', 'ledger-key', '--by', ME]);
+  assert.equal(noLedger.status, 1, 'a correction is written only together with its recorded development run');
+  assert.match(noLedger.stderr, /development run cannot be recorded/);
+  const lines = fs.readFileSync(path.join(repoState, 'road-map-journal', 'service-policy-observations.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.ok(!lines.some((l) => l.event === 'resolution'), 'without the ledger there is no resolution record');
+});
+
+// ---------------------------------------------------------------- review 2026-12-11: run-once keeps its expiry
+
+test('P5.57 review: a run-once override stays due only until its expiry; clear removes the manual due', () => {
+  const r = rig();
+  r.setup();
+  assert.equal(r.run(['routine', 'done', 'watch', '--as', ME, '--result', 'ok', '--did', 'run'], { now: at(0) }).status, 0);
+  const due = (now) => JSON.parse(r.run(['routine', 'list', '--json'], { now }).stdout).find((x) => x.id === 'watch')?.due;
+  assert.equal(due(at(1)), false, 'a 30m interval: not due one minute after the run');
+  const o = r.run(['policy', 'override', 'watch', '--kind', 'run-once', '--until', at(10), '--by', 'Owner']);
+  assert.equal(o.status, 0, o.stderr);
+  assert.match(o.stdout, /until /);
+  assert.equal(due(at(1)), true, 'the run-once override makes this machine due');
+  assert.equal(due(at(11)), false, 'after the expiry the manual due is gone (the interval is not due yet)');
+  assert.match(r.run(['lint', 'watch'], { now: at(11) }).stdout, /expired run-once override/);
+  assert.equal(r.run(['policy', 'override', 'watch', '--kind', 'run-once', '--for', '30m', '--by', 'Owner'], { now: at(11) }).status, 0);
+  assert.equal(due(at(12)), true);
+  assert.equal(r.run(['policy', 'override', 'watch', '--kind', 'run-once', '--clear', '--by', 'Owner'], { now: at(12) }).status, 0);
+  assert.equal(due(at(13)), false, 'clear removes the manual due of this machine');
+  assert.doesNotMatch(r.run(['lint', 'watch'], { now: at(13) }).stdout, /expired run-once override/);
 });
