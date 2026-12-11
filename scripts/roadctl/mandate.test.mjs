@@ -276,6 +276,32 @@ test('P5.33 a5: mandate approve refuses unattended (ROADCTL_UNATTENDED, ROADCTL_
 
 // ---------------------------------------------------------------- a6, a13, a15: the card taken by the mandate
 
+test('P5.63 assignment status and resume verify the current mandate for claimed work', FAKES_SKIP, () => {
+  const r = rig();
+  try {
+    r.write();
+    r.approve();
+    r.ok(['delegate', 'M-2', '--to', 'worker', '--by', ME]);
+    r.ok(['claim', 'M-2', '--as', ME, '--workdir', r.ws]);
+    const file = path.join(r.dir, 'request.json');
+    fs.writeFileSync(file, JSON.stringify({ cards: ['M-2'], outcome: 'Document policy', completion: 'a1', executor: ME }));
+    const { id } = JSON.parse(r.ok(['assignment', 'save', file, '--by', OWNER]).stdout);
+    const views = () => {
+      const shown = JSON.parse(r.ok(['assignment', 'show', id]).stdout);
+      const resume = JSON.parse(r.ok(['assignment', 'resume', id]).stdout).cards[0];
+      return [[shown.cards_current[0], shown.next], [resume, resume.next]];
+    };
+    const hash = r.show().hash;
+    for (const [card] of views()) assert.equal(card.approval, hash);
+    r.edit(raw => raw.replace('finish stage 2', 'finish stage 4'));
+    for (const [card, next] of views()) {
+      assert.equal(card.recorded_mandate, hash);
+      assert.equal(card.approval, null);
+      assert.match(next, /current mandate/);
+    }
+  } finally { fs.rmSync(r.dir, { recursive: true, force: true }); }
+});
+
 test('P5.33 a6 a13 a15: delegate takes a card by the mandate and records by_mandate and the Log line; tick itself writes nothing; approve and done stay the owner\'s', FAKES_SKIP, () => {
   const r = rig();
   r.write();

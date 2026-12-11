@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { boardIdentity, readRuns } from './run-store.mjs';
 import { acquireLock, stateDir } from './state.mjs';
-import { resumeAssignment } from './resume.mjs';
+import { assignmentApproval, nextCriterion, resumeAssignment } from './resume.mjs';
 import { reviewBoardIdentity } from './review-settings.mjs';
 import { serveLiveness } from './serve.mjs';
 
@@ -40,11 +40,17 @@ function status(board, item, api, env) {
   const runs = [...readRuns(env).values()].filter((r) => r.kind === 'task' && r.project === path.basename(board.project) && item.cards.includes(r.id) && r.agent === item.executor && r.source === 'supervisor' && r.board_id === boardId && r.assignment_id === item.id && r.process_started).sort((a, b) => String(b.started).localeCompare(String(a.started)));
   const cards = item.cards.map((id) => {
     const card = board.cards.find((c) => c.header.id === id);
-    return card ? { id, title: card.header.title, status: card.header.status, file: card.file, claim: api.delegationInfo(card).claim, criteria: card.criteria, handoff: card.sections.Handoff?.trim() ?? '', approval: card.header.approved ?? card.header.by_mandate ?? null, evidence: card.sections.Evidence?.trim() ?? '', journal: card.log, reports: card.log.filter((entry) => /\bREPORT:/.test(entry.text)) } : { id, missing: true };
+    if (!card) return { id, missing: true };
+    const { claim, delegate } = api.delegationInfo(card);
+    return { id, title: card.header.title, status: card.header.status, file: card.file, claim, delegation: delegate, criteria: card.criteria, handoff: card.sections.Handoff?.trim() ?? '', approval: assignmentApproval(board, card, api), recorded_mandate: card.header.by_mandate ?? null, evidence: card.sections.Evidence?.trim() ?? '', journal: card.log, reports: card.log.filter((entry) => /\bREPORT:/.test(entry.text)) };
   });
   let takeover = null;
   try { takeover = JSON.parse(fs.readFileSync(path.join(board.dir, 'takeover.json'), 'utf8')); } catch (e) { if (e.code !== 'ENOENT') takeover = { state: 'unreadable' }; }
-  const pending = cards.flatMap((card) => (card.criteria ?? []).filter((criterion) => criterion.mark === ' ').map((criterion) => `${card.id}: ${criterion.id}: ${criterion.text}`));
+  const pending = cards.flatMap(card => {
+    const next = !card.missing && nextCriterion(card, card.delegation);
+    if (!next) return [];
+    return [card.approval ? `${card.id}: ${next.id}: ${next.text}` : `${card.id}: confirm implementation approval or the current mandate before continuing.`];
+  });
   return { ...item, scope: item.stage ? 'stage' : item.cards.length === 1 ? 'task' : 'group', takeover, state: runs.length ? 'started' : item.accepted ? 'accepted' : 'saved', cards_current: cards, runs, evidence_scope: 'assignment-bound starts in the local supervisor ledger; older, ambiguous and remote runs may be unknown', machine_first_cycle: serveLiveness(env, api.nowMs(env)).first, next: pending[0] ?? 'Review the result and acceptance evidence.', freshness: 'current local board; pull separately to refresh from remote' };
 }
 function command({ args, flags, api, env, out }) {
