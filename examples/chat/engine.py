@@ -9,7 +9,7 @@ import sqlite3
 import subprocess
 import tempfile
 
-from codex_model import MODEL
+from codex_model import AGENT, EFFORT, MODEL, MODEL_LABEL
 from continuity import prepare
 from workspace_records import lookup, workspace_root
 from worker import bind_project, status as worker_receipts
@@ -27,7 +27,9 @@ class Engine:
             CREATE TABLE IF NOT EXISTS sessions (conversation TEXT PRIMARY KEY, native TEXT, pending TEXT);
             CREATE TABLE IF NOT EXISTS decisions (conversation TEXT, proposal TEXT, assignment TEXT, source TEXT, PRIMARY KEY(conversation, proposal));
             CREATE TABLE IF NOT EXISTS chat_context (conversation TEXT PRIMARY KEY, project TEXT, card TEXT);
-            CREATE TABLE IF NOT EXISTS chat_continuity (conversation TEXT PRIMARY KEY, boundary INTEGER, handoff TEXT);''')
+            CREATE TABLE IF NOT EXISTS chat_continuity (conversation TEXT PRIMARY KEY, boundary INTEGER, handoff TEXT);
+            CREATE TABLE IF NOT EXISTS session_transitions (conversation TEXT, channel TEXT, message TEXT, previous_native TEXT,
+                native TEXT, mode TEXT, basis TEXT, PRIMARY KEY(conversation,channel,message));''')
 
     def _road(self, *args):
         self.progress('📋 roadctl · ' + {'save': 'сохраняю поручение', 'instruct': 'сохраняю уточнение'}.get(args[0], 'читаю поручения'))
@@ -207,6 +209,8 @@ class Engine:
                 match = previous and re.match(r'^По локальной доске ([\w][\w.-]*):', previous[0])
                 current_project = match[1] if match else None
             rotation = None
+            audit = None
+            previous_native = native
             selected_instruction = commands and text.startswith('/clarify ')
             if text.strip().split(maxsplit=1)[:1] == ['/status']:
                 result = {'action': 'project_status', 'project': text.strip()[7:].strip()}
@@ -225,17 +229,19 @@ class Engine:
                                  'assignments': assignments, 'project': current_project, 'card': current_card,
                                  'selected_assignment': selected[0] if selected else None, 'reads': []}
                 model_context['runtime'] = {
-                    'role': 'Road-map Journal owner chat', 'harness': 'Codex CLI', 'model': MODEL,
+                    'role': 'Road-map Journal owner chat', 'harness': AGENT, 'model': MODEL, 'effort': EFFORT,
                     'host': platform.node(), 'os': platform.system(), 'kernel': platform.release(),
                     'distribution': os.getenv('WSL_DISTRO_NAME'), 'service_checkout': str(self.cli.parents[1]),
                     'channel': channel, 'bound_project': self.project, 'workspace': str(workspace_root()),
                     'workspace_access': 'read-only records', 'entry_points': ['README.md', 'START-HERE.md']}
-                rotation = prepare(c, conversation_id, self.model, native, model_context, self.progress)
+                if getattr(self.model, 'continuity_enabled', False):
+                    audit = {'reason': 'first native session', 'model': MODEL, 'effort': EFFORT}
+                rotation = prepare(c, conversation_id, self.model, native, model_context, self.progress, audit)
                 if rotation:
                     model_context['handoff'] = json.loads(rotation[1])
                     model_context['history'] = history[-4:]
                     native = None
-                self.progress('✦ Terra · обдумываю запрос')
+                self.progress(f'✦ {MODEL_LABEL} · обдумываю запрос')
                 result, native = self.model(text, model_context, native)
                 for read_index in range(8):
                     action = result.get('action')
@@ -296,7 +302,7 @@ class Engine:
                         value = encoded[:8000] + '…'
                     model_context['reads'].append({'action': action, 'result': value})
                     model_context.update(project=current_project, card=current_card, reads_remaining=7 - read_index)
-                    self.progress('✦ Terra · готовлю ответ')
+                    self.progress(f'✦ {MODEL_LABEL} · готовлю ответ')
                     result, native = self.model(text, model_context, native)
                     if result.get('action') in ('propose', 'propose_instruction', 'confirm'):
                         result = {'action': 'reply', 'reply': 'Уточните действие отдельным сообщением.'}
@@ -370,6 +376,10 @@ class Engine:
                 response = 'Подтверждение не совпало с текущим предложением и его кодом.'
             if len(response) > 3000:
                 response = self._output(response)
+            if audit is not None:
+                mode = 'handoff' if rotation else ('resume' if previous_native else 'start')
+                c.execute('INSERT INTO session_transitions VALUES (?,?,?,?,?,?,?)',
+                          (conversation_id, channel, message_id, previous_native, native, mode, json.dumps(audit)))
             if rotation:
                 c.execute('INSERT INTO chat_continuity VALUES (?,?,?) ON CONFLICT(conversation) DO UPDATE SET boundary=excluded.boundary,handoff=excluded.handoff', (conversation_id, *rotation))
             c.execute('INSERT INTO sessions VALUES (?,?,?) ON CONFLICT(conversation) DO UPDATE SET native=excluded.native,pending=excluded.pending', (conversation_id, native, json.dumps(pending, ensure_ascii=False) if pending else None))

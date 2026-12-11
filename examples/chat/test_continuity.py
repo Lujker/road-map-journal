@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from engine import Engine
+from continuity import prepare
 
 
 class Model:
@@ -25,7 +26,8 @@ class Model:
             previous = context['previous_handoff']
             return {'action': 'reply', 'reply': json.dumps({
                 'goal': (previous['goal'] + ' / ' if previous else '') + 'goal',
-                'decisions': 'decision', 'open_items': 'open', 'sources': 'source:1'})}, native
+                'decisions': [{'author': 'owner', 'status': 'decided', 'source': 'source:1',
+                               'excerpt': 'question 1'}], 'open_items': 'open', 'sources': 'source:1'})}, native
         if native is None:
             if self.fail_fresh:
                 raise RuntimeError('fresh failed')
@@ -60,6 +62,9 @@ class ContinuityTest(unittest.TestCase):
         with sqlite3.connect(self.db) as c:
             self.assertEqual(c.execute('SELECT count(*) FROM turns WHERE response IS NOT NULL').fetchone()[0], 5)
             self.assertEqual(c.execute('SELECT native FROM sessions').fetchone()[0], 'session-3')
+            transitions = c.execute('SELECT mode,basis FROM session_transitions ORDER BY rowid').fetchall()
+            self.assertEqual([mode for mode, _ in transitions], ['start', 'resume', 'handoff', 'resume', 'handoff'])
+            self.assertEqual(json.loads(transitions[-1][1])['reason'], 'turn threshold')
         self.assertIn('question 1', self.engine.handle('tui', 'owner', 'source', '/source source:1', 's'))
 
     def test_resumed_session_does_not_reinsert_discarded_turns(self):
@@ -87,6 +92,56 @@ class ContinuityTest(unittest.TestCase):
         with sqlite3.connect(self.db) as c:
             self.assertEqual(c.execute('SELECT native FROM sessions').fetchone()[0], 'session-1')
             self.assertEqual(c.execute('SELECT count(*) FROM chat_continuity').fetchone()[0], 0)
+
+    def test_decisions_require_exact_source_and_author_in_this_conversation(self):
+        self.turn(1)
+        self.turn(2)
+        handoff = {'goal': 'goal', 'open_items': '', 'sources': '', 'decisions': [
+            {'author': 'owner', 'status': 'superseded', 'source': 'source:1', 'excerpt': 'question 1'},
+            {'author': 'owner', 'status': 'decided', 'source': 'source:2', 'excerpt': 'question 2'}]}
+
+        class Summary:
+            continuity_enabled = True
+
+            def __call__(self, text, context, native):
+                return {'action': 'reply', 'reply': json.dumps(handoff)}, native
+
+        with sqlite3.connect(self.db) as c:
+            args = (c, 'owner', Summary(), 'session-1', {'history': []}, lambda _: None)
+            self.assertIsNotNone(prepare(*args))
+            handoff['decisions'][1]['author'] = 'assistant'
+            self.assertIsNone(prepare(*args))
+            handoff['decisions'][1]['author'] = 'owner'
+            handoff['decisions'][1]['excerpt'] = 'answer'
+            self.assertIsNone(prepare(*args))
+            c.execute('INSERT INTO turns VALUES (?,?,?,?,?,?)', ('other', 'tui', 'x', 'other decision', 'other:1', 'answer'))
+            handoff['decisions'][1].update(source='other:1', excerpt='other decision')
+            self.assertIsNone(prepare(*args))
+            handoff['decisions'][1].update(source='source:2', excerpt='question 2', status='invented')
+            self.assertIsNone(prepare(*args))
+
+    def test_legacy_handoff_is_preserved_when_new_summary_is_unusable(self):
+        self.turn(1)
+        self.turn(2)
+        legacy = json.dumps({'goal': 'old', 'decisions': 'unverified', 'open_items': '', 'sources': ''})
+        with sqlite3.connect(self.db) as c:
+            c.execute('INSERT INTO chat_continuity VALUES (?,?,?)', ('owner', 0, legacy))
+            class EmptySummary:
+                continuity_enabled = True
+
+                def __call__(self, text, context, native):
+                    self.previous = context['previous_handoff']
+                    return {'action': 'reply', 'reply': json.dumps({
+                        'goal': 'new', 'decisions': [], 'open_items': '', 'sources': ''})}, native
+
+            model = EmptySummary()
+            self.assertIsNone(prepare(c, 'owner', model, 'session-1', {'history': []}, lambda _: None))
+            self.assertEqual(model.previous['decisions'], 'unverified')
+        self.model.fail_summary = True
+        self.turn(3)
+        with sqlite3.connect(self.db) as c:
+            self.assertEqual(c.execute('SELECT handoff FROM chat_continuity').fetchone()[0], legacy)
+            self.assertEqual(c.execute('SELECT native FROM sessions').fetchone()[0], 'session-1')
 
 
 if __name__ == '__main__':

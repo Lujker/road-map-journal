@@ -21,7 +21,7 @@ Use a dedicated database for this project and bot. The SQLite file holds owner m
 
 Type naturally in either interface. For example, ask for a project status, then
 ask why one of its cards is paused. The model can ask the local engine for board
-records and explain them in its reply. Telegram acknowledges an incoming request with one message, edits it to show the current operation and elapsed time, then replaces it with the formatted reply. The terminal displays the current operation while waiting. Use `/start` for help or
+records and explain them in its reply. Telegram acknowledges an incoming request with one message, edits it to show the current operation and elapsed time, then replaces it with the formatted reply. During model calls both interfaces show the agent, full model ID and the reasoning effort explicitly passed to Codex CLI. The terminal displays the current operation while waiting. Use `/start` for help or
 `/status PROJECT` for a direct snapshot. Confirm proposals by typing their
 displayed confirmation text.
 
@@ -30,7 +30,7 @@ processed turns, replies, pending confirmations, the native Codex session ID,
 and Telegram delivery state. The owner can ask for workspace records by path, search text notes, list project directories, and compare the current local boards. Workspace reads are limited to the configured agent-workspace; they do not enable writes or follow symlinks. The runtime supplies the assistant role, actual host, bound project and channel.
 
 The current project and card carry across the two adapters. The bot resumes that ID and supplies a bounded
-window of recent completed turns. On the next conversational turn after 40 completed exchanges or 120,000 stored input/output characters since the last rotation, the Codex adapter asks the existing session for a bounded handoff (goal, decisions, open items and sources). The new session receives that handoff and a recent tail. The previous native ID remains recorded until the new turn succeeds. Failed summary validation leaves the conversation on the existing session. These thresholds are application heuristics; the original turns remain available in SQLite and by source reference.
+window of recent completed turns. On the next conversational turn after 40 completed exchanges or 120,000 stored input/output characters since the last rotation, the Codex adapter asks the existing session for a bounded handoff (goal, decisions, open items and sources). Each retained decision includes its speaker, proposed status, source reference and an exact excerpt. Before a switch the engine checks the excerpt against the indicated speaker in a completed turn of the same conversation. Older summaries remain readable but unverified. The new session receives the validated handoff and a recent tail. The previous native ID remains recorded until the new turn succeeds. Failed summary validation leaves the conversation on the existing session. These thresholds are application heuristics; the original turns remain available in SQLite and by source reference.
 
 A channel adapter exports `run(engine, conversation)` and registers that function in
 `client.ADAPTERS`. It authenticates its sender and maps input and delivery to its
