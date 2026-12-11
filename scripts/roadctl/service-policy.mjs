@@ -18,16 +18,20 @@
 // owner's only way out). Observations live in service-policy-observations.jsonl: a stable key is one episode within its board
 // (the real path of the board directory, so two boards that share a basename stay distinct), its routine and its key, and a
 // lookup never crosses scopes; repeats update it; confidence is recorded and never read by any gate. The proposal file and the
-// routed card of an episode carry that scope in their identity (policy-<board tag>-<routine>--<key>.json, obs-<routine>--<key>;
-// the double dash cannot occur in a key, so routine `a-b` with key `c` and routine `a` with key `b-c` stay two episodes), so the
-// same key on different boards or routines never mixes files, card identities or routes. Routed and resolution records attach
-// after all observations, so file order never decides; a record naming a board falls back to the one legacy episode its scope
-// fits, a record without a board attaches only when exactly one episode of the key matches — anything else stays unattached,
-// and an unattached resolution refuses further routing or correction of that key, because one fix is counted once. Routing
-// a recorded problem goes through the model-free planner check (P5.34): in-mandate is planned, a duplicate creates no card,
-// out-of-mandate stays a proposal for the owner. Resolving an episode needs a route of its own: the holder of the card it was
-// routed to (a proposed route once the owner applies the proposal), or a live mandate whose goal the route named in-mandate; a
-// refused route and a matching card without a route give no authority, and the observing routine itself, whatever its scope, resolves nothing.
+// routed card of an episode carry an identity hashed over the serialized (routine, key) pair (policy-<board tag>-<pair hash>.json,
+// obs-<pair hash>, the plan_key of the card), so routine `a-` with key `b` and routine `a` with key `-b` — any composition —
+// never mixes files, card identities or routes. Every record first attaches to its episode by scope (the exact board, else the
+// one legacy episode the named scope fits, else the one episode of the key that matches the scope a boardless record names);
+// then each episode replays its records in the order of their `at`, whatever the order of the file: an observation after a fix
+// reopens the problem, a resolution closes it again, and the route stays — one fix is counted once. A record that matches zero
+// or several episodes stays unattached, and an unattached resolution refuses further routing or correction of that key.
+// Routing a recorded problem goes through the model-free planner check (P5.34): in-mandate is planned, a duplicate creates no
+// card, out-of-mandate stays a proposal for the owner. The proposal is apply-ready: it carries the current plan basis and a
+// planner question, so `plan check` and `plan apply` work on it without editing the JSON. Resolving an episode needs a route of
+// its own: the holder of the card it was routed to (a proposed route once the owner applies the proposal), or a live mandate
+// whose goal the route named in-mandate — and, when the owner's registry exists, an executor it lists, the same admission a
+// claim applies; a refused route and a matching card without a route give no authority, and the observing routine itself,
+// whatever its scope, resolves nothing.
 //
 // Node standard library only, no side effects at import, no machine clock: `now` is an argument everywhere it matters.
 // Run: node --test scripts/roadctl/service-policy.test.mjs
@@ -38,7 +42,7 @@ import { appendLine, beginRun, finishRun, isoAt, nowMs, stateDir } from './run-s
 import { timeoutMs } from './run-ledger.mjs';
 import { executionApprovalHash, executionFingerprint } from './portfolio.mjs';
 import { changeHeader, log as insertLog } from './owner-questions.mjs';
-import { checkPlan, registryView } from './plan.mjs';
+import { checkPlan, currentBasis, registryView } from './plan.mjs';
 import { readMandate } from './mandate.mjs';
 
 export const SERVICE_REQUIRES = '0.20.0'; // the first roadctl that knows the policy keys: a board raises `requires` to it before the keys are written
@@ -49,9 +53,7 @@ export const NIGHT_MODES = ['defer', 'run'];
 export const OVERRIDE_KINDS = ['pause', 'snooze', 'skip-next', 'run-once', 'frequency', 'night', 'fallback'];
 const DEFAULT_SLA_MS = { critical: null, standard: 864e5, background: 7 * 864e5 }; // critical needs an explicit stale_after
 const STATE_CHECK_FRESH_MS = 3600e3; // the pre-action current-state check of an Act run: fresh within stale_after, else one hour
-const KEY_RE = /^(?!.*--)[A-Za-z0-9._-]{1,40}$/; // the stable problem key: never a double dash, it joins the routine and the key in the card and proposal identities
-const ANY_KEY_RE = /^[A-Za-z0-9._-]{1,40}$/; // keys recorded before the double-dash rule: still read as episodes, never routed again
-const BAD_KEY = 'key must be 1-40 characters of letters, digits, . _ - and no double dash (the double dash joins the routine and the key in the card identity)';
+const KEY_RE = /^[A-Za-z0-9._-]{1,40}$/; // the stable problem key, the same shape `routine observe` accepts: every key the grammar ever allowed stays routable
 const TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._:@-]*$/;
 const ACT_APPROVAL_RE = /^\S+ at=\d{4}-\d{2}-\d{2} source=\S/;
 const FRESH_FALLBACK_MS = 3600e3;
@@ -64,10 +66,12 @@ const stateKey = (project, id) => `${path.basename(String(project ?? ''))}/${id}
 /** The machine-wide identity of a board is the real path of its directory: two boards that share a basename stay distinct (P5.57 review). */
 const boardIdOf = (board) => fs.realpathSync(board.dir);
 const boardTagOf = (board) => crypto.createHash('sha256').update(boardIdOf(board)).digest('hex').slice(0, 8);
-/** The card identity of one episode: `obs-<routine>--<key>`. The double dash cannot occur in a key (KEY_RE), so (routine `a-b`, key `c`) and (routine `a`, key `b-c`) are never one identity (P5.57 review). */
-const episodeCardId = (routine, key) => `obs-${routine}--${key}`;
-/** The proposal file of one episode: the same double-dash join, so equal compositions never share a file. */
-const episodeProposalName = (board, routine, key) => `policy-${boardTagOf(board)}-${routine}--${key}.json`;
+/** The unambiguous identity of one episode: a short hash over the serialized (routine, key) pair. Routine `a-` with key `b` and routine `a` with key `-b` — any composition the key grammar ever allowed — can never produce the same identity (P5.57 review). */
+export const episodeHash = (routine, key) => crypto.createHash('sha256').update(JSON.stringify([String(routine ?? ''), String(key ?? '')])).digest('hex').slice(0, 16);
+/** The card identity of one episode doubles as the plan_key of the routed card: short and inside the card-id grammar. */
+export const episodeCardId = (routine, key) => `obs-${episodeHash(routine, key)}`;
+/** The proposal file of one episode: the board tag scopes the board, the pair hash scopes the episode. */
+const episodeProposalName = (board, routine, key) => `policy-${boardTagOf(board)}-${episodeHash(routine, key)}.json`;
 
 /** `30m`, `2h`, `1d`: 5 minutes to 30 days, the grammar of `every` and `timeout`. */
 export function parseSpan(s) {
@@ -237,28 +241,22 @@ export function readObservations(env = process.env) {
     lines = fs.readFileSync(observationsPath(env), 'utf8').split('\n').filter((l) => l.trim()).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
   } catch { /* no file yet */ }
   // One episode per (board, routine, key): the board is the real path of the board directory, so two boards that share a basename never mix, even on
-  // the same key (P5.57 review). Legacy records carry project (the basename) and routine without a board and keep their own episodes. Routed and
-  // resolution records are attached after every observation is read, so the file order never decides (P5.57 review): a record naming a board first looks
-  // for the episode of that exact board and, when this board has no episode of the key, for the one legacy episode its scope fits — a later scoped
-  // record still lands on the old observation; a record without a board attaches only inside the scope it names, and only when exactly one episode of
-  // the key matches. Everything else stays unattached: a guess across scopes is never made, and an unattached resolution refuses any further routing or
-  // correction of that key, because one fix is counted once.
+  // the same key (P5.57 review). Legacy records carry project (the basename) and routine without a board and keep their own episodes. Attachment comes
+  // first, chronology second (P5.57 review): every record first finds its episode by scope — a routed or resolution record by the exact board, else the
+  // one legacy episode its scope fits, else, without a board, the one episode of the key that matches the scope it names — and then each episode
+  // replays its records in the order of their `at`, whatever the order of the file: an observation after a fix reopens the problem, a resolution after
+  // it closes it again. Anything that matches zero or several episodes stays unattached: a guess across scopes is never made, and an unattached
+  // resolution refuses any further routing or correction of that key, because one fix is counted once.
   const episodes = new Map();
+  const positions = new Map(lines.map((e, i) => [e, i]));
   const bucket = (e) => `${e.board ?? ''}|${e.project ?? ''}|${e.routine ?? ''}|${e.key}`;
-  const valid = (e) => e && typeof e.key === 'string' && ANY_KEY_RE.test(e.key);
+  const valid = (e) => e && typeof e.key === 'string' && KEY_RE.test(e.key);
   for (const e of lines) {
     if (!valid(e) || e.event !== 'observation') continue;
-    const scoped = bucket(e);
-    const ep = episodes.get(scoped) ?? { key: e.key, board: e.board ?? null, project: e.project ?? null, routine: e.routine ?? null, count: 0, first_seen: null, last_seen: null, last: null, resolved: null, routed: null };
-    ep.count += 1;
-    ep.first_seen = ep.first_seen ?? e.at;
-    ep.last_seen = e.at;
-    ep.last = { at: e.at, source: e.source, agent: e.agent ?? null, model: e.model ?? null, confidence: e.confidence ?? null, text: e.text ?? '' };
-    ep.routine = e.routine ?? ep.routine;
-    ep.project = e.project ?? ep.project;
-    ep.board = e.board ?? ep.board;
-    ep.resolved = null;
-    episodes.set(scoped, ep);
+    const b = bucket(e);
+    const ep = episodes.get(b) ?? { bucket: b, key: e.key, board: e.board ?? null, project: e.project ?? null, routine: e.routine ?? null, records: [] };
+    ep.records.push(e);
+    episodes.set(b, ep);
   }
   const unattached = [];
   for (const e of lines) {
@@ -268,11 +266,28 @@ export function readObservations(env = process.env) {
     let candidates = e.board !== undefined ? sameKey.filter((ep) => ep.board === e.board && agree(ep)) : sameKey.filter(agree);
     if (!candidates.length && e.board !== undefined) candidates = sameKey.filter((ep) => ep.board == null && agree(ep)); // the episode predates the board identity
     if (candidates.length !== 1) { unattached.push({ event: e.event, key: e.key, board: e.board, project: e.project, routine: e.routine, matches: candidates.length }); continue; }
-    const ep = candidates[0];
-    if (e.event === 'resolution') ep.resolved = { at: e.at, by: e.by, note: e.note ?? '' };
-    else ep.routed = { at: e.at, title: e.title ?? '', result: e.result ?? '', goal: e.goal ?? null, roadmap: e.roadmap ?? null };
+    candidates[0].records.push(e);
   }
-  return { episodes: [...episodes.values()], lines, unattached };
+  const out = [];
+  for (const ep of episodes.values()) {
+    const ordered = ep.records.map((e) => [e, positions.get(e)]).sort(([a, ai], [b, bi]) => (Date.parse(a.at) || 0) - (Date.parse(b.at) || 0) || ai - bi);
+    const view = { key: ep.key, board: ep.board, project: ep.project, routine: ep.routine, count: 0, first_seen: null, last_seen: null, last: null, resolved: null, routed: null };
+    for (const [e] of ordered) {
+      if (e.event === 'observation') {
+        view.count += 1;
+        view.first_seen = view.first_seen ?? e.at;
+        view.last_seen = e.at;
+        view.last = { at: e.at, source: e.source, agent: e.agent ?? null, model: e.model ?? null, confidence: e.confidence ?? null, text: e.text ?? '' };
+        view.routine = e.routine ?? view.routine;
+        view.project = e.project ?? view.project;
+        view.board = e.board ?? view.board;
+        view.resolved = null; // a repeat after the fix reopens the episode; the route below stays and keeps one fix per problem
+      } else if (e.event === 'routed') view.routed = { at: e.at, title: e.title ?? '', result: e.result ?? '', goal: e.goal ?? null, roadmap: e.roadmap ?? null, mandate: e.mandate ?? null };
+      else view.resolved = { at: e.at, by: e.by, note: e.note ?? '' };
+    }
+    out.push(view);
+  }
+  return { episodes: out, lines, unattached };
 }
 
 export function recordObservation(env, entry) {
@@ -586,7 +601,7 @@ function policyCommand(ctx) {
     if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('stdin JSON must be an object');
     const key = String(data.key ?? '');
     const text = clean(data.text, 200);
-    if (!KEY_RE.test(key)) throw new Error(BAD_KEY);
+    if (!KEY_RE.test(key)) throw new Error('the key must be 1-40 characters of letters, digits, . _ -');
     if (!text) throw new Error('text is required');
     const source = lc(data.source ?? 'deterministic');
     if (!['deterministic', 'model'].includes(source)) throw new Error('source must be deterministic or model');
@@ -605,7 +620,7 @@ function policyCommand(ctx) {
   if (sub === 'escalate') {
     const key = args[2];
     if (!key || !str('title')) throw new Error('usage: roadctl policy escalate <key> --title T --goal G | --roadmap R [--check "method: text"] [--routine ID]; routes one recorded observation through the planner check');
-    if (!KEY_RE.test(key)) throw new Error(`${key}: ${BAD_KEY}`);
+    if (!KEY_RE.test(key)) throw new Error(`${key}: the key must be 1-40 characters of letters, digits, . _ -`);
     const board = boardOf();
     const boardId = boardIdOf(board);
     const project = path.basename(board.project);
@@ -627,24 +642,29 @@ function policyCommand(ctx) {
     if (!goal === !roadmap) throw new Error('name exactly one destination: --goal G (a mandate goal) or --roadmap R (a ROADMAP item)');
     const cardId = episodeCardId(ep.routine, key);
     const file = flags.file !== undefined && str('file') ? str('file') : path.join(stateDir(env), 'proposals', episodeProposalName(board, ep.routine, key));
+    // the package is apply-ready (P5.34): the current plan basis when the board has one, and a planner question, so `plan check` and `plan apply`
+    // work on it without editing the JSON — a proposed card cannot be applied without questions (P5.57 review)
+    const mandate = readMandate(board, api);
+    const basis = currentBasis(board, mandate);
+    const destination = goal ? `mandate goal ${goal}` : `ROADMAP ${roadmap}`;
     const pkg = {
       plan: 1, source: 'collab',
-      cards: [{ key: cardId, title: clean(str('title'), 100), goal: clean(str('goal-text') ?? ep.last.text, 200), criteria: [{ id: 'a1', text: clean(str('goal-text') ?? ep.last.text, 200), check: clean(str('check') ?? 'inspect: the observation is resolved and stays resolved', 160) }], kind: 'fix', size: 'S', env: 'Local', role: 'worker', effects: 'board-only: Log lines and proposal files', stop_conditions: 'one attempt; still unresolved after it, stop and ask the owner', ...(goal ? { mandate_goal: goal } : { roadmap }) }],
+      ...(basis ? { basis } : {}),
+      cards: [{ key: cardId, title: clean(str('title'), 100), goal: clean(str('goal-text') ?? ep.last.text, 200), criteria: [{ id: 'a1', text: clean(str('goal-text') ?? ep.last.text, 200), check: clean(str('check') ?? 'inspect: the observation is resolved and stays resolved', 160) }], kind: 'fix', size: 'S', env: 'Local', role: 'worker', effects: 'board-only: Log lines and proposal files', stop_conditions: 'one attempt; still unresolved after it, stop and ask the owner', ...(goal ? { mandate_goal: goal } : { roadmap }), questions: [{ prompt: `Apply the card for observation ${key} of routine ${ep.routine} ("${clean(str('title'), 60)}")?`, recommendation: `${destination} — observation: ${clean(ep.last.text, 120)}` }] }],
     };
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, `${JSON.stringify(pkg, null, 2)}\n`);
-    const mandate = readMandate(board, api);
     const result = checkPlan(pkg, { board, mandate, reg: registryView(api, env) });
     const card = result.cards[0];
     const verdict = card.result === 'in-mandate' ? 'in-mandate: the planner may plan it (owner approval, or a START admission by an approved L3/L4 mandate, still applies)' : card.result === 'proposed' ? 'proposed: out of mandate, it stays a proposal/question for the owner; nothing is applied' : `refused [${card.reasons.map((x) => x.code).join(', ')}]: no card is created`;
-    recordObservation(env, { event: 'routed', at: isoAt(now), board: boardId, project, routine: ep.routine, key, title: pkg.cards[0].title, result: card.result, ...(goal ? { goal } : { roadmap }) });
+    recordObservation(env, { event: 'routed', at: isoAt(now), board: boardId, project, routine: ep.routine, key, title: pkg.cards[0].title, result: card.result, ...(card.result === 'in-mandate' ? { mandate: mandate.hash } : {}), ...(goal ? { goal } : { roadmap }) });
     out(`proposal ${file}\n${key}: ${verdict}${card.result === 'refused' && card.reasons.some((x) => x.code === 'duplicate') ? ' (a duplicate observation never creates a card)' : ''}`);
     return card.result === 'refused' ? 1 : 0;
   }
   if (sub === 'resolve') {
     const key = args[2];
     if (!key || !str('by')) throw new Error('usage: roadctl policy resolve <key> --by AGENT [--mandate] [--note T] [--routine ID]; correction needs authority over this episode or a mandate and spends a development run');
-    if (!KEY_RE.test(key)) throw new Error(`${key}: ${BAD_KEY}`);
+    if (!KEY_RE.test(key)) throw new Error(`${key}: the key must be 1-40 characters of letters, digits, . _ -`);
     const board = boardOf();
     const boardId = boardIdOf(board);
     const project = path.basename(board.project);
@@ -672,15 +692,28 @@ function policyCommand(ctx) {
         if (claimOk || delegateOk) authority = `card ${cardId}`;
       }
     }
+    let mandateWhy = null;
     if (!authority && flags.mandate === true) {
       const m = readMandate(board, api); // a live mandate fits only when this episode was routed in-mandate to a goal of this very mandate
-      if (m?.state === 'approved' && ['L3', 'L4'].includes(m.level) && !m.problems.length && ep.routed?.result === 'in-mandate' && ep.routed?.goal && m.goals.some((g) => g.id === ep.routed.goal)) authority = `mandate ${m.level} (goal ${ep.routed.goal})`;
+      let reg = null, regNote = null;
+      try { reg = api.loadRegistry(env); } catch (e) { regNote = clean(e.message, 120); }
+      const live = m?.state === 'approved' && ['L3', 'L4'].includes(m.level) && !m.problems.length;
+      const covers = live && ep.routed?.result === 'in-mandate' && ep.routed?.mandate === m.hash && ep.routed?.goal && m.goals.some((g) => g.id === ep.routed.goal);
+      // the mandate names no persons: an executor acts under it the way the project admits executors everywhere else — the owner's registry lists
+      // them (the same admission `claim` applies to a delegator). Without a registry nobody is excluded; an unreadable registry admits nobody.
+      const admitted = reg ? Object.hasOwn(reg.agents ?? {}, by) : !regNote;
+      if (live && covers && admitted) authority = `mandate ${m.level} (goal ${ep.routed.goal})`;
+      else mandateWhy = !live ? `the mandate is not a live approved L3/L4 mandate now (state ${m?.state ?? 'none'}, level ${m?.level ?? '?'})`
+        : !covers ? 'the live mandate does not cover the goal this episode was routed to in-mandate'
+        : regNote ? `the registry cannot be read (${regNote}), so the executor cannot be admitted under the mandate`
+        : `${by} is not in the owner's registry (${reg.path}); the mandate names no persons, only a registry-listed executor acts under it`;
     }
     if (!authority) {
-      const why = !ep.routed ? `it was never routed (roadctl policy escalate ${key} routes it first; a card that shares its identity without that route is not this episode's)`
+      const routeWhy = !ep.routed ? `it was never routed (roadctl policy escalate ${key} routes it first; a card that shares its identity without that route is not this episode's)`
         : ep.routed.result === 'refused' ? 'its routing was refused, so no card of this episode exists and a matching id on the board is somebody else\'s'
         : ep.routed.result === 'proposed' ? 'its routing stayed a proposal for the owner, so --mandate does not take it: once the owner applies the proposal, the holder of the applied card resolves it'
-        : 'the live mandate does not cover the goal this episode was routed to';
+        : null;
+      const why = [routeWhy, mandateWhy].filter(Boolean).join('; ') || 'nothing grants authority over this episode';
       throw new Error(`${by} has no authority over ${key}: ${why}. Hold the card of this episode (${cardId}) — a live claim or a delegation to you — or pass --mandate when the problem was routed in-mandate to a goal of the current approved L3/L4 mandate; the routine that observed it resolves nothing`);
     }
     const res = beginRun(env, { kind: 'task', project, id: `policy-${key}`, agent: by, model: null, anchor: null, deadlineMs: now + 1800e3, now, version: api.VERSION });
@@ -715,7 +748,7 @@ export default {
       group: 'Synchronize', effect: 'write', hidden: true,
       owner: { sub: ['set', 'approve', 'override'] }, // P5.57 review: the owner decides these — every call is audited (owner-commands.jsonl), an unattended run is refused
       summary: 'the policy of a routine: preview, set, approve, override, observations, escalate, resolve',
-      purpose: 'The operational policy of a routine obligation (P5.57). preview shows service class, cadence, freshness SLA, hours/night behaviour, effect class and the execution fingerprint; the STALE overdue warning only with an explicit stale_after (a9). set writes the policy keys (the owner decides; they are part of the approval hash). approve records the exact execution contract with optional pre-approved fallbacks, or the separate narrow Act approval with an idempotency key. fallback asks whether an executor may run the routine (only the primary or an approved fallback). begin starts a recorded run as the primary or an approved fallback, under the same gates as run begin, writing expected/actual provenance into the run record. state-check records the fresh current-state check an Act run needs. shadow records a draft run without board writes. override sets an expiring temporary override (pause, snooze, skip-next, run-once, frequency, night, fallback); it never widens permissions, a fallback override names only a pre-approved fallback, and it never lifts a HOLD. observation stores a typed observation with provenance (deterministic or model-classified with confidence, which never becomes permission; a model classification runs only under the user\'s model_when condition); repeats of one stable key update the episode, and episodes are scoped to their board (its real path, so same-basename boards stay distinct), routine and key — a lookup never crosses scopes, a key never contains a double dash. escalate routes one recorded observation through the model-free planner check: in-mandate is planned, a duplicate creates no card, out-of-mandate stays a proposal; the proposal file and the card identity (policy-<board tag>-<routine>--<key>.json, obs-<routine>--<key>) carry the board tag, the routine and the double-dash join, so routine a-b with key c and routine a with key b-c stay different episodes and equal keys on different boards or routines never overwrite each other. resolve corrects an episode; it needs a route of its own — the holder of the card this episode was routed to (obs-<routine>--<key>; a proposed route once the owner applies the proposal), or a live mandate whose goal the route named in-mandate; a refused route and a matching card without a route give no authority, and the observing routine\'s own agent has none by itself — and it records a real development run, refusing without one. Routed and resolution records attach after all observations (file order never decides); a scoped record falls back to the one legacy episode its scope fits, an ambiguous one attaches to nobody, and an unattached resolution refuses further routing or correction of that key, because one fix is counted once.',
+      purpose: 'The operational policy of a routine obligation (P5.57). preview shows service class, cadence, freshness SLA, hours/night behaviour, effect class and the execution fingerprint; the STALE overdue warning only with an explicit stale_after (a9). set writes the policy keys (the owner decides; they are part of the approval hash). approve records the exact execution contract with optional pre-approved fallbacks, or the separate narrow Act approval with an idempotency key. fallback asks whether an executor may run the routine (only the primary or an approved fallback). begin starts a recorded run as the primary or an approved fallback, under the same gates as run begin, writing expected/actual provenance into the run record. state-check records the fresh current-state check an Act run needs. shadow records a draft run without board writes. override sets an expiring temporary override (pause, snooze, skip-next, run-once, frequency, night, fallback); it never widens permissions, a fallback override names only a pre-approved fallback, and it never lifts a HOLD. observation stores a typed observation with provenance (deterministic or model-classified with confidence, which never becomes permission; model_when is free text for the caller to follow; the CLI cannot evaluate it); repeats of one stable key update the episode, and episodes are scoped to their board (its real path, so same-basename boards stay distinct), routine and key — a lookup never crosses scopes. escalate routes one recorded observation through the model-free planner check: in-mandate is planned, a duplicate creates no card, out-of-mandate stays a proposal; the proposal file and the card identity (policy-<board tag>-<pair hash>.json, obs-<pair hash> — the plan_key) hash the serialized routine and key, so routine a- with key b and routine a with key -b never meet, and equal keys on different boards or routines never overwrite each other; the package carries a planner question and the current plan basis when a course exists; plan apply requires that current basis. resolve corrects an episode; it needs a route of its own — the holder of the card this episode was routed to (a proposed route once the owner applies the proposal), or a live mandate whose goal the route named in-mandate, with the executor admitted by the owner\'s registry when one exists (the mandate names no persons; the same admission a claim applies) — and it records a real development run, refusing without one. Records attach to their episode by scope first and replay in the order of their `at` afterwards: an observation after a fix reopens the problem, the route stays, and an unattached resolution refuses further routing or correction of that key, because one fix is counted once.',
       usage: [POLICY_USAGE],
       flags: [['--service S', 'set: critical, standard or background'], ['--stale-after SPAN', 'set: the explicit freshness deadline (30m, 2h, 1d)'], ['--night N', 'set: defer or run (behaviour outside hours)'], ['--effect E', 'set: observe, prepare or act'], ['--model-when TEXT', 'set: the user\'s condition for model analysis of observations'], ['--clear', 'set/override: remove the policy keys or the named override'], ['--act', 'approve: the narrow Act approval instead of the execution contract'], ['--source REF', 'approve --act: where the owner said so'], ['--idempotency KEY', 'approve --act: the idempotency key of the external effect'], ['--fallback "A,M,E"', 'approve/override: one pre-approved fallback AGENT,MODEL,ENV (repeatable for approve)'], ['--fallback-reason R', 'approve: why this fallback exists (provenance)'], ['--agent A / --model M / --env E', 'fallback: the executor to ask about; begin: override the actual context'], ['--as AGENT', 'begin, shadow, state-check: who runs it'], ['--run ID', 'begin: an explicit run id'], ['--kind K', 'override: pause, snooze, skip-next, run-once, frequency, night or fallback'], ['--until ISO / --for SPAN', 'override: the expiry (always required)'], ['--every SPAN', 'override --kind frequency: the temporary minimum interval'], ['--reason R', 'override --kind fallback: why'], ['--by NAME', 'set, approve, override: the owner who decided'], ['--goal G / --roadmap R', 'escalate: the mandate goal or ROADMAP item the problem belongs to'], ['--check TEXT', 'escalate: the checkable criterion (method: text)'], ['--routine ID', 'escalate, resolve: which routine recorded the observation (needed when several routines recorded the same key)'], ['--mandate', 'resolve: act on the current mandate\'s authority'], ['--note T', 'resolve: what was corrected'], ['--json', 'machine-readable output']],
       examples: ['roadctl policy preview mr-status', 'roadctl policy approve mr-status --by NAME --fallback "codex@home-wsl,glm-5,Home-wsl" --fallback-reason reserve', 'roadctl policy begin mr-status --as codex@home-wsl', 'roadctl policy override mr-status --kind night --for 12h --by NAME', 'roadctl policy observation mr-status < obs.json', 'roadctl policy escalate disk-full --title "Free disk on srv-3" --roadmap P4.12'],
