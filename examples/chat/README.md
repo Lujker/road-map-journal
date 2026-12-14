@@ -80,7 +80,9 @@ any saved clarification whose delivery is uncertain.
 ### Interactive terminal and Telegram preferences
 
 With `--personal` and an interactive terminal supporting Python curses, F1 opens help,
-F2 shows the agent, F3 shows progress and F4 shows token usage. Page Up and Page Down
+F2 shows the agent, F3 shows progress, F4 shows token usage and F5 opens routines.
+The terminal distinguishes speakers, prompts and status by color and text.
+Set `NO_COLOR=1` for monochrome. Page Up and Page Down
 scroll the last 100 turns. Ctrl+C requests an interruption. While the agent works,
 the next draft stays in the input field until submitted. A pipe or a Python build
 without curses uses line mode. The draft is local to this process.
@@ -93,6 +95,50 @@ private. Voice requires ffmpeg, the local OpenAI Whisper CLI on PATH and a previ
 downloaded multilingual `~/.cache/whisper/base.pt`. The transcript becomes part of
 the model input. Treat files as untrusted data and check transcriptions before
 sensitive decisions.
+
+### Scheduled checks
+
+Open `/routines` in either channel. Use the Telegram buttons or F5, ↑/↓ and Enter
+with an empty draft in the terminal. Esc hides the menu. Both adapters use the
+same board bound at startup. Browsing and editing call roadctl directly. Only
+personal mode allows changes. Start with a single instruction, for example
+`/routines add 2h Check the latest local build log for errors`. Set
+`RMJ_ROUTINE_PROFILE` to three space-separated values (agent, model, environment)
+in both processes for this shortcut. To choose them explicitly, use
+`/routines new 2h AGENT MODEL ENV Check the latest build log`.
+
+Each change needs the confirmation button or `/routines confirm CODE` within five
+minutes. A new preview replaces the previous one in that conversation. On
+boards configured with `autosync`, confirmation also runs `roadctl save` for
+the board. On other Git boards save changes before scheduling a run.
+
+* Open `/routines show ID` to see the action, status and controls.
+* Edit with `/routines steps ID TEXT`, `/routines every ID 2h` or
+  `/routines hours ID mon-fri 09:00-18:00 tz=Europe/Moscow`.
+  New and changed checks are off until approved with `/routines on ID`.
+* `/routines start` enables the board schedule. A check with no prior run can
+  start on the next wake. `/routines pause` stops future starts across the board.
+  `/routines off ID` disables a single check.
+* Review recent results with `/routines history ID`.
+
+The [user timer](../scheduler/rmj-routines.timer) and
+[service](../scheduler/rmj-routines.service) check one board each minute on
+Linux or WSL. Adjust the project path and environment name for your machine.
+Install both files in `~/.config/systemd/user`, run `systemctl --user daemon-reload`
+and `systemctl --user enable --now rmj-routines.timer`. Check the result with
+`systemctl --user status rmj-routines.service`. The timer requires the current
+roadctl helper. It uses its own launch templates in
+`~/.config/road-map-journal/schedule/road-map-journal/conductor.json`
+outside Git (mode 0600). For example, adapt the agent and absolute path below
+to use the [read-only Codex worker](../scheduler/codex-routine.py).
+
+```json
+{"templates":{"codex@home-wsl":{"argv":["/usr/bin/python3","/absolute/path/to/examples/scheduler/codex-routine.py","{model}"]}}}
+```
+
+This worker lets Codex inspect local files. The runner records a short result
+through `roadctl routine done`. Requests that need more access are escalated.
+The timer never searches the card queue or creates new work.
 
 ### Persistent operation on one computer or VPS
 
@@ -126,9 +172,12 @@ scheduled command `python health_check.py PATH_TO_DB` every two minutes. It exit
 nonzero on an unreadable heartbeat, a failed connection or a poll older than 150 s.
 The Linux timer reports failures in the user service journal.
 For WSL, [watch-wsl.ps1](watch-wsl.ps1) optionally checks the running distribution
-from an interactive Windows scheduled task every two minutes. Save it under
-`%LOCALAPPDATA%\Road-map Journal` and pass `-Distribution NAME` for a different
-distribution. It checks the default paths, leaves a stopped distribution alone,
+from an interactive Windows scheduled task every two minutes. Put it and
+[watch-wsl.vbs](watch-wsl.vbs) in the same private directory, for example
+`%LOCALAPPDATA%\Road-map Journal`. Use `%SystemRoot%\System32\wscript.exe` with
+`//B //NoLogo "C:\absolute path\watch-wsl.vbs"` so Windows hides the console
+before PowerShell starts. The launcher forwards the check's exit code. Set the
+distribution name in the PowerShell script if it differs from Ubuntu-22.04. It checks the default paths, leaves a stopped distribution alone,
 and asks Windows to show a desktop warning on the second consecutive failure.
 Use `-CheckOnly` to test without notifications. Exit 0 means the poll is fresh. The probe runs
 locally, so it cannot report while the whole computer or WSL distribution is off.

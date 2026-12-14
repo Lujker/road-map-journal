@@ -5,11 +5,13 @@ import sqlite3
 from contextlib import closing
 
 from codex_model import MODEL_LABEL
+from routines import panel
 
 
 COMMANDS = {
     'start': 'Как пользоваться личным чатом',
     'help': 'Команды и примеры',
+    'routines': 'Расписание, действия и история',
     'activity': 'Что сейчас делает агент',
     'stop': 'Остановить активную задачу',
     'steer': 'Уточнить активную задачу: /steer текст',
@@ -28,6 +30,8 @@ def quick_reply(engine, conversation, text):
     name = parts[0][1:]
     if name not in COMMANDS:
         return 'Неизвестная команда. Список доступных команд — /help.'
+    if name == 'routines':
+        return panel(engine, conversation, parts[1] if len(parts) > 1 else '')[0]
     if name == 'start':
         return ('Напишите вопрос или задачу своими словами. Например: «Что сейчас происходит с akv-vpn?»\n\n'
                 'Пока агент работает, /activity покажет текущий этап. Чтобы изменить эту задачу, '

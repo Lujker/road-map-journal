@@ -5076,3 +5076,26 @@ test('P5.29 a2: the service has a clone of its own: its commits and the owner\'s
   assert.match(card3(p.a, p), /service line/);
   assert.equal(g(p.a, 'rev-parse', 'HEAD'), g(p.b, 'rev-parse', 'HEAD'), 'the clones agree');
 });
+
+test('routine instructions and owner edit preserve history and hold', LSKIP, () => {
+  const t = tenv();
+  const made = t.bcli(['routine', 'new', 'x1', 'Watch status', '--agent', ME, '--model', RMODEL, '--env', RENV, '--every', '2h', '--steps', 'Read status']);
+  assert.equal(made.status, 0, made.stderr);
+  const file = rfile(t.c.board, 'x1');
+  let text = fs.readFileSync(file, 'utf8');
+  assert.match(text, /## Goal\nGoal: Watch status/);
+  assert.match(text, /1\. Read status/);
+  text = text.replace('enabled: false', 'enabled: true\napproved: owner\napproved_hash: abc\nhold: failure').replace('## Log\n', '## Log\n- history\n');
+  fs.writeFileSync(file, text);
+  const bad = t.bcli(['routine', 'edit', 'x1', '--steps', 'bad\n## Log', '--by', 'owner']);
+  assert.notEqual(bad.status, 0);
+  assert.equal(fs.readFileSync(file, 'utf8'), text);
+  const edit = t.bcli(['routine', 'edit', 'x1', '--every', '3h', '--steps', 'Check status', '--by', 'owner']);
+  assert.equal(edit.status, 0, edit.stderr);
+  text = fs.readFileSync(file, 'utf8');
+  assert.match(text, /every: 3h/);
+  assert.match(text, /enabled: false/);
+  assert.match(text, /hold: failure/);
+  assert.match(text, /## Log\n- history/);
+  assert.doesNotMatch(text, /^approved(?:_hash)?:/m);
+});

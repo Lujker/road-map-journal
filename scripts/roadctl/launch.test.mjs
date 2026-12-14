@@ -119,6 +119,16 @@ test('run-now supports a model-free script routine without a provider probe', FA
   const stub = path.join(r.dir, 'watch.cjs');
   fs.writeFileSync(stub, `const cp=require('child_process'); const r=cp.spawnSync(process.execPath,[${JSON.stringify(SELF)},'routine','done','watch','--as',${JSON.stringify(agent)},'--result','ok','checked','--board',${JSON.stringify(r.board)}],{env:process.env}); process.exit(r.status);`);
   r.writeConductor({ version: 1, templates: { [agent]: { argv: [process.execPath, stub] } }, profiles: {} });
+  const scheduled = (env) => r.ok(['routine', 'run-due', '--env', env, '--board', r.board]);
+  const file = path.join(r.board, 'routines', 'watch.md');
+  const before = fs.readFileSync(file, 'utf8');
+  scheduled('other');
+  assert.equal(fs.readFileSync(file, 'utf8'), before);
+  scheduled('Laptop');
+  const after = fs.readFileSync(file, 'utf8');
+  assert.match(after, /^last_result: ok$/m);
+  scheduled('laptop');
+  assert.equal(fs.readFileSync(file, 'utf8'), after, 'no repeat until the next interval');
   const result = r.roadctl(['routine', 'run-now', 'watch', '--board', r.board]);
   assert.equal(result.status, 0, result.stderr + result.stdout);
   assert.equal(readCalls(r.log, 'claude').length, 0);

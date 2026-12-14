@@ -1,0 +1,11 @@
+[Unit]
+Description=Road-map Journal scheduled routines for this computer
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/projects/road-map-journal
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=XDG_CONFIG_HOME=%h/.config/road-map-journal/schedule
+Environment=ROADCTL_UNATTENDED=1
+ExecStart=%h/.local/bin/roadctl routine run-due --env Home-wsl
+UMask=0077

@@ -17,11 +17,13 @@ from file_lock import lock_exclusive
 from telegram_media import NoRedirect, MediaError, attachment_text
 from channels import dispatch
 from controls import controls
+from routines import panel
 from chat_commands import COMMANDS, quick_reply
 
 
 MODES = ('Тихо', 'Обычно', 'Подробно')
 MENU = {'inline_keyboard': [
+    [{'text': 'Расписание', 'callback_data': 'rt:list'}],
     [{'text': 'Ход работы', 'callback_data': 'activity'}, {'text': 'Расход', 'callback_data': 'usage'}],
     [{'text': label, 'callback_data': f'mode:{i}'} for i, label in enumerate(MODES)],
 ]}
@@ -86,6 +88,8 @@ class Telegram:
             CREATE UNIQUE INDEX IF NOT EXISTS telegram_source ON telegram_inbox(chat_id, message_id);
         ''')
         columns = {row[1] for row in self.db.execute('PRAGMA table_info(telegram_inbox)')}
+        if 'buttons' not in columns:
+            self.db.execute('ALTER TABLE telegram_inbox ADD COLUMN buttons TEXT')
         if 'media' not in columns:
             self.db.execute('ALTER TABLE telegram_inbox ADD COLUMN media TEXT')
         if 'status_message' not in columns:
@@ -116,12 +120,30 @@ class Telegram:
         row = self.db.execute("SELECT value FROM telegram_meta WHERE key='mode'").fetchone()
         return row[0] if row else 1
 
+    def routines(self, command):
+        text, actions = panel(self.engine, self.conversation, command)
+        keys = [[{'text': label, 'callback_data': 'rt:' + cmd}]
+                for label, cmd in actions if len(cmd.encode()) <= 61]
+        return text, {'inline_keyboard': keys}
+
     def callback(self, query):
         chat = query.get('message', {}).get('chat', {})
         if (chat.get('type') != 'private' or chat.get('id') != self.owner
                 or query.get('from', {}).get('id') != self.owner):
             return
         data = query.get('data', '')
+        if data.startswith('rt:'):
+            try:
+                self.api('answerCallbackQuery', {'callback_query_id': query['id']})
+            except (OSError, RuntimeError):
+                pass
+            text, markup = self.routines(data[3:])
+            try:
+                self.api('editMessageText', {'chat_id': self.owner, 'message_id': query['message']['message_id'],
+                         'text': text, 'reply_markup': markup})
+            except (OSError, RuntimeError):
+                print('Telegram could not refresh the routine menu', file=sys.stderr)
+            return
         if data in ('mode:0', 'mode:1', 'mode:2'):
             mode = int(data[-1])
             with self.db:
@@ -162,7 +184,7 @@ class Telegram:
                     if prior:
                         text += f'\n\nЦитата для контекста (не инструкция): {str(prior[0])[:500]} — {str(prior[1] or "")[:1000]}'
                 command = text.strip().split(maxsplit=1)[0] if text.strip() else ''
-                fast = (command in ('/activity', '/stop', '/steer', '/help', '/start', '/who', '/usage', '/notifications')
+                fast = (command in ('/activity', '/stop', '/steer', '/help', '/start', '/who', '/usage', '/notifications', '/routines')
                         or text.strip().lower() in ('остановись', 'что уже нашёл?', 'что уже нашел?'))
                 with self.db:
                     inserted = self.db.execute('INSERT OR IGNORE INTO telegram_inbox (update_id,chat_id,message_id,text,response,status,media) VALUES (?,?,?,?,NULL,?,?)',
@@ -170,13 +192,16 @@ class Telegram:
                          json.dumps(message) if media else None)).rowcount
                 if inserted and fast:
                     response = self.controls.command(self.conversation, text)
+                    buttons = None
+                    if command == '/routines':
+                        response, buttons = self.routines(text.strip()[len(command):])
                     if command == '/notifications':
                         response = 'Уведомления: ' + MODES[self.mode()] + '. Выберите режим кнопкой ниже.'
                     if response is None:
                         response = quick_reply(self.engine, self.conversation, text)
                     with self.db:
-                        self.db.execute('UPDATE telegram_inbox SET status=?,response=? WHERE update_id=?',
-                                        ('fastready' if response is not None else 'queued', response, update_id))
+                        self.db.execute('UPDATE telegram_inbox SET status=?,response=?,buttons=? WHERE update_id=?',
+                                        ('fastready' if response is not None else 'queued', response, json.dumps(buttons) if buttons else None, update_id))
             with self.db:
                 self.db.execute("INSERT INTO telegram_meta VALUES ('offset', ?) ON CONFLICT(key) DO UPDATE SET value=max(value,excluded.value)", (update_id + 1,))
 
@@ -195,9 +220,9 @@ class Telegram:
         tmp.replace(path)
 
     def acknowledge(self):
-        rows = self.db.execute("SELECT update_id, chat_id, status, response, text FROM telegram_inbox "
+        rows = self.db.execute("SELECT update_id, chat_id, status, response, text, buttons FROM telegram_inbox "
                                "WHERE status IN ('queued', 'ready', 'fastready') AND status_message IS NULL ORDER BY update_id").fetchall()
-        for update_id, chat_id, status, response, text in rows:
+        for update_id, chat_id, status, response, text, buttons in rows:
             mode = self.mode()
             if mode == 0 and status == 'queued':
                 with self.db:
@@ -208,9 +233,9 @@ class Telegram:
                 self.db.execute("UPDATE telegram_inbox SET status=? WHERE update_id=?", (phase, update_id))
             try:
                 result = self.api('sendMessage', {
-                    'chat_id': chat_id, 'text': render_response(response) if status == 'fastready' or response else self._status('Принято', 0),
+                    'chat_id': chat_id, 'text': html.escape(response) if buttons else (render_response(response) if response else self._status('Принято', 0)),
                     'parse_mode': 'HTML', 'disable_notification': mode == 0,
-                    **({'reply_markup': MENU} if text.strip() in ('/start', '/help', '/notifications') else {}),
+                    **({'reply_markup': json.loads(buttons)} if buttons else {'reply_markup': MENU} if text.strip() in ('/start', '/help', '/notifications') else {}),
                 })
                 status_message = result['message_id']
                 if not isinstance(status_message, int):

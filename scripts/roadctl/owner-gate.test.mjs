@@ -120,7 +120,7 @@ const OWNER_CALLS = [
   ['mandate', 'approve', '--by', OWNER],
   ['course', 'confirm', 'proposal.json', '--hash', 'x', '--by', OWNER], ['course', 'undo', '--hash', 'x', '--by', OWNER], ['course', 'effect', '--hash', 'x', '--by', OWNER],
   ['milestone', 'continue', 'M-1', '--by', OWNER], ['milestone', 'move', 'M-1', '--to', '2026-12-01', '--by', OWNER], ['milestone', 'done', 'M-1', '--hash', 'x', '--by', OWNER], ['milestone', 'return', 'M-1', '--cards', 'M-1', '--reason', 'x', '--hash', 'x', '--by', OWNER],
-  ['routine', 'on', 'r1', '--by', OWNER, '--source', 'chat'], ['routine', 'off', 'r1', '--by', OWNER], ['routine', 'resume', 'r1'], ['routine', 'promote', 'r1'],
+  ['routine', 'on', 'r1', '--by', OWNER, '--source', 'chat'], ['routine', 'off', 'r1', '--by', OWNER], ['routine', 'resume', 'r1'], ['routine', 'promote', 'r1'], ['routine', 'edit', 'r1', '--every', '2h', '--by', OWNER],
   ['policy', 'set', 'r1', '--service', 'critical', '--by', OWNER], ['policy', 'approve', 'r1', '--by', OWNER], ['policy', 'override', 'r1', '--kind', 'pause', '--for', '30m', '--by', OWNER], // P5.57: the policy commands of the owner
   ['project', 'review', 'on', '--by', OWNER], ['project', 'review', 'off', '--by', OWNER], ['project', 'review', 'decide', 'finding', 'skip', '--by', OWNER],
   ['autonomy', 'on', '--by', OWNER], ['autonomy', 'off'], ['autonomy', 'routines', 'on', '--by', OWNER],
@@ -232,7 +232,7 @@ test('P5.3 a4: docs, help and the skill say the gate is an agreement, not a sand
   const one = spawnSync(process.execPath, [SELF, 'help', 'approve'], { encoding: 'utf8' }).stdout;
   assert.match(one, /Owner only: run it only on the owner's explicit words/);
   assert.match(one, /refused with exit 1/);
-  assert.match(spawnSync(process.execPath, [SELF, 'help', 'routine'], { encoding: 'utf8' }).stdout, /Owner only \(on, off, resume, promote\)/);
+  assert.match(spawnSync(process.execPath, [SELF, 'help', 'routine'], { encoding: 'utf8' }).stdout, /Owner only \(on, off, resume, promote, edit\)/);
   const sec = DOCS.slice(DOCS.indexOf('## Unattended mode and the owner audit'), DOCS.indexOf('## Recurring routines'));
   assert.match(sec, /exit code 1/);
   assert.match(sec, /agreement, not a sandbox/);

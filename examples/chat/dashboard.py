@@ -1,5 +1,6 @@
 """Interactive terminal view of the shared conversation."""
 import json
+import os
 import sqlite3
 from contextlib import closing
 import threading
@@ -11,6 +12,7 @@ from pathlib import Path
 from channels import dispatch
 from chat_commands import quick_reply
 from controls import controls
+from routines import panel
 
 
 def cells(text):
@@ -57,18 +59,49 @@ def snapshot(engine, conversation, now=None):
     return turns, activity, project, health
 
 
+def palette(curses):
+    styles = {'title': curses.A_BOLD, 'status': 0, 'user': curses.A_BOLD,
+              'agent': curses.A_BOLD, 'notice': curses.A_BOLD, 'error': curses.A_BOLD,
+              'help': curses.A_REVERSE, 'input': curses.A_BOLD}
+    mono = styles.copy()
+    if 'NO_COLOR' in os.environ:
+        return styles
+    try:
+        if not curses.has_colors():
+            return styles
+        curses.start_color()
+        curses.use_default_colors()
+        for number, (name, color) in enumerate((('title', curses.COLOR_CYAN),
+                ('status', curses.COLOR_GREEN), ('user', curses.COLOR_BLUE),
+                ('agent', curses.COLOR_MAGENTA), ('notice', curses.COLOR_CYAN),
+                ('error', curses.COLOR_RED), ('input', curses.COLOR_GREEN)), 1):
+            curses.init_pair(number, color, -1)
+            styles[name] |= curses.color_pair(number)
+    except curses.error:
+        return mono
+    return styles
+
+
 def run(engine, conversation):
     import curses
     manager = controls(engine)
-    state = {'working': False, 'notice': '', 'draft': '', 'cursor': 0, 'scroll': 0, 'help': False}
+    state = {'working': False, 'notice': '', 'draft': '', 'cursor': 0, 'scroll': 0, 'help': False, 'error': False, 'actions': []}
+
+    def menu(command):
+        notice, actions = panel(engine, conversation, command)
+        state.update(notice=notice, actions=actions, selected=0, scroll=0, help=False, error=False)
 
     def send(text):
         message = str(uuid.uuid4())
         try:
             result = manager.run('tui', conversation, message, text, f'tui:{message}', dispatch)
+            state['actions'] = []
             state['notice'] = result or ''
+            state['error'] = False
         except Exception:
+            state['actions'] = []
             state['notice'] = 'Обработка прервана. Сверьте состояние перед повтором.'
+            state['error'] = True
         finally:
             state['working'] = False
 
@@ -81,6 +114,7 @@ def run(engine, conversation):
         win.timeout(250)
         win.keypad(True)
         previous = None
+        styles = palette(curses)
         shortcuts = {curses.KEY_F2: '/who', curses.KEY_F3: '/activity', curses.KEY_F4: '/usage'}
         while True:
             height, width = win.getmaxyx()
@@ -92,8 +126,8 @@ def run(engine, conversation):
                     except curses.error:
                         pass
             turns, activity, project, telegram = snapshot(engine, conversation)
-            line(0, f' Личный чат  ·  проект: {project}', curses.A_BOLD)
-            line(1, f' Агент: {activity}  |  Telegram: {telegram}')
+            line(0, f' Личный чат  ·  проект: {project}', styles['title'])
+            line(1, f' Агент: {activity}  |  Telegram: {telegram}', styles['status' if telegram.startswith('в сети') else 'error'])
             if previous != (width, turns):
                 previous = (width, turns)
                 history = []
@@ -101,29 +135,34 @@ def run(engine, conversation):
                     for label, content in ((f'Вы · {channel}', text), ('Агент', response)):
                         if content is None:
                             continue
-                        history.append(label + ':')
+                        history.append((label + ':', styles['user' if label.startswith('Вы ·') else 'agent']))
                         for part in str(content).splitlines() or ['']:
-                            history.extend('  ' + item for item in wrap(part, max(1, width - 3)))
-                        history.append('')
+                            history.extend(('  ' + item, 0) for item in wrap(part, max(1, width - 3)))
+                        history.append(('', 0))
             lines = history.copy()
             if state['notice'] and (not turns or state['notice'] != turns[-1][-1]):
                 for part in state['notice'].splitlines():
-                    lines.extend(wrap(part, max(1, width - 2)))
+                    lines.extend((item, styles['error' if state['error'] else 'notice']) for item in wrap(part, max(1, width - 2)))
             if state['help']:
-                lines += ['Помощь:', 'Enter — отправить · Ctrl+C — остановить агента',
-                          'PgUp/PgDn — история · F1 — помощь · Ctrl+D — выход',
-                          'Стрелки, Home, End, Backspace и Delete редактируют ввод.']
+                lines += [(text, styles['notice']) for text in ('Помощь:', 'Enter — отправить · Ctrl+C — остановить агента',
+                          'PgUp/PgDn — история · F1 — помощь · F5 — расписание · Ctrl+D — выход',
+                          'Стрелки, Home, End, Backspace и Delete редактируют ввод.')]
             available = max(0, height - 5)
             end = max(0, len(lines) - state['scroll'])
-            for y, text in enumerate(lines[max(0, end - available):end], 2):
-                line(y, text)
-            line(height - 3, 'F1 помощь · F2 агент · F3 ход · F4 токены · PgUp/PgDn история · Ctrl+C стоп · Ctrl+D выход', curses.A_REVERSE)
-            line(height - 2, '─' * max(0, width - 1))
+            for y, (text, style) in enumerate(lines[max(0, end - available):end], 2):
+                line(y, text, style)
+            line(height - 3, 'F1 помощь · F2 агент · F3 ход · F4 токены · F5 рутины · PgUp/PgDn история · Ctrl+C стоп · Ctrl+D выход', styles['help'])
+            actions = state['actions']
+            if actions:
+                i = state['selected']
+                line(height - 2, f'↑↓ {i + 1}/{len(actions)} · {actions[i][0]} · Enter выбрать · Esc закрыть', styles['title'])
+            else:
+                line(height - 2, '─' * max(0, width - 1))
             draft, cursor = state['draft'], state['cursor']
             start = cursor
             while start and cells(draft[start - 1:cursor]) <= max(1, width - 4):
                 start -= 1
-            line(height - 1, '> ' + draft[start:])
+            line(height - 1, '> ' + draft[start:], styles['input'])
             try:
                 win.move(height - 1, min(width - 1, 2 + cells(draft[start:cursor])))
                 win.refresh()
@@ -135,13 +174,20 @@ def run(engine, conversation):
             if key == '\x04':
                 if state['working']:
                     state['notice'] = 'Агент работает. Сначала остановите его и дождитесь завершения.'
+                    state['error'] = True
                     continue
                 break
             if key == '\x03':
-                state['notice'] = manager.command(conversation, '/stop')
+                state.update(actions=[], notice=manager.command(conversation, '/stop'))
+            elif key == curses.KEY_F5:
+                menu('')
+            elif actions and key == '\x1b':
+                state.update(actions=[], notice='', scroll=0)
+            elif actions and key in (curses.KEY_UP, curses.KEY_DOWN):
+                state['selected'] = (i + (1 if key == curses.KEY_DOWN else -1)) % len(actions)
             elif key in shortcuts:
                 action = shortcuts[key]
-                state.update(scroll=0, help=False, notice=manager.command(conversation, action) or quick_reply(engine, conversation, action))
+                state.update(actions=[], scroll=0, help=False, error=False, notice=manager.command(conversation, action) or quick_reply(engine, conversation, action))
             elif key == curses.KEY_F1:
                 state['scroll'] = 0
                 state['help'] = not state['help']
@@ -165,14 +211,26 @@ def run(engine, conversation):
                 state['draft'] = draft[:cursor] + draft[cursor + 1:]
             elif key in ('\n', '\r', curses.KEY_ENTER):
                 if not draft.strip():
+                    if actions:
+                        command = actions[i][1]
+                        menu(command)
+                        if command == 'add':
+                            state['draft'] = '/routines add '
+                            state['cursor'] = len(state['draft'])
                     continue
+                parts = draft.strip().split(maxsplit=1)
+                if parts[0] == '/routines':
+                    menu(parts[1] if len(parts) == 2 else '')
+                    state.update(draft='', cursor=0)
+                    continue
+                state['actions'] = []
                 result = manager.command(conversation, draft)
                 if result is None:
                     result = quick_reply(engine, conversation, draft)
                 if result is None and state['working']:
-                    state.update(scroll=0, notice='Агент занят. Текст остался во вводе. Для уточнения — /steer текст.')
+                    state.update(scroll=0, error=True, notice='Агент занят. Текст остался во вводе. Для уточнения — /steer текст.')
                     continue
-                state.update(draft='', cursor=0, scroll=0, notice='', help=False)
+                state.update(draft='', cursor=0, scroll=0, notice='', help=False, error=False)
                 if result is not None:
                     state['notice'] = result
                 else:

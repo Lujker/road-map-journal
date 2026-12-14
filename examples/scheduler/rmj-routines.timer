@@ -1,0 +1,10 @@
+[Unit]
+Description=Check the local routine schedule once a minute
+
+[Timer]
+OnActiveSec=1min
+OnUnitInactiveSec=1min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
