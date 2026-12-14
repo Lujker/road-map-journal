@@ -1,0 +1,19 @@
+[Unit]
+Description=Road-map Journal personal Telegram chat
+After=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=4
+
+[Service]
+WorkingDirectory=%h/projects/road-map-journal
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+LoadCredential=token:%h/.config/road-map-journal/telegram/token
+LoadCredential=owner:%h/.config/road-map-journal/telegram/owner
+ExecStart=/usr/bin/python3 examples/chat/client.py --personal --project %h/projects/road-map-journal --db %h/.local/state/road-map-journal/personal/chat.sqlite telegram
+UMask=0077
+Restart=on-failure
+RestartSec=30
+RestartPreventExitStatus=243 78
+
+[Install]
+WantedBy=default.target

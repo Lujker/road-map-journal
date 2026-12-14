@@ -56,8 +56,10 @@ class ConversationTest(unittest.TestCase):
             self.assertEqual(len(engine._road('list')), 1)
             second = json.loads(run('tui', 5, propose('W-5', 4), {'action': 'confirm'}))['id']
             note = {'action': 'propose_instruction', 'assignment_id': first, 'note': 'Only UTF-8'}
-            self.assertIn('Укажите ID', run('telegram', 6, first + ' ' + second, note))
-            proposal = run('telegram', 7, first + ' Only UTF-8', note)
+            self.assertIn('К какой работе', run('telegram', 6, first + ' ' + second, note))
+            self.assertIn('К какой работе', run('telegram', 60, 'Read W-3 и Read W-5', note))
+            proposal = run('telegram', 7, 'Для Read W-3 только UTF-8', note)
+            self.assertIn('Read W-3', proposal)
             reply = 'подтверждаю ' + proposal.rsplit(' ', 1)[-1]
             saved = run('telegram', 8, reply, {'action': 'confirm'})
             self.assertEqual(engine.handle('telegram', 'owner', '8', reply, 'telegram:8'), saved)
@@ -68,7 +70,7 @@ class ConversationTest(unittest.TestCase):
             self.assertIn('telegram:7', summary)
             self.assertIn('telegram:8', summary)
             self.assertIn('не подтверждено', summary)
-            self.assertEqual(sqlite3.connect(db).execute('SELECT count(*) FROM turns').fetchone()[0], 9)
+            self.assertEqual(sqlite3.connect(db).execute('SELECT count(*) FROM turns').fetchone()[0], 10)
             decision = engine.handle('tui', 'owner', '10', '/source telegram:8', 'tui:10')
             self.assertIn(reply, decision)
             self.assertIn(first, decision)

@@ -89,6 +89,24 @@ function rig({ git = true, registry = true, extraFakes = {}, fakeNames, env: ext
 
 // ---------------------------------------------------------------- a1: read only
 
+test('Telegram health is optional, read-only and warns independently for unknown outcomes', () => {
+  const r = rig({ git: false });
+  const file = path.join(r.env.XDG_STATE_HOME, 'road-map-journal', 'personal', 'chat.sqlite.telegram-health.json');
+  assert.equal(r.json(['doctor']).by('telegram-health').status, 'skip');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const now = Date.parse(r.env.ROADCTL_NOW) / 1000;
+  const health = { last_poll: now, unknown: 0, pending: 2, state: 'online' };
+  const check = (data) => { fs.writeFileSync(file, typeof data === 'string' ? data : JSON.stringify(data)); const before = fs.readFileSync(file, 'utf8'); const result = r.json(['doctor']); assert.equal(fs.readFileSync(file, 'utf8'), before); return result; };
+  assert.equal(check(health).by('telegram-health').status, 'ok');
+  assert.equal(check({ ...health, last_poll: now - 150 }).by('telegram-health').status, 'ok');
+  assert.equal(check({ ...health, last_poll: now - 151 }).by('telegram-health').status, 'warn');
+  for (const state of ['starting', 'retrying', 'error']) assert.equal(check({ ...health, state }).by('telegram-health').status, 'warn');
+  for (const data of ['{', { ...health, last_poll: now + 60 }, { ...health, last_poll: null }, { ...health, unknown: -1 }, { ...health, pending: '1' }]) assert.equal(check(data).by('telegram-health').status, 'warn');
+  const unknown = check({ ...health, unknown: 1 });
+  assert.equal(unknown.by('telegram-health').status, 'ok');
+  assert.equal(unknown.by('telegram-unknown').status, 'warn');
+});
+
 test('a1: doctor changes nothing: a snapshot of the whole machine (boards, repositories, installed copy, state) is identical before and after, with --online and ssh', FAKES_SKIP, () => {
   const sshStub = 'while [ "$1" = "-o" ]; do shift 2; done; [ "$1" = "--" ] && shift; shift; exec sh -c "$*"';
   const r = rig({ extraFakes: { ssh: sshStub, 'wsl.exe': 'exec sh -c "$4"' }, env: { WSL_DISTRO_NAME: 'test', ROADCTL_RUN_ID: 'r1' } });
@@ -512,12 +530,12 @@ test('P5.50 a2: launcher — doctor names the roadctl a non-interactive shell fi
   const env = { PATH: `${bin}${path.delimiter}${r.env.PATH}` };
   const d = r.json(['doctor'], { env }).by('launcher');
   assert.equal(d.status, 'ok');
-  assert.match(d.detail, /roadctl in PATH is .*\.local[\\/]bin[\\/]roadctl -> .*roadctl\.mjs \(version \d+\.\d+\.\d+, sha [0-9a-f]+, the installed copy\)/);
+  assert.match(d.detail, /roadctl in PATH is .*\.local[\\/]bin[\\/]roadctl -> .*roadctl\.mjs \(version \d+\.\d+\.\d+(?:-rc\d+)?, sha [0-9a-f]+, the installed copy\)/);
   // the older launcher form (before P5.47) names the helper in HELPER, not in an exec line: still read
   fs.writeFileSync(path.join(bin, 'roadctl'), '#!/bin/sh\nHELPER="${ROADCTL_HELPER:-$HOME/.local/share/road-map-journal/roadctl.mjs}"\nexec "$HELPER" "$@"\n', { mode: 0o755 });
   const older = r.json(['doctor'], { env }).by('launcher');
   assert.equal(older.status, 'ok');
-  assert.match(older.detail, /-> .*roadctl\.mjs \(version \d+\.\d+\.\d+, sha [0-9a-f]+, the installed copy\)/);
+  assert.match(older.detail, /-> .*roadctl\.mjs \(version \d+\.\d+\.\d+(?:-rc\d+)?, sha [0-9a-f]+, the installed copy\)/);
   fs.rmSync(r.installedFile('roadctl.mjs'));
   const gone = r.json(['doctor'], { env }).by('launcher');
   assert.equal(gone.status, 'fail');
@@ -548,9 +566,12 @@ test('P5.47 a3: skill — a missing installed skill is a warning with the instal
   assert.equal(r.json(['doctor']).by('skill').status, 'warn');
   assert.match(r.json(['doctor']).by('skill').hint, /npx skills add/);
   fs.mkdirSync(path.join(r.home, '.agents', 'skills', 'road-map-journal'), { recursive: true });
-  fs.writeFileSync(path.join(r.home, '.agents', 'skills', 'road-map-journal', 'SKILL.md'), '---\nname: road-map-journal\nmetadata:\n  version: "0.4.3"\n---\n');
-  assert.equal(r.json(['doctor']).by('skill').status, 'ok');
-  assert.match(r.json(['doctor']).by('skill').detail, /skill road-map-journal 0\.4\.3/);
+  const skill = path.join(scripts, '..', 'skills', 'road-map-journal', 'SKILL.md');
+  fs.copyFileSync(skill, path.join(r.home, '.agents', 'skills', 'road-map-journal', 'SKILL.md'));
+  const version = fs.readFileSync(skill, 'utf8').match(/^  version: "([^"]+)"/m)[1];
+  const installed = r.json(['doctor']).by('skill');
+  assert.equal(installed.status, 'ok');
+  assert.ok(installed.detail.includes(`skill road-map-journal ${version}`));
 });
 
 test('routines: an enabled routine that cannot run, or that names an agent missing from the registry, is a warning; consistent ones are ok', () => {
@@ -606,7 +627,7 @@ test('a6: roadctl --version prints the version and the sha of the copy; `roadctl
   const v = r.run(['--version']);
   assert.equal(v.status, 0, v.stderr);
   assert.equal(v.stdout, `roadctl ${rc.VERSION} sha:${fingerprint(scripts).short}\n`);
-  assert.match(v.stdout, /^roadctl \d+\.\d+\.\d+ sha:[0-9a-f]{12}\n$/);
+  assert.match(v.stdout, /^roadctl \d+\.\d+\.\d+(?:-rc\d+)? sha:[0-9a-f]{12}\n$/);
   assert.equal(r.run(['version']).stdout, `${rc.VERSION}\n`);
   // an installed copy reports its own sha, the same number doctor shows
   r.install();

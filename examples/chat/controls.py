@@ -1,18 +1,19 @@
 """Durable controls for a running personal conversation turn."""
-import fcntl
 import hashlib
 import sqlite3
+from contextlib import closing
 import threading
 import time
 import uuid
 
+from file_lock import lock_exclusive
 from codex_model import CodexCancelled
 
 
 class Controls:
     def __init__(self, engine):
         self.engine = engine
-        with sqlite3.connect(engine.db) as db:
+        with closing(sqlite3.connect(engine.db)) as db, db:
             db.execute('''CREATE TABLE IF NOT EXISTS chat_activity (
                 conversation TEXT PRIMARY KEY, state TEXT, request TEXT, progress TEXT,
                 started REAL, steer TEXT)''')
@@ -26,7 +27,7 @@ class Controls:
     def _running(self, conversation):
         with open(self._lock_path(conversation), 'a') as lock:
             try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock_exclusive(lock, blocking=False)
                 return False
             except BlockingIOError:
                 return True
@@ -37,7 +38,7 @@ class Controls:
             command = '/stop' if text.strip().lower() == 'остановись' else '/activity'
         if command not in ('/activity', '/stop', '/steer'):
             return None
-        with sqlite3.connect(self.engine.db, timeout=30) as db:
+        with closing(sqlite3.connect(self.engine.db, timeout=30)) as db, db:
             db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT state,progress,started,steer FROM chat_activity WHERE conversation=?', (conversation,)).fetchone()
             if row and row[0] in ('running', 'continuing', 'stopping', 'steering') and not self._running(conversation):
@@ -70,20 +71,20 @@ class Controls:
 
     def run(self, channel, conversation, message_id, text, source, dispatch):
         with open(self._lock_path(conversation), 'a') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            lock_exclusive(lock)
             return self._run(channel, conversation, message_id, text, source, dispatch)
 
     def _run(self, channel, conversation, message_id, text, source, dispatch):
         model = getattr(self.engine, 'model', None)
         if not getattr(model, 'personal', False) or text.strip().startswith('/'):
             return dispatch(self.engine, channel, conversation, message_id, text, source)
-        with sqlite3.connect(self.engine.db, timeout=30) as db:
+        with closing(sqlite3.connect(self.engine.db, timeout=30)) as db, db:
             existing = db.execute('SELECT 1 FROM turns WHERE conversation=? AND channel=? AND message=?', (conversation, channel, message_id)).fetchone()
         if existing:
             return dispatch(self.engine, channel, conversation, message_id, text, source)
         cancel = threading.Event()
         done = threading.Event()
-        with sqlite3.connect(self.engine.db, timeout=30) as db:
+        with closing(sqlite3.connect(self.engine.db, timeout=30)) as db, db:
             db.execute('''INSERT OR REPLACE INTO chat_interrupted
                           SELECT conversation,request,progress,steer FROM chat_activity
                           WHERE conversation=? AND (state!='finished' OR steer IS NOT NULL)''', (conversation,))
@@ -91,13 +92,13 @@ class Controls:
                        (conversation, 'running', text, 'Запрос получен', time.time()))
         previous = getattr(self.engine, 'progress', None)
         def progress(label):
-            with sqlite3.connect(self.engine.db, timeout=30) as db:
+            with closing(sqlite3.connect(self.engine.db, timeout=30)) as db, db:
                 db.execute('UPDATE chat_activity SET progress=? WHERE conversation=?', (str(label), conversation))
             if previous:
                 previous(label)
         def watch():
             while not done.wait(.2):
-                with sqlite3.connect(self.engine.db, timeout=30) as db:
+                with closing(sqlite3.connect(self.engine.db, timeout=30)) as db, db:
                     row = db.execute('SELECT state FROM chat_activity WHERE conversation=?', (conversation,)).fetchone()
                 if row and row[0] in ('stopping', 'steering'):
                     cancel.set()
@@ -114,7 +115,7 @@ class Controls:
             while True:
                 try:
                     response = dispatch(self.engine, channel, conversation, message_id, text, source)
-                    with sqlite3.connect(self.engine.db, timeout=30) as db:
+                    with closing(sqlite3.connect(self.engine.db, timeout=30)) as db, db:
                         db.execute('BEGIN IMMEDIATE')
                         state, note = db.execute('SELECT state,steer FROM chat_activity WHERE conversation=?', (conversation,)).fetchone()
                         if state == 'steering':
@@ -129,7 +130,7 @@ class Controls:
                     finished = True
                     return response
                 except CodexCancelled:
-                    with sqlite3.connect(self.engine.db, timeout=30) as db:
+                    with closing(sqlite3.connect(self.engine.db, timeout=30)) as db, db:
                         db.execute("UPDATE turns SET response=? WHERE conversation=? AND channel=? AND message=? AND response IS NULL",
                                    ('Вызов прерван по запросу владельца; результат и побочные действия требуют проверки.', conversation, channel, message_id))
                         row = db.execute('SELECT request,progress,steer FROM chat_activity WHERE conversation=?', (conversation,)).fetchone()
@@ -149,7 +150,7 @@ class Controls:
             model.cancel_event = None
             model.progress = old_model_progress
             self.engine.progress = previous
-            with sqlite3.connect(self.engine.db, timeout=30) as db:
+            with closing(sqlite3.connect(self.engine.db, timeout=30)) as db, db:
                 db.execute("UPDATE chat_activity SET state=? WHERE conversation=?", ('finished' if finished else 'interrupted', conversation))
 
 

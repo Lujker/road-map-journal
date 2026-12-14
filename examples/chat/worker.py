@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import sqlite3
+from contextlib import closing
 import subprocess
 import sys
 import time
@@ -17,7 +18,7 @@ CLI = Path(__file__).resolve().parents[2] / 'scripts' / 'roadctl.mjs'
 
 def bind_project(db, project):
     project = str(Path(project).resolve())
-    with sqlite3.connect(db) as c:
+    with closing(sqlite3.connect(db)) as c, c:
         c.execute('CREATE TABLE IF NOT EXISTS chat_project (id INTEGER PRIMARY KEY CHECK(id=1), project TEXT NOT NULL)')
         c.execute('INSERT OR IGNORE INTO chat_project VALUES (1, ?)', (project,))
         if c.execute('SELECT project FROM chat_project').fetchone()[0] != project:
@@ -26,7 +27,7 @@ def bind_project(db, project):
 
 
 def status(db, assignment_id):
-    with sqlite3.connect(db) as c:
+    with closing(sqlite3.connect(db)) as c, c:
         c.execute('CREATE TABLE IF NOT EXISTS worker_receipts (assignment TEXT, run TEXT, source TEXT, instruction TEXT, result TEXT, basis TEXT, PRIMARY KEY (assignment, run, source))')
         rows = c.execute('SELECT run,source,instruction,result,basis FROM worker_receipts WHERE assignment=? ORDER BY rowid', (assignment_id,)).fetchall()
     return [dict(zip(('run', 'source', 'instruction', 'result', 'basis'), row)) for row in rows]
@@ -49,7 +50,7 @@ def execute(db, project, assignment_id, prompt, run_id, invoke=None):
         else:
             raise ValueError('no assignment-bound supervisor start for this run')
     status(db, assignment_id)
-    with sqlite3.connect(db, timeout=30) as c:
+    with closing(sqlite3.connect(db, timeout=30)) as c, c:
         c.execute('CREATE TABLE IF NOT EXISTS worker_jobs (assignment TEXT, run TEXT, response TEXT, PRIMARY KEY (assignment, run))')
         row = c.execute('SELECT response FROM worker_jobs WHERE assignment=? AND run=?', (assignment_id, run_id)).fetchone()
         if row:
@@ -72,7 +73,7 @@ def execute(db, project, assignment_id, prompt, run_id, invoke=None):
     if invoke is None:
         def invoke(message):
             return subprocess.run(['dsh', '--profile', 'headless', '-'], cwd=project, input=message, text=True, capture_output=True, check=True).stdout
-    with sqlite3.connect(db, timeout=30) as c:
+    with closing(sqlite3.connect(db, timeout=30)) as c, c:
         c.execute('BEGIN IMMEDIATE')
         row = c.execute('SELECT response FROM worker_jobs WHERE assignment=? AND run=?', (assignment_id, run_id)).fetchone()
         if row:
@@ -87,7 +88,7 @@ At the end, output only JSON with keys received_source, result, basis. received_
     source = instruction['source'] if instruction else ''
     if answer.get('received_source') != (source or None) or not all(isinstance(answer.get(k), str) and answer[k].strip() for k in ('result', 'basis')):
         raise ValueError('worker response lacks exact instruction acknowledgement or result evidence')
-    with sqlite3.connect(db) as c:
+    with closing(sqlite3.connect(db)) as c, c:
         c.execute('INSERT INTO worker_receipts VALUES (?,?,?,?,?,?)', (assignment_id, run_id, source, instruction['text'] if instruction else '', answer['result'], answer['basis']))
         c.execute('UPDATE worker_jobs SET response=? WHERE assignment=? AND run=?', (json.dumps(answer, ensure_ascii=False), assignment_id, run_id))
     return answer

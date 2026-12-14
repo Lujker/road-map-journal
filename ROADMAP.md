@@ -4,6 +4,8 @@ The project's current development plan, not a promise of delivery dates. Evidenc
 
 ## Current state
 
+**2026-12-14 · Owner chat and availability.** Run each bot entirely on its computer or entirely on a VPS. The current deployment uses the computer. The owner describes work conversationally. The model maintains plans, cards and queues under the existing approval rules. Keep progress, interruption, clarification and confirmation accessible across channels. The Telegram and interactive terminal previews come first, followed by VK. The full portfolio view, web integration and hybrid dispatch remain future work. Discuss wake schedules and recurring checklists before enabling them.
+
 **2026-12-08 · Stage 4, always on.** The owner completed the design review. One bot per machine serves its projects, including on an intermittently available PC. The first release prioritizes visible work, reliable session takeover and durable project reviews through roadctl and the skill. Stage 3 and the bounded conductor, shift pacing and portfolio selection are complete. RC and pilot acceptance remain open.
 
 The portable skill, documentation in English and Russian, an update script and proposed evaluation scenarios are published. Installation, discovery and explicitly requested skill use were checked on several hosts; automatic activation, behavior on long-running projects and independent user feedback remain open.

@@ -1,14 +1,15 @@
 """Durable conversation turns shared by local chat adapters."""
-import fcntl
 import hashlib
 import platform
 import os
 import json
 import re
 import sqlite3
+from contextlib import closing
 import subprocess
 import tempfile
 
+from file_lock import lock_exclusive
 from codex_model import AGENT, EFFORT, MODEL, MODEL_LABEL, CodexModel
 from continuity import prepare
 from host_capabilities import host_capabilities
@@ -23,7 +24,7 @@ class Engine:
         bind_project(self.db, self.project)
         self.progress = lambda stage: None
         self.cli = Path(__file__).resolve().parents[2] / 'scripts' / 'roadctl.mjs'
-        with sqlite3.connect(self.db) as c:
+        with closing(sqlite3.connect(self.db)) as c, c:
             c.executescript('''CREATE TABLE IF NOT EXISTS turns (conversation TEXT, channel TEXT, message TEXT, input TEXT, source TEXT, response TEXT, PRIMARY KEY(conversation,channel,message));
             CREATE TABLE IF NOT EXISTS sessions (conversation TEXT PRIMARY KEY, native TEXT, pending TEXT);
             CREATE TABLE IF NOT EXISTS decisions (conversation TEXT, proposal TEXT, assignment TEXT, source TEXT, PRIMARY KEY(conversation, proposal));
@@ -156,11 +157,11 @@ class Engine:
 
     def handle(self, channel, conversation_id, message_id, text, source, *, commands=False):
         with open(self.db + '.lock', 'a') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            lock_exclusive(lock)
             return self._handle(channel, conversation_id, message_id, text, source, commands)
 
     def _handle(self, channel, conversation_id, message_id, text, source, commands):
-        with sqlite3.connect(self.db, timeout=30) as c:
+        with closing(sqlite3.connect(self.db, timeout=30)) as c, c:
             c.execute('BEGIN IMMEDIATE')
             row = c.execute('SELECT input,source,response FROM turns WHERE conversation=? AND channel=? AND message=?', (conversation_id, channel, message_id)).fetchone()
             if row:
@@ -212,23 +213,16 @@ class Engine:
             rotation = None
             audit = None
             previous_native = native
-            selected_instruction = commands and text.startswith('/clarify ')
             if text.strip().split(maxsplit=1)[:1] == ['/status']:
                 result = {'action': 'project_status', 'project': text.strip()[7:].strip()}
             elif text.strip().split(maxsplit=1)[:1] == ['/card']:
                 result = {'action': 'card_details', 'card': text.strip()[5:].strip()}
-            elif selected_instruction:
-                selected = c.execute('SELECT assignment FROM chat_selection WHERE project=? AND conversation=?', (self.project, conversation_id)).fetchone()
-                result = ({'action': 'propose_instruction', 'assignment_id': selected[0], 'note': text[len('/clarify '):].strip()}
-                          if selected else {'action': 'reply', 'reply': 'Выберите поручение через /use.'})
             elif re.fullmatch(r'(?:confirm|подтверждаю) [0-9a-f]{8}', text.strip().lower()):
                 result = {'action': 'confirm'}
             else:
-                selected = c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='chat_selection'").fetchone()
-                selected = c.execute('SELECT assignment FROM chat_selection WHERE project=? AND conversation=?', (self.project, conversation_id)).fetchone() if selected else None
                 model_context = {'history': history, 'pending': pending, 'source': source, 'channel': channel,
                                  'assignments': assignments, 'project': current_project, 'card': current_card,
-                                 'selected_assignment': selected[0] if selected else None, 'reads': []}
+                                 'reads': []}
                 model_context['runtime'] = {
                     'role': 'Road-map Journal owner chat', 'harness': AGENT, 'model': MODEL, 'effort': EFFORT,
                     'host': platform.node(), 'os': platform.system(), 'kernel': platform.release(),
@@ -307,11 +301,11 @@ class Engine:
                         else:
                             value = 'Поручения доступны только для подключённого проекта.'
                     elif action == 'show':
-                        target = result.get('assignment_id') or (selected[0] if selected else None)
+                        target = result.get('assignment_id')
                         known = any(item['id'] == target for item in (assignments or []))
                         if current_project and current_project != Path(self.project).name:
                             value = 'Поручения доступны только для подключённого проекта.'
-                        elif target and (target in text or (selected and target == selected[0]) or known):
+                        elif target and (target in text or known):
                             try:
                                 value = self._describe(self._road('show', target))
                             except (OSError, subprocess.SubprocessError, ValueError, KeyError):
@@ -344,11 +338,16 @@ class Engine:
                     item = {key: raw[key] for key in ('outcome', 'executor', 'completion', 'cards', 'stage') if key in raw}
                     item['instruction'] = {'text': item['outcome'], 'source': source}
                     pending = {'kind': 'assignment', 'item': item}
-                elif not selected_instruction and set(re.findall(r'(?<![\w-])a-[0-9a-f]{32}(?![\w-])', text)) != {result['assignment_id']}:
-                    pending = None
-                    response = 'Укажите ID поручения для уточнения.'
                 else:
-                    pending = {'kind': 'instruction', 'assignment_id': result['assignment_id'], 'note': result['note'], 'source': source}
+                    targets = set(re.findall(r'(?<![\w-])a-[0-9a-f]{32}(?![\w-])', text))
+                    if not targets:
+                        targets = {a['id'] for a in assignments or [] if a.get('outcome')
+                                   and a['outcome'].casefold() in text.casefold()}
+                    if targets == {result['assignment_id']}:
+                        pending = {'kind': 'instruction', 'assignment_id': result['assignment_id'], 'note': result['note'], 'source': source}
+                    else:
+                        pending = None
+                        response = 'К какой работе относится уточнение? Назовите её своими словами.'
                 if pending:
                     pending['token'] = hashlib.sha256((conversation_id + '\0' + channel + '\0' + message_id).encode()).hexdigest()[:8]
                     if pending['kind'] == 'assignment':
@@ -384,10 +383,10 @@ class Engine:
                 else:
                     item = pending['item']
                     # roadctl derives its stable ID from the proposal and source.
-                    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8') as f:
-                        json.dump(item, f, ensure_ascii=False)
-                        f.flush()
-                        saved = self._road('save', f.name, '--by', 'owner')
+                    with tempfile.TemporaryDirectory() as directory:
+                        proposal = Path(directory) / 'proposal.json'
+                        proposal.write_text(json.dumps(item, ensure_ascii=False), encoding='utf-8')
+                        saved = self._road('save', str(proposal), '--by', 'owner')
                 c.execute('INSERT OR IGNORE INTO decisions VALUES (?, ?, ?, ?)',
                           (conversation_id, pending['token'], saved['id'], source))
                 if commands:

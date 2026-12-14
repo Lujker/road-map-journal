@@ -37,12 +37,11 @@ A channel adapter exports `run(engine, conversation)` and registers that functio
 transport. Pass each turn to `channels.dispatch` with a channel name, stable message
 ID and source. Assignment changes and confirmation stay in the shared engine.
 
-1. Ask a free question or describe a task. Give the existing card ID, executor, expected outcome and completion condition when asked. Inspect the proposal and confirm as directed.
-2. Keep the returned assignment ID. In the other interface, ask for the result for that ID. A saved assignment, an acknowledgement by the executor, a supervisor start and a worker result are separate records.
-3. Restart either interface with the same arguments. To clarify one of two assignments, select it from the list, then send the new instruction with `/clarify TEXT`. Check the displayed target and confirm. Open the assignment again to see which instruction the worker actually received. Enter `/source REF` in either interface to open the original owner turn or its confirmation in this conversation.
-4. To inspect an interrupted Telegram reply, run `python3 examples/chat/client.py --project "$project" --db "$db" status`. A send with an unknown outcome is recorded for reconciliation. Replaying a processed incoming update does not repeat the turn.
-
-The board holds the assignment and instruction sources. The local database binds channels to the native Codex session and holds transport receipts. Use ordinary roadctl admission for worker starts. Access to the owner's chat does not change approvals, claims, working hours or capacity.
+Ask questions and describe tasks in ordinary text. Use `/source REF` to open an
+original owner turn in this conversation. To inspect an interrupted Telegram
+reply, run `python3 examples/chat/client.py --project "$project" --db "$db" status`.
+A send with an unknown outcome is recorded for reconciliation. Replaying a
+processed incoming update does not repeat the turn.
 
 ## Personal agent on the owner's computer
 
@@ -65,13 +64,10 @@ questions. Native interactive CLI permission dialogs are not relayed to the chat
 ### Command menu
 
 At startup the bot registers slash commands for the owner's private Telegram
-chat. Type `/` to open the menu. The terminal accepts the same commands. In an interactive terminal type a question
+chat. Type `/` to open the menu. The terminal shares the conversation commands. Telegram also has /notifications. In an interactive terminal type a question
 at the `>` prompt and press Enter. Use Ctrl+D on an empty line to finish input.
-For an independent follow-up use `/queue TEXT`, or send `/queue` followed by
-the request in your next message in the same channel. An assignment is a
-project-board record with an executor and expected outcome; chat questions and
-queued requests do not require creating an assignment.
-`/help` lists them, `/who` shows the configured agent and board, and `/usage`
+Send an independent follow-up as an ordinary message; incoming requests are
+processed in order. `/help` lists them, `/who` shows the configured agent and board, and `/usage`
 reads the last recorded parent-model token counts for this conversation.
 Cached input is included in total input. These lookups run locally without a
 model call. Use `/status PROJECT` for the board and `/activity` for work in progress.
@@ -80,6 +76,70 @@ Use `/stop` to interrupt the current local Codex process group, or
 Actions performed before interruption may already have taken effect.
 After a service interruption, `/activity` shows the last observed stage and
 any saved clarification whose delivery is uncertain.
+
+### Interactive terminal and Telegram preferences
+
+With `--personal` and an interactive terminal supporting Python curses, F1 opens help,
+F2 shows the agent, F3 shows progress and F4 shows token usage. Page Up and Page Down
+scroll the last 100 turns. Ctrl+C requests an interruption. While the agent works,
+the next draft stays in the input field until submitted. A pipe or a Python build
+without curses uses line mode. The draft is local to this process.
+
+Telegram's `/notifications` buttons select silent final replies, regular progress
+or detailed progress. Reply to an earlier message to include a short excerpt.
+Personal mode accepts photos, documents and voice up to 10 MiB per file. The adapter
+retains downloads in `telegram-media` beside the chat database. Keep that directory
+private. Voice requires ffmpeg, the local OpenAI Whisper CLI on PATH and a previously
+downloaded multilingual `~/.cache/whisper/base.pt`. The transcript becomes part of
+the model input. Treat files as untrusted data and check transcriptions before
+sensitive decisions.
+
+### Persistent operation on one computer or VPS
+
+Run only one poller per bot. Keep the database and credentials on that host.
+The service account needs Python, Node and the authenticated Codex executable on PATH.
+Use a private state directory and a permanent credential directory containing two
+single-line files named `token` and `owner`. Restrict access to the service account
+(0700 directory and 0600 files on Unix, a user-only ACL on Windows). These files
+are plaintext. Never point a persistent service at temporary session files.
+The adapter accepts `CREDENTIALS_DIRECTORY` or the two Telegram environment
+variables above. The credential directory takes precedence.
+
+On Linux or WSL with systemd, review [the user unit](rmj-personal-chat.service)
+and [health probe](rmj-chat-health.service). Adjust paths to match your checkout,
+including PATH for Node and optional Whisper. The templates assume the credential
+directory `~/.config/road-map-journal/telegram` and personal database under
+`~/.local/state/road-map-journal/personal/`. Create the private directories and
+provision the files before starting the units. From this example directory run
+
+```sh
+mkdir -p ~/.config/systemd/user
+cp rmj-personal-chat.service rmj-chat-health.service rmj-chat-health.timer ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now rmj-personal-chat.service rmj-chat-health.timer
+```
+
+On Windows use Task Scheduler at sign-in, or on macOS a launch agent, with the same
+personal Python command, a persistent credential directory and an absolute database
+path. Set the scheduler to restart failed processes with a delay. Use a second
+scheduled command `python health_check.py PATH_TO_DB` every two minutes. It exits
+nonzero on an unreadable heartbeat, a failed connection or a poll older than 150 s.
+The Linux timer reports failures in the user service journal.
+For WSL, [watch-wsl.ps1](watch-wsl.ps1) optionally checks the running distribution
+from an interactive Windows scheduled task every two minutes. Save it under
+`%LOCALAPPDATA%\Road-map Journal` and pass `-Distribution NAME` for a different
+distribution. It checks the default paths, leaves a stopped distribution alone,
+and asks Windows to show a desktop warning on the second consecutive failure.
+Use `-CheckOnly` to test without notifications. Exit 0 means the poll is fresh. The probe runs
+locally, so it cannot report while the whole computer or WSL distribution is off.
+The default personal database also feeds `roadctl doctor`. A successful poll
+establishes Telegram connectivity only. Check Codex authentication separately.
+
+After restoring credentials, restart the service. Network errors back off from
+2 to 60 seconds. A missing progress acknowledgement does not block the saved
+request. The engine checks its recorded turn before executing again. An uncertain
+final send stays recorded for reconciliation, without an automatic duplicate.
+Existing approval, claim and capacity checks still apply to background work.
 
 ## DSH worker
 

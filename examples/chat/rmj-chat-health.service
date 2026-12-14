@@ -1,0 +1,6 @@
+[Unit]
+Description=Check the last successful Telegram poll
+[Service]
+Type=oneshot
+WorkingDirectory=%h/projects/road-map-journal
+ExecStart=/usr/bin/python3 examples/chat/health_check.py %h/.local/state/road-map-journal/personal/chat.sqlite

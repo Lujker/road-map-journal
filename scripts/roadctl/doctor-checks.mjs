@@ -752,6 +752,20 @@ export function checkPacing(ctx) {
 }
 
 export const CHECKS = [
+  ['telegram-health', (ctx) => {
+    let health;
+    try { health = JSON.parse(fs.readFileSync(path.join(stateDirOf(ctx), 'personal', 'chat.sqlite.telegram-health.json'), 'utf8')); }
+    catch (e) { return res('telegram-health', e.code === 'ENOENT' ? 'skip' : 'warn', e.code === 'ENOENT' ? 'Telegram health file absent' : 'Telegram health file unreadable or invalid'); }
+    const valid = health && typeof health === 'object' && !Array.isArray(health) &&
+      (health.last_poll === null || (Number.isFinite(health.last_poll) && health.last_poll >= 0)) &&
+      Number.isSafeInteger(health.unknown) && health.unknown >= 0 && Number.isSafeInteger(health.pending) && health.pending >= 0 &&
+      ['starting', 'online', 'retrying', 'error'].includes(health.state);
+    const age = valid && health.last_poll !== null ? nowMs(ctx.env) - health.last_poll * 1000 : Infinity;
+    const fresh = age >= 0 && age <= 150000;
+    const out = [res('telegram-health', valid && health.state === 'online' && fresh ? 'ok' : 'warn', valid ? `state ${health.state}, last poll ${fresh ? 'fresh' : 'missing or stale'}, pending ${health.pending}` : 'invalid Telegram health data')];
+    if (Number.isSafeInteger(health?.unknown) && health.unknown > 0) out.push(res('telegram-unknown', 'warn', `${health.unknown} Telegram result(s) have unknown outcome`));
+    return out;
+  }],
   ['conductor-liveness', (ctx) => {
     const now = nowMs(ctx.env), live = serveLiveness(ctx.env, now);
     const limit = ctx.flags['liveness-max-age'];

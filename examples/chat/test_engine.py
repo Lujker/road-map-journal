@@ -115,10 +115,10 @@ class EngineTest(unittest.TestCase):
         self.assertNotEqual(saved['id'], 'injected')
         self.assertEqual(saved['instruction'], {'text': 'two', 'source': 'telegram:2'})
 
-    def test_instruction_requires_explicit_id(self):
+    def test_instruction_requires_unambiguous_target(self):
         target = 'a-' + '1' * 32
         self.responses.append({'action': 'propose_instruction', 'assignment_id': target, 'note': 'Новая деталь', 'reply': ''})
-        self.assertIn('ID', self.engine.handle('telegram', 'owner', '1', 'Уточни', 'telegram:1'))
+        self.assertIn('К какой работе', self.engine.handle('telegram', 'owner', '1', 'Уточни', 'telegram:1'))
         self.responses.append({'action': 'propose_instruction', 'assignment_id': target, 'note': 'Новая деталь', 'reply': ''})
         proposal = self.engine.handle('telegram', 'owner', '2', target, 'telegram:2')
         token = proposal.rsplit(' ', 1)[-1]

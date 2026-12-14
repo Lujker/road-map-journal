@@ -2,6 +2,7 @@
 import json
 import re
 import sqlite3
+from contextlib import closing
 
 from codex_model import MODEL_LABEL
 
@@ -9,7 +10,6 @@ from codex_model import MODEL_LABEL
 COMMANDS = {
     'start': 'Как пользоваться личным чатом',
     'help': 'Команды и примеры',
-    'queue': 'Следующий запрос в очередь: /queue или /queue текст',
     'activity': 'Что сейчас делает агент',
     'stop': 'Остановить активную задачу',
     'steer': 'Уточнить активную задачу: /steer текст',
@@ -17,12 +17,7 @@ COMMANDS = {
     'usage': 'Расход последнего обращения к модели',
     'status': 'Состояние доски: /status проект',
     'card': 'Открыть карточку: /card ID',
-    'list': 'Список поручений',
-    'show': 'Открыть поручение: /show номер',
-    'use': 'Выбрать поручение: /use номер',
-    'clarify': 'Уточнить выбранное поручение: /clarify текст',
     'source': 'Найти исходную реплику: /source ссылка',
-    'new': 'Как создать поручение',
 }
 
 
@@ -36,9 +31,7 @@ def quick_reply(engine, conversation, text):
     if name == 'start':
         return ('Напишите вопрос или задачу своими словами. Например: «Что сейчас происходит с akv-vpn?»\n\n'
                 'Пока агент работает, /activity покажет текущий этап. Чтобы изменить эту задачу, '
-                'напишите /steer и уточнение. Для отдельной задачи на потом отправьте /queue и следующим сообщением сам запрос.\n\n'
-                'Поручение — сохранённая на доске задача: кому передана работа и какой результат нужен. '
-                'Поручения можно посмотреть через /list. Для обычного вопроса достаточно написать в чат.\n\n'
+                'напишите /steer и уточнение. Следующий запрос отправьте обычным сообщением.\n\n'
                 'В терминале Home WSL этот же разговор открывается командой rmj-tui. Все команды — /help.')
     if name == 'help':
         return '\n'.join(f'/{key} — {description}' for key, description in COMMANDS.items())
@@ -46,7 +39,7 @@ def quick_reply(engine, conversation, text):
         personal = getattr(getattr(engine, 'model', None), 'personal', False)
         return f'{MODEL_LABEL}\nРежим: {"личный агент" if personal else "проектный помощник"}\nДоска: {engine.project}'
     if name == 'usage':
-        with sqlite3.connect(engine.db) as db:
+        with closing(sqlite3.connect(engine.db)) as db, db:
             row = db.execute('SELECT basis FROM session_transitions WHERE conversation=? ORDER BY rowid DESC LIMIT 1',
                              (conversation,)).fetchone()
         if not row:

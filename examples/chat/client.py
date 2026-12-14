@@ -3,6 +3,7 @@
 import argparse
 import os
 import sqlite3
+from contextlib import closing
 import sys
 
 from telegram import run as run_telegram
@@ -26,7 +27,7 @@ def main():
     args = parser.parse_args()
     if args.mode == 'status':
         bind_project(args.db, args.project)
-        with sqlite3.connect(args.db) as db:
+        with closing(sqlite3.connect(args.db)) as db, db:
             try:
                 rows = db.execute("SELECT update_id, status FROM telegram_inbox WHERE status IN ('unknown', 'sending') ORDER BY update_id").fetchall()
             except sqlite3.OperationalError as exc:
