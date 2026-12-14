@@ -1,0 +1,321 @@
+# Project observation and optional Atlas controls
+
+This optional MCP server runs on the same Linux or WSL host as T3 Code, the
+project checkouts and roadctl. By default it has no scheduling, claims, execution, session
+control or delivery methods. It requires Node 24, Git, an installed
+`~/.local/bin/roadctl` and `@modelcontextprotocol/sdk` v1 (tested with 1.32.2).
+Use a private installation directory outside the bot's writable workspace.
+Copy the runtime .mjs files there and install the SDK in that directory or its
+parent. Keep the following `local.json` beside the installed server, outside Git.
+Replace the examples with trusted canonical absolute paths.
+
+```json
+{
+  "workspace": "/home/me/projects/agent-workspace",
+  "machine": "Home-wsl",
+  "executors": { "codex": "codex@home-wsl" },
+  "liveCodex": false,
+  "liveGlm": false,
+  "projects": {
+    "demo": {
+      "root": "/home/me/projects/demo",
+      "ci": { "repo": "example/demo", "workflow": "ci.yml", "branch": "main" }
+    }
+  }
+}
+```
+
+Register Node with the absolute path of the installed `server.mjs` as a
+stdio MCP server. Grant only the intended tools. Keep this configuration and
+the project list under owner control. Include only trusted personal projects
+whose full roadctl snapshot can be shared with the assistant. Different trust
+domains need separate installations. Outputs may include project and branch
+names, paths, local preferences and other user-controlled data.
+
+- `status` returns counts for named boards under `workspace/projects/NAME/board`.
+  With `project`, it returns that board's roadctl snapshot without portfolio selection or cached provider limits.
+- `portfolio` lists card and decision IDs for each configured board, including
+  dependencies, blockers, ideas, implementation and autonomy permissions.
+  Each section includes a total, the first five entries (50 for one selected
+  project) and a truncation flag. An eligible queue entry grants no authority.
+  Include `portfolio.mjs` on the server and allow `rmj__portfolio` in OpenClaw.
+- `inventory` reads the “Подход” section of `principles/working-agreements.md`
+  and selected fields of the machine's agents and profiles. Pass `limits: true`
+  to check subscription windows separately from the declared reserves.
+- `observe` lists recent T3 activity and local executable matches. With
+  `project`, it checks Git worktrees, board claims, the last execution record
+  and optionally the most recent push run of a configured public GitHub workflow.
+  Omit `ci` to avoid that network request. No GitHub token is used.
+
+The Git result counts all worktrees and lists the configured root and trees referenced by the returned T3 sessions. Only the configured root is checked for changes. Use trusted Git repositories because repository-local Git configuration can specify content filters.
+
+With both live flags off the quota check uses only local roadctl cache entries.
+Enable `liveCodex` for the installed roadctl Codex account rate-limit probe.
+Enable `liveGlm` for the GLM Agent 1.21.0 quota client installed by T3. Both use
+the host's signed-in accounts without sending a model prompt. Keep provider
+credentials out of the MCP config. Windows belong to the queried account.
+An absent window has unknown capacity. A metered API has no inferred budget.
+No registry launch or probe commands are executed.
+
+The T3 adapter reads selected metadata from its local v2 SQLite projection
+in read-only mode. Recent activity can be incomplete. It summarizes up to 100
+provider threads per project, prioritizing active turns, and returns at most
+20 sessions. Conversation bodies,
+session titles, process command lines and environment variables are excluded.
+Open input and approval requests on the latest running turn appear first.
+Pre-boot activity needs reconciliation. An hour of silence without a known
+request suggests a possible stall. Only a recent idle thread with a ready
+provider session gets `sessionIdle` (five minutes). This describes one
+session, not total capacity. `modelSource` distinguishes turn and session
+metadata from the requested model. `threadCreatedBy` identifies the type of
+actor that created the thread, not the author of every turn.
+
+The optional `executors` map links T3 provider IDs to local registry IDs.
+Only map the same harness on the same machine. A shared subscription is
+insufficient. A single matching live session started during a current
+claim on a known Git worktree can appear as `candidateSession`. Ambiguous
+or clipped active sets, mismatched directories and old claims cannot establish
+such a match. Confirm any candidate independently before acting.
+An ended turn does not prove a task was accepted. An installed executable,
+a process, an unexpired claim and a live session are different evidence.
+Processes launched through wrappers, interpreters or from other working
+directories may be invisible. A shared directory is a warning, not proof of
+a write conflict. Never infer an idle agent or replay a job from a missing
+observation. Source or schema failures can produce unknown results.
+
+Run the fixture tests with `node --test examples/observe/*.test.mjs`.
+
+## Optional OpenClaw control plugin
+
+The observation tools stay read-only. A separate plugin can run up to two
+independent development jobs on Linux or WSL with a systemd user session, cgroup freezing, Git,
+Bubblewrap, Node 24, and OpenClaw (tested with 2026.12.11). It needs local
+Codex CLI with ChatGPT sign-in, the installed roadctl helper and GLM Agent
+1.21.0 with its Coding Plan login. Keep the code, config, credentials and
+job store outside the assistant's writable workspace.
+
+Copy `index.mjs`, `openclaw.plugin.json`, `jobs.mjs`, `units.mjs`, `limits.mjs`,
+`worker.mjs`, `runner.mjs`, `glm.mjs`, `edits.mjs`, `review.mjs`, `checkout.mjs`,
+`worktree.mjs`, `checks.mjs`, `development.mjs`, `parallel.mjs`, `explore.mjs`,
+`dsh.mjs`, `deepseek.mjs`, `accounting.mjs`, `visual.mjs`, `events.mjs`,
+`notify.mjs`, `profile.mjs`, `journal.mjs` and `journal-gate.mjs` to their own private directory.
+Use the same `local.json` format with only the projects approved for analysis.
+Add `"allowEdits": true` to each project entry where the owner may apply edits.
+Also set `"allowDevelop": true` only for projects approved for isolated test
+execution and owner-confirmed local merges. The observation server ignores both settings.
+Configure an explicit path to the plugin entry in `plugins.load.paths`, enable
+`atlas-control` in the plugin allowlist and entries, and allow the tool
+`atlas_task`. Keep group policy disabled and DM policy set to allowlist.
+Set numeric sender IDs in each channel and the corresponding prefixed
+identities in `commands.ownerAllowFrom`. Validate the config before applying it.
+The controller requires live checks for subscription agents regardless of the
+observation server's cache settings.
+
+GLM runs the pinned ACP agent in the isolated worker. The adapter disables
+tool definitions and rejects tool calls before execution. The import path
+`./glm-agent` points to a read-only mount created by the worker. After an
+agent upgrade, recheck the version, mount and quota client together. Run
+`node --test examples/observe/glm.test.mjs` to validate the request with
+a simulated provider and no network. The test skips without the pinned
+installation or Bubblewrap.
+
+Ask the assistant in a private Telegram or VK chat to prepare a task for
+`terra` or `glm`. The model tool can find tracked text file names by substring
+(`paths` with `match`), prepare work, list jobs and check their status.
+Analysis is the default. For changes, prepare with `mode: "edit"`, existing
+paths in `files` and new paths in `create`. The two lists share a four-file
+limit. New files require existing parent directories.
+For tested changes use `mode: "develop"` with the same targets plus `tests`.
+For example, the assistant can prepare this request in a project containing
+the two tracked files below.
+
+```json
+{
+  "action": "prepare", "project": "demo", "agent": "terra",
+  "task": "Handle an empty input in parse and verify the existing boundary cases.",
+  "mode": "develop", "files": ["src/parse.mjs"], "tests": ["tests/parse.test.mjs"]
+}
+```
+
+The owner controls execution using native chat commands.
+
+| Command | Effect |
+| --- | --- |
+| `/atlas` | Show recent jobs for this owner and channel |
+| `/atlas show ID` | Review the exact task, selected files, commit, model and any partial answer. Rotate the one-use confirmation code |
+| `/atlas run CODE` | Confirm within ten minutes of preparation. Check the revision and live quota before starting |
+| `/atlas status ID` | Read the state, latest answer or link to a proposed diff |
+| `/atlas diff ID` | Review a pending edit. Starting over invalidates the previous code |
+| `/atlas more CODE` | Read the next page of a long diff |
+| `/atlas apply CODE` | Apply the reviewed change to the working tree within ten minutes of the final page |
+| `/atlas merge CODE` | For develop only, fast-forward the displayed branch by one local commit within ten minutes of the final page |
+| `/atlas discard ID` | Reject a pending change and revoke its approval code |
+| `/atlas pause ID`, `/atlas resume ID` | Freeze or thaw this job's local unit. Resume checks quota again |
+| `/atlas stop ID` | Stop this job, keeping available progress |
+| `/atlas handoff ID glm` | Preview a new attempt with the other agent after a quota refusal, limit, failure, interruption or stop. Confirm separately. Use `terra` for the reverse direction |
+
+Review what the provider will receive. A task may include up to four committed
+text files (40,000 characters total) and the last 1,000 characters of a prior
+answer. File checks cannot detect every secret. Never approve sensitive input.
+The harness runs with a temporary filesystem and its own login mounted read-only.
+Network access is required for subscriptions. No project directory is mounted.
+The model returns exact text replacements. Only the owner command can write.
+The controller reconstructs the diff locally and binds approval to the owner,
+channel, project root, branch, revision, inputs and resulting edits. It rejects
+staged or modified targets, symlinks, ignored additions and branch changes.
+In edit mode, unrelated local edits can remain. Apply leaves the changes
+uncommitted and tests are up to the owner. Neither mode pushes, deletes
+project files, takes over T3 sessions or switches to a paid API.
+
+### DSH and manual model selection
+
+Set `allowDsh` to true at the top level of the private controller configuration
+to offer `dsh` (deepseek-flash) and `dsh-pro` (deepseek-v4-pro). Both bill by
+token. The owner authorizes that job in the preview. Neither is an automatic
+fallback. DSH development uses Terra for review. The headless profile pins
+DSH 0.2.0-rc.2 under the Node 24.21.0 NVM installation. Adjust `dshInstall`
+for another host and rerun `dsh.test.mjs` before enabling. The adapter passes
+only the API key from the private DSH credentials file over a pipe to an
+ephemeral home. Host plugins, session log uploads and native tools are disabled.
+Each DSH request is limited to 6,000 output tokens. This is not a monetary cap.
+
+The assistant model is a separate choice. For a manual Flash option, install
+the official OpenClaw DeepSeek provider. Assign alias `flash` to
+`deepseek/deepseek-flash` and leave the GPT primary and empty fallback list
+in place. Use an exec SecretRef named `atlasdsh` with ID `deepseek`, the
+absolute Node binary and the installed private `deepseek.mjs` as its sole
+argument. Verify with `openclaw secrets audit --allow-exec`. The user can
+select `/model flash` for the conversation and return with `/model default`.
+Switching shares the active context with the selected provider.
+
+### Development in a temporary Git worktree
+
+Select one to four explicit test paths. Node tests use `*.test.mjs`,
+`*.test.js` or `*.test.cjs`. Python uses standard-library `unittest` in `test_*.py` or `*_test.py`.
+Each file has a 60-second timeout. There is no dependency installation,
+pytest, shell command or project-specific virtual environment.
+Existing tests outside the edit targets are read-only input. Include a new
+test in both `create` and `tests`. The combined source limit is 40,000 characters.
+Both models receive the task and selected files. The developer can
+also receive a handoff, and the other model receives the resulting diff.
+Review the file list and both models before authorizing a run.
+
+The controller creates a detached worktree at the approved commit before
+the first request. For extra context, list up to eight other tracked files in
+`context`. The developer may request two literal searches or paged reads
+against that list. Each returns up to 6,000 characters, also visible to the
+reviewer. The developer may submit one corrected proposal after a failed test.
+The controller names the failed test and withholds its output. The total limit
+is four developer requests and one independent review. Tests can read the entire committed checkout and run
+in a separate Bubblewrap sandbox without network, provider login, Git metadata
+or access to the owner's home. Use trusted projects. Test output stays out of
+the chat and model prompts. Missing dependencies, failed checks, an unavailable
+reviewer, an invalid verdict or objections block the merge. A passing run and
+a positive review still require the owner's decision. An empty proposal finishes without a merge.
+
+The controller removes the temporary checkout after checks and retains the
+proposed edits and Git tree ID. At merge it rebuilds the exact tree and checks
+the branch, revision and tracked files again. The target must have no pending
+tracked changes or Git operation. Unrelated untracked files can stay.
+Repositories with submodules, tracked symlinks or configured external filters
+are unsupported. The local commit uses the Atlas identity. Check `merged`
+and the resulting commit ID with `/atlas status ID`.
+
+Do not edit the same targets concurrently. An external writer can race the
+final Git checks. If a job stays in `applying` after a crash or shows `verify`,
+inspect the checkout before doing anything else. An uncertain application is
+never replayed automatically. A hard kill or power loss can leave a temporary
+worktree registered. Inspect `git worktree list` before cleaning up.
+
+Analysis and edit jobs run exclusively. Up to two develop jobs may run when
+neither writes an input or target of the other. Pending reviews reserve their
+targets. If a sibling commit advances the branch, use `/atlas refresh ID` to
+preview a new test and review run for the same edits. It requires unchanged
+inputs and linear history. Confirm the new run and review the new diff before
+merging. Changed inputs require a new proposal.
+
+### Optional RMJ journal
+
+Enable `allowJournal` in the private MCP configuration. Point `journalServer`
+in the controller configuration to the absolute path of that server entry.
+Both installations need the MCP SDK v1, the same private state directory
+and the journal modules. The server also needs `checkout.mjs`. Allow
+`rmj__propose_log` in the assistant. The normal server exposes only a draft
+operation for an existing card with a project, card ID and one line of text.
+The owner opens `/atlas journal REF` and confirms `/atlas record CODE` in
+the same channel. The native command gives a one-time grant to a private
+stdio session. Drafts expire in ten minutes. The server uses roadctl's
+repository lock, pulls first, checks the card version and duplicate entries,
+appends the log, saves the board and verifies the upstream copy. This does
+not create boards, change status, approve work or close a card. If the result
+is uncertain, inspect both the local card and upstream before another attempt.
+
+### Quotas and recovery
+
+Each reported subscription window must have more than 30% remaining. The check
+is point-in-time. Unreported windows are unknown. Pausing the local client
+cannot cancel provider-side work already in progress. The roughly 30-minute
+wall clock includes pauses. The local SQLite store under
+`~/.local/state/rmj-atlas` holds task text and up to 12,000 answer characters
+per job. Preparing a new task prunes expired drafts and finished jobs older
+than seven days. No jobs are replayed on restart. A missing unit takes at
+least 30 seconds after the last update to be classified as interrupted.
+
+### Handoff, evidence and costs
+
+`/atlas brief ID` summarizes the goal, base, targets, checks and next action.
+A validated edit proposal survives a failed check, quota stop or interrupted
+review. A new developer receives that proposal as untrusted input after a
+fresh confirmation. The original revision must still match. Checks and
+independent review run again. A new handoff cannot run twice.
+
+For a static page, set `page` to an approved HTML path in `files`, `create` or
+`context`. The current WSL setup uses the Playwright Core dependency under
+`~/.local/share/openclaw-app/node_modules/openclaw` and cached headless
+Chromium build 1243. The browser has a read-only checkout, no network and
+JavaScript disabled. Missing dependencies or capture errors block review.
+Only the owner can request `/atlas screen ID` for a pending review. Images
+in the local OpenClaw media directory are pruned on the next capture after
+seven days. Check dynamic behavior and visual quality separately.
+
+`/atlas usage [ID]` groups seven days of calls by role, model, harness and
+mode. An ID includes retained predecessor attempts and elapsed worker time
+including checks and pauses. A delivered result or a local merge does not
+establish owner acceptance. Token usage can be incomplete. DSH estimates
+use a range from [published rates](https://api-docs.deepseek.com/quick_start/pricing/)
+as of 2026-12-14. Recheck rates after pricing changes. Subscription fees,
+external calls and owner time are outside these estimates. Missing costs
+remain unknown. Starting another worker prunes call records after 30 days.
+
+### Personal controls
+
+- `/atlas events` lists up to ten unread state changes in the current owner
+  channel. `/atlas ack EVENT_ID` marks one read. Keep at most twenty current
+  events for seven days, superseding obsolete states. Only future transitions
+  are recorded. `/atlas watch on` enables short notices for new events here.
+  `/atlas watch off` disables them. Default off. Every 30 seconds the Gateway
+  service checks subscriptions and current permissions. It claims at most one
+  notice per owner and channel before invoking `~/.local/bin/openclaw message
+  send`. An ambiguous delivery stays in the inbox without automatic retry.
+  Commands never infer consent from silence.
+- Configure `profileWorkspace` as a trusted absolute directory in the private
+  plugin config. `/atlas profile` explains the scope. `/atlas profile export`
+  writes a new local plaintext JSON file with mode 0600 under
+  `~/.local/state/rmj-atlas/profiles` and returns only its path and SHA-256.
+  The allowlist is USER.md, SOUL.md, IDENTITY.md and MEMORY.md. Put durable
+  decisions in MEMORY.md with owner consent. No channel histories, daily
+  notes, credentials files or plugin config are copied. The content filter
+  is heuristic. Keep the archive private and encrypt it before transporting it.
+  To restore, run `node profile.mjs import ARCHIVE NEW_DIRECTORY SHA256` with
+  the independently saved digest. The destination must be absent and its
+  parent must be an owner-only directory (0700). Review before switching.
+
+### Optional integrations
+
+For market research, start with owner-selected public links and source dates.
+For product analytics, use aggregate exports without user identifiers before
+granting read-only access to any provider. Compare the local call records to
+a billing export before allowing automated costs. Evaluate a local model on
+synthetic classification and redaction tasks before sharing any personal data.
+These options do not enable external connectors, automatic model fallback
+or microphone access.

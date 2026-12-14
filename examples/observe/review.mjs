@@ -1,0 +1,106 @@
+import { createHash, randomBytes } from 'node:crypto';
+import { uptime } from 'node:os';
+import { readBase, renderDiff, applyChanges } from './checkout.mjs';
+import { cleanText, parseEdits } from './edits.mjs';
+import { validTest } from './checks.mjs';
+import { mergeWorktree } from './worktree.mjs';
+
+export function editBase(project, files, create, expected, tests = expected?.tests, sources = expected?.context ?? []) {
+  const paths = [...files, ...create];
+  if (project?.allowEdits !== true || (expected && project.root !== expected.root) ||
+      !paths.length || paths.length > 4) throw Error();
+  const base = readBase(project.root, files, create, expected);
+  if (tests !== undefined) {
+    if (project.allowDevelop !== true || !Array.isArray(tests) || !tests.length || tests.length > 4 ||
+        !tests.every(validTest) || new Set(tests).size !== tests.length) throw Error('Invalid tests');
+    if (!Array.isArray(sources) || sources.length > 8 || new Set(sources).size !== sources.length ||
+        sources.some(f => paths.includes(f) || tests.includes(f))) throw Error('Invalid read scope');
+    for (let i = 0; i < sources.length; i += 4)
+      readBase(project.root, sources.slice(i, i + 4), [], base);
+    base.context = sources;
+    const readonly = tests.filter(f => !paths.includes(f));
+    base.tests = readBase(project.root, readonly, [], base).originals;
+  }
+  const input = Object.values({ ...base.originals, ...base.tests }).join('\n');
+  if (input.length > 40000 || !cleanText(input)) throw Error();
+  return base;
+}
+
+// Rebuild the proposed files from the exact committed inputs. No caller-supplied patch or path reaches Git.
+function proposal(project, job, edit) {
+  const base = editBase(project, JSON.parse(job.files), edit.create, { ...edit, revision: job.revision });
+  const { changes } = parseEdits(edit.answer, base.originals);
+  const diff = renderDiff(base.originals, changes);
+  if (!diff || !Object.keys(changes).length) throw Error();
+  if (edit.tests && (!edit.tree || !edit.verdict || edit.reviewer === job.agent)) throw Error();
+  const hash = createHash('sha256').update(JSON.stringify([job.id, project.root, base, changes, diff,
+    edit.tests, edit.tree, edit.reviewer, edit.verdict, edit.page, edit.screens])).digest('hex');
+  return { base, changes, diff, hash };
+}
+
+export function reviewCommand(db, project, job, action, guard) {
+  const { ref, id } = job;
+  if (job.state !== 'review' || !job.edit) throw Error();
+  const edit = JSON.parse(job.edit);
+  const write = edit.tests ? 'merge' : 'apply';
+  if (action === 'discard') {
+    guard();
+    if (!db.prepare("UPDATE jobs SET state='discarded',nonce=NULL,updated=? WHERE id=? AND state='review'").run(Date.now(), id).changes) throw Error();
+    return ref + ' · Предложение отклонено.';
+  }
+  if (action !== 'diff') {
+    const age = Date.now() - job.updated;
+    if (!job.nonce || age < 0 || age >= Math.min(600000, uptime() * 1000) || !edit.hash ||
+        action !== (edit.next === null ? write : 'more')) throw Error();
+  }
+  let patch;
+  try {
+    patch = proposal(project, job, edit);
+    if (action !== 'diff' && patch.hash !== edit.hash) throw Error();
+  } catch {
+    db.prepare("UPDATE jobs SET nonce=NULL WHERE id=? AND state='review' AND nonce IS ?").run(id, job.nonce);
+    return ref + ' · Не удалось подтвердить исходную версию и правки. Запись заблокирована. Проверь ветку, файлы и разрешения.' +
+      (edit.tests ? '\nЕсли изменилась только версия ветки, повтори проверки через /atlas refresh ' + ref : '');
+  }
+  guard();
+  if (action === write) {
+    // Consume first. After a crash the owner must inspect the checkout, never replay the write.
+    if (!db.prepare("UPDATE jobs SET state='applying',nonce=NULL,updated=? WHERE id=? AND state='review' AND nonce=? AND edit=?")
+      .run(Date.now(), id, job.nonce, job.edit).changes) throw Error();
+    try {
+      if (edit.tests) edit.commit = mergeWorktree(project.root, id, patch.base, patch.changes, edit.tree);
+      else applyChanges(project.root, patch.base, patch.changes);
+    } catch {
+      db.prepare("UPDATE jobs SET state='verify',updated=? WHERE id=?").run(Date.now(), id);
+      return ref + ' · Применение не подтверждено. Проверь файлы в Git. Автоматического повтора не будет.';
+    }
+    if (edit.tests) {
+      db.prepare("UPDATE jobs SET state='merged',edit=?,updated=? WHERE id=?").run(JSON.stringify(edit), Date.now(), id);
+      return ref + ' · Локальный коммит в ' + edit.branch + ' · ' + edit.commit + '. Без push.';
+    }
+    db.prepare("UPDATE jobs SET state='applied',updated=? WHERE id=?").run(Date.now(), id);
+    return [ref + ' · Правки записаны в рабочую папку. Коммита нет.', ...Object.keys(patch.changes)].join('\n');
+  }
+  const offset = action === 'diff' ? 0 : edit.next;
+  const { diff, hash } = patch;
+  let end = Math.min(offset + 2300, diff.length);
+  if (end < diff.length) {
+    const newline = diff.lastIndexOf('\n', end - 1);
+    if (newline >= offset) end = newline + 1;
+    else if (/[\uD800-\uDBFF]/.test(diff[end - 1])) end--;
+  }
+  const next = end < diff.length ? end : null;
+  const nonce = randomBytes(8).toString('hex');
+  if (!db.prepare("UPDATE jobs SET edit=?,nonce=?,updated=? WHERE id=? AND state='review' AND nonce IS ? AND edit=?")
+    .run(JSON.stringify({ ...edit, hash, next }), nonce, Date.now(), id, job.nonce, job.edit).changes) throw Error();
+  const excerpt = diff.slice(offset, end);
+  const fence = '`'.repeat(Math.max(3, ...[...excerpt.matchAll(/`+/g)].map(m => m[0].length + 1)));
+  return [ref + ' · ' + job.project + ' · ' + edit.branch + ' · ' + job.revision.slice(0, 10),
+    ...(edit.tests && !offset ? ['Проверки прошли · ' + edit.tests.join(', '), 'Ревью ' + edit.reviewer + ' · ' + JSON.stringify(edit.verdict)] : []),
+    ...(edit.screens ? ['Проверь вид страницы до слияния · /atlas screen ' + ref] :
+      Object.keys(patch.changes).some(f => /\.(?:html|css|tsx|jsx)$/i.test(f)) ? ['Внешний вид не проверен. До записи проверь интерфейс отдельно.'] : []),
+    fence + 'diff', excerpt, fence, '/atlas discard ' + ref,
+    next !== null ? 'Продолжение\n/atlas more ' + nonce : edit.tests
+      ? 'Добавить один локальный коммит в ' + edit.branch + ' в течение 10 минут, без push\n/atlas merge ' + nonce
+      : 'Записать эти изменения в течение 10 минут\n/atlas apply ' + nonce].join('\n');
+}

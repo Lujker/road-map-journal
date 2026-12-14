@@ -1,0 +1,427 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, readFileSync, mkdirSync, mkdtempSync, writeFileSync, rmSync, copyFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { execFileSync } from 'node:child_process';
+import plugin, { ownerKey } from './index.mjs';
+import { command, draft, getJob, openJobs, status } from './jobs.mjs';
+
+const task = { project: 'test', agent: 'terra', task: 'Check changes' };
+function fixture(t) {
+  const root = mkdtempSync(join(tmpdir(), 'rmj-test-'));
+  const db = openJobs(join(root, '.local/state/rmj-atlas'));
+  const cfg = { projects: { test: { root } } };
+  t.after(() => { db.close(); rmSync(root, { recursive: true, force: true }); });
+  const run = (args, manage, budget = async () => true, guard = () => {}) =>
+    command(db, cfg, 'owner', args, guard, manage, budget);
+  const prepare = (args = task) => draft(db, cfg, 'owner', args).ref;
+  const confirm = async ref => (await run('show ' + ref)).split('/atlas ').at(-1);
+  return { root, cfg, db, run, prepare, confirm };
+}
+
+test('only allowlisted owners in supported channels can prepare or approve', async () => {
+  const cfg = { channels: { telegram: { allowFrom: ['7'], dmPolicy: 'allowlist', groupPolicy: 'disabled' } },
+    commands: { ownerAllowFrom: ['telegram:7'] } };
+  assert.ok(ownerKey(cfg, 'telegram', 'telegram:7'));
+  for (const [channel, id] of [['telegram','8'],['vk','7'],['other','7']]) assert.equal(ownerKey(cfg, channel, id), null);
+  let tool, slash;
+  plugin.register({ registerTool: t => tool = t, registerCommand: c => slash = c });
+  assert.equal(tool.create({ config: cfg, messageChannel: 'telegram', requesterSenderId: '7', senderIsOwner: false }), null);
+  assert.match((await slash.handler({ config: cfg, channel: 'telegram', senderId: '7', isAuthorizedSender: false })).text, /отклонено/);
+  cfg.channels.telegram.groupPolicy = 'open';
+  assert.equal(ownerKey(cfg, 'telegram', '7'), null);
+});
+
+test('only one live launch, nonce rotation, channel isolation, owner revocation, quota and expiry', async t => {
+  const { db, cfg, prepare, run, confirm } = fixture(t);
+  const ref = prepare();
+  let calls = 0;
+  const start = async action => { if (action === 'start') calls++; return { state: 'running' }; };
+  const old = await confirm(ref), code = await confirm(ref);
+  await assert.rejects(run(old, start));
+  await assert.rejects(command(db, cfg, 'elsewhere', code, () => {}, start, async () => true));
+  await assert.rejects(run(code, start, async () => true, () => { throw Error(); }));
+  const blocked = prepare();
+  assert.match(await run(await confirm(blocked), start, async () => false), /30%/);
+  assert.match(await run('handoff ' + blocked + ' glm', async () => ({ state: 'absent' })), /glm-5.3-flash/);
+  assert.equal(calls, 0);
+  await Promise.allSettled([run(code, start), run(code, start)]);
+  assert.equal(calls, 1);
+  await assert.rejects(run(code, start));
+  const second = await confirm(prepare());
+  assert.match(await run(second, start), /отклонён/);
+  db.exec("UPDATE jobs SET created=1 WHERE state='draft'");
+  await assert.rejects(run(second, start));
+  assert.equal(calls, 1);
+});
+
+test('only committed allowlisted files at the reviewed revision', async t => {
+  const { root, prepare, run, confirm } = fixture(t);
+  const git = (...args) => execFileSync('git', ['-c','user.name=fixture','-c','user.email=test@example.com',...args], { cwd: root });
+  git('init','-q');
+  writeFileSync(join(root, 'note.md'), 'original');
+  git('add','note.md');
+  git('commit','-qm','fixture');
+  for (const files of [['../note.md'],['.env'],['missing.md'],['.git/config']])
+    assert.throws(() => prepare({ ...task, files }));
+  assert.throws(() => prepare({ ...task, agent: 'dsh' }));
+  assert.throws(() => prepare({ ...task, project: '__proto__' }));
+  const code = await confirm(prepare({ ...task, files: ['note.md'] }));
+  git('commit','--allow-empty','-qm','another');
+  let launched = false;
+  await assert.rejects(run(code, async () => { launched = true; }));
+  assert.equal(launched, false);
+});
+
+test('stale active record reconciles without restart, handoff requires a fresh owner decision and preserves partial text', async t => {
+  const { db, run, prepare, confirm } = fixture(t);
+  const ref = prepare();
+  const absent = async action => { assert.equal(action, 'status'); return { state: 'absent' }; };
+  await run(await confirm(ref), async () => ({ state: 'running' }));
+  await assert.rejects(run('handoff ' + ref + ' glm', absent));
+  db.exec("UPDATE jobs SET state='running',updated=1,result='partial'");
+  assert.match(await run('status ' + ref, absent), /interrupted/);
+  const preview = await run('handoff ' + ref + ' glm', absent);
+  assert.match(preview, /partial/);
+  assert.match(preview, /glm-5.3-flash/);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM jobs WHERE state='draft'").get().n, 1);
+});
+
+test('isolated worker uses only approved inputs and reports quota exhaustion', { skip: process.platform !== 'linux' || !existsSync('/usr/bin/bwrap') }, async t => {
+  const { db, root, cfg, prepare, run, confirm } = fixture(t);
+  for (const f of ['runner','jobs','units','limits','worker','review','edits','checkout','worktree','checks','parallel','deepseek','dsh','development','accounting','events']) copyFileSync(new URL('./' + f + '.mjs', import.meta.url), join(root, f + '.mjs'));
+  writeFileSync(join(root,'local.json'), JSON.stringify(cfg));
+  mkdirSync(join(root,'.local/bin'), { recursive: true });
+  mkdirSync(join(root,'.codex'));
+  writeFileSync(join(root,'.codex/auth.json'), '{}');
+  writeFileSync(join(root,'.local/bin/codex'), `#!/runtime/node
+    const fs = require('fs');
+    if (fs.existsSync('${root}') || fs.existsSync('/bin/sh') || process.env.PRIVATE || !fs.readFileSync(0,'utf8').includes('Check changes')) process.exit(1);
+    console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'partial'}}));
+    console.log(JSON.stringify({type:'turn.failed',error:{message:'429'}}));
+    process.exitCode=1;
+  `, { mode: 0o700 });
+  const ref = prepare();
+  await run(await confirm(ref), async (action, id) => {
+    assert.equal(action, 'start');
+    execFileSync(process.execPath, [join(root, 'worker.mjs'), id], { env: { HOME: root, PRIVATE: 'private' }, timeout: 10000 });
+    return { state: 'ended' };
+  });
+  const result = await status(db, getJob(db, 'owner', ref));
+  assert.equal(result.state, 'limit');
+  assert.equal(result.result, 'partial');
+});
+
+function editingFixture(t) {
+  const f = fixture(t);
+  const { root, db, cfg, prepare, run, confirm } = f;
+  const git = (...args) => execFileSync('git', ['-c','user.name=fixture','-c','user.email=test@example.com',...args], { cwd: root });
+  git('init','-q');
+  writeFileSync(join(root, 'note.md'), 'before\n');
+  git('add','note.md');
+  git('commit','-qm','fixture');
+  cfg.projects.test.allowEdits = true;
+  const request = { ...task, mode: 'edit', files: ['note.md'], create: ['new.md'] };
+  async function propose(after = 'after') {
+    const ref = prepare(request);
+    const code = await confirm(ref);
+    const answer = JSON.stringify({ summary: 'updated', edits: [
+      { file: 'note.md', before: 'before', after },
+      { file: 'new.md', before: '', after: 'New file\n' },
+    ] });
+    await run(code, async (action, id) => {
+      assert.equal(action, 'start');
+      db.prepare("UPDATE jobs SET edit=json_set(edit,'$.answer',?),state='review' WHERE id=?").run(answer, id);
+      return { state: 'ended' };
+    });
+    return ref;
+  }
+  return { ...f, git, request, propose };
+}
+
+const lastCommand = text => text.split('/atlas ').at(-1);
+
+test('reviewing a change does not write, and only its owner can apply the current preview once', async t => {
+  const { root, db, cfg, git, run, propose } = editingFixture(t);
+  const ref = await propose();
+  const job = getJob(db, 'owner', ref);
+  const view = await status(db, job);
+  assert.equal(view.preview, '/atlas diff ' + ref);
+  const old = lastCommand(await run('diff ' + ref));
+  const diff = await run('diff ' + ref);
+  assert.match(diff, /-before\n\+after/);
+  const code = lastCommand(diff);
+  assert.match(code, /^apply /);
+  await assert.rejects(run(old));
+  await assert.rejects(command(db, cfg, 'elsewhere', code, () => {}));
+  await assert.rejects(run(code, undefined, undefined, () => { throw Error('revoked'); }));
+  assert.equal(git('status','--porcelain','--','note.md','new.md').length, 0);
+  assert.match(await run(code), /записаны/);
+  assert.equal(readFileSync(join(root,'note.md'),'utf8'), 'after\n');
+  assert.equal(readFileSync(join(root,'new.md'),'utf8'), 'New file\n');
+  assert.equal(git('diff','--cached','--name-only').length, 0);
+  await assert.rejects(run(code));
+});
+
+test('rejects dirty targets, changed proposal contents, expired approvals and disabled roots', async t => {
+  const { db, root, cfg, run, prepare, request, propose } = editingFixture(t);
+  assert.throws(() => prepare({ ...request, mode:'analysis' }));
+  assert.throws(() => prepare({ ...request, files:[], create:[] }));
+  const ref = await propose("original change");
+  const code = async () => lastCommand(await run('diff ' + ref));
+  const expired = await code();
+  db.exec('UPDATE jobs SET updated=1');
+  await assert.rejects(run(expired));
+  const tampered = await code();
+  db.exec("UPDATE jobs SET edit=replace(edit,'original change','tampered')");
+  assert.match(await run(tampered), /заблокирована/);
+  const disabled = await code();
+  cfg.projects.test.allowEdits = false;
+  assert.throws(() => prepare(request));
+  assert.match(await run(disabled), /заблокирована/);
+  cfg.projects.test.allowEdits = true;
+  const stale = await code();
+  writeFileSync(join(root,'note.md'), 'local');
+  assert.match(await run(stale), /заблокирована/);
+  assert.equal(readFileSync(join(root,'note.md'),'utf8'), 'local');
+  assert.equal(existsSync(join(root,'new.md')), false);
+});
+
+test('a long diff issues no apply code before the last page, discard revokes it', async t => {
+  const { run, propose, git } = editingFixture(t);
+  const ref = await propose('a'.repeat(2700));
+  const page = lastCommand(await run('diff ' + ref));
+  assert.match(page, /^more /);
+  await assert.rejects(run(page.replace('more','apply')));
+  let next = page;
+  for (let i=0; i<4 && next.startsWith('more '); i++) next = lastCommand(await run(next));
+  assert.match(next,/^apply /);
+  await assert.rejects(run(page));
+  await run('discard ' + ref);
+  await assert.rejects(run(next));
+  assert.equal(git('status','--porcelain','--','note.md','new.md').length, 0);
+});
+
+function development(t, script) {
+  const f = editingFixture(t);
+  const { root, git, cfg, request } = f;
+  writeFileSync(join(root, 'note.test.mjs'), script || `import test from 'node:test';
+    import { readFileSync } from 'node:fs';
+    import assert from 'node:assert/strict';
+    test('candidate only', () => assert.equal(readFileSync('note.md','utf8').trim(), 'after'));`);
+  git('add', 'note.test.mjs');
+  git('commit', '-qm', 'checks');
+  cfg.projects.test.allowDevelop = true;
+  return { ...f, request: { ...request, mode: 'develop', tests: ['note.test.mjs'] } };
+}
+
+test('development needs explicit opt-in, valid tests and both quotas, including on handoff', async t => {
+  const { cfg, request, prepare, run, confirm } = development(t);
+  const project = cfg.projects.test;
+  project.allowDevelop = false;
+  assert.throws(() => prepare(request));
+  project.allowDevelop = true;
+  for (const tests of [undefined, [], ['note.md'], ['missing.test.js'], ['note.test.mjs','note.test.mjs'], ['../x.test.js']])
+    assert.throws(() => prepare({ ...request, tests }));
+  assert.throws(() => prepare({ ...request, mode: 'edit' }));
+  const ref = prepare(request);
+  const seen = [];
+  assert.match(await run(await confirm(ref), () => assert.fail(), async a => { seen.push(a); return a === 'terra'; }), /обе подписки/);
+  assert.deepEqual(seen, ['terra', 'glm']);
+  const next = await run('handoff ' + ref + ' glm', async () => ({ state:'absent' }));
+  assert.match(next, /Ревью изменений выполнит gpt-6.1-terra/);
+  assert.match(next, /note\.test\.mjs/);
+});
+
+const skipChecks = process.platform !== 'linux' || !existsSync('/usr/bin/bwrap');
+test('worktree, real test, other reviewer, owner diff, single local merge and no apply bypass', { skip: skipChecks }, async t => {
+  const { work } = await import('./worker.mjs');
+  const { root, db, cfg, request, prepare, run, confirm, git } = development(t);
+  const before = git('rev-parse', 'HEAD').toString();
+  const ref = prepare(request), seen = [];
+  const answer = JSON.stringify({ summary: 'ready', edits: [
+    { file:'note.md', before:'before', after:'after' }, { file:'new.md', before:'', after:'created' },
+  ] });
+  await run(await confirm(ref), async (_, id) => {
+    await work(db, id, cfg.projects, async (agent, prompt) => {
+      seen.push(agent);
+      assert.match(prompt, /candidate only/);
+      if (agent === 'terra') return { state: 'completed', text: answer };
+      assert.match(prompt, /\+after/);
+      assert.equal(readFileSync(join(root,'note.md'),'utf8'), 'before\n');
+      return { state: 'completed', text: '{"approve":true,"reason":"checked"}' };
+    }, async agent => agent === 'glm');
+    return { state:'ended' };
+  });
+  assert.deepEqual(seen, ['terra','glm']);
+  assert.equal(git('rev-parse','HEAD').toString(), before);
+  assert.equal(git('worktree','list','--porcelain').toString().match(/^worktree /gm).length, 1);
+  const diff = await run('diff ' + ref);
+  assert.match(diff, /checked/);
+  const code = lastCommand(diff);
+  assert.match(code, /^merge /);
+  await assert.rejects(run(code.replace('merge', 'apply')));
+  await assert.rejects(command(db,cfg,'other',code,() => {}));
+  assert.match(await run(code), /Локальный коммит/);
+  await assert.rejects(run(code));
+  assert.equal(git('rev-parse','HEAD^').toString(), before);
+  assert.equal(readFileSync(join(root, 'new.md'), 'utf8'), 'created');
+  assert.match(await run('status ' + ref), /merged/);
+});
+
+test('failed check, stale quota, negative or malformed review never offer merge', { skip: skipChecks }, async t => {
+  const { work } = await import('./worker.mjs');
+  const { db, cfg, request, prepare, run, confirm, git } = development(t);
+  for (const fail of ['check','quota','review','malformed']) {
+    const ref = prepare(request), seen = [];
+    await run(await confirm(ref), async (_, id) => {
+      await work(db, id, cfg.projects, async agent => {
+        seen.push(agent);
+        return { state:'completed', text: agent === 'terra' ? JSON.stringify({ summary:'ok', edits:[
+          { file:'note.md', before:'before', after: fail === 'check' ? 'wrong' : 'after' },
+        ] }) : fail === 'review' ? '{"approve":false,"reason":"missing case"}' : '{"approve":"yes","reason":"ok"}' };
+      }, async () => fail !== 'quota');
+      return {state:'ended'};
+    });
+    assert.equal(seen.length, fail === 'quota' ? 1 : 2);
+    const job = getJob(db, 'owner', ref);
+    assert.equal(job.state, fail === 'quota' ? 'blocked' : 'failed');
+    if (fail === 'review') assert.match(job.result, /missing case/);
+    await assert.rejects(run('diff ' + ref));
+    assert.equal(git('worktree','list','--porcelain').toString().match(/^worktree /gm).length, 1);
+  }
+  assert.equal(git('diff','HEAD').length, 0);
+});
+
+test('DSH is opt-in and paid even on handoff, Pro never replaces Flash implicitly', async t => {
+  const { cfg, run, prepare, confirm } = fixture(t);
+  assert.throws(() => prepare({...task, agent:'dsh'}));
+  cfg.allowDsh = true;
+  const ref = prepare({...task, agent:'dsh'});
+  assert.match(await run('show '+ref), /deepseek-flash.*Платный API DeepSeek/s);
+  assert.match(await run('show '+prepare({...task,agent:'dsh-pro'})), /deepseek-v4-pro.*Платный API/s);
+  const nonce = await confirm(ref);
+  cfg.allowDsh = false;
+  await assert.rejects(run(nonce, () => assert.fail()));
+});
+
+test('sibling commit requires new owner launch, reruns tests and review only on unchanged inputs', {skip:skipChecks}, async t => {
+  const { work } = await import('./worker.mjs');
+  const { cfg, db, run, prepare, confirm, git, request } = development(t);
+  const ref = prepare(request), seen = [];
+  const start = async (_, id) => {
+    await work(db, id, cfg.projects, async a => {
+      seen.push(a);
+      return {state:'completed',text:JSON.stringify(a === 'terra' ?
+        {summary:'ok',edits:[{file:'note.md',before:'before',after:'after'}]} : {approve:true,reason:'checked'})};
+    }, async () => true);
+    return {state:'ended'};
+  };
+  await run(await confirm(ref), start);
+  const old = lastCommand(await run('diff '+ref));
+  git('commit','--allow-empty','-qm','sibling');
+  assert.match(await run(old), /refresh/);
+  const again = lastCommand(await run('refresh '+ref));
+  assert.match(again,/^run /);
+  await assert.rejects(run(old));
+  await run(again,start);
+  assert.deepEqual(seen,['terra','glm','glm']);
+  assert.match(await run(lastCommand(await run('diff '+ref))), /Локальный коммит/);
+});
+
+test('search and read authorized context, repair a failed candidate, retest and review the exact result', {skip:skipChecks}, async t => {
+  const { work } = await import('./worker.mjs');
+  const {cfg, db, root, run, git, request, prepare, confirm} = development(t);
+  writeFileSync(join(root,'reference.md'),'expected: after\n');
+  git('add','reference.md');
+  git('commit','-qm','context');
+  assert.throws(() => prepare({...request, context:['.env']}));
+  const ref = prepare({...request, context:['reference.md']});
+  const outputs = [{action:'search',query:'expected'}, {action:'read',file:'reference.md'},
+    ...['wrong','after'].map(after => ({summary:after, edits:[
+      {file:'note.md',before:'before',after}, {file:'new.md',before:'',after}
+    ]})), {approve:true,reason:'checked the repair'}];
+  const calls = [];
+  await run(await confirm(ref), async (_,id) => {
+    await work(db, id, cfg.projects, async (agent, prompt) => {
+      calls.push({agent,prompt});
+      return {state:'completed',text:JSON.stringify(outputs.shift())};
+    }, async () => true);
+    return {state:'ended'};
+  });
+  assert.deepEqual(calls.map(c=>c.agent), ['terra','terra','terra','terra','glm']);
+  assert.doesNotMatch(calls[0].prompt,/expected: after/);
+  assert.match(calls[1].prompt,/expected: after/);
+  assert.match(calls[3].prompt,/Check failed.*note.test.mjs/);
+  assert.match(calls[4].prompt,/\+after/);
+  assert.equal(getJob(db,'owner',ref).state, 'review');
+  assert.equal(readFileSync(join(root,'note.md'),'utf8'), 'before\n');
+  assert.equal(git('worktree','list','--porcelain').toString().match(/^worktree /gm).length,1);
+});
+
+test('two developers run in distinct worktrees, conflicting third job stays a draft', {skip:skipChecks}, async t => {
+  const { work } = await import('./worker.mjs');
+  const {cfg, db, root, run, git, request, prepare, confirm} = development(t,
+    "import test from 'node:test'; test('sample',()=>{});");
+  writeFileSync(join(root,'other.md'),'before\n');
+  git('add','other.md');
+  git('commit','-qm','second target');
+  const refs = ['note.md','other.md','note.md'].map(f=>prepare({...request,files:[f],create:[]}));
+  const codes = await Promise.all(refs.map(confirm));
+  const pending = [], holds = [];
+  const manage = async (action,id) => {
+    if (action === 'start') {
+      const file = JSON.parse(db.prepare('SELECT files FROM jobs WHERE id=?').get(id).files)[0];
+      pending.push(work(db,id,cfg.projects,async a=>{
+        if (a === 'terra') await new Promise(resolve=>holds.push(resolve));
+        const message = a === 'terra' ? {summary:'ok',edits:[{file,before:'before',after:'after'}]} : {approve:true,reason:'checked'};
+        return {state:'completed',text:JSON.stringify(message)};
+      },async()=>true));
+    }
+    return {state:'running'};
+  };
+  try {
+    await run(codes[0], manage);
+    assert.match(await run(codes[2], manage),/отклонён/);
+    await run(codes[1], manage);
+    assert.equal(holds.length,2);
+    assert.equal(git('worktree','list','--porcelain').toString().match(/^worktree /gm).length,3);
+  } finally { holds.forEach(resolve=>resolve()); await Promise.all(pending); }
+  assert.deepEqual(refs.map(ref=>getJob(db,'owner',ref).state),['review','review','draft']);
+  assert.equal(git('worktree','list','--porcelain').toString().match(/^worktree /gm).length,1);
+});
+
+test('blocked review preserves a valid proposal for one freshly authorized handoff', {skip:skipChecks}, async t => {
+  const { work } = await import('./worker.mjs');
+  const { db,cfg,run,prepare,confirm,request } = development(t);
+  const ref = prepare(request);
+  const answer = JSON.stringify({summary:'private-first-try',edits:[
+    {file:'note.md',before:'before',after:'after'},{file:'new.md',before:'',after:'created'}]});
+  await run(await confirm(ref),async (_,id) => {
+    await work(db,id,cfg.projects,async () => ({state:'completed',text:answer}),async ()=>false);
+    return {state:'ended'};
+  });
+  assert.match(await run('brief '+ref),/blocked.*сохранены/s);
+  const transfer = () => run('handoff '+ref+' glm', async ()=>({state:'absent'}));
+  const preview = await transfer();
+  assert.match(preview,/Передать последнюю/);
+  const code = lastCommand(preview);
+  const seen = [];
+  await run(code,async (_,id) => {
+    await work(db,id,cfg.projects,async (agent,prompt) => {
+      seen.push([agent,prompt.includes(answer)]);
+      return {state:'completed',text:agent==='glm' ? answer : '{"approve":true,"reason":"ok"}',
+        usage:{inputTokens:123,outputTokens:20}};
+    },async ()=>true);
+    return {state:'ended'};
+  });
+  assert.deepEqual(seen,[['glm',true],['terra',false]]);
+  assert.match(await run('brief '+preview.slice(0,10)),/review.*\/atlas diff/s);
+  assert.match(await run('usage '+preview.slice(0,10)),/7 дней · 2 .*123 вход/s);
+  await assert.rejects(transfer());
+  assert.match(await run('brief '+ref),/Передано/);
+  await assert.rejects(run(code));
+  await assert.rejects(command(db,cfg,'other','usage '+ref,()=>{}));
+  assert.doesNotMatch(await run('events'),/private-first-try/);
+});

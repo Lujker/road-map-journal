@@ -1,0 +1,74 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { chmodSync, statSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { readBase, renderDiff, applyChanges, findPaths } from './checkout.mjs';
+
+function repo(t) {
+  const root = mkdtempSync(join(tmpdir(), 'atlas-checkout-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('/usr/bin/git', args, { cwd: root, stdio: 'pipe' });
+  git('init', '-q'); git('config', 'user.email', 'test@example.invalid'); git('config', 'user.name', 'Test');
+  writeFileSync(join(root, 'a.txt'), 'before\n'); mkdirSync(join(root, 'dir'));
+  writeFileSync(join(root, 'dir', 'b.txt'), 'other'); git('add', '.'); git('commit', '-qm', 'initial');
+  return { root, git };
+}
+
+test('prepares and applies multiple files without changing index', t => {
+  const { root, git } = repo(t);
+  assert.throws(() => findPaths({ root }));
+  assert.deepEqual(findPaths({ root, allowEdits: true }, 'DIR/').paths, ['dir/b.txt']);
+  const base = readBase(root, ['a.txt', 'dir/b.txt'], ['dir/new.txt']);
+  const changes = { 'a.txt': 'after\n', 'dir/b.txt': 'other changed', 'dir/new.txt': 'new\n' };
+  assert.match(renderDiff(base.originals, changes), /\+after/);
+  applyChanges(root, base, changes);
+  assert.equal(readFileSync(join(root, 'a.txt'), 'utf8'), 'after\n');
+  assert.equal(readFileSync(join(root, 'dir/b.txt'), 'utf8'), 'other changed');
+  assert.equal(readFileSync(join(root, 'dir/new.txt'), 'utf8'), 'new\n');
+  assert.equal(git('diff', '--cached', '--name-only').toString(), '');
+});
+
+test('rejects dirty, staged, ignored, symlink, invalid paths and stale bases', t => {
+  const { root, git } = repo(t);
+  const base = readBase(root, ['a.txt']);
+  writeFileSync(join(root, 'a.txt'), 'changed\n');
+  assert.throws(() => applyChanges(root, base, { 'a.txt': 'new\n' }));
+  git('add', 'a.txt'); assert.throws(() => readBase(root, ['a.txt']));
+  assert.throws(() => readBase(root, ['../a.txt']));
+  symlinkSync('dir', join(root, 'link')); assert.throws(() => readBase(root, ['link/b.txt']));
+  writeFileSync(join(root, '.gitignore'), 'ignored.txt\n');
+  assert.throws(() => readBase(root, [], ['ignored.txt']));
+  assert.throws(() => readBase(root, [], ['a.txt']));
+  assert.throws(() => renderDiff(base.originals, { 'other.txt': 'x' }));
+});
+
+test('creates an empty file and rejects submodule directories', t => {
+  const { root, git } = repo(t);
+  applyChanges(root, readBase(root, [], ['empty.txt']), { 'empty.txt': '' });
+  assert.equal(readFileSync(join(root, 'empty.txt'), 'utf8'), '');
+  git('update-index', '--add', '--cacheinfo', '160000,' + git('rev-parse', 'HEAD').toString().trim() + ',module');
+  mkdirSync(join(root, 'module'));
+  assert.throws(() => readBase(root, [], ['module/new.txt']));
+});
+
+test('compact review, executable bit, unrelated work and a branch change at identical HEAD', t => {
+  const { root, git } = repo(t);
+  const lines = Array.from({length: 100}, (_, i) => 'line ' + i).join('\n');
+  writeFileSync(join(root, 'a.txt'), lines);
+  chmodSync(join(root, 'a.txt'), 0o755);
+  git('commit','-qam','executable');
+  const base = readBase(root, ['a.txt']);
+  const changes = { 'a.txt': lines.replace('line 50', 'updated') };
+  const diff = renderDiff(base.originals, changes);
+  assert.match(diff, /-line 50\n\+updated/);
+  assert.doesNotMatch(diff, /line 20/);
+  writeFileSync(join(root, 'dir/b.txt'), 'unrelated');
+  git('switch','-qc','other');
+  assert.throws(() => applyChanges(root, base, changes));
+  git('switch','-q','-');
+  applyChanges(root, base, changes);
+  assert.equal(statSync(join(root,'a.txt')).mode & 0o111, 0o111);
+  assert.equal(readFileSync(join(root, 'dir/b.txt'), 'utf8'), 'unrelated');
+});

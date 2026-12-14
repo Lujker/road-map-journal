@@ -1,0 +1,105 @@
+import { test } from 'node:test';
+import { execFileSync, spawnSync } from 'node:child_process';
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { runChecks, validTest } from './checks.mjs';
+
+const fail = /^Error: Checks failed$/u;
+const capable = spawnSync('/usr/bin/bwrap', ['--unshare-all', '--die-with-parent', '--dev', '/dev', '--proc', '/proc',
+  '--tmpfs', '/tmp', '--ro-bind', '/', '/', '--', '/bin/true'], { stdio: 'ignore', timeout: 3000 }).status === 0;
+const python = spawnSync('/usr/bin/python3', ['-c', 'pass'], { stdio: 'ignore', timeout: 3000 }).status === 0;
+const skip = process.platform !== 'linux' || !capable;
+
+const worktree = (t, files) => {
+  const base = mkdtempSync(join(tmpdir(), 'rmj-checks-'));
+  const repo = join(base, 'repo'), wt = join(base, 'wt');
+  mkdirSync(repo, { recursive: true });
+  const env = { PATH: '/usr/bin:/bin', HOME: base, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' };
+  const git = (...args) => execFileSync('/usr/bin/git', args, { cwd: repo, env, stdio: 'ignore' });
+  git('init', '-q', '-b', 'main');
+  for (const [file, body] of Object.entries(files)) {
+    mkdirSync(dirname(join(repo, file)), { recursive: true });
+    writeFileSync(join(repo, file), body);
+  }
+  git('add', '-A');
+  git('commit', '-qm', 'init');
+  git('worktree', 'add', '-q', '--detach', wt, 'HEAD');
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  return wt;
+};
+
+const selfNode = `
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { networkInterfaces } from 'node:os';
+import { spawnSync } from 'node:child_process';
+import assert from 'node:assert/strict';
+assert.equal(process.cwd(), '/work');
+assert.equal(existsSync('/home'), false);
+assert.equal(existsSync('/bin/sh'), false);
+assert.deepEqual(Object.keys(networkInterfaces()).filter(n => n !== 'lo'), []);
+assert.throws(() => writeFileSync('/work/forbidden', 'x'), {code:'EROFS'});
+assert.equal(process.env.HOME, '/tmp');
+assert.ok(Object.keys(process.env).every(k => ['HOME', 'LANG', 'NODE_TEST_CONTEXT', 'NODE_TEST_WORKER_ID', 'PATH', 'PWD'].includes(k)));
+assert.equal(readFileSync('.git', 'utf8'), '');
+assert.ok(spawnSync('git', ['status']).error);
+`;
+
+const selfPy = `
+import os
+assert os.getcwd() == '/work'
+assert os.environ['HOME'] == '/tmp'
+assert set(os.environ) <= {'HOME', 'LANG', 'PATH', 'PWD'}
+assert open('.git').read() == ''
+import unittest
+class TestSandbox(unittest.TestCase):
+    def test_isolated(self):
+        self.assertFalse(os.path.exists('/home'))
+`;
+
+test('validTest accepts only explicit relative test paths', () => {
+  const good = ['a.test.mjs', 'b/c.test.js', 'd.test.cjs', 'test_x.py', 'x_test.py',
+    'src/test_y.py', 'src/z_test.py', 'test_.py'];
+  const bad = ['--help.test.js', '', 'a.mjs', 'test.py', 'a_test.js', 'a.test.ts', 'a.test.py', 'x.test.mjs.txt', 'TEST_x.py',
+    '/a.test.mjs', '../a.test.mjs', 'a/../b.test.mjs', 'a.test', 42, null, 'secrets/a.test.mjs'];
+  for (const file of good) assert.equal(validTest(file), true, file);
+  for (const file of bad) assert.equal(validTest(file), false, file);
+});
+
+test('runChecks validates input and requires a prepared worktree', { skip }, async t => {
+  const wt = worktree(t, { 'ok.test.mjs': selfNode });
+  const plain = mkdtempSync(join(tmpdir(), 'rmj-plain-'));
+  t.after(() => rmSync(plain, { recursive: true, force: true }));
+  await assert.rejects(runChecks(wt, []), fail);
+  await assert.rejects(runChecks(wt, ['ok.test.mjs', 'ok.test.mjs']), fail);
+  await assert.rejects(runChecks(wt, ['ok.test.mjs', 'ok.test.mjs', 'ok.test.mjs', 'ok.test.mjs', 'ok.test.mjs']), fail);
+  await assert.rejects(runChecks(wt, ['bad.mjs']), fail);
+  await assert.rejects(runChecks(wt, ['/abs.test.mjs']), fail);
+  await assert.rejects(runChecks(wt, [42]), fail);
+  await assert.rejects(runChecks('relative/path', ['ok.test.mjs']), fail);
+  await assert.rejects(runChecks(plain, ['ok.test.mjs']), fail);
+});
+
+test('runs node and python checks isolated in the worktree sandbox', { skip: skip || !python }, async t => {
+  const wt = worktree(t, { 'self.test.mjs': selfNode, 'test_self.py': selfPy });
+  assert.equal(await runChecks(wt, ['self.test.mjs']), true);
+  assert.equal(await runChecks(wt, ['self.test.mjs', 'test_self.py']), true);
+});
+
+test('reports failures and timeouts as one fixed error', { skip: skip || !python }, async t => {
+  const wt = worktree(t, {
+    'bad.test.mjs': "import assert from 'node:assert/strict';\nassert.equal(1, 2);\n",
+    'skip.test.mjs': "import test from 'node:test'; test.skip('skipped', () => {});",
+    'empty_test.py': 'def test_hidden(): assert False',
+    'slow_test.py': 'import sys\nsys.exit(1)\n',
+    'hang.test.mjs': 'setTimeout(() => {}, 600000);\n',
+  });
+  await assert.rejects(runChecks(wt, ['bad.test.mjs']), fail);
+  await assert.rejects(runChecks(wt, ['skip.test.mjs']), fail);
+  await assert.rejects(runChecks(wt, ['missing.test.mjs']), fail);
+  await assert.rejects(runChecks(wt, ['slow_test.py']), fail);
+  await assert.rejects(runChecks(wt, ['empty_test.py']), fail);
+  await assert.rejects(runChecks(wt, ['hang.test.mjs'], 1500), fail);
+});

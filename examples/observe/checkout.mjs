@@ -1,0 +1,147 @@
+import { execFileSync, spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, isAbsolute, join } from 'node:path';
+
+export const validPath = file => typeof file === 'string' && file.length <= 140 &&
+  /^(?:[\w-][\w.-]*\/)*[\w-][\w.-]*\.(?:md|txt|[cm]?js|tsx?|jsx|py|rs|go|java|css|html|cpp|h|sql|sh|ps1|luau?|ya?ml|toml|json|csv)$/i.test(file) &&
+  !/(?:credentials|secrets?|password|private[-_]key|(?:^|\/)(?:auth|tokens?|keyring)\.json$)/i.test(file);
+export const sensitive = /-----BEGIN .*PRIVATE KEY|\b(?:sk-|ghp_|github_pat_)\S{12,}|(?:password|api[_-]?key|token|client_secret)["']?\s*[:=]\s*["']?[\w/+.-]{16,}/i;
+const text = data => {
+  const value = new TextDecoder('utf-8', { fatal: true }).decode(data);
+  if (value.includes('\0')) throw Error('Not a text file');
+  return value;
+};
+const guards = ['--no-optional-locks', '--no-replace-objects', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null'];
+const gitFor = root => (...args) => execFileSync('/usr/bin/git', [...guards, ...args], {
+  cwd: root, timeout: 2500, maxBuffer: 1024 * 1024, stdio: ['pipe', 'pipe', 'ignore'],
+  env: { PATH: '/usr/bin:/bin', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CEILING_DIRECTORIES: join(root, '..'), GIT_NO_LAZY_FETCH: '1' },
+});
+const output = b => b.toString('utf8').trim();
+const plain = o => o !== null && typeof o === 'object' && !Array.isArray(o) && (Object.getPrototypeOf(o) === Object.prototype || Object.getPrototypeOf(o) === null);
+
+export function findPaths(project, match = '') {
+  if (project?.allowEdits !== true || typeof match !== 'string' || match.length > 140) throw Error();
+  const { root } = project;
+  const { revision, branch } = readBase(root, []);
+  const key = match.toLowerCase();
+  const paths = gitFor(root)('ls-tree', '-rz', revision).toString().split('\0')
+    .filter(row => /^100(?:644|755) blob /.test(row)).map(row => row.slice(row.indexOf('\t') + 1))
+    .filter(file => validPath(file) && file.toLowerCase().includes(key));
+  return { branch, revision, paths: paths.slice(0, 30), truncated: paths.length > 30 };
+}
+
+export function readBase(root, files, create = [], expected) {
+  if (typeof root !== 'string' || !isAbsolute(root) || realpathSync(root) !== root || !Array.isArray(files) || !Array.isArray(create)) throw Error('Invalid input');
+  const paths = [...files, ...create];
+  if (paths.length > 4 || !paths.every(validPath) || new Set(paths).size !== paths.length) throw Error('Invalid path');
+  const git = gitFor(root);
+  if (output(git('rev-parse', '--show-toplevel')) !== root) throw Error('Invalid repository');
+  const revision = output(git('rev-parse', '--verify', 'HEAD'));
+  const ref = output(git('symbolic-ref', '--quiet', 'HEAD'));
+  if (!ref.startsWith('refs/heads/') || output(git('rev-parse', '--verify', ref)) !== revision) throw Error('Not a local branch');
+  const branch = ref.slice('refs/heads/'.length);
+  if (!branch || branch.length > 200 || /\p{Cf}/u.test(branch) ||
+      (expected && (expected.revision !== revision || expected.branch !== branch))) throw Error('Changed HEAD');
+  if (paths.length && output(git('check-attr', 'filter', 'working-tree-encoding', '--', ...paths))
+    .split('\n').some(line => !/: (?:unspecified|unset)$/.test(line))) throw Error('Unsupported file conversion');
+  const originals = {};
+  for (const file of paths) {
+    const creating = create.includes(file);
+    const parts = file.split('/');
+    let current = root;
+    for (const part of parts.slice(0, -1)) {
+      current = join(current, part);
+      if (!lstatSync(current).isDirectory() || existsSync(join(current, '.git'))) throw Error('Unsafe parent');
+      const parent = current.slice(root.length + 1);
+      const head = output(git('ls-tree', revision, '--', parent));
+      if ((head && !head.startsWith('040000 tree ')) ||
+          output(git('ls-files', '--stage', '--', parent)).split('\n').some(row => row.endsWith('\t' + parent)))
+        throw Error('Unsafe tracked parent');
+    }
+    const full = join(root, file);
+    const tree = output(git('ls-tree', revision, '--', file));
+    const index = output(git('ls-files', '--stage', '--', file));
+    if (creating) {
+      if (tree || index) throw Error('Already tracked');
+      try { lstatSync(full); throw Error('File exists'); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+      try { git('check-ignore', '-q', '--', file); throw Error('Ignored path'); } catch (e) { if (e.status !== 1) throw e; }
+      originals[file] = null;
+      continue;
+    }
+    const match = /^(100644|100755) blob ([a-f0-9]+)\t(.+)$/.exec(tree);
+    if (!match || match[3] !== file || index !== `${match[1]} ${match[2]} 0\t${file}` || output(git('ls-files', '-v', '--', file)) !== `H ${file}`) throw Error('Unsafe tracked file');
+    const stat = lstatSync(full);
+    if (!stat.isFile() || (stat.mode & 0o111 ? '100755' : '100644') !== match[1]) throw Error('Unsafe file');
+    const blob = git('cat-file', 'blob', match[2]);
+    const original = text(blob);
+    if (blob.length > 49152 || stat.size !== blob.length || stat.nlink !== 1 || Buffer.byteLength(original) !== blob.length || sensitive.test(original) || !readFileSync(full).equals(blob)) throw Error('Dirty or sensitive file');
+    originals[file] = original;
+  }
+  return { revision, branch, originals };
+}
+
+export function renderDiff(originals, changes) {
+  if (!plain(originals) || !plain(changes)) throw Error('Invalid changes');
+  const dir = mkdtempSync('/tmp/atlas-diff-');
+  try {
+    let diff = '';
+    for (const [file, value] of Object.entries(changes)) {
+      if (!validPath(file) || !Object.hasOwn(originals, file) || typeof value !== 'string' ||
+          text(Buffer.from(value)) !== value || sensitive.test(value)) throw Error('Invalid change');
+      const old = originals[file];
+      if (old === value) continue;
+      const before = old === null ? '/dev/null' : 'a/' + file;
+      const after = 'b/' + file;
+      for (const [path, data] of [[before,old], [after,value]]) {
+        if (data === null) continue;
+        mkdirSync(dirname(join(dir, path)), { recursive: true });
+        writeFileSync(join(dir, path), data, { flag: 'wx' });
+      }
+      const result = spawnSync('/usr/bin/git', ['diff', '--no-index', '--no-prefix', '--no-color', '--no-textconv',
+        '--no-ext-diff', '--', before, after], { cwd: dir, timeout: 2500, encoding: 'utf8',
+        env: { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CEILING_DIRECTORIES: '/tmp' } });
+      if (result.status !== 1 || !result.stdout.startsWith('diff --git ')) throw Error('Cannot render changes');
+      diff += result.stdout.replace(/^index [0-9a-f]+\.\.[0-9a-f]+ 100644\n/m, '');
+    }
+    return diff;
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
+export function applyChanges(root, base, changes) {
+  if (!plain(base) || !plain(base.originals)) throw Error('Invalid base');
+  const diff = renderDiff(base.originals, changes);
+  const paths = Object.keys(base.originals);
+  const verify = () => {
+    const fresh = readBase(root, paths.filter(k => base.originals[k] !== null), paths.filter(k => base.originals[k] === null), base);
+    if (paths.some(k => fresh.originals[k] !== base.originals[k])) throw Error('Changed originals');
+  };
+  if (!diff) return;
+  const run = (...args) => execFileSync('/usr/bin/git', [...guards, 'apply', '--no-index', '--whitespace=nowarn', ...args], {
+    cwd: root, input: diff, timeout: 2500, maxBuffer: 1024 * 1024, stdio: ['pipe', 'pipe', 'ignore'],
+    env: { PATH: '/usr/bin:/bin', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_NO_LAZY_FETCH: '1' },
+  });
+  verify();
+  run('--check');
+  // A concurrent external writer can still race the final check. Never auto-retry a failed write.
+  verify();
+  const modes = new Map(Object.keys(changes).filter(k => base.originals[k] !== null)
+    .map(k => [k, lstatSync(join(root, k)).mode & 0o777]));
+  run();
+  for (const [file, value] of Object.entries(changes)) {
+    const path = join(root, file);
+    const st = lstatSync(path);
+    if (!st.isFile() || st.nlink !== 1 || !readFileSync(path).equals(Buffer.from(value))) throw Error('Verify applied changes');
+    // git apply re-creates the file under the gateway's private umask.
+    if (modes.has(file) && (st.mode & 0o777) !== modes.get(file)) chmodSync(path, modes.get(file));
+  }
+}
+
+// A sibling task may have advanced the same branch. Never transfer a proposal
+// across a change to any approved input, a rewritten history or a branch switch.
+export function unchangedInputs(root, old, base, paths) {
+  if (old.root !== root || old.branch !== base.branch || old.revision === base.revision ||
+      !paths.every(validPath) || !/^[a-f0-9]{40,64}$/.test(old.revision)) return false;
+  const git = gitFor(root);
+  git('merge-base', '--is-ancestor', old.revision, base.revision);
+  return git('diff', '--name-only', '--no-ext-diff', '--no-textconv', old.revision, base.revision, '--', ...paths).length === 0;
+}
