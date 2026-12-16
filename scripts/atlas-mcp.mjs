@@ -88,7 +88,7 @@ function main() {
     if (!stat(launcher)) writeFileSync(launcher, script, { mode: 0o700, flag: 'wx' });
   }
   return { mode: values.apply ? 'prepared' : 'preview', project: name, directory: target, launcher,
-    installation: existing ? 'reuse' : 'install', tools: ['card', 'assignment'], next: 'Register the launcher in the desired MCP client.' };
+    installation: existing ? 'reuse' : 'install', tools: ['card', 'assignment'], next: 'Preview ./atlas connect HOST for the desired client.' };
 }
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   try { console.log(json(main())); } catch (error) { console.error(error.message); process.exitCode = 1; }

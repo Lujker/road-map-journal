@@ -8,6 +8,7 @@ fi
 case "${1-}" in
   '') set -- --guide ;;
   doctor|repair) action=$1; shift; set -- "--$action" "$@" ;;
+  connect) shift; exec python3 "$root/scripts/atlas-connect.py" "$@" ;;
   mcp) shift; exec node "$root/scripts/atlas-mcp.mjs" "$@" ;;
   hub) shift; exec node "$root/scripts/atlas-hub.mjs" "$@" ;;
   -h) set -- --help ;;

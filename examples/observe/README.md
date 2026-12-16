@@ -308,7 +308,32 @@ project or edited installation requires manual review.
 
 The launcher runs `server.mjs --tasks-only` with `allowWorkDetails` enabled
 for that project. Only `card` and `assignment` are available. Direct calls
-to other operations are rejected. Register the launcher separately.
+to other operations are rejected.
+
+### Register one client
+
+Choose `openclaw`, `hermes`, `codex` or `dsh` in the default user profile.
+The optional editor uses Python 3, PyYAML for YAML and Python 3.11+ or
+tomli for existing TOML. It accepts plain OpenClaw JSON. Use the native
+commands below for other formats or custom paths.
+
+```sh
+./atlas connect openclaw
+./atlas connect openclaw --apply
+./atlas connect openclaw --undo
+```
+
+Append `--reader` to connect or undo the prepared Hub reader separately.
+The preview names the server, config and backup. Applying saves a private
+copy of the previous file beside the Atlas profile. Protect these backups
+as credentials. Restart the client session to load the settings. Verify
+with the check column below. No scheduler is started.
+
+To restore the previous file, add `--apply` to the undo preview. Undo
+registrations in reverse order. An intervening edit stops restoration.
+Review it manually. Never copy client backups into portable presets.
+
+Manual registration is also available.
 
 | Client | Register once for this owner | Check |
 |---|---|---|

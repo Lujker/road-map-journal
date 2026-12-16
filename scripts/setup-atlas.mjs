@@ -24,6 +24,7 @@ const usage = `./atlas
 ./atlas doctor
 ./atlas repair [--apply]
 ./atlas mcp --project NAME [--apply]
+./atlas connect openclaw|hermes|codex|dsh [--reader] [--undo] [--apply]
 ./atlas hub CHECKOUT [--apply]
 ./atlas --guide [--preset FILE]
 ./atlas --discover
