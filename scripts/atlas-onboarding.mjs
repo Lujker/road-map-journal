@@ -46,7 +46,7 @@ export function discover() {
   return { projects, readerFiles };
 }
 
-export async function guide(available, choices, prepare) {
+export async function guide(available, choices, prepare, preset) {
   const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
   const lines = input[Symbol.asyncIterator]();
   async function ask(prompt) {
@@ -56,13 +56,26 @@ export async function guide(available, choices, prepare) {
     return line.value.trim();
   }
   try {
-    const role = await ask('Роль [1 помощник / 2 сотрудник / 3 координатор, Enter — 1]') || '1';
-    if (!/^[123]$/.test(role)) throw Error('Choose a role from 1 to 3.');
-    const name = ['assistant', 'employee', 'coordinator'][Number(role) - 1];
+    let name = preset?.role;
     const values = {};
+    if (preset) {
+      console.error('Шаблон Atlas · ' + name + ' · ' + preset.level);
+      if (preset.workHours) console.error('Рабочие часы · ' + preset.workHours);
+      if (preset.quietHours) console.error('Тишина · ' + preset.quietHours);
+      values.level = preset.level;
+      values['work-hours'] = preset.workHours;
+      values['quiet-hours'] = preset.quietHours;
+    } else {
+      const role = await ask('Роль [1 помощник / 2 сотрудник / 3 координатор, Enter — 1]') || '1';
+      if (!/^[123]$/.test(role)) throw Error('Choose a role from 1 to 3.');
+      name = ['assistant', 'employee', 'coordinator'][Number(role) - 1];
+    }
     const { projects, readerFiles } = choices;
     for (const [i, p] of projects.entries()) console.error((i + 1) + '. ' + p.project + '  ' + JSON.stringify(p.root));
-    const selected = await ask('Проект — номер или путь' + (name === 'assistant' ? ' [Enter — без проекта]' : ' [Enter — текущая папка для фоновой работы]'));
+    const automatic = name !== 'assistant';
+    const currentProject = automatic && (!preset || preset.level === 'authorized');
+    const selected = await ask('Проект — номер или путь' +
+      (currentProject ? ' [Enter — текущая папка для фоновой работы]' : ' [Enter — без проекта]'));
     if (selected) {
       if (/^\d+$/.test(selected)) {
         const match = projects[Number(selected) - 1];
@@ -71,30 +84,51 @@ export async function guide(available, choices, prepare) {
         values.selectedBoard = match.board;
       } else values.root = [selected];
     }
-    const automatic = name !== 'assistant';
-    const custom = /^(да|yes|y)$/i.test(await ask('Настроить инициативу и часы? [Enter — оставить настройки роли]'));
+    const custom = /^(да|yes|y)$/i.test(await ask('Настроить инициативу и часы? [Enter — оставить как есть]'));
     if (custom) {
       const mode = await ask('Режим [1 по запросу / 2 предлагать' + (automatic ? ' / 3 выполнять разрешённое' : '') + ']');
       if (mode && !/^[123]$/.test(mode)) throw Error('Unknown initiative level.');
-      values.level = mode ? ['manual', 'suggest', 'authorized'][Number(mode) - 1] : undefined;
+      if (mode) values.level = ['manual', 'suggest', 'authorized'][Number(mode) - 1];
       if (!automatic && values.level === 'authorized') throw Error('Choose an employee or coordinator for scheduled work.');
     }
     const scheduled = automatic && (!values.level || values.level === 'authorized');
     if (scheduled && available.includes('openclaw'))
       values.host = await ask('Источник пробуждения [openclaw / cli, Enter — openclaw]') || 'openclaw';
     if (scheduled && name === 'employee') values.machine = await ask('Среда рутин [Enter — ' + hostname() + ']') || hostname();
-    if (custom && scheduled) values['work-hours'] = await ask('Рабочие часы, например mon-fri 09:00-18:00 tz=Europe/Moscow [Enter — без ограничений]') || undefined;
-    if (custom && values.level !== 'manual') values['quiet-hours'] = await ask('Тишина для оповещений Atlas Control, например daily 22:00-08:00 [Enter — без ограничений]') || undefined;
+    async function hours(label, current) {
+      const hint = current ? 'оставить, - убрать' : 'без ограничений';
+      const answer = await ask(label + ' [Enter — ' + hint + ']');
+      return answer === '-' ? undefined : answer || current;
+    }
+    if (custom && scheduled)
+      values['work-hours'] = await hours('Рабочие часы, например mon-fri 09:00-18:00 tz=Europe/Moscow', preset?.workHours);
+    if (custom && values.level !== 'manual')
+      values['quiet-hours'] = await hours('Тишина для оповещений Atlas Control, например daily 22:00-08:00', preset?.quietHours);
     values.goal = await ask('Главная цель одной строкой, без секретов [Enter — пропустить]');
     if (readerFiles) values['hub-reader'] = /^(да|yes|y)$/i.test(await ask('Подготовить чтение всех чатов аккаунта Hub reader? [да/нет, Enter — нет]'));
     const plan = prepare(name, values);
-    console.error('Atlas · ' + plan.role + ' · ' + plan.host + ' · ' + plan.source);
+    const { behavior, projects: selectedProjects, machine, workspace } = plan.config;
+    const initiative = { manual: 'по запросу', suggest: 'предлагать', authorized: 'выполнять разрешённое' };
+    const trigger = { off: 'без фоновых проверок', native: 'планировщик OpenClaw', timer: 'системный таймер' };
+    console.error('Atlas · ' + plan.role + ' · ' + initiative[behavior.level] + ' · ' + trigger[plan.source]);
+    if (workspace) console.error('Рабочее пространство · ' + JSON.stringify(workspace));
+    for (const [project, settings] of Object.entries(selectedProjects))
+      console.error(project + ' · ' + JSON.stringify(settings.root));
+    if (machine) console.error('Среда рутин · ' + machine);
+    if (behavior.workHours && scheduled) console.error('Рабочие часы · ' + behavior.workHours);
+    if (behavior.quietHours && behavior.level !== 'manual') console.error('Тишина · ' + behavior.quietHours);
     console.error(JSON.stringify(plan.directory) + ' — ' + plan.files.join(', '));
     if (plan.roadctl === 'install') console.error('Будет установлен roadctl.');
-    if (plan.config.workspace || custom) console.error(JSON.stringify(plan.config, null, 2));
     for (const warning of plan.warnings) console.error(warning);
     if (plan.existingTimers.length) console.error('Проверьте прежние таймеры перед активацией — ' + plan.existingTimers.join(', '));
-    if (!/^(да|yes|y)$/i.test(await ask('Подготовить эти файлы без активации? [да/нет, Enter — нет]'))) return plan;
-    return prepare(name, { ...values, apply: true });
+    const confirmed = /^(да|yes|y)$/i.test(await ask('Подготовить эти файлы без активации? [да/нет, Enter — нет]'));
+    const result = confirmed ? prepare(name, { ...values, apply: true }) : plan;
+    if (!process.stdout.isTTY) return result;
+    if (!confirmed) return console.log('Отменено. Файлы не изменены.');
+    console.log('Файлы готовы. Откройте profile.md в своей агентной оболочке.');
+    if (scheduled) console.log('Мастер не менял расписание. Перед активацией проверьте прежние запуски.');
+    if (values['hub-reader']) console.log('После подключения reader попросите сводку договорённостей из одного чата.');
+    else if (workspace) console.log('Первое поручение — изучи доску RMJ и предложи один следующий шаг.');
+    else console.log('Первое поручение — помоги составить короткий план по моей цели.');
   } finally { input.close(); }
 }

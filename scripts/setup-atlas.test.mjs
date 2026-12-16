@@ -28,7 +28,7 @@ function fixture(t) {
     assert.equal(result.status, 0, result.stderr);
     return JSON.parse(result.stdout);
   };
-  const guide = input => spawnSync(process.execPath, [join(import.meta.dirname, 'setup-atlas.mjs'), '--guide'],
+  const guide = (input, ...args) => spawnSync(process.execPath, [join(import.meta.dirname, 'setup-atlas.mjs'), '--guide', ...args],
     { input, cwd: root, env, encoding: 'utf8', timeout: 10000 });
   return { home, dir, workspace, bin, run, setup, plan, root, guide };
 }
@@ -256,6 +256,65 @@ test('portable behavior carries no local goal, machine, project or trigger and r
   assert.doesNotMatch(readFileSync(join(to.dir, 'profile.md'), 'utf8'), /Private goal/);
   const check = to.run(join(to.dir, 'rmj.mjs'));
   assert.equal(check.status, 0, check.stderr);
+});
+
+test('an installer can prepare a portable role without setting up Atlas or accessing projects', t => {
+  const f = fixture(t);
+  if (!f) return;
+  rmSync(f.workspace, { recursive: true });
+  assert.deepEqual(f.plan('assistant', '--export-preset'), { version: 1, role: 'assistant', level: 'suggest' });
+  assert.equal(f.plan('coordinator', '--export-preset', '--level', 'manual').level, 'manual');
+  for (const flags of [['--apply'], ['--root', f.root], ['--goal', 'Private'], ['--hub-reader'], ['--level', 'authorized'],
+    ['--work-hours', 'invalid'], ['--guide']]) {
+    const result = f.setup('assistant', '--export-preset', ...flags);
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, '');
+  }
+  assert.equal(existsSync(f.dir), false);
+  assert.equal(existsSync(join(f.bin, 'roadctl')), false);
+});
+
+test('guided handoff uses the local board and wake source only after confirmation', t => {
+  const f = fixture(t);
+  if (!f) return;
+  const file = join(f.home, 'employee.json');
+  const hours = 'mon-fri 09:00-17:00';
+  const preset = f.plan('employee', '--export-preset', '--work-hours', hours, '--quiet-hours', 'daily 22:00-07:00');
+  writeFileSync(file, JSON.stringify({ ...preset, grants: ['admin'] }));
+  assert.match(f.guide('', '--preset', file).stderr, /Invalid Atlas behavior preset/);
+  writeFileSync(file, JSON.stringify(preset));
+  writeFileSync(join(f.bin, 'openclaw'), '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+  const guide = (...lines) => f.guide([...lines, ''].join('\n'), '--preset', file);
+  const preview = guide('1', '', '', 'client', 'Daily check', 'нет');
+  assert.equal(preview.status, 0, preview.stderr);
+  assert.deepEqual(JSON.parse(preview.stdout).config.behavior, preset);
+  assert.doesNotMatch(preview.stderr, /Роль \[/);
+  assert.equal(existsSync(f.dir), false);
+  assert.equal(existsSync(join(f.bin, 'roadctl')), false);
+  const result = guide('1', 'да', '', 'cli', 'client', '', '-', 'Daily check', 'да');
+  assert.equal(result.status, 0, result.stderr);
+  const { config, source } = JSON.parse(result.stdout);
+  assert.equal(source, 'timer');
+  assert.equal(config.machine, 'client');
+  assert.equal(config.projects.demo.root, f.root);
+  assert.deepEqual(config.behavior, { version: 1, role: 'employee', level: 'authorized', workHours: hours });
+  assert.match(guide().stderr, /already configured/);
+  assert.deepEqual(f.plan('--export-preset'), config.behavior);
+});
+
+test('an assistant preset works without a board and the owner can reduce initiative', t => {
+  const f = fixture(t);
+  if (!f) return;
+  rmSync(f.workspace, { recursive: true });
+  const file = join(f.home, 'assistant.json');
+  writeFileSync(file, JSON.stringify(f.plan('assistant', '--export-preset')));
+  const result = f.guide('\nда\n1\nPlan my week\nда\n', '--preset', file);
+  assert.equal(result.status, 0, result.stderr);
+  const plan = JSON.parse(result.stdout);
+  assert.equal(plan.source, 'off');
+  assert.deepEqual(plan.config.projects, {});
+  assert.equal(plan.config.behavior.level, 'manual');
+  assert.deepEqual(plan.files, ['local.json', 'profile.md']);
 });
 
 test('manual coordinator needs no service and cannot start scheduled work', t => {

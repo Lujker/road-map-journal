@@ -18,7 +18,13 @@ const roles = {
   employee: 'Follow the agreed recurring duties. Report exceptions and ask before expanding scope.',
   coordinator: 'Use RMJ to check project status, advance authorized work and surface owner decisions.',
 };
-const usage = 'node scripts/setup-atlas.mjs [--guide | --discover | --export-preset | [assistant|employee|coordinator] [--preset FILE] [--level manual|suggest|authorized] [--work-hours HOURS] [--quiet-hours HOURS] [--root DIR ...] [--host openclaw|cli] [--machine NAME] [--goal TEXT] [--hub-reader [--hub-port PORT]] [--apply]]';
+const usage = `node scripts/setup-atlas.mjs --guide [--preset FILE]
+node scripts/setup-atlas.mjs --discover
+node scripts/setup-atlas.mjs --export-preset
+node scripts/setup-atlas.mjs ROLE --export-preset [BEHAVIOR]
+node scripts/setup-atlas.mjs [ROLE] [--preset FILE] [BEHAVIOR] [--root DIR ...] [--host openclaw|cli] [--machine NAME] [--goal TEXT] [--hub-reader [--hub-port PORT]] [--apply]
+ROLE = assistant | employee | coordinator
+BEHAVIOR = [--level manual|suggest|authorized] [--work-hours HOURS] [--quiet-hours HOURS]`;
 const home = homedir();
 const directory = join(home, '.config/road-map-journal/atlas');
 const json = obj => JSON.stringify(obj, null, 2) + '\n';
@@ -62,6 +68,20 @@ function projectConfig(roots, source, role, machine, selectedBoard, warnings) {
   return config;
 }
 
+function behaviorFor(role, values) {
+  const level = values.level ?? (role === 'assistant' ? 'suggest' : 'authorized');
+  const behavior = { version: 1, role, level };
+  if (values['work-hours'] !== undefined) behavior.workHours = values['work-hours'];
+  if (values['quiet-hours'] !== undefined) behavior.quietHours = values['quiet-hours'];
+  return validateBehavior(behavior, parseHours);
+}
+
+function readPreset(path) {
+  const file = lstatSync(path);
+  if (!file.isFile() || file.size > 4096) throw Error('Expected a small Atlas preset file');
+  return validateBehavior(JSON.parse(readFileSync(path, 'utf8')), parseHours);
+}
+
 async function main() {
   const { values, positionals } = parseArgs({ allowPositionals: true, options: {
     host: { type: 'string' }, root: { type: 'string', multiple: true }, machine: { type: 'string' },
@@ -74,22 +94,35 @@ async function main() {
   if (values.help) return console.log(usage);
   if (process.platform !== 'linux' || Number(process.versions.node.split('.')[0]) < 24) throw Error('Requires Linux or WSL and Node 24+');
   if (values['export-preset']) {
-    if (positionals.length || Object.keys(values).length !== 1) throw Error(usage);
-    return validateBehavior(JSON.parse(readFileSync(join(directory, 'local.json'), 'utf8')).behavior, parseHours);
+    if (!positionals.length && Object.keys(values).length === 1)
+      return validateBehavior(JSON.parse(readFileSync(join(directory, 'local.json'), 'utf8')).behavior, parseHours);
+    if (positionals.length !== 1 || Object.keys(values).some(key =>
+      !['export-preset', 'level', 'work-hours', 'quiet-hours'].includes(key))) throw Error(usage);
+    return behaviorFor(positionals[0], values);
   }
   const dirs = [join(home, '.local/bin'), ...(process.env.PATH ?? '').split(':').filter(isAbsolute)];
   const available = ['openclaw', 'codex', 'dsh', 'systemctl'].filter(name => executable(name, dirs));
   const installed = ['local.json', 'profile.md'].every(name => lstatSync(join(directory, name), { throwIfNoEntry: false })?.isFile());
-  if (values.guide || values.discover) {
+  if (values.discover) {
     if (positionals.length || Object.keys(values).length !== 1) throw Error(usage);
+    return { available, roles: Object.keys(roles), ...discover(), installed };
+  }
+  const preset = values.preset === undefined ? undefined : readPreset(values.preset);
+  if (values.guide) {
+    if (positionals.length || Object.keys(values).some(key => !['guide', 'preset'].includes(key))) throw Error(usage);
     const choices = discover();
-    if (values.discover) return { available, roles: Object.keys(roles), ...choices, installed };
     if (installed) {
+      if (preset) throw Error('Atlas is already configured. Preset not applied. Review ' + directory);
       const reader = existsSync(join(directory, 'hub-reader.json'));
+      if (process.stdout.isTTY) {
+        console.log('Atlas уже настроен · ' + JSON.stringify(directory));
+        if (!reader && choices.readerFiles) console.log('Для просмотра настроек чтения Hub запустите мастер с --hub-reader.');
+        return;
+      }
       return { mode: 'existing', directory, reader, next: !reader && choices.readerFiles
         ? 'Add the Hub client separately with --hub-reader --apply.' : 'Keep using your existing profile.' };
     }
-    return guide(available, choices, (role, options) => prepare(role, options, available));
+    return guide(available, choices, (role, options) => prepare(role, options, available), preset);
   }
   if (installed && !positionals.length && values['hub-reader'] &&
       Object.keys(values).every(key => ['hub-reader', 'hub-port', 'apply'].includes(key))) {
@@ -103,10 +136,7 @@ async function main() {
     return { mode: values.apply ? 'prepared' : 'preview', directory, files: ['hub-reader.json'], next: 'Register the reader in your MCP client.' };
   }
   if (positionals.length > 1) throw Error(usage);
-  if (values.preset !== undefined) {
-    const file = lstatSync(values.preset);
-    if (!file.isFile() || file.size > 4096) throw Error('Expected a small Atlas preset file');
-    const preset = validateBehavior(JSON.parse(readFileSync(values.preset, 'utf8')), parseHours);
+  if (preset) {
     if (positionals.length && positionals[0] !== preset.role) throw Error('Conflicting Atlas roles');
     values.level ??= preset.level;
     values['work-hours'] ??= preset.workHours;
@@ -123,11 +153,8 @@ function prepare(role, values, available) {
   const goal = values.goal ?? '';
   if (goal.length > 240 || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(goal)) throw Error('The goal must fit on one line of up to 240 characters.');
   const host = values.host ?? (available.includes('openclaw') ? 'openclaw' : 'cli');
-  const level = values.level ?? (role === 'assistant' ? 'suggest' : 'authorized');
-  const behavior = { version: 1, role, level };
-  if (values['work-hours'] !== undefined) behavior.workHours = values['work-hours'];
-  if (values['quiet-hours'] !== undefined) behavior.quietHours = values['quiet-hours'];
-  validateBehavior(behavior, parseHours);
+  const behavior = behaviorFor(role, values);
+  const { level } = behavior;
   const source = level !== 'authorized' ? 'off' : host === 'openclaw' ? 'native' : 'timer';
   if (source === 'native' && !available.includes('openclaw')) throw Error('OpenClaw not found. Check PATH or choose --host cli.');
   const roots = values.root ?? (source === 'off' ? [] : [process.cwd()]);

@@ -2,10 +2,49 @@
 
 ## First setup
 
-On Linux or WSL, use Git and Node 24+. For a guided setup in Russian run
-`node scripts/setup-atlas.mjs --guide`. Choose a role, optionally add a
-project and one goal, then review the files before confirming. Reopening
-the guide recognizes an existing profile.
+On Linux or WSL, install Git and Node 24+, then clone this repository and run
+the commands below from its checkout.
+
+### Set up a digital employee for a client
+
+Prepare a preset on your machine, even if you have no local Atlas installation.
+Set the hours to the client's agreed schedule. Without a time zone they
+follow the client's local clock.
+
+```sh
+node scripts/setup-atlas.mjs employee --export-preset --work-hours 'mon-fri 09:00-18:00' > employee.json
+```
+
+Give the file to the client. On their machine, run
+`node scripts/setup-atlas.mjs --guide --preset employee.json`. Select an
+existing RMJ project, the environment used by its routines and a local goal.
+Review the detected wake source and any warnings before confirming.
+
+### Set up a personal assistant for someone else
+
+Create a preset with `node scripts/setup-atlas.mjs assistant --export-preset > assistant.json`.
+The owner runs `node scripts/setup-atlas.mjs --guide --preset assistant.json`
+on their machine. They can skip the project and start with a personal goal.
+A Hub reader is optional and requires a separate local opt-in.
+
+Both guides show the preset before writing anything. Enter keeps the supplied
+values. To change the [level or hours](#behavior-and-portable-presets),
+choose the customization step. Enter `-` to clear an existing time window.
+The preset guide only handles first setup. Reopen `--guide` alone to check
+an existing installation.
+
+Share only the preset and instructions. Review the agreed duties and any
+[activation steps](#activating-scheduled-work) with the owner. Revoke
+temporary access in the system that granted it. Atlas prepares local files
+without creating duties, enabling schedules or connecting a host.
+
+### Set up your own installation
+
+Run `node scripts/setup-atlas.mjs --guide` for the Russian walkthrough.
+Choose a role, a project if needed and one goal. Review the preview and
+confirm to write the files. The interactive guide suggests a first task.
+Redirecting its output returns the plan as JSON. Keep this local because it
+contains paths and project names.
 
 For an agent, `node scripts/setup-atlas.mjs --discover` returns JSON with
 local clients, roles and project candidates. It matches the names and
@@ -72,8 +111,8 @@ wake plugin and CLI timer do not send messages. Both windows use RMJ day
 ranges, start inclusive and end exclusive. Overnight windows belong to the
 starting day. Without `tz=`, the local machine's time zone applies.
 
-After setup, export a reusable preset to a new file. Preview it on another
-machine with a local project, machine name and optional overrides.
+Without a role, export the installed profile to a new file. Preview it on
+another machine with a local project, machine name and optional overrides.
 
 ```sh
 node scripts/setup-atlas.mjs --export-preset > employee-preset.json
