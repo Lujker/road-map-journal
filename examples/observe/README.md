@@ -187,6 +187,11 @@ are never replaced. Reuse an existing checkout without the source flags.
 Run `./atlas hub /path/to/social-mcp-hub` from RMJ to check the layout,
 Git and uv. Review the Hub installer before repeating with `--apply`.
 This runs its Unix installer to fetch dependencies and initialize settings.
+A clean WSL installation with uv 0.13.5 downloaded CPython 3.14.7 and
+3.13.3. The older uv 0.7.6 catalog lacked 3.14.7. If a Python download is
+missing, check `uv --version` and use an up-to-date uv on PATH. After fetching
+a checkout successfully, retry with `./atlas hub DIR --apply`.
+
 Start Hub separately with `scripts/start-unix.sh` from that checkout.
 Use the private `reader` profile.
 From the Hub checkout, after connecting the intended Telegram account,

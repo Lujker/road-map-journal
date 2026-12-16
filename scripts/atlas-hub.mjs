@@ -53,7 +53,11 @@ try {
   const installer = join(checkout, 'scripts/install-unix.sh');
   if (apply && !missing.length) {
     if (source) fetchCheckout(checkout, source, commit);
-    execFileSync(installer, [], { cwd: checkout, stdio: ['ignore', 2, 2] });
+    try {
+      execFileSync(installer, [], { cwd: checkout, stdio: ['ignore', 2, 2] });
+    } catch {
+      throw Error('Hub setup failed. If uv cannot find the requested Python download, check uv --version and use a current uv. Retry ./atlas hub CHECKOUT --apply without the source flags.');
+    }
   }
   const mode = missing.length ? 'blocked' : apply ? 'installed' : 'preview';
   console.log(JSON.stringify({ mode, installer, commit, missing,

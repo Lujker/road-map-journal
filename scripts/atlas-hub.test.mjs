@@ -34,4 +34,8 @@ test('Hub fetch installs only the selected Git revision and never replaces an ex
   assert.equal(result.status, 0, result.stderr);
   assert.equal(readFileSync(marker, 'utf8'), 'pinned\n');
   assert.equal(run(sha, '--apply').status, 1);
+  writeFileSync(join(dest, 'scripts/install-unix.sh'), '#!/bin/sh\nexit 1\n');
+  const retry = spawnSync(join(import.meta.dirname, '../atlas'), ['hub', dest, '--apply'], { env, encoding: 'utf8' });
+  assert.equal(retry.status, 1);
+  assert.match(retry.stderr, /uv --version.*without the source flags/);
 });
