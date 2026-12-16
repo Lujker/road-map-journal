@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "role": "coordinator",
+  "level": "authorized",
+  "workHours": "mon-fri 09:00-17:00",
+  "quietHours": "daily 21:00-08:00"
+}
