@@ -155,7 +155,7 @@ test('digest claims only current unread subscribed owner events and does not rep
   await at('2026-12-19T05:00:00Z');
   assert.deepEqual(notices,['Атлас · события:\nblocked · /atlas status first\nfailed · /atlas status second']);
   reopen();
-  await tick(() => true);
+  await tick(() => assert.fail('idle tick must skip permission lookup and write claim'));
   assert.equal(notices.length,1);
 });
 
