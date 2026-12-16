@@ -48,6 +48,11 @@ test('one assignment survives a client and machine change; unknown writer preven
     assert.notEqual(refused.status, 0); assert.match(refused.stdout, /writer has not confirmed stopping/);
     assert.equal(fs.readFileSync(path.join(work, 'result.txt'), 'utf8'), 'base\nedit once\n');
     assert.match(JSON.parse(ok(second, 'two', 'assignment', 'resume', id)).cards[0].next, /takeover/);
+    const blocked = run(second, 'two', 'assignment', 'start', id, '--profile', 'test');
+    assert.notEqual(blocked.status, 0);
+    assert.match(blocked.stdout, /takeover requested/, blocked.stderr);
+    assert.equal(JSON.parse(blocked.stdout).run_id, null);
+    assert.deepEqual(JSON.parse(ok(second, 'two', 'assignment', 'show', id)).runs, []);
     // No writer was started in this fixture, so the owner can cancel the request.
     ok(second, 'two', 'takeover', 'cancel', '--by', 'Owner', '--hash', takeover.hash);
     const continued = JSON.parse(ok(second, 'two', 'assignment', 'resume', id));

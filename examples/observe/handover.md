@@ -6,7 +6,7 @@ This example uses the same RMJ assignment ID when a conversation or client chang
 roadctl lock --project road-map-journal -- node --test examples/observe/handover.test.mjs
 ```
 
-The test uses two clones of a local bare Git repository, separate machine state directories, and a shared working directory. It starts no writer or model. It checks the goal, tracked edit, recorded check, latest clarification, takeover refusal and continuation after the owner cancels the request. It does not prove a real cross-machine transfer or a stopped process.
+The test uses two clones of a local bare Git repository, separate machine state directories, and a shared working directory. It starts no writer or model. It checks the goal, tracked edit, recorded check, latest clarification, takeover refusal and continuation after the owner cancels the request. It also checks that the supervisor rejects a second start with no run ID during takeover. A physical transfer and process termination still require separate testing.
 
 ## Procedure
 
