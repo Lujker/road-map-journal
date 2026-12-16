@@ -1,0 +1,85 @@
+// Both callers use the same private configuration. Only roadctl decides what is due.
+import { execFile } from 'node:child_process';
+import { readFileSync, realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, isAbsolute, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+
+const valid = value => typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(value);
+const local = () => JSON.parse(readFileSync(new URL('./local.json', import.meta.url), 'utf8'));
+
+async function invoke(config, project, args) {
+  const home = homedir();
+  let root = config.workspace;
+  if (!isAbsolute(root) || realpathSync(root) !== root) throw Error('Invalid RMJ workspace');
+  if (project === null) {
+    const { service } = JSON.parse(readFileSync(join(home, '.config/road-map-journal/conductor.json'), 'utf8'));
+    if (service?.workspace !== root || !Array.isArray(service.projects) || !service.projects.length ||
+        service.projects.some(name => !valid(name) || !Object.hasOwn(config.projects, name))) throw Error('Check RMJ service scope');
+  } else {
+    root = config.projects[project].root;
+    const board = join(config.workspace, 'projects', project, 'board');
+    if (!valid(project) || !isAbsolute(root) || realpathSync(root) !== root || realpathSync(board) !== board) throw Error('Invalid RMJ paths');
+    args = [...args, '--board', board];
+  }
+  const env = { HOME: home, PATH: dirname(process.execPath) + ':' + home + '/.local/bin:/usr/local/bin:/usr/bin:/bin',
+    ROADCTL_WORKSPACE: config.workspace, ROADCTL_NODE: process.execPath, ROADCTL_UNATTENDED: '1' };
+  const { stdout } = await promisify(execFile)(join(home, '.local/bin/roadctl'), args, { cwd: root, env });
+  return stdout;
+}
+
+export async function wake(config, source, signal, run = invoke) {
+  if (!['native', 'timer'].includes(source)) throw Error('Invalid wake source');
+  if (config.initiative !== undefined) {
+    if (!['native', 'timer'].includes(config.initiative) || Object.values(config.projects).some(p => p.wake !== undefined))
+      throw Error('Choose a single service wake source or per-project routine checks');
+    if (config.initiative !== source || signal?.aborted) return;
+    try { await run(config, null, ['serve', '--once', '--json']); }
+    catch (error) {
+      // Busy and paused are normal outcomes. Never forward process output into gateway logs.
+      if (![5, 6].includes(error.code)) throw Error('Check RMJ service status');
+    }
+    return;
+  }
+  const failed = [];
+  for (const [name, settings] of Object.entries(config.projects)) {
+    if (signal?.aborted) break;
+    if (settings.wake !== source) continue;
+    if (!valid(config.machine)) throw Error('Missing RMJ environment');
+    try { await run(config, name, ['routine', 'run-due', '--env', config.machine]); }
+    catch { failed.push(name); }
+  }
+  if (failed.length) throw Error('Check RMJ routine results for ' + failed.join(', '));
+}
+
+export function registerWake(scheduler, load = local, run = invoke) {
+  const config = load();
+  if (config.initiative !== 'native' && !Object.values(config.projects).some(p => p.wake === 'native')) return;
+  if (typeof scheduler?.schedule !== 'function') throw Error('Native scheduling unavailable. Select timer and configure a system timer.');
+  let busy = false;
+  scheduler.schedule({ id: 'rmj-due', delayMs: 60000, everyMs: 60000, async run() {
+    if (busy) return;
+    busy = true;
+    try { await wake(load(), 'native', scheduler.signal, run); }
+    finally { busy = false; }
+  } });
+}
+
+export async function startAssignment(db, config, project, id, guard, run = invoke) {
+  if (!valid(project) || !Object.hasOwn(config.projects, project) || typeof id !== 'string' || !/^a-[a-f0-9]{32}$/.test(id)) throw Error();
+  const { rmjProfile, root } = config.projects[project];
+  if (!valid(rmjProfile)) throw Error();
+  const previous = db.prepare("SELECT project, edit FROM jobs WHERE edit IS NOT NULL AND state IN ('starting','running','review','applying','verify','interrupted')").all();
+  if (previous.some(job => job.project === project || JSON.parse(job.edit).root === root))
+    return 'Сначала сверь предыдущую работу Atlas и незавершённые правки. Запуска не было.';
+  guard();
+  try {
+    const result = JSON.parse(await run(config, project, ['assignment', 'start', id, '--profile', rmjProfile, '--json']));
+    if (result.id === id && result.code === 0 && /^r-[a-f0-9]+$/.test(result.run_id) && result.outcome === 'ok')
+      return `RMJ · ${project} · ${id} · ${result.run_id} · получен отчёт исполнителя`;
+  } catch { /* The process may already have started. Never launch a local replacement. */ }
+  return `Проверь поручение RMJ ${project} · ${id} и журнал запусков. Успех не подтверждён.`;
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) await wake(local(), 'timer');

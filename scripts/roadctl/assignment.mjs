@@ -56,8 +56,23 @@ function status(board, item, api, env) {
   });
   return { ...item, scope: item.stage ? 'stage' : item.cards.length === 1 ? 'task' : 'group', takeover, state: runs.length ? 'started' : item.accepted ? 'accepted' : 'saved', cards_current: cards, runs, evidence_scope: 'assignment-bound starts in the local supervisor ledger; older, ambiguous and remote runs may be unknown', machine_first_cycle: serveLiveness(env, api.nowMs(env)).first, next: pending[0] ?? 'Review the result and acceptance evidence.', freshness: 'current local board; pull separately to refresh from remote' };
 }
-function command({ args, flags, api, env, out }) {
+async function command(ctx) {
+  const { args, flags, api, env, out } = ctx;
   const op = args[1];
+  if (op === 'start') {
+    if (args.length !== 3 || !validId(args[2]) || typeof flags.profile !== 'string' || ctx.rest.length ||
+        Object.keys(flags).some(key => !['board', 'profile', 'json'].includes(key))) throw new Error('usage: roadctl assignment start ID --profile NAME [--board DIR]');
+    const dir = api.findBoard(process.cwd(), typeof flags.board === 'string' ? flags.board : undefined);
+    if (!dir) throw new Error('no board found');
+    const item = readAssignment(api.loadBoard(dir), args[2]);
+    if (!item?.accepted || item.cards.length !== 1) throw new Error('expected an accepted single-card assignment');
+    const { superviseRun } = await import('./supervise.mjs');
+    const result = await superviseRun({ ...ctx, assignment: item, flags: {
+      card: item.cards[0], board: dir, as: item.executor, 'auto-profile': flags.profile,
+    } });
+    out(JSON.stringify({ id: item.id, code: result.code, run_id: result.run_id ?? null, outcome: result.outcome ?? null, text: result.text }));
+    return result.code;
+  }
   if (!['save', 'show', 'list', 'accept', 'resume', 'find', 'instruct'].includes(op) || args.length !== (op === 'list' ? 2 : 3)) throw new Error('usage: roadctl assignment save FILE --by OWNER | show ID | list | accept ID --as AGENT | resume ID');
   const dir = api.findBoard(process.cwd(), typeof flags.board === 'string' ? flags.board : undefined);
   if (!dir) throw new Error('no board found');
@@ -131,9 +146,9 @@ function command({ args, flags, api, env, out }) {
   } finally { lock.release(); }
 }
 export default { name: 'assignment', commands: { assignment: {
-  group: 'Delegate', effect: 'write', hidden: true, owner: { sub: ['save', 'instruct'] }, summary: 'save and inspect a fixed assignment',
+  group: 'Delegate', effect: 'write', hidden: true, owner: { sub: ['save', 'instruct'] }, summary: 'save, inspect or start a fixed assignment',
   purpose: 'Save existing cards as a fixed assignment; this does not approve or start work. Acceptance and supervisor start evidence are distinct.',
-  usage: ['roadctl assignment find RESULT', 'roadctl assignment save FILE --by OWNER', 'roadctl assignment show ID', 'roadctl assignment list', 'roadctl assignment accept ID --as AGENT', 'roadctl assignment resume ID', 'roadctl assignment instruct ID --by OWNER --source REF --note TEXT'],
-  flags: [['--by OWNER', 'owner authorizing the assignment'], ['--as AGENT', 'assigned executor'], ['--source REF', 'instruction source'], ['--note TEXT', 'owner instruction']], examples: ['roadctl assignment show a-0123456789abcdef0123456789abcdef'],
-  changes: 'Save and accept write assignment files on the board; save the board separately to share.', exits: '0 success; 2 invalid input', run: command,
+  usage: ['roadctl assignment find RESULT', 'roadctl assignment save FILE --by OWNER', 'roadctl assignment show ID', 'roadctl assignment list', 'roadctl assignment start ID --profile NAME', 'roadctl assignment accept ID --as AGENT', 'roadctl assignment resume ID', 'roadctl assignment instruct ID --by OWNER --source REF --note TEXT'],
+  flags: [['--profile NAME', 'local conductor profile for a single supervised start'], ['--by OWNER', 'owner authorizing the assignment'], ['--as AGENT', 'assigned executor'], ['--source REF', 'instruction source'], ['--note TEXT', 'owner instruction']], examples: ['roadctl assignment show a-0123456789abcdef0123456789abcdef'],
+  changes: 'Save and accept write assignment files on the board; save the board separately to share. Start claims a delegated card and runs the approved profile under supervision.', exits: '0 success; 2 invalid input', run: command,
 } } };

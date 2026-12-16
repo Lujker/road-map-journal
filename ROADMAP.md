@@ -150,7 +150,8 @@ Planning revision (2026-11-26, owner agreed after a grilling interview; document
 - **P5.61 — Take over and return work.** Confirm a single writer and access to saved work across sessions and offline machines. DONE.
 - **P5.62 — Project reviews.** Read, request and schedule durable reviews with per-project or automatically inherited coverage. DONE.
 - **P5.63 — Assign work to always on.** Connect the CLI and skill into the assignment, status, takeover and return workflow. DONE.
-- **P6.3 — Assess an optional MCP interface to roadctl.** The [optional adapter](examples/observe/README.md#follow-a-task-from-another-client) reads a card or assignment by ID. Two local MCP clients saw the same assignment after a CLI clarification in an isolated test. Managed launch and native owner confirmation for instruction changes remain separate work.
+- **P6.3 — Assess an optional MCP interface to roadctl.** The [optional adapter](examples/observe/README.md#follow-a-task-from-another-client) reads a card or assignment by ID. Two local MCP clients saw the same assignment after a CLI clarification in an isolated test. Owner confirmation for instruction changes remains in the CLI.
+- **P6.4 — [Atlas scheduling and managed start](examples/observe/README.md#wakeups-and-initiative).** The optional adapter uses the host scheduler or a system timer and delegates a single accepted assignment to the RMJ supervisor. Local testing only. Existing installations and pilot settings stay unchanged.
 - **P6.1 — Portfolio control-center TUI.** IDEA.
 - **P6.2 — Hermes desktop interface.** IDEA.
 

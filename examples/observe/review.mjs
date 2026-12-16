@@ -7,7 +7,7 @@ import { mergeWorktree } from './worktree.mjs';
 
 export function editBase(project, files, create, expected, tests = expected?.tests, sources = expected?.context ?? []) {
   const paths = [...files, ...create];
-  if (project?.allowEdits !== true || (expected && project.root !== expected.root) ||
+  if (project?.allowEdits !== true || Object.hasOwn(project, 'rmjProfile') || (expected && project.root !== expected.root) ||
       !paths.length || paths.length > 4) throw Error();
   const base = readBase(project.root, files, create, expected);
   if (tests !== undefined) {

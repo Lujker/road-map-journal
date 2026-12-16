@@ -987,6 +987,19 @@ For the single-project owner chat, see the [Telegram and terminal adapter](../ex
 
 Use `roadctl assignment find "expected result"` to match existing card titles and goals. When several match, select the intended card before saving. Use `roadctl assignment save FILE --by OWNER` to record an outcome, its existing cards, the executor and the completion condition on the board. For a milestone, supply `"stage": "M1"` instead of `cards`; the assignment snapshots its member IDs. An identical request returns the same ID even if the milestone later grows. Supply a distinct `id` (`a-` followed by 32 lowercase hex digits) for an intentionally separate identical assignment. The bot can be offline. Run `roadctl save` to publish the board when connected; a local-only save is visible only in that checkout. To find the assignment again, use `roadctl assignment list` or `roadctl assignment show ID`. The executor can acknowledge it with `roadctl assignment accept ID --as AGENT`. Acknowledgement, a claim and a recorded supervisor start are separate facts. A new supervisor records the board and assignment ID after spawning the command when exactly one accepted assignment matches the executor and card. A local ledger with no matching marker cannot confirm execution on another machine.
 
+For the first run of an accepted single-card assignment, use
+`roadctl assignment start ID --profile NAME --board DIR` from its dedicated
+working tree. The assignment and delegation must be saved and synced on a shared
+Git board. The card needs explicit implementation and automatic execution
+approval, an open delegation and a registered executor matching the local
+conductor profile. The supervisor checks limits, dependencies and pauses,
+takes the exclusive claim, then rechecks the assignment before starting.
+This path permits one attempt with the configured model. It waits for the
+result and returns JSON with the assignment ID, exit code, run ID and outcome.
+A refusal or interruption may leave a claim. Reconcile it before continuing.
+Use `assignment resume` to inspect work in progress and the takeover protocol
+to transfer it. Neither a missing reply nor an expired lease proves a writer stopped.
+
 To relay a later owner instruction, use `roadctl assignment instruct ID --by OWNER --source REF --note TEXT`. Include the original conversation turn or decision reference. Changes to assignment scope need separate authorization. After an interruption, `roadctl assignment resume ID` reads the saved instruction, card, claim and claimed Git worktree. Compare the observed SHA and diff with the board evidence. Re-run a missing or stale check against the current content before marking its criterion.
 
 The [worked CSV example](../skills/road-map-journal/references/handoff.md#continue-an-always-on-assignment) follows one ID from submission through a fresh session to project takeover and return. Use the same board operations from a terminal or a skill. Keep the written scope fixed while the executor chooses implementation details. Use the existing owner and mandate gates for additional work. Read progress, journal and report through the board without a messaging address. Addressed delivery is a separate operation.

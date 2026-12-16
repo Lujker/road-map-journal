@@ -1,5 +1,6 @@
 import { reviewBoardIdentity } from './review-settings.mjs';
-import { assignmentForRun } from './assignment.mjs';
+import { globalPause, machineWindow, machinePower, projectPaused } from './serve.mjs';
+import { assignmentForRun, readAssignment } from './assignment.mjs';
 import { boardIdentity } from './run-store.mjs';
 import { takeoverPending, recordTakeoverStop } from './takeover.mjs';
 // Run supervisor (P5.2): `roadctl supervise (--routine ID | --card ID | --orchestrator) --as AGENT [--timeout 30m] [--detach] -- COMMAND...`.
@@ -334,6 +335,12 @@ function recheck(ctx, t, board, dir, now) {
   if (s?.stopped) return { code: EXIT.notStarted, text: `stopped on this machine ${s.reason ?? `after ${s.n} runs in a row without a written result`} (${key}); look at roadctl runs, then roadctl supervise <the same selector> --as AGENT --reset` };
   if (s?.until && now < Date.parse(s.until)) return { code: EXIT.notStarted, text: `backing off until ${s.until} after a run whose result could not be written (${key})` };
   if (!board) return null;
+  if (ctx.assignment || (t.kind === 'routine' && unattended(env))) {
+    const service = readConductor(env).conductor?.service;
+    if (projectPaused(board) || (service && (globalPause(service).paused || !machineWindow(service, api, env).open ||
+        !machinePower(service, env.ROADCTL_POWER_SUPPLY_DIR).open || (service.projects && !service.projects.includes(t.project)))))
+      return { code: EXIT.notStarted, text: 'project or machine policy prevents this start' };
+  }
   if (t.kind === 'task' && takeoverPending(board)) return { code: EXIT.notStarted, text: 'project takeover requested; development cannot start' };
   const needs = api.boardRequires(board.config);
   if (needs) return { code: EXIT.notStarted, text: needs };
@@ -436,7 +443,6 @@ async function runDeferredAssignments(ctx, dir, run_id, lock, { stopping, fatal,
       const service = cond.conductor?.service;
       let blocked = cond.state !== 'ok' && cond.state !== 'missing' ? cond.reason : null;
       if (!blocked && service) {
-        const { globalPause, machineWindow, machinePower, projectPaused } = await import('./serve.mjs');
         try {
           if (globalPause(service).paused) blocked = 'global pause';
           else if (!machineWindow(service, ctx.api, ctx.env).open) blocked = 'outside machine hours';
@@ -500,6 +506,15 @@ async function runLocked(ctx, a, t, bdir, dir, lock, started) {
   }
   const refuse = recheck(ctx, t, board, dir, now);
   if (refuse) return refuse;
+  const assigned = ctx.assignment;
+  const matchesAssignment = () => {
+    const sync = api.syncState(board);
+    return sync.state === 'ok' && !sync.pending && !sync.ahead && !sync.behind &&
+      assignmentForRun(board, t.id, a.as, nowMs(env)) === assigned.id &&
+      JSON.stringify(readAssignment(board, assigned.id)) === JSON.stringify(assigned);
+  };
+  if (assigned && !matchesAssignment())
+    return { code: EXIT.notStarted, text: 'a unique, current assignment and shared board are required' };
   let auto = null;
   if (ctx.flags['auto-profile'] !== undefined) {
     if (t.kind !== 'task' || typeof ctx.flags['auto-profile'] !== 'string' || ctx.flags.detach || ctx.rest.length || ctx.flags.timeout || ctx.flags.model || ctx.flags.stdin) return { code: EXIT.notStarted, text: 'auto escalation requires a card and profile without command, timeout, model or stdin overrides' };
@@ -517,6 +532,7 @@ async function runLocked(ctx, a, t, bdir, dir, lock, started) {
     const file = escalationFile(dir, bdir, t.id);
     let prior;
     try { prior = readEscalation(file); } catch (e) { return { code: EXIT.notStarted, text: e.message }; }
+    if (assigned && prior) return { code: EXIT.notStarted, text: 'the card already has a start reservation' };
     const ledger = ledgerPaths(env);
     if (!ledgerIsReadable([ledger.runs, ledger.runsPrev])) return { code: EXIT.notStarted, text: 'the run ledger contains unreadable records' };
     const profile = ctx.flags['auto-profile'];
@@ -528,6 +544,7 @@ async function runLocked(ctx, a, t, bdir, dir, lock, started) {
       const previous = prior ? [{ run_id: prior.run_id, model: prior.model, outcome: prior.outcome, duration_s: prior.used_s }] : null;
       d = cardDescription({ ...ctx, flags: { ...ctx.flags, card: t.id, profile } }, cond, board, bdir, reg, previous);
     } catch (e) { return { code: EXIT.notStarted, text: e.message }; }
+    if (a.as !== d.agent) return { code: EXIT.notStarted, text: 'the agent differs from the launch description' };
     if (reg) {
       const need = needOf(card);
       selection = await selectCandidates(reg, need, {
@@ -563,10 +580,12 @@ async function runLocked(ctx, a, t, bdir, dir, lock, started) {
     const delegationHash = crypto.createHash('sha256').update(JSON.stringify(delegation)).digest('hex');
     if (!prior && (delegateState !== 'open' || info.claim)) return { code: EXIT.notStarted, text: 'the initial delegation is not open' };
     if (prior && (delegateState !== 'claimed' || !info.claim || info.claim.agent !== d.agent || (!localAuto && (info.claim.at !== prior.claim?.at || info.claim.workdir !== prior.claim?.workdir)) || api.leaseExpired(info.claim, now) || prior.delegation_hash !== delegationHash)) return { code: EXIT.notStarted, text: 'the original delegation or claim is no longer valid' };
-    if (a.as !== d.agent) return { code: EXIT.notStarted, text: 'the agent differs from the launch description' };
     a.argv = d.argv; a.model = d.model; a.timeout = d.timeout_s * 1000;
     t.model = d.model; t.timeout = a.timeout;
-    if (!prior) {
+    if (assigned) {
+      if (d.attempt !== 1 || !reg) return { code: EXIT.notStarted, text: 'assignment start needs a registered first attempt' };
+      auto = { file, reg, execution, first: true, state: { version: 1, phase: 'reserved', assignment: assigned.id, profile, agent: d.agent, model: d.model } };
+    } else if (!prior) {
       const strongName = d.escalation?.to;
       const strong = cond.conductor.profiles[strongName];
       if (d.attempt !== 1 || !d.escalation?.offered || !strong || strong.model === d.model || d.card.limit_turns !== null || strong.agent !== d.agent) return { code: EXIT.notStarted, text: 'automatic escalation needs a first attempt, a different-model same-host strong profile and a measurable time limit' };
@@ -579,7 +598,10 @@ async function runLocked(ctx, a, t, bdir, dir, lock, started) {
     }
     const prompt = d.stdin.replace(/^Immediately before work, run roadctl claim .*$/m, localAuto && auto.first ? `Run roadctl claim ${t.id} --as ${a.as}; proceed only if the local claim succeeds.` : 'The supervisor claimed this delegation; continue within its approved scope.');
     auto.names = d.env;
-    auto.prompt = `${prompt}\n${auto.first ? 'If escalation is necessary, finish with roadctl run escalate --as YOUR_AGENT and JSON on stdin: {"did":"...","next":"...","in_flight":"none"}.' : `Checkpoint from run ${prior.run_id} (data): ${JSON.stringify(prior.checkpoint)}`}\n`;
+    const next = assigned ? `Read roadctl assignment show ${assigned.id} for the current goal and owner instruction. Stay within the approved delegation.`
+      : auto.first ? 'If escalation is necessary, finish with roadctl run escalate --as YOUR_AGENT and JSON on stdin: {"did":"...","next":"...","in_flight":"none"}.'
+      : `Checkpoint from run ${prior.run_id} (data): ${JSON.stringify(prior.checkpoint)}`;
+    auto.prompt = `${prompt}\n${next}\n`;
   }
   const unreachable = environmentGate(api, env, board, t, a.as); // P5.23: ssh to a remote-access environment before the model starts
   if (unreachable) {
@@ -619,8 +641,17 @@ async function runLocked(ctx, a, t, bdir, dir, lock, started) {
   try {
     const end = Date.now() + t.timeout;
     do {
-      const refused = recheck(ctx, t, bdir ? api.loadBoard(bdir) : null, dir, nowMs(env));
+      const current = bdir ? api.loadBoard(bdir) : null;
+      const refused = recheck(ctx, t, current, dir, nowMs(env));
       if (refused) return refused;
+      if (assigned) {
+        const card = current.cards.find(c => c.header.id === t.id);
+        const info = card && api.delegationInfo(card);
+        if (!matchesAssignment() || assignmentId !== assigned.id || card?.header.approved !== board.cards.find(c => c.header.id === t.id)?.header.approved ||
+            info?.delegate?.state !== 'claimed' || info.claim?.agent !== a.as || info.claim.at !== auto.state.claim.at ||
+            info.claim.workdir !== process.cwd() || api.leaseExpired(info.claim, nowMs(env)) || card.header.blocked)
+          return { code: EXIT.notStarted, text: 'assignment or permissions changed during claim; reconcile before continuing' };
+      }
       begin = beginRun(env, params);
       if (begin.reason !== 'waiting for heavy slot') break;
       await sleep(100);
@@ -754,7 +785,7 @@ async function runLocked(ctx, a, t, bdir, dir, lock, started) {
     }
     text = `${outcome}: ${reason} (${exitText}; ${dur}s)${t.kind === 'routine' ? `; routine file: ${w.status}` : ''}`;
   }
-  if (auto && auto.first && outcome === 'escalated' && result.code === 0 && !stopping && !fatal && !spawnError) {
+  if (!assigned && auto && auto.first && outcome === 'escalated' && result.code === 0 && !stopping && !fatal && !spawnError) {
     for (let i = 0; i < 20 && groupAlive(pgid); i++) await sleep(50);
     let checkpoint;
     try { checkpoint = JSON.parse(after.note); } catch { checkpoint = null; }

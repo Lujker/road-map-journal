@@ -73,14 +73,10 @@ For a clarification, the original owner uses `roadctl assignment instruct ID
 --by OWNER --source REF --note TEXT` on the same board. The second client
 reads the same ID again. A proposed log entry is a draft for the journal.
 It cannot issue instructions or launch a worker. Keep managed launches in RMJ.
-The optional Atlas Control jobs below still use a separate local runner.
-Do not prepare a second job for an existing RMJ assignment.
+Use the [managed start](#managed-start) for existing assignments. The separate local runner is for projects outside that mode.
 
-Keep this integration optional while it requires a separate SDK, server
-configuration, compatible roadctl versions and client tool grants. Before
-adding writes, verify owner identity in the native channel, bind confirmation
-to that exact assignment and change, and run the usual roadctl permission
-checks. Keep the same reservation and start record across clients.
+The optional server requires a separate SDK, compatible roadctl versions and
+client tool grants. Instruction changes still require the original owner.
 
 ## Reading observations
 
@@ -122,6 +118,53 @@ observation. Source or schema failures can produce unknown results.
 
 Run the fixture tests with `node --test examples/observe/*.test.mjs`.
 
+## Wakeups and initiative
+
+No model prompt or additional skill is required. Start with one private
+`local.json` and the installed roadctl. Omit the fields below to stay off.
+Select one wake source at setup according to the host's available scheduler.
+The executor model can be different from the host that wakes the check.
+
+| Starting point | Configuration | Effect |
+|---|---|---|
+| Personal assistant | Leave scheduling off | Use the host's conversation, memory and reminders. Look up a project when asked. |
+| Recurring duties | Set `"wake": "native"` or `"wake": "timer"` inside the project entry | Run `routine run-due --env MACHINE` for approved checks. Set the top-level `machine` to the routine environment. A script with model `none` needs no model call. |
+| Development coordinator | Set top-level `"initiative": "native"` or `"initiative": "timer"` alone | Run one `serve --once` turn for the installation. RMJ checks schedules, pending reviews and the authorized queue. |
+
+Initiative requires an existing private `~/.config/road-map-journal/conductor.json`.
+Its service must specify the same workspace and an explicit, nonempty list of
+projects included in `local.json`. Check `roadctl machine preview --json` first.
+A turn may run eligible workers and sync authorized boards. Configure the
+executor and its limits there. Mixing initiative with per-project wakeups is refused.
+
+* **Native** uses OpenClaw's service scheduler once a minute while the plugin
+  is running. It creates no cron chat or second assistant.
+* **Timer** works without OpenClaw. Place `rmj.mjs` next to the private config.
+  Use the [user timer](../scheduler/rmj-routines.timer) with a oneshot service
+  running `/absolute/path/to/node /absolute/path/to/rmj.mjs` as the owner.
+  Replace the existing service command if migrating. Use the same HOME as the CLI.
+  Codex or DSH can run through the configured conductor template.
+
+Before switching, stop the old trigger, reconcile unfinished work, change the
+source and restart the selected host or timer. A missing or failed scheduler
+never starts a replacement automatically. RMJ retains due times and run history.
+Use `roadctl pause` to block new work. Changing a wake source grants no permissions.
+
+## Managed start
+
+For a project with an existing [RMJ assignment](../../docs/roadctl.md#always-on-assignments),
+set `"rmjProfile": "worker"` in its private project entry. Point `root` at the
+dedicated trusted working tree for this task and use a local conductor profile
+for the assigned executor. Resolve pending local edits before switching.
+This setting disables the old local edit and development path for the project.
+Read-only analysis remains available.
+
+The allowlisted owner can issue `/atlas start demo ASSIGNMENT_ID`. The plugin
+waits for the same supervised command as the CLI. The model cannot select a
+command, change the profile or launch this via MCP. If the reply is lost, check
+`roadctl assignment show ID` and `roadctl runs` before any further action. A
+second client reads the same assignment. Use RMJ takeover for a change of writer.
+
 ## Optional OpenClaw control plugin
 
 The observation tools stay read-only. A separate plugin can run up to two
@@ -131,7 +174,7 @@ Codex CLI with ChatGPT sign-in, the installed roadctl helper and GLM Agent
 1.21.0 with its Coding Plan login. Keep the code, config, credentials and
 job store outside the assistant's writable workspace.
 
-Copy `index.mjs`, `openclaw.plugin.json`, `jobs.mjs`, `units.mjs`, `limits.mjs`,
+Copy `index.mjs`, `rmj.mjs`, `openclaw.plugin.json`, `jobs.mjs`, `units.mjs`, `limits.mjs`,
 `worker.mjs`, `runner.mjs`, `glm.mjs`, `edits.mjs`, `review.mjs`, `checkout.mjs`,
 `worktree.mjs`, `checks.mjs`, `development.mjs`, `parallel.mjs`, `explore.mjs`,
 `dsh.mjs`, `deepseek.mjs`, `accounting.mjs`, `visual.mjs`, `events.mjs`,

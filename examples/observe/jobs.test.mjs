@@ -4,6 +4,7 @@ import { existsSync, readFileSync, mkdirSync, mkdtempSync, writeFileSync, rmSync
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
+import { registerWake, startAssignment, wake } from './rmj.mjs';
 import plugin, { ownerKey } from './index.mjs';
 import { command, draft, getJob, openJobs, status } from './jobs.mjs';
 
@@ -424,4 +425,65 @@ test('blocked review preserves a valid proposal for one freshly authorized hando
   await assert.rejects(run(code));
   await assert.rejects(command(db,cfg,'other','usage '+ref,()=>{}));
   assert.doesNotMatch(await run('events'),/private-first-try/);
+});
+
+test('managed development refuses legacy drafts, stale confirmations and uncertain writers', async t => {
+  const { cfg, db, run, prepare, confirm, request, propose } = editingFixture(t);
+  const old = await confirm(prepare(request));
+  const pending = await propose();
+  cfg.projects.test.rmjProfile = 'worker';
+  const id = 'a-' + '1'.repeat(32);
+  assert.throws(() => prepare(request));
+  await assert.rejects(run(old));
+  let calls = 0;
+  const launch = async (_, project, args) => {
+    calls++;
+    assert.equal(project, 'test');
+    assert.deepEqual(args, ['assignment', 'start', id, '--profile', 'worker', '--json']);
+    return JSON.stringify({ code: 0, id, run_id: 'r-abc', outcome: 'ok' });
+  };
+  const start = (guard = () => {}) => startAssignment(db, cfg, 'test', id, guard, launch);
+  assert.match(await start(), /Сначала/);
+  await run('discard ' + pending);
+  await assert.rejects(start(() => { throw Error('revoked'); }));
+  await assert.rejects(run('start test ' + id + ' --reset'));
+  assert.equal(calls, 0);
+  assert.match(await start(), /r-abc/);
+  assert.equal(calls, 1);
+  assert.doesNotThrow(() => prepare());
+});
+
+test('one selected wake source per project, no retry after failure or overlapping tick', async () => {
+  const config = { machine: 'laptop', projects: { a: { wake: 'native' }, b: { wake: 'timer' }, c: {} } };
+  const calls = [];
+  let tick;
+  const scheduler = { schedule: job => { tick = job.run; } };
+  const run = async (_, name, args) => {
+    assert.deepEqual(args, ['routine', 'run-due', '--env', 'laptop']);
+    calls.push(name);
+  };
+  registerWake(scheduler, () => config, run);
+  await Promise.all([tick(), tick(), wake(config, 'timer', undefined, run)]);
+  assert.deepEqual(calls, ['a', 'b']);
+  config.projects.a.wake = 'timer';
+  await tick();
+  await wake(config, 'timer', { aborted: true }, run);
+  assert.deepEqual(calls, ['a', 'b']);
+  await assert.rejects(wake(config, 'timer', undefined, async (_, name) => {
+    calls.push(name);
+    if (name === 'a') throw Error();
+  }), /results for a/);
+  assert.deepEqual(calls, ['a', 'b', 'a', 'b']);
+});
+
+test('initiative uses a single conductor turn for the machine and rejects overlapping schedules', async () => {
+  const config = { initiative: 'timer', projects: { a: {}, b: {} } };
+  const calls = [];
+  const run = async (_, project, args) => calls.push([project, args]);
+  await wake(config, 'native', undefined, run);
+  await wake(config, 'timer', undefined, run);
+  config.projects.a.wake = 'native';
+  await assert.rejects(wake(config, 'native', undefined, run));
+  await assert.rejects(wake(config, 'timer', undefined, run));
+  assert.deepEqual(calls, [[null, ['serve', '--once', '--json']]]);
 });

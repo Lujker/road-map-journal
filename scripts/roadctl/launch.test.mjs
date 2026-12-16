@@ -124,6 +124,10 @@ test('run-now supports a model-free script routine without a provider probe', FA
   const before = fs.readFileSync(file, 'utf8');
   scheduled('other');
   assert.equal(fs.readFileSync(file, 'utf8'), before);
+  r.ok(['pause', '--by', 'Owner']);
+  scheduled('Laptop');
+  assert.equal(fs.readFileSync(file, 'utf8'), before, 'a due routine respects the pause');
+  r.ok(['resume', '--by', 'Owner']);
   scheduled('Laptop');
   const after = fs.readFileSync(file, 'utf8');
   assert.match(after, /^last_result: ok$/m);
@@ -134,15 +138,61 @@ test('run-now supports a model-free script routine without a provider probe', FA
   assert.equal(readCalls(r.log, 'claude').length, 0);
 }));
 
-const escalationCase = (changed) => withRig((r) => {
+function sharedCard(r, criteria = 'all') {
   assert.equal(spawnSync('git', ['init', '-q'], { cwd: r.ws }).status, 0);
   fs.writeFileSync(r.env.ROADCTL_REGISTRY, JSON.stringify({ version: 1, agents: { [ME]: { host: 'claude-code', roles: ['worker'] }, 'owner@local': { host: 'claude-code', roles: ['orchestrator'] } } }));
   const cardFile = path.join(r.board, 'cards', fs.readdirSync(path.join(r.board, 'cards')).find((x) => x.startsWith('W-1')));
   fs.writeFileSync(cardFile, fs.readFileSync(cardFile, 'utf8').replace('status: done', 'status: doing').replace('scope=implementation,', 'scope=implementation+auto,'));
-  r.ok(['delegate', CARD, '--to', ME, '--by', 'owner@local', '--board', r.board]);
+  r.ok(['delegate', CARD, '--criteria', criteria, '--to', ME, '--by', 'owner@local', '--board', r.board]);
   for (const args of [['config', 'user.name', 'Test'], ['config', 'user.email', 'test@invalid'], ['add', '.'], ['commit', '-qm', 'fixture']]) assert.equal(spawnSync('git', args, { cwd: r.ws }).status, 0);
   const remote = path.join(r.dir, 'remote.git');
   for (const args of [['init', '--bare', '-q', remote], ['remote', 'add', 'origin', remote], ['push', '-qu', 'origin', 'HEAD']]) assert.equal(spawnSync('git', args, { cwd: r.ws }).status, 0);
+  return { cardFile, remote };
+}
+
+test('assignment start checks ownership, takeover and one supervised start', FAKES_SKIP, withRig(r => {
+  sharedCard(r, 'a1');
+  const marker = path.join(r.dir, 'worker-input');
+  const stub = path.join(r.dir, 'assigned.cjs');
+  fs.writeFileSync(stub, `const fs = require('fs');
+    fs.appendFileSync(${JSON.stringify(marker)}, fs.readFileSync(0));
+    require('child_process').execFileSync(process.execPath, [${JSON.stringify(SELF)}, 'report', ${JSON.stringify(CARD)}, '--board', ${JSON.stringify(r.board)}, '--as', ${JSON.stringify(ME)}, '--did', 'fixture']);
+  `);
+  r.writeConductor({ version: 1, templates: { 'claude-code': { argv: [process.execPath, stub] } },
+    profiles: { worker: PROFILES.strong, other: { ...PROFILES.strong, agent: 'owner@local' } } });
+  const input = path.join(r.dir, 'input.json');
+  fs.writeFileSync(input, JSON.stringify({ outcome: 'Export', executor: ME, completion: 'CSV', cards: [CARD] }));
+  const cli = (...args) => r.roadctl(['assignment', ...args, '--board', r.board]);
+  const { id } = json(cli('save', input, '--by', 'Owner'));
+  const start = (profile = 'worker') => r.roadctl(['assignment', 'start', id, '--profile', profile, '--json', '--board', r.board], { ROADCTL_UNATTENDED: '1' });
+  assert.notEqual(start().status, 0);
+  json(cli('accept', id, '--as', ME));
+  r.ok(['save', '--board', r.board]);
+  assert.notEqual(start('other').status, 0);
+  const pause = path.join(r.dir, 'global-pause.json');
+  r.writeConductor({ ...JSON.parse(fs.readFileSync(r.file)), service: { workspace: r.ws, global_pause_file: pause } });
+  fs.writeFileSync(pause, '{"paused":true}');
+  assert.match(start().stdout, /policy prevents/);
+  fs.rmSync(pause);
+  const takeover = path.join(r.board, 'takeover.json');
+  fs.writeFileSync(takeover, 'unreadable');
+  assert.notEqual(start().status, 0);
+  fs.rmSync(takeover);
+  assert.equal(fs.existsSync(marker), false);
+  const result = json(start());
+  assert.equal(result.outcome, 'ok');
+  const prompt = fs.readFileSync(marker, 'utf8');
+  assert.ok(prompt.includes('assignment show ' + id));
+  assert.doesNotMatch(prompt, /run roadctl claim|run escalate/);
+  assert.notEqual(start().status, 0);
+  assert.equal(fs.readFileSync(marker, 'utf8'), prompt);
+  const item = json(cli('show', id));
+  assert.equal(item.state, 'started');
+  assert.deepEqual(item.runs.map(run => run.run_id), [result.run_id]);
+}));
+
+const escalationCase = (changed) => withRig((r) => {
+  const { cardFile, remote } = sharedCard(r);
   const stub = path.join(r.dir, 'worker.cjs');
   fs.writeFileSync(stub, `const fs=require('fs'), cp=require('child_process'); const prompt=fs.readFileSync(0,'utf8'); if(process.env.LAUNCH_TEST_TOKEN) process.exit(9); fs.appendFileSync(${JSON.stringify(path.join(r.dir, 'prompts'))}, prompt+'\\n---\\n'); if(process.argv[2]==='model-a'){if(!fs.readFileSync(${JSON.stringify(cardFile)},'utf8').includes('claim: '+${JSON.stringify(ME)}+' ')) process.exit(8); const x=cp.spawnSync(process.execPath,[${JSON.stringify(SELF)},'run','escalate','--as',${JSON.stringify(ME)}],{input:JSON.stringify({did:'done',next:'continue',in_flight:'none'}),env:process.env}); process.exit(x.status)}\n`);
   const profiles = { worker: { ...PROFILES.worker, attempt: { timeout: '3s' }, card: { timeout: '4s' } }, strong: { ...PROFILES.strong, attempt: { timeout: '10s' } } };

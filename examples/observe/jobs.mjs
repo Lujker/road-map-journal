@@ -130,6 +130,10 @@ export async function status(db, job, manage = unit) {
 
 export async function command(db, config, owner, args, guard, manage = unit, budget = quota) {
   const [action, key, target, ...extra] = args.trim().split(/\s+/);
+  if (action === 'start' && !extra.length) {
+    const { startAssignment } = await import('./rmj.mjs');
+    return startAssignment(db, config, key, target, guard);
+  }
   if (!action || action === 'list') {
     const rows = db.prepare("SELECT * FROM jobs WHERE owner=? ORDER BY created DESC LIMIT 10").all(owner);
     const lines = [];
@@ -163,6 +167,8 @@ export async function command(db, config, owner, args, guard, manage = unit, bud
   }
   const job = ['run','more','apply','merge'].includes(action) ? db.prepare('SELECT * FROM jobs WHERE owner=? AND nonce=?').get(owner, key) : getJob(db, owner, key);
   if (!job || !Object.hasOwn(config.projects, job.project)) throw Error();
+  if (job.edit && Object.hasOwn(config.projects[job.project], 'rmjProfile') &&
+      ['run', 'more', 'apply', 'merge', 'resume', 'handoff'].includes(action)) throw Error('Use the RMJ assignment');
   if (['diff','more','apply','merge','discard'].includes(action)) return reviewCommand(db, config.projects[job.project], job, action, guard);
   const { id, ref, agent, project, task } = job;
   const files = JSON.parse(job.files);
