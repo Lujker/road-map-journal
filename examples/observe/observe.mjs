@@ -6,7 +6,7 @@ import { observeHost, inventory } from './host.mjs';
 import { observeT3 } from './t3.mjs';
 import { observeGit } from './git.mjs';
 
-function road(board, ...args) {
+export function road(board, ...args) {
   const home = homedir();
   return JSON.parse(execFileSync(join(home, '.local/bin/roadctl'), [...args, '--board', board, '--json'], {
     cwd: home, timeout: 10000, maxBuffer: 2 ** 21, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],

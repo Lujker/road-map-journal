@@ -47,6 +47,43 @@ names, paths, local preferences and other user-controlled data.
   and optionally the most recent push run of a configured public GitHub workflow.
   Omit `ci` to avoid that network request. No GitHub token is used.
 
+## Follow a task from another client
+
+Keep the CLI for shells. A client without shell access can use the same local
+board through the optional stdio server. Enable `"allowWorkDetails": true`
+inside each trusted project entry and allow the `card` and `assignment` tools
+in the client. This shares goals, handoffs, recent log text, claims and owner
+instructions for that project. Omit the flag to keep these tools disabled.
+Use the installed roadctl library and launcher from the same release.
+
+| Question | CLI in the project | MCP arguments for the same board |
+|---|---|---|
+| Which project? | `roadctl where` | `portfolio({})` lists configured projects and card IDs |
+| What is active? | `roadctl project snapshot --consumer session --view skill --json` | `status({"project":"demo"})` |
+| What remains? | `roadctl show W-3 --log 3 --json` | `card({"project":"demo","card":"W-3"})` returns selected header fields, goal, criteria, handoff and up to three log entries |
+| Did the instructions change? | `roadctl assignment show ID` | `assignment({"project":"demo","assignment":"ID"})` returns the outcome, executor, cards, latest instruction, state, local start count and next step |
+
+Replace ID with the existing `a-` plus 32 hex digits. Use the project and ID
+together. A local count of zero leaves remote activity unknown. Never infer
+permission to start or take over from a read. These calls return JSON in MCP
+text content. Invalid or unavailable detail requests return `isError` without
+paths or subprocess diagnostics. Refresh the board separately when needed.
+
+For a clarification, the original owner uses `roadctl assignment instruct ID
+--by OWNER --source REF --note TEXT` on the same board. The second client
+reads the same ID again. A proposed log entry is a draft for the journal.
+It cannot issue instructions or launch a worker. Keep managed launches in RMJ.
+The optional Atlas Control jobs below still use a separate local runner.
+Do not prepare a second job for an existing RMJ assignment.
+
+Keep this integration optional while it requires a separate SDK, server
+configuration, compatible roadctl versions and client tool grants. Before
+adding writes, verify owner identity in the native channel, bind confirmation
+to that exact assignment and change, and run the usual roadctl permission
+checks. Keep the same reservation and start record across clients.
+
+## Reading observations
+
 The Git result counts all worktrees and lists the configured root and trees referenced by the returned T3 sessions. Only the configured root is checked for changes. Use trusted Git repositories because repository-local Git configuration can specify content filters.
 
 With both live flags off the quota check uses only local roadctl cache entries.

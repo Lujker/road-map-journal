@@ -4,11 +4,11 @@ The project's current development plan, not a promise of delivery dates. Evidenc
 
 ## Current state
 
-**2026-12-14 · Paused at the owner’s request.** Road-map Journal keeps the portable skill, CLI, project records and terminal interface. The [optional MCP and OpenClaw example](examples/observe/README.md) connects an existing assistant to selected projects. The assistant handles conversations and delegates development to configured agents. Users describe changes in conversation. Models maintain cards and queues under the existing approval rules.
+**2026-12-16 · Work resumed on the optional MCP integration.** Road-map Journal keeps the portable skill, CLI, project records and terminal interface. The [optional MCP and OpenClaw example](examples/observe/README.md) connects an existing assistant to selected projects. The assistant handles conversations and delegates development to configured agents. Users describe changes in conversation. Models maintain cards and queues under the existing approval rules.
 
 The Telegram and terminal previews share scheduled checks. Further work on a standalone bot and a separate VK adapter is on hold pending feedback from the OpenClaw trial. Run the assistant entirely on one computer or entirely on a VPS. Hybrid dispatch and a web interface remain ideas. Personal memory and channel configuration stay outside RMJ.
 
-**Resume only on the owner’s request.** First review a real Telegram development task through to the proposed diff and the owner's decision. Check recovery after a PC restart without repeating work. P5.65 still needs explicit owner acceptance. P5.18 remains paused pending a separate pilot decision. Discuss proactive suggestions, permission to act and spending separately before enabling any of them.
+**Owner checks run independently.** The owner will review a real Telegram task through the proposed diff and check recovery after a PC restart without repeating work. P5.65 still needs explicit owner acceptance. P5.18 remains paused pending a separate pilot decision. Discuss proactive suggestions, permission to act and spending separately before enabling any of them.
 
 **Earlier plan, 2026-12-08 · Stage 4, always on.** The owner completed the design review. One bot per machine serves its projects, including on an intermittently available PC. The first release prioritizes visible work, reliable session takeover and durable project reviews through roadctl and the skill. Stage 3 and the bounded conductor, shift pacing and portfolio selection are complete. RC and pilot acceptance remain open.
 
@@ -150,7 +150,7 @@ Planning revision (2026-11-26, owner agreed after a grilling interview; document
 - **P5.61 — Take over and return work.** Confirm a single writer and access to saved work across sessions and offline machines. DONE.
 - **P5.62 — Project reviews.** Read, request and schedule durable reviews with per-project or automatically inherited coverage. DONE.
 - **P5.63 — Assign work to always on.** Connect the CLI and skill into the assignment, status, takeover and return workflow. DONE.
-- **P6.3 — Assess an optional MCP interface to roadctl.** IDEA. The example reads status, portfolio and execution metadata. It can propose a journal entry for an existing card with a separate owner confirmation. Compare it with CLI JSON in a harness without shell access before deciding what to support in the core.
+- **P6.3 — Assess an optional MCP interface to roadctl.** The [optional adapter](examples/observe/README.md#follow-a-task-from-another-client) reads a card or assignment by ID. Two local MCP clients saw the same assignment after a CLI clarification in an isolated test. Managed launch and native owner confirmation for instruction changes remain separate work.
 - **P6.1 — Portfolio control-center TUI.** IDEA.
 - **P6.2 — Hermes desktop interface.** IDEA.
 
@@ -176,9 +176,9 @@ During P5.62 reviews and the P5.18 pilot, record owner restatements, repeated co
 | 4 · User workflows | Accepted | Takeover, routine policy, reviews and assignment (P5.61, P5.57, P5.62, P5.63). |
 | Release candidate | Accepted | P5.31 includes P5.63, the two-host rollout, short functional checks and the rollback drill. |
 | Pilot preparation | Accepted | P5.64 established the minimal Telegram and terminal chat. |
-| Operator interfaces | Paused | P5.65 has a colored terminal preview and shared routine controls. Owner feedback and acceptance remain open. |
+| Operator interfaces | Owner checks pending | P5.65 has a colored terminal preview and shared routine controls. Owner feedback and acceptance remain open. |
 | Pilot | Setup paused | P5.31 and P5.64 are accepted; real use waits for P5.65. During the seven-day pilot on two machines, the owner assigns work in Telegram, continues in the TUI and checks the result and delivery. |
-| Later interfaces | Deferred | Keep the portfolio TUI P6.1 as an option. Revisit P5.26, P5.32 and P5.36 after pilot feedback. Assess the optional MCP example under P6.3. |
+| Later interfaces | Deferred | Keep the portfolio TUI P6.1 as an option. Revisit P5.26, P5.32 and P5.36 after pilot feedback. |
 
 P5.37 follows P5.11 when a one-shot check is needed. P5.38 follows a stable pilot. P5.19, macOS and native Windows installers, and starting a model on the environment's machine from the service are deferred until after the RC. Unattended external writes remain deferred until the pilot ends and P5.57 admits an Act contract.
 
@@ -188,6 +188,6 @@ After the pilot, a host application can expose the same operations in a web tab 
 
 ## Queue
 
-P5.65 and P5.18 are on hold. No automatic launch is queued. On return, use the owner feedback and recovery checks above to decide whether to resume the pilot. P1.1 collects owner feedback and P4.6 awaits the launcher decision.
+P6.3 can proceed independently of P5.65 feedback. P5.18 remains paused until its separate owner decision. No automatic launch is queued. P1.1 collects owner feedback and P4.6 awaits the launcher decision.
 
 **Stage 2 history.** Stage 2 was approved by the owner on 2026-11-14 together with acceptance of stages 0–1 (P5.1, P5.5, P5.10, P5.13, P5.14) and 2.0 (P5.28); P5.16, P5.9, line A step P5.2 and line B step P5.15 were accepted on 2026-11-16 (P5.2 criterion on shared attempt limits moved to P5.7); P5.7 (line A) and P5.33 (line B) followed on the same day; P5.3 also; P5.27 also; P5.23 also; P5.6 and the P5.34 early slice also, completing the implementation for stage 2. On 2026-11-27 the owner waived the live L2 scenario (P5.34 a13) and closed stage 2. The 2026-11-14 planning revision and early L2 slice, and the 2026-11-15 revision (always-on comparison), do not start development or authorize model runs.
