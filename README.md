@@ -1,33 +1,59 @@
-# Road-map Journal
+<p align="center"><img src="assets/banner.svg" width="100%" alt="Road-map Journal + Atlas"></p>
 
-**English** · [Русский](README.ru.md)
+# Road-map Journal + Atlas
 
-A portable [Agent Skill](https://agentskills.io/) that keeps a project's roadmap, next steps and decision history useful across AI coding sessions. It follows your project's own plan and conventions instead of replacing them.
+<p align="center">
+  <a href="https://github.com/Lujker/road-map-journal/actions/workflows/ci.yml"><img src="https://github.com/Lujker/road-map-journal/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI on main"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT license"></a>
+</p>
 
-**Install:** `npx skills add Lujker/road-map-journal --skill road-map-journal`
+<p align="center"><strong>English</strong> · <a href="README.ru.md">Русский</a> · <a href="https://lujker.github.io/road-map-journal/">Website</a> · <a href="https://github.com/Lujker/road-map-journal/blob/p6.21-atlas/examples/observe/README.md">Atlas guide</a> · <a href="https://github.com/Lujker/road-map-journal/issues">Issues</a> · <a href="https://web.tribute.tg/d/WsB">♥ Tribute</a></p>
 
-**Try:** ask your agent "What is next on the roadmap?" or «Что дальше по плану?»
+**Ask your agent “Where did we leave off?”** Road-map Journal keeps the plan, decisions and test results with the work. The next session can pick up the task even without your previous chat.
 
-> Early development: installation and a few short behavioral checks were done. Discovery by every agent and behavior on long-running projects are not fully verified; review changes before accepting them. See [ROADMAP.md](ROADMAP.md).
+| Component | When to use it |
+| --- | --- |
+| [RMJ skill](skills/road-map-journal/SKILL.md) | Have an agent read and update an existing plan in its original format. |
+| [roadctl](docs/roadctl.md) | Track cards in Git, queue assignments or check scheduled routines. |
+| [Atlas](https://github.com/Lujker/road-map-journal/tree/p6.21-atlas) | Choose an assistant role, connect projects and set working hours. |
+| [Social MCP Hub](https://github.com/Lujker/social-mcp-hub-public) | Connect messaging accounts through a local gateway with separate access for each agent. |
+
+> Atlas is a preview on the `p6.21-atlas` branch. You can start with the skill alone. Review worker permissions and the [roadmap](ROADMAP.md) before enabling scheduled work.
 
 ## Quick start
 
-For Atlas on Linux or WSL with Node 24+, run `./atlas` from the checkout for a Russian walkthrough or use `./atlas --discover` for an agent. To [set up a digital employee or personal assistant for someone else](examples/observe/README.md#first-setup), share a preset with the role, initiative level and hours. The owner selects local projects and connections. No skill or hooks required.
+### Skill and optional roadctl
 
-Choose from [three role presets](examples/observe/presets/README.md). Preview [client registration](examples/observe/README.md#register-one-client) with `./atlas connect openclaw` and undo with `./atlas connect openclaw --undo`. Use the [backup guide](examples/observe/backup.md) to move behavior settings between machines.
-
-Check the installation with `./atlas doctor`. Preview missing files with `./atlas repair`, [task access via MCP](examples/observe/README.md#follow-a-task-from-another-client) with `./atlas mcp --project NAME` or Social MCP Hub setup from a local checkout with `./atlas hub CHECKOUT`. Append `--apply` to a preview command to make changes.
+Install the skill from the default branch and ask your agent “What is next on the roadmap?”:
 
 ```sh
-git clone https://github.com/Lujker/road-map-journal && cd road-map-journal   # scripts/update-installed.mjs lives in the checkout
-npx skills add Lujker/road-map-journal --skill road-map-journal   # the skill
-node scripts/update-installed.mjs --roadctl --apply               # roadctl and the command ~/.local/bin/roadctl (put ~/.local/bin in PATH)
-roadctl hook-install --claude --user --apply                      # also --codex, --hermes (user-level), --git (per repository)
-export ROADCTL_AS='codex@my-machine'                              # example; substitute your name from the registry
-roadctl doctor                                                   # one read-only check; it prints the fix for each problem
+npx skills add Lujker/road-map-journal --skill road-map-journal
 ```
 
-Everything beyond that — the registry, where the board is, the daily cycle, updating — is in [skills/road-map-journal/references/setup.md](skills/road-map-journal/references/setup.md).
+For the optional `roadctl` helper, clone the default branch and install it from the checkout:
+
+```sh
+git clone https://github.com/Lujker/road-map-journal.git
+cd road-map-journal
+node scripts/update-installed.mjs --roadctl --apply
+export PATH="$HOME/.local/bin:$PATH"
+export ROADCTL_AS='codex@my-machine'  # use your registry identity
+roadctl doctor
+```
+
+Add `~/.local/bin` to your `PATH` if needed. For board location, registry, hooks, daily use and updates, follow the [setup guide](skills/road-map-journal/references/setup.md). The skill works without the helper or hooks.
+
+### Try Atlas (preview branch)
+
+On Linux or WSL with Node 24+:
+
+```sh
+git clone --branch p6.21-atlas https://github.com/Lujker/road-map-journal.git road-map-journal-atlas
+cd road-map-journal-atlas
+./atlas
+```
+
+The guided setup is in Russian. Use `./atlas --discover` for an agent, or `./atlas doctor` to check an installation. The [Atlas guide](https://github.com/Lujker/road-map-journal/blob/p6.21-atlas/examples/observe/README.md#first-setup) covers presets, client connections, backups and optional integrations. Preview commands before applying changes; connections and project access remain under the owner's control. The optional Hub runs on your own machine. Its default reader can read every chat on the selected account.
 
 ## What it does
 

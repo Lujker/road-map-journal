@@ -1,33 +1,59 @@
-# Road-map Journal
+<p align="center"><img src="assets/banner.svg" width="100%" alt="Road-map Journal + Atlas"></p>
 
-[English](README.md) · **Русский**
+# Road-map Journal + Atlas
 
-Переносимый [Agent Skill](https://agentskills.io/), который помогает вести дорожную карту проекта, ближайшие шаги и историю решений между сессиями ИИ-агентов. Он следует плану и соглашениям вашего проекта, а не заменяет их.
+<p align="center">
+  <a href="https://github.com/Lujker/road-map-journal/actions/workflows/ci.yml"><img src="https://github.com/Lujker/road-map-journal/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI в main"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="Лицензия MIT"></a>
+</p>
 
-**Установка:** `npx skills add Lujker/road-map-journal --skill road-map-journal`
+<p align="center"><a href="README.md">English</a> · <strong>Русский</strong> · <a href="https://lujker.github.io/road-map-journal/">Сайт</a> · <a href="https://github.com/Lujker/road-map-journal/blob/p6.21-atlas/examples/observe/README.md">Руководство Atlas</a> · <a href="https://github.com/Lujker/road-map-journal/issues">Issues</a> · <a href="https://web.tribute.tg/d/WsB">♥ Tribute</a></p>
 
-**Попробуйте:** спросите агента «Что дальше по плану?» или “What is next on the roadmap?”
+**Спросите агента «Где мы остановились?»** Road-map Journal хранит план, решения и результаты проверок рядом с задачами. Следующая сессия может продолжить работу, даже если у неё нет предыдущей переписки.
 
-> Ранняя разработка: проверены установка и несколько коротких сценариев. Обнаружение каждым агентом и поведение на долгих проектах проверены не полностью; просматривайте изменения агента перед принятием. См. [ROADMAP.md](ROADMAP.md). Это перевод [README.md](README.md); при расхождении ориентируйтесь на английский оригинал.
+| Компонент | Когда пригодится |
+| --- | --- |
+| [Навык RMJ](skills/road-map-journal/SKILL.md) | У вас уже есть план. Агент читает и обновляет его в принятом формате. |
+| [roadctl](docs/roadctl.md) | Нужна доска в Git, очередь заданий или проверка рутин по расписанию. |
+| [Atlas](https://github.com/Lujker/road-map-journal/tree/p6.21-atlas) | Вы выбираете роль помощника, подключаете проекты и задаёте часы работы. |
+| [Social MCP Hub](https://github.com/Lujker/social-mcp-hub-public) | Вы хотите подключить мессенджеры через локальный шлюз с отдельными правами для агентов. |
+
+> Atlas доступен для предварительной проверки в ветке `p6.21-atlas`. Начать можно с одного навыка. Перед запуском по расписанию проверьте права исполнителя и [план проекта](ROADMAP.md).
 
 ## Быстрый старт
 
-Для настройки Atlas в Linux или WSL с Node 24+ запустите в каталоге репозитория `./atlas`. Если настраиваете [цифрового сотрудника для клиента или личного помощника для другого человека](examples/observe/README.md#first-setup), передайте ему шаблон с ролью, уровнем инициативы и часами. Владелец выберет проект и подключения на своей машине. Для настройки через агента начните с `./atlas --discover`. Дополнительные навыки и хуки не нужны.
+### Skill и необязательный roadctl
 
-Для первой установки есть [три готовых профиля](examples/observe/presets/README.md). Например, запустите `./atlas --guide --preset examples/observe/presets/assistant.json`. Для переноса используйте [резервную копию настроек поведения](examples/observe/backup.md). Привязка проектов и аккаунтов остаётся на каждой машине.
-
-Проверить установку можно через `./atlas doctor`. Команда `./atlas repair` показывает, какие файлы можно вернуть. Для [чтения поручений через MCP](examples/observe/README.md#follow-a-task-from-another-client) используйте `./atlas mcp --project NAME`, для установки Social MCP Hub из его локального репозитория — `./atlas hub CHECKOUT`. Предпросмотр [подключения](examples/observe/README.md#register-one-client) доступен через `./atlas connect openclaw`. Для отмены используйте `./atlas connect openclaw --undo`. Добавляйте `--apply` после проверки плана.
+Установите skill из основной ветки и спросите агента: «Что дальше по плану?»
 
 ```sh
-git clone https://github.com/Lujker/road-map-journal && cd road-map-journal   # scripts/update-installed.mjs лежит в рабочей копии
-npx skills add Lujker/road-map-journal --skill road-map-journal   # навык
-node scripts/update-installed.mjs --roadctl --apply               # roadctl и команда ~/.local/bin/roadctl (добавьте ~/.local/bin в PATH)
-roadctl hook-install --claude --user --apply                      # также --codex, --hermes (уровень пользователя), --git (на репозиторий)
-export ROADCTL_AS='codex@my-machine'                              # пример; подставьте своё имя из реестра
-roadctl doctor                                                   # одна проверка только на чтение; для каждой проблемы печатает команду исправления
+npx skills add Lujker/road-map-journal --skill road-map-journal
 ```
 
-Всё остальное — реестр, где доска, ежедневный цикл, обновление — в [skills/road-map-journal/references/setup.md](skills/road-map-journal/references/setup.md).
+Для необязательного помощника `roadctl` клонируйте основную ветку и установите его из рабочей копии:
+
+```sh
+git clone https://github.com/Lujker/road-map-journal.git
+cd road-map-journal
+node scripts/update-installed.mjs --roadctl --apply
+export PATH="$HOME/.local/bin:$PATH"
+export ROADCTL_AS='codex@my-machine'  # укажите своё имя из реестра
+roadctl doctor
+```
+
+При необходимости добавьте `~/.local/bin` в `PATH`. Расположение доски, реестр, хуки, ежедневная работа и обновление описаны в [руководстве по настройке](skills/road-map-journal/references/setup.md). Skill работает без помощника и хуков.
+
+### Попробовать Atlas (предварительная ветка)
+
+Для Linux или WSL с Node 24+:
+
+```sh
+git clone --branch p6.21-atlas https://github.com/Lujker/road-map-journal.git road-map-journal-atlas
+cd road-map-journal-atlas
+./atlas
+```
+
+Мастер настройки работает на русском языке. Для настройки через агента используйте `./atlas --discover`, для проверки установки — `./atlas doctor`. В [руководстве Atlas](https://github.com/Lujker/road-map-journal/blob/p6.21-atlas/examples/observe/README.md#first-setup) описаны профили, подключения клиентов, резервные копии и необязательные интеграции. Перед применением просматривайте предлагаемые изменения; доступ к проектам и подключения остаются под контролем владельца. Hub устанавливается отдельно. Стандартный профиль чтения видит все чаты выбранного аккаунта.
 
 ## Что он делает
 

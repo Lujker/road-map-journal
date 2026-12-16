@@ -178,7 +178,7 @@ This small preset is separate from the private memory archive described below.
 
 ### Optional Social MCP Hub reader
 
-If Hub is not installed yet, obtain a trusted Social MCP Hub checkout.
+If Hub is not installed yet, review the [Social MCP Hub source and setup guide](https://github.com/Lujker/social-mcp-hub-public) and obtain a trusted checkout.
 For a new directory you can use
 `./atlas hub DIR --source REPO --commit FULL_SHA` with an HTTPS repository
 or absolute local path. Review the trusted revision before adding `--apply`.
