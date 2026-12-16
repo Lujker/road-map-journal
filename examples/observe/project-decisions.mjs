@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -13,50 +13,47 @@ function location(board) {
   const dir = resolve(board);
   if (realpathSync(dir) !== dir || !lstatSync(join(dir, 'config.json')).isFile()) throw Error('Invalid board');
   const notes = join(dir, 'notes');
-  if (realpathSync(notes) !== notes) throw Error('Invalid notes directory');
+  if (lstatSync(notes, { throwIfNoEntry: false }) && realpathSync(notes) !== notes) throw Error('Invalid notes directory');
   return join(notes, 'project-decisions.json');
 }
 function read(file) {
-  if (!existsSync(file)) return '[]\n';
-  const stat = lstatSync(file);
+  const stat = lstatSync(file, { throwIfNoEntry: false });
+  if (!stat) return '[]\n';
   if (!stat.isFile() || stat.nlink !== 1) throw Error('Invalid decisions file');
   return readFileSync(file, 'utf8');
 }
 function validateRows(rows) {
-  if (Array.isArray(rows)) {
-    let checked = [];
-    for (const row of rows) {
-      const { id, action, decision, source, date } = row ?? {};
-      const request = action === 'revoke' ? { action, id, source, date } : { action, id, decision, source, date };
-      if (JSON.stringify(row) !== JSON.stringify(action === 'revoke' ? { id, action, source, date } : { id, action, decision, source, date })) throw Error('Invalid decisions file');
-      checked = plan(JSON.stringify(checked), request, false);
-    }
-  } else throw Error('Invalid decisions file');
+  if (!Array.isArray(rows)) throw Error('Invalid decisions file');
+  const latest = new Map();
+  for (const row of rows) latest.set(row?.id, validate(row, latest));
+  return latest;
 }
-function plan(raw, request, validate = true) {
-  const rows = JSON.parse(raw);
-  if (validate) validateRows(rows);
-  if (!Array.isArray(rows) || !request || typeof request !== 'object' || Array.isArray(request)) throw Error('Invalid input');
+function validate(request, latest) {
+  if (!request || typeof request !== 'object' || Array.isArray(request)) throw Error('Invalid input');
   const { action, id, decision, source, date: when } = request;
   const keys = action === 'revoke' ? ['action', 'id', 'source', 'date'] : ['action', 'id', 'decision', 'source', 'date'];
   if (!['add', 'replace', 'revoke'].includes(action) || Object.keys(request).length !== keys.length || keys.some(k => !Object.hasOwn(request, k)) ||
       typeof id !== 'string' || !idPattern.test(id) || !text(source, 300) || !date(when) || (action !== 'revoke' && !text(decision, 500))) throw Error('Invalid request');
-  const last = rows.filter(row => row.id === id).at(-1);
+  const last = latest.get(id);
   if ((action === 'add' && last) || (action !== 'add' && (!last || last.action === 'revoke'))) throw Error('Invalid decision state');
-  const entry = action === 'revoke' ? { id, action, source, date: when } : { id, action, decision, source, date: when };
-  return [...rows, entry];
+  return action === 'revoke' ? { id, action, source, date: when } : { id, action, decision, source, date: when };
+}
+function plan(raw, request) {
+  const rows = JSON.parse(raw);
+  const latest = validateRows(rows);
+  rows.push(validate(request, latest));
+  return rows;
 }
 export function execute(board, command, request, expected) {
   const file = location(board);
   if (command === 'list' || command === 'history') {
     const raw = read(file);
     const rows = JSON.parse(raw);
-    validateRows(rows);
+    const latest = validateRows(rows);
     if (command === 'history') {
       if (!idPattern.test(request ?? '')) throw Error('Invalid id');
       return rows.filter(row => row.id === request);
     }
-    const latest = new Map(rows.map(row => [row.id, row]));
     return [...latest.values()].filter(row => row.action !== 'revoke');
   }
   if (command === 'preview') {
@@ -65,6 +62,8 @@ export function execute(board, command, request, expected) {
     return { base: digest(file + '\n' + raw + JSON.stringify(request)), change: rows.at(-1), previous: rows.slice(0, -1).filter(row => row.id === request.id).at(-1) ?? null };
   }
   if (command !== 'apply' || !/^[a-f0-9]{64}$/.test(expected ?? '')) throw Error('Invalid command');
+  if (digest(file + '\n' + read(file) + JSON.stringify(request)) !== expected) throw Error('Stale preview');
+  mkdirSync(join(resolve(board), 'notes'), { recursive: true, mode: 0o700 });
   const lock = file + '.lock';
   mkdirSync(lock);
   let temp;
