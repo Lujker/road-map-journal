@@ -1,0 +1,87 @@
+// Keep the shared CLI and Hub independent of retiring an Atlas profile.
+import { lstatSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
+import { join, relative } from 'node:path';
+import { managedMcpFiles } from './atlas-mcp.mjs';
+import { inspectAtlas } from './atlas-health.mjs';
+import { fingerprint, readInstalledJson } from './roadctl/fingerprint.mjs';
+import { compareVersions } from './roadctl.mjs';
+import { syncRoadctl } from './update-installed.mjs';
+
+export function maintain(options, { remove, from, apply }) {
+  const { directory, home } = options;
+  const changes = [];
+  function upgrade(path, data, file) {
+    if (!from || !file.endsWith('.mjs')) return false;
+    const s = lstatSync(path);
+    if (!s.isFile() || s.uid !== process.getuid() || s.nlink !== 1 || (s.mode & 0o777) !== 0o600 || realpathSync(path) !== path) return false;
+    const before = readFileSync(join(from, 'examples/observe', file), 'utf8');
+    if (readFileSync(path, 'utf8') !== before) return false;
+    changes.push({ path, data, before });
+    return true;
+  }
+  const health = inspectAtlas({ ...options, upgrade });
+  if (!health.ok) throw Error([...health.problems, ...health.missing, 'Check ./atlas doctor before maintenance.'].join(' '));
+  const result = { mode: apply ? 'applied' : 'preview', action: remove ? 'remove' : 'update' };
+  if (remove) {
+    if (readdirSync(directory).some(file => file.includes('.bak-atlas-')))
+      throw Error('Undo client registrations first with ./atlas connect HOST --undo.');
+    const known = ['profile.md', 'local.json', 'hub-reader.json', ...Object.keys(options.triggerFiles(health.source).files)];
+    if (readdirSync(directory).some(file => !known.includes(file))) throw Error('Review extra files in the Atlas directory.');
+    const paths = [directory];
+    if (health.mcp) paths.push(join(home, '.local/bin/atlas-rmj-mcp'), join(home, '.local/share/atlas-rmj-mcp'));
+    if (health.mcp && readdirSync(paths[2]).some(file => !managedMcpFiles.includes(file))) throw Error('Review extra MCP files.');
+    if (paths.some(path => realpathSync(path) !== path)) throw Error('Review redirected installation paths.');
+    const archives = [];
+    if (apply) {
+      try {
+        for (const path of paths) {
+          const saved = join(mkdtempSync(path + '.retired-'), 'original');
+          renameSync(path, saved);
+          archives.push(saved);
+        }
+      } catch (error) {
+        while (archives.length) {
+          const index = archives.length - 1;
+          renameSync(archives.pop(), paths[index]);
+        }
+        throw error;
+      }
+    }
+    return { ...result, paths, archives, kept: ['roadctl', 'Hub'], next: 'Stop host schedules before removal. Retired files remain private on this machine.' };
+  }
+
+  const lib = join(home, '.local/share/road-map-journal');
+  const current = readInstalledJson(lib);
+  const target = fingerprint(import.meta.dirname);
+  const order = compareVersions(current.version, target.version);
+  if (order === null || order > 0) throw Error('Cannot safely upgrade this roadctl version.');
+  const source = join(import.meta.dirname, 'roadctl.mjs');
+  const plan = syncRoadctl(home, source, false).files.filter(f => f.action !== 'unchanged');
+  for (const { rel, action } of plan) {
+    const path = join(lib, rel);
+    const s = lstatSync(path, { throwIfNoEntry: false });
+    if (action === 'install' ? s : !s?.isFile() || s.nlink !== 1 || s.uid !== process.getuid() || !Object.hasOwn(current.files, rel))
+      throw Error('Unexpected installed file. Review ' + rel);
+  }
+  const report = { ...result, roadctl: { installed: current.version, target: target.version, changes: plan },
+    files: changes.map(c => relative(home, c.path)) };
+  if (!apply || (!changes.length && !plan.length)) return report;
+  if (realpathSync(lib) !== lib || realpathSync(join(lib, 'roadctl')) !== join(lib, 'roadctl') ||
+      realpathSync(join(lib, 'installed.json')) !== join(lib, 'installed.json') || fingerprint(lib).sha !== current.sha)
+    throw Error('Installed roadctl changed. Check ./atlas doctor.');
+  if (plan.length) syncRoadctl(home, source);
+  if (changes.length) {
+    const backup = mkdtempSync(directory + '.before-update-');
+    report.backup = backup;
+    writeFileSync(join(backup, 'files.json'), JSON.stringify(report.files), { mode: 0o600, flag: 'wx' });
+    for (const [i, { path, before, data }] of changes.entries()) {
+      if (readFileSync(path, 'utf8') !== before) throw Error('File changed during update.');
+      writeFileSync(join(backup, String(i)), before, { mode: 0o600, flag: 'wx' });
+      const stage = path + '.atlas-new';
+      writeFileSync(stage, data, { mode: 0o600, flag: 'wx' });
+      renameSync(stage, path);
+    }
+  }
+  if (!inspectAtlas(options).ok) throw Error('Post-update check failed. Review ./atlas doctor.');
+  return report;
+}

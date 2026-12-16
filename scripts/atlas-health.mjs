@@ -18,7 +18,7 @@ const privateFile = path => {
 };
 
 export function inspectAtlas(options) {
-  const { home, directory, available, projectConfig, triggerFiles, apply } = options;
+  const { home, directory, available, projectConfig, triggerFiles, apply, upgrade } = options;
   const problems = [], warnings = [], pending = [];
   let source;
   const add = (path, data, mode = 0o600) => {
@@ -53,7 +53,7 @@ export function inspectAtlas(options) {
     for (const [file, data] of Object.entries(files)) {
       const path = join(directory, file);
       if (!stat(path)) add(path, data);
-      else if (!privateFile(path) || text(path) !== data) problems.push('Review modified trigger file: ' + file);
+      else if (!privateFile(path) || (text(path) !== data && !upgrade?.(path, data, file === 'index.mjs' ? 'rmj.mjs' : file))) problems.push('Review modified trigger file: ' + file);
     }
   } catch {
     source = undefined;
@@ -92,7 +92,7 @@ export function inspectAtlas(options) {
     } catch { problems.push('Check Hub reader settings, bridge and private reader-token.'); }
   }
   let mcp = false;
-  try { mcp = inspectMcp(); }
+  try { mcp = inspectMcp(upgrade); }
   catch { problems.push('Review the MCP installation with ./atlas mcp --project NAME.'); }
   const missing = pending.map(item => relative(home, item.path));
   if (apply && !problems.length && missing.length) {

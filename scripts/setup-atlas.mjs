@@ -7,6 +7,7 @@ import { parseArgs } from 'node:util';
 import { discover, guide, readerConfig, wakeSources } from './atlas-onboarding.mjs';
 import { boardRequires, compareVersions, findBoard, parseHours } from './roadctl.mjs';
 import { fingerprint, readInstalledJson } from './roadctl/fingerprint.mjs';
+import { maintain } from './atlas-maintain.mjs';
 import { inspectAtlas } from './atlas-health.mjs';
 import { needsBoardVersion } from './roadctl/supervise.mjs';
 import { launcherTarget } from './roadctl/doctor-checks.mjs';
@@ -23,9 +24,11 @@ const roles = {
 const usage = `./atlas
 ./atlas doctor
 ./atlas repair [--apply]
+./atlas update [--from PREVIOUS_CHECKOUT] [--apply]
+./atlas remove [--apply]
 ./atlas mcp --project NAME [--apply]
 ./atlas connect openclaw|hermes|codex|dsh [--reader] [--undo] [--apply]
-./atlas hub CHECKOUT [--apply]
+./atlas hub CHECKOUT [--source URL --commit SHA] [--apply]
 ./atlas --guide [--preset FILE]
 ./atlas --discover
 ./atlas --export-preset
@@ -93,6 +96,7 @@ function readPreset(path) {
 async function main() {
   const { values, positionals } = parseArgs({ allowPositionals: true, options: {
     host: { type: 'string' }, root: { type: 'string', multiple: true }, machine: { type: 'string' },
+    update: { type: 'boolean' }, remove: { type: 'boolean' }, from: { type: 'string' },
     doctor: { type: 'boolean' }, repair: { type: 'boolean' },
     guide: { type: 'boolean' }, discover: { type: 'boolean' }, goal: { type: 'string' },
     'hub-reader': { type: 'boolean' }, 'hub-port': { type: 'string' },
@@ -112,7 +116,13 @@ async function main() {
   const dirs = [join(home, '.local/bin'), ...(process.env.PATH ?? '').split(':').filter(isAbsolute)];
   const available = [...Object.keys(wakeSources).filter(name => name !== 'cli'), 'systemctl'].filter(name => executable(name, dirs));
   const installed = ['local.json', 'profile.md'].every(name => lstatSync(join(directory, name), { throwIfNoEntry: false })?.isFile());
-  const inspect = (apply = false) => inspectAtlas({ home, directory, available, projectConfig, triggerFiles, apply });
+  const options = { home, directory, available, projectConfig, triggerFiles };
+  const inspect = (apply = false) => inspectAtlas({ ...options, apply });
+  if (values.update || values.remove || values.from !== undefined) {
+    const allowed = values.update ? ['update', 'from', 'apply'] : ['remove', 'apply'];
+    if (positionals.length || Object.keys(values).some(key => !allowed.includes(key))) throw Error(usage);
+    return maintain(options, values);
+  }
   if (values.doctor || values.repair) {
     const allowed = values.doctor ? ['doctor'] : ['repair', 'apply'];
     if (positionals.length || Object.keys(values).some(key => !allowed.includes(key))) throw Error(usage);

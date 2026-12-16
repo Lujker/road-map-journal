@@ -90,6 +90,23 @@ can be restored. Use the same checkout and Node version as for setup.
 Conflicts stop the repair. Restore personal settings from your backup.
 For a missing task server launcher, repeat the MCP preparation below.
 
+### Update or retire an installation
+
+Pause the selected wake source before changing files. Run `./atlas update`
+from a trusted new checkout. If copied Atlas scripts differ, supply
+`--from /path/to/previous-checkout`. Only scripts that still match that
+version qualify. Check the planned shared roadctl changes and paths.
+Repeat with `--apply` to update and check the result. The existing roadctl
+installer keeps changed files beside their originals. Atlas saves replaced
+scripts in a private directory with a file index. Review any failure before
+retrying. A changed SDK or Node launcher requires separate reinstallation.
+
+Before `./atlas remove`, stop schedules and undo all client registrations.
+Review the paths, then append `--apply` to move the profile and optional task
+server into private local archives. Extra top-level files block retirement.
+Keep the returned archive paths for recovery. Shared roadctl, Hub and its
+credentials stay in place. No active service is stopped by these commands.
+
 ### Behavior and portable presets
 
 The guide offers one optional step for initiative and hours. The defaults
@@ -149,6 +166,11 @@ This small preset is separate from the private memory archive described below.
 ### Optional Social MCP Hub reader
 
 If Hub is not installed yet, obtain a trusted Social MCP Hub checkout.
+For a new directory you can use
+`./atlas hub DIR --source REPO --commit FULL_SHA` with an HTTPS repository
+or absolute local path. Review the trusted revision before adding `--apply`.
+This fetches just that revision and runs its installer. Existing directories
+are never replaced. Reuse an existing checkout without the source flags.
 Run `./atlas hub /path/to/social-mcp-hub` from RMJ to check the layout,
 Git and uv. Review the Hub installer before repeating with `--apply`.
 This runs its Unix installer to fetch dependencies and initialize settings.

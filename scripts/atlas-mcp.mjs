@@ -11,6 +11,7 @@ const target = join(home, '.local/share/atlas-rmj-mcp');
 const launcher = join(home, '.local/bin/atlas-rmj-mcp');
 const source = new URL('../examples/observe/', import.meta.url);
 const files = ['server.mjs', 'observe.mjs', 'portfolio.mjs', 'host.mjs', 't3.mjs', 'git.mjs'];
+export const managedMcpFiles = [...files, 'local.json', 'package.json', 'package-lock.json', 'node_modules'];
 const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
 const script = `#!/bin/sh\nexport HOME=${quote(home)}\nexec ${quote(process.execPath)} ${quote(join(target, 'server.mjs'))} --tasks-only\n`;
 const json = value => JSON.stringify(value, null, 2) + '\n';
@@ -29,7 +30,7 @@ function checkSdk(dir) {
     throw Error('MCP SDK is missing or differs.');
 }
 
-function installation(name) {
+function installation(name, upgrade) {
   if (!name || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(name)) throw Error('Usage: ./atlas mcp --project NAME [--apply]');
   const path = join(home, '.config/road-map-journal/atlas/local.json');
   const settings = stat(path);
@@ -47,7 +48,8 @@ function installation(name) {
   const existing = stat(target);
   if (existing) {
     if (!existing.isDirectory() || existing.uid !== process.getuid() || (existing.mode & 0o777) !== 0o700 ||
-        Object.entries(contents).some(([file, data]) => !sameFile(join(target, file), data, 0o600)))
+        Object.entries(contents).some(([file, data]) => !sameFile(join(target, file), data, 0o600) &&
+          !(files.includes(file) && upgrade?.(join(target, file), data, file))))
       throw Error('Existing MCP installation differs or is incomplete: ' + target);
     checkSdk(target);
   }
@@ -55,10 +57,10 @@ function installation(name) {
   return { contents, existing };
 }
 
-export function inspectMcp() {
+export function inspectMcp(upgrade) {
   if (!stat(target) && !stat(launcher)) return false;
   const config = JSON.parse(readFileSync(join(target, 'local.json'), 'utf8'));
-  installation(Object.keys(config.projects)[0]);
+  installation(Object.keys(config.projects)[0], upgrade);
   if (!stat(launcher)) throw Error('Missing MCP launcher.');
   return true;
 }
