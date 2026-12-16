@@ -2,11 +2,21 @@
 
 ## First setup
 
-On Linux or WSL, use Git and Node 24+. From the checkout, preview **one**
-profile. Add `--apply` to prepare it for the current OS user.
+On Linux or WSL, use Git and Node 24+. For a guided setup in Russian run
+`node scripts/setup-atlas.mjs --guide`. Choose a role, optionally add a
+project and one goal, then review the files before confirming. Reopening
+the guide recognizes an existing profile.
+
+For an agent, `node scripts/setup-atlas.mjs --discover` returns JSON with
+local clients, roles and project candidates. It matches the names and
+aliases of central RMJ boards to folders next to the first workspace.
+It does not scan the disk, contact a model or test login. Use `--root`
+for another checkout. Choose **one** command to preview, then append
+`--apply` to prepare the files. Keep secrets out of the goal (one line,
+up to 240 characters). The goal goes only into the local profile.
 
 ```sh
-node scripts/setup-atlas.mjs assistant
+node scripts/setup-atlas.mjs assistant --goal "Summarize project decisions"
 node scripts/setup-atlas.mjs employee --root ~/projects/demo --machine Home-wsl
 node scripts/setup-atlas.mjs coordinator --root ~/projects/demo --host cli
 ```
@@ -26,6 +36,35 @@ No skill, model, hook, channel or MCP server is needed for setup. Repeating
 the command preserves files and reports conflicting settings. Keep this
 directory outside writable project trees. Upgrades of an existing helper
 use `node scripts/update-installed.mjs --roadctl` separately.
+
+### Optional Social MCP Hub reader
+
+Use the current Hub Unix installer and its private `reader` profile.
+From the Hub checkout, after connecting the intended Telegram account,
+run `.venv/bin/python profile_catalog.py telegram` once if no profiles exist.
+Use the actual connector name. The default reader can see **all chats on
+that account**. Review its current grants in Hub before sharing it.
+Keep the full Hub key and settings outside a restricted worker's OS account.
+
+In the RMJ checkout, run `node scripts/setup-atlas.mjs --hub-reader`
+to preview. Add `--apply` to prepare the client, including for an existing
+profile. The default port is 18880. Use `--hub-port PORT` for another local
+port. The required files are `~/.local/bin/social-mcp-hub-bridge` and
+`~/.config/social-mcp-hub/reader-token` (private and owned by this user).
+Discovery checks their presence and metadata only. If the installer kept an
+older bridge, check it supports `--reader` before registration.
+
+Use the command, arguments and both environment variables from
+`~/.config/road-map-journal/atlas/hub-reader.json` as one stdio MCP server
+entry in the chosen host. Do not register the general Hub for this worker.
+Ask for a draft of today's agreements from one chosen chat. The client
+gets search, describe and call. Hub determines the allowed operations.
+
+To test with a separate Hub checkout and synthetic messages, run
+`/path/to/hub/.venv/bin/python scripts/testkit/atlas-hub-smoke.py /path/to/hub`.
+The test uses a temporary home and restarts a local test gateway.
+
+### Activating scheduled work
 
 **Activation is separate.** Check existing timers, cron jobs and Atlas
 Control wakeups first. Stop any overlapping trigger and reconcile its work.

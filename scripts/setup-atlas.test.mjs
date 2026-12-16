@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, symlinkSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -28,7 +28,9 @@ function fixture(t) {
     assert.equal(result.status, 0, result.stderr);
     return JSON.parse(result.stdout);
   };
-  return { home, dir, workspace, bin, run, setup, plan };
+  const guide = input => spawnSync(process.execPath, [join(import.meta.dirname, 'setup-atlas.mjs'), '--guide'],
+    { input, cwd: root, env, encoding: 'utf8', timeout: 10000 });
+  return { home, dir, workspace, bin, run, setup, plan, root, guide };
 }
 
 test('assistant previews without writes, bootstraps roadctl only and preserves custom settings', t => {
@@ -120,5 +122,106 @@ test('invalid flags, unresolved boards and foreign launchers do not start an ins
   writeFileSync(file, 'foreign');
   assert.match(f.setup('--apply').stderr, /launcher differs/);
   assert.equal(readFileSync(file, 'utf8'), 'foreign');
+  assert.equal(existsSync(f.dir), false);
+});
+
+test('guide discovers projects, accepts one goal and writes only on confirmation', t => {
+  const f = fixture(t);
+  if (!f) return;
+  const projects = join(f.workspace, 'projects');
+  cpSync(join(projects, 'demo'), join(projects, 'absent'), { recursive: true });
+  const found = f.plan('--discover');
+  assert.deepEqual(found.projects, [{ project: 'demo', root: f.root, board: join(projects, 'demo/board') }]);
+  assert.equal(found.readerFiles, false);
+  assert.equal(found.installed, false);
+  assert.equal(f.setup('--discover', '--apply').status, 1);
+  assert.equal(f.guide('1\n1\n').status, 1);
+  assert.equal(f.guide('1\n9\n').status, 1);
+  const input = '1\n1\nСводка решений раз в неделю\n';
+  assert.equal(JSON.parse(f.guide(input + 'нет\n').stdout).mode, 'preview');
+  assert.equal(existsSync(f.dir), false);
+  const setup = f.guide(input + 'да\n');
+  assert.equal(setup.status, 0, setup.stderr);
+  const result = JSON.parse(setup.stdout);
+  assert.equal(result.mode, 'prepared');
+  assert.deepEqual(result.config.projects.demo, { root: f.root });
+  assert.equal(result.source, 'off');
+  assert.match(readFileSync(join(f.dir, 'profile.md'), 'utf8'), /Сводка решений раз в неделю/);
+  assert.equal(f.plan('--discover').installed, true);
+  assert.equal(JSON.parse(f.guide('').stdout).mode, 'existing');
+  assert.doesNotMatch(f.setup('--discover').stdout, /Сводка решений/);
+});
+
+test('profile goals stay short, single-line and outside execution settings', t => {
+  const f = fixture(t);
+  if (!f) return;
+  for (const goal of ['too\nlong', 'a'.repeat(241), 'a\u2028b'])
+    assert.equal(f.setup('--goal', goal, '--apply').status, 1);
+  assert.equal(existsSync(f.dir), false);
+  const result = f.plan('employee', '--goal', 'Check releases', '--host', 'cli', '--apply');
+  assert.doesNotMatch(JSON.stringify(result.config), /Check releases/);
+  assert.match(readFileSync(join(f.dir, 'profile.md'), 'utf8'), /Check releases/);
+});
+
+test('reader is explicit and never falls back to general Hub access', t => {
+  const f = fixture(t);
+  if (!f) return;
+  const config = join(f.home, '.config/social-mcp-hub');
+  mkdirSync(config, { recursive: true });
+  writeFileSync(join(f.bin, 'social-mcp-hub-bridge'), '#!/usr/bin/env node\n', { mode: 0o700 });
+  const key = join(config, 'reader-token');
+  const secret = 'fixture-reader-'.repeat(3);
+  writeFileSync(join(config, 'hub-token'), 'not-for-atlas'.repeat(4), { mode: 0o600 });
+  const rejected = () => assert.equal(f.setup('--hub-reader', '--apply').status, 1);
+  rejected();
+  symlinkSync(join(config, 'hub-token'), key);
+  rejected();
+  rmSync(key);
+  writeFileSync(key, secret, { mode: 0o600 });
+  chmodSync(key, 0o644);
+  rejected();
+  chmodSync(key, 0o600);
+  for (const port of ['0', '65536', '1@other', '80/mcp'])
+    assert.equal(f.setup('--hub-reader', '--hub-port', port, '--apply').status, 1);
+  assert.equal(f.setup('--hub-port', '18880', '--apply').status, 1);
+  assert.equal(f.plan('--discover').readerFiles, true);
+  assert.equal(f.plan().files.includes('hub-reader.json'), false);
+  assert.equal(existsSync(f.dir), false);
+  const setup = f.guide('1\n\n\ny\ny\n');
+  assert.equal(setup.status, 0, setup.stderr);
+  assert.ok(!(setup.stdout + setup.stderr).includes(secret));
+  const file = join(f.dir, 'hub-reader.json');
+  assert.equal(statSync(file).mode & 0o077, 0);
+  const text = readFileSync(file, 'utf8');
+  assert.ok(!text.includes(secret));
+  assert.deepEqual(JSON.parse(text).args, [join(f.bin, 'social-mcp-hub-bridge'), '--reader']);
+  assert.deepEqual(JSON.parse(text).env, { SOCIAL_MCP_TOKEN_FILE: key, SOCIAL_MCP_URL: 'http://127.0.0.1:18880/profiles/reader/mcp' });
+  assert.equal(f.plan('--hub-reader', '--apply').mode, 'prepared');
+  assert.equal(f.setup('--hub-reader', '--hub-port', '18881', '--apply').status, 1);
+  assert.equal(readFileSync(file, 'utf8'), text);
+});
+
+test('adding a reader later preserves a personalized employee profile and its wake source', t => {
+  const f = fixture(t);
+  if (!f) return;
+  f.plan('employee', '--host', 'cli', '--goal', 'Daily checks', '--apply');
+  const current = () => ['local.json', 'profile.md'].map(name => readFileSync(join(f.dir, name), 'utf8'));
+  const before = current();
+  const config = join(f.home, '.config/social-mcp-hub');
+  mkdirSync(config, { recursive: true });
+  writeFileSync(join(f.bin, 'social-mcp-hub-bridge'), '#!/usr/bin/env node\n');
+  writeFileSync(join(config, 'reader-token'), 'r'.repeat(40), { mode: 0o600 });
+  assert.equal(f.plan('--hub-reader').mode, 'preview');
+  assert.equal(existsSync(join(f.dir, 'hub-reader.json')), false);
+  assert.equal(f.plan('--hub-reader', '--apply').mode, 'prepared');
+  assert.deepEqual(current(), before);
+  assert.equal(JSON.parse(f.guide('').stdout).reader, true);
+});
+
+test('a same-name checkout board cannot silently replace the central board selected in the guide', t => {
+  const f = fixture(t);
+  if (!f) return;
+  cpSync(join(f.workspace, 'projects/demo/board'), join(f.root, 'board'), { recursive: true });
+  assert.match(f.guide('1\n1\n\ny\n').stderr, /conflicts with roadctl where/);
   assert.equal(existsSync(f.dir), false);
 });
