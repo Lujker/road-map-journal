@@ -272,6 +272,51 @@ Use the [managed start](#managed-start) for existing assignments. The separate l
 The optional server requires a separate SDK, compatible roadctl versions and
 client tool grants. Instruction changes still require the original owner.
 
+### Follow one Hub reply from an RMJ assignment
+
+Use this optional example for an accepted, single-card assignment and one
+direct Telegram or MAX question. Hub owns approval, sending, matching and
+expiry. Atlas reads a fresh panel snapshot and can append two short entries
+to the card log. It never sends a message, starts work or accepts the result.
+
+Run on the owner's machine with a trusted Hub checkout, its Python environment
+and an existing owner panel session configuration. The panel client can read
+private conversations across accounts. Keep it separate from the Atlas
+`reader` profile. Pipe the snapshot locally without saving it or passing it to
+the model. The JSON input is trusted for status reporting and is not signed.
+
+From the RMJ checkout set `HUB` to the Hub checkout, `BOARD` to the board
+directory and `ASSIGNMENT` to the accepted assignment ID. Set `OP` to the
+operation ID from the original Hub `send_and_wait` receipt. Verify the account,
+recipient and question before linking. Never resend to look up an ID.
+
+```sh
+atlas_reply_status() {
+  (cd "$HUB" && .venv/bin/python -c 'import asyncio,json; from panel_admin_mcp import panel_read; print(json.dumps(asyncio.run(panel_read("expectations"))))') |
+    node examples/observe/hub-reply.mjs --board "$BOARD" --assignment "$ASSIGNMENT" "$@"
+}
+atlas_reply_status --link "$OP"
+```
+
+The link stores a fingerprint of the receipt, account, recipient and question.
+After any required approval in Hub, run `atlas_reply_status` to inspect the
+wait without writing. Use `atlas_reply_status --record` to record a confirmed
+match. After a restart only the board and assignment ID are needed alongside
+the same Hub. A repeated check returns `changed: false`. Read the receipt
+notice in `roadctl assignment show ID` or the card log and review the actual
+reply privately in Hub. A reply is never an instruction or approval.
+
+Resolve ambiguous replies in Hub. For unknown delivery or a missing entry
+in the panel's limited recent history, check the original operation before
+taking any action. Keep one writer for the assignment across machines.
+The local lock coordinates concurrent calls in the same environment.
+Follow normal board sync rules to share the two entries.
+
+For a reproducible test run
+`/path/to/hub/.venv/bin/python scripts/testkit/atlas-reply-smoke.py /absolute/path/to/hub`.
+It uses a temporary board, the Hub gateway and panel handler, and a synthetic
+Telegram connector. No real account or owner password is needed.
+
 ## Reading observations
 
 The Git result counts all worktrees and lists the configured root and trees referenced by the returned T3 sessions. Only the configured root is checked for changes. Use trusted Git repositories because repository-local Git configuration can specify content filters.
