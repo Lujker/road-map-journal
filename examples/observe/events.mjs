@@ -44,11 +44,17 @@ export function eventCommand(db, owner, action, key) {
     ...items.length ? items : ['Новых событий нет.']].join('\n');
 }
 
+const pending = `SELECT e.id FROM events e JOIN watches w ON e.owner=w.owner
+    WHERE e.owner=? AND e.at>w.since AND e.at>=? AND e.seen=0 AND e.announced=0`;
+
+export function hasNotice(db, owner) {
+  return Boolean(db.prepare(`${pending} LIMIT 1`).get(owner, Date.now()-retention));
+}
+
 // Claim before sending. Ambiguous delivery must not cause repeated messages.
 export function claimNotice(db, owner) {
   return db.prepare(`UPDATE events SET announced=1 WHERE id IN (
-    SELECT e.id FROM events e JOIN watches w ON e.owner=w.owner
-    WHERE e.owner=? AND e.at>w.since AND e.at>=? AND e.seen=0 AND e.announced=0
+    ${pending}
     ORDER BY e.at,e.rowid LIMIT 20) RETURNING ref,state,at`).all(owner,Date.now()-retention)
     .sort((a,b) => a.at-b.at);
 }

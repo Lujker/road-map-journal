@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { claimNotice } from './events.mjs';
+import { claimNotice, hasNotice } from './events.mjs';
 import { openJobs, status } from './jobs.mjs';
 
 const send = (channel,target,message,signal) => promisify(execFile)(process.execPath, [
@@ -24,6 +24,7 @@ export async function notify(current, ownerKey, signal, deliver=send, dir=join(h
       for (const job of db.prepare("SELECT * FROM jobs WHERE owner=? AND state IN ('starting','running')").all(owner))
         await status(db,job);
       if (signal.aborted || ownerKey(current(),channel,target) !== owner) continue;
+      if (!hasNotice(db,owner)) continue;
       const allowed = await allowNotice();
       if (!allowed || signal.aborted || ownerKey(current(),channel,target) !== owner) continue;
       const events = claimNotice(db,owner);

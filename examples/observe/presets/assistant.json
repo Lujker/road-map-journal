@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "role": "assistant",
+  "level": "suggest",
+  "quietHours": "daily 22:00-08:00"
+}

@@ -1,0 +1,35 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const script = fileURLToPath(new URL('./atlas-backup.mjs', import.meta.url));
+test('backup restores behavior only after verified preview, refusing damage and overwrites', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'atlas-backup-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const config = join(dir, '.config/road-map-journal/atlas');
+  mkdirSync(config, { recursive: true });
+  const behavior = { version: 1, role: 'employee', level: 'authorized', workHours: 'mon-fri 09:00-18:00' };
+  writeFileSync(join(config, 'local.json'), JSON.stringify({ behavior, machine: 'private-machine', key: 'private-key', projects: { secret: '/private/path' } }));
+  const run = (...args) => spawnSync(process.execPath, [script, ...args], { encoding: 'utf8', env: { ...process.env, HOME: dir } });
+  const archive = join(dir, 'backup.json'), preset = join(dir, 'preset.json');
+  const exported = run('export', archive);
+  assert.equal(exported.status, 0, exported.stderr);
+  const digest = JSON.parse(exported.stdout).sha256;
+  const bytes = readFileSync(archive);
+  assert.deepEqual(JSON.parse(bytes), { version: 1, behavior });
+  assert.equal(run('export', archive).status, 1);
+  assert.equal(run('import', archive, '0'.repeat(64), preset, '--apply').status, 1);
+  assert.equal(JSON.parse(run('import', archive, digest, preset).stdout).mode, 'preview');
+  assert.equal(run('import', archive, digest, preset, '--apply').status, 0);
+  assert.deepEqual(JSON.parse(readFileSync(preset)), behavior);
+  assert.equal(run('import', archive, digest, preset, '--apply').status, 1);
+  const damaged = Buffer.from(JSON.stringify({ version: 2, behavior }));
+  writeFileSync(archive, damaged);
+  assert.equal(run('import', archive, digest, join(dir, 'other'), '--apply').status, 1);
+  assert.equal(run('import', archive, createHash('sha256').update(damaged).digest('hex'), join(dir, 'other'), '--apply').status, 1);
+});
