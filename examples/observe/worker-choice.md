@@ -1,0 +1,7 @@
+# Worker choice (read-only)
+
+`node examples/observe/worker-choice.mjs REGISTRY.json NEED.json OBSERVATIONS.json` prints a recommendation as JSON; exit 0 means a candidate, 1 means none, 2 means invalid input. It uses RMJ's registry preference, confirmed fit, tools, data, environment path and paid API budget checks. An explicit nonempty preference is required; its order always wins among eligible workers.
+
+`NEED.json` uses the roadctl form, for example `{"role":"worker","env":null,"needs":["git","data:project"]}`. `OBSERVATIONS.json` is keyed by registry agent ID, for example `{"agent@machine":{"available":true,"limit":"allowed","cost":"subscription"}}`. Availability must be true; limit must be `allowed` or `reserve`; cost is `subscription` for a subscription provider or a known nonnegative numeric estimate for a paid API, which also requires the registry's agreed `budget`. Provider kind comes from the registry (or the built-in Codex/Claude subscription defaults). Missing or unknown values refuse the candidate. A numeric estimate is evidence of known cost, not a budget comparison or spending record; prices are never ranked against owner priority.
+
+Observations are supplied by the operator and are not checked for age, accuracy or provenance. The recommendation is advisory: recheck availability, permissions, current reserve and budget through the appropriate existing gates before work. This command makes no probes, launches, writes or paid calls.
