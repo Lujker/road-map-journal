@@ -12,7 +12,9 @@ A portable [Agent Skill](https://agentskills.io/) that keeps a project's roadmap
 
 ## Quick start
 
-For Atlas on Linux or WSL with Node 24+, run `node scripts/setup-atlas.mjs --guide` from the checkout for a Russian walkthrough or use `--discover` for an agent. To [set up a digital employee or personal assistant for someone else](examples/observe/README.md#first-setup), share a preset with the role, initiative level and hours. The owner selects local projects and connections. No skill or hooks required.
+For Atlas on Linux or WSL with Node 24+, run `./atlas` from the checkout for a Russian walkthrough or use `./atlas --discover` for an agent. To [set up a digital employee or personal assistant for someone else](examples/observe/README.md#first-setup), share a preset with the role, initiative level and hours. The owner selects local projects and connections. No skill or hooks required.
+
+Check the installation with `./atlas doctor`. Preview missing files with `./atlas repair`, [task access via MCP](examples/observe/README.md#follow-a-task-from-another-client) with `./atlas mcp --project NAME` or Social MCP Hub setup from a local checkout with `./atlas hub CHECKOUT`. Append `--apply` to a preview command to make changes.
 
 ```sh
 git clone https://github.com/Lujker/road-map-journal && cd road-map-journal   # scripts/update-installed.mjs lives in the checkout

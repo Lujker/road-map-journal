@@ -3,7 +3,8 @@
 ## First setup
 
 On Linux or WSL, install Git and Node 24+, then clone this repository and run
-the commands below from its checkout.
+`./atlas` in the checkout. Use `./atlas --help` for options. The base setup
+works without Social MCP Hub or an MCP client.
 
 ### Set up a digital employee for a client
 
@@ -12,18 +13,18 @@ Set the hours to the client's agreed schedule. Without a time zone they
 follow the client's local clock.
 
 ```sh
-node scripts/setup-atlas.mjs employee --export-preset --work-hours 'mon-fri 09:00-18:00' > employee.json
+./atlas employee --export-preset --work-hours 'mon-fri 09:00-18:00' > employee.json
 ```
 
 Give the file to the client. On their machine, run
-`node scripts/setup-atlas.mjs --guide --preset employee.json`. Select an
+`./atlas --guide --preset employee.json`. Select an
 existing RMJ project, the environment used by its routines and a local goal.
 Review the detected wake source and any warnings before confirming.
 
 ### Set up a personal assistant for someone else
 
-Create a preset with `node scripts/setup-atlas.mjs assistant --export-preset > assistant.json`.
-The owner runs `node scripts/setup-atlas.mjs --guide --preset assistant.json`
+Create a preset with `./atlas assistant --export-preset > assistant.json`.
+The owner runs `./atlas --guide --preset assistant.json`
 on their machine. They can skip the project and start with a personal goal.
 A Hub reader is optional and requires a separate local opt-in.
 
@@ -40,13 +41,13 @@ without creating duties, enabling schedules or connecting a host.
 
 ### Set up your own installation
 
-Run `node scripts/setup-atlas.mjs --guide` for the Russian walkthrough.
+Run `./atlas` for the Russian walkthrough.
 Choose a role, a project if needed and one goal. Review the preview and
 confirm to write the files. The interactive guide suggests a first task.
 Redirecting its output returns the plan as JSON. Keep this local because it
 contains paths and project names.
 
-For an agent, `node scripts/setup-atlas.mjs --discover` returns JSON with
+For an agent, `./atlas --discover` returns JSON with
 local clients, roles and project candidates. It matches the names and
 aliases of central RMJ boards to folders next to the first workspace.
 It does not scan the disk, contact a model or test login. Use `--root`
@@ -55,9 +56,9 @@ for another checkout. Choose **one** command to preview, then append
 up to 240 characters). The goal goes only into the local profile.
 
 ```sh
-node scripts/setup-atlas.mjs assistant --goal "Summarize project decisions"
-node scripts/setup-atlas.mjs employee --root ~/projects/demo --machine Home-wsl
-node scripts/setup-atlas.mjs coordinator --root ~/projects/demo --host cli
+./atlas assistant --goal "Summarize project decisions"
+./atlas employee --root ~/projects/demo --machine Home-wsl
+./atlas coordinator --root ~/projects/demo --host cli
 ```
 
 The assistant works on request, even without a board. For recurring duties
@@ -76,6 +77,19 @@ the command preserves files and reports conflicting settings. Keep this
 directory outside writable project trees. Upgrades of an existing helper
 use `node scripts/update-installed.mjs --roadctl` separately.
 
+### Check and repair
+
+Run `./atlas doctor` after setup. It checks the private profile, board
+mappings, expected trigger files, installed roadctl checksum and launcher.
+It also checks an optional Hub reader and the task server files if present.
+It cannot confirm login, client registration or a running schedule.
+
+If files are missing, run `./atlas repair` to see the list. Review it before
+running `./atlas repair --apply`. Only missing trigger and roadctl files
+can be restored. Use the same checkout and Node version as for setup.
+Conflicts stop the repair. Restore personal settings from your backup.
+For a missing task server launcher, repeat the MCP preparation below.
+
 ### Behavior and portable presets
 
 The guide offers one optional step for initiative and hours. The defaults
@@ -93,7 +107,7 @@ initiative level never approves cards, routines, paid models, channels
 or external actions. Explicit owner commands retain their existing checks.
 
 ```sh
-node scripts/setup-atlas.mjs employee --root ~/projects/demo --machine laptop \
+./atlas employee --root ~/projects/demo --machine laptop \
   --work-hours 'mon-fri 09:00-18:00 tz=Europe/Moscow' \
   --quiet-hours 'daily 22:00-08:00 tz=Europe/Moscow'
 ```
@@ -115,8 +129,8 @@ Without a role, export the installed profile to a new file. Preview it on
 another machine with a local project, machine name and optional overrides.
 
 ```sh
-node scripts/setup-atlas.mjs --export-preset > employee-preset.json
-node scripts/setup-atlas.mjs --preset employee-preset.json --root ~/projects/demo --machine desktop
+./atlas --export-preset > employee-preset.json
+./atlas --preset employee-preset.json --root ~/projects/demo --machine desktop
 ```
 
 The version 1 preset holds only `version`, `role`, `level` and optional
@@ -134,14 +148,19 @@ This small preset is separate from the private memory archive described below.
 
 ### Optional Social MCP Hub reader
 
-Use the current Hub Unix installer and its private `reader` profile.
+If Hub is not installed yet, obtain a trusted Social MCP Hub checkout.
+Run `./atlas hub /path/to/social-mcp-hub` from RMJ to check the layout,
+Git and uv. Review the Hub installer before repeating with `--apply`.
+This runs its Unix installer to fetch dependencies and initialize settings.
+Start Hub separately with `scripts/start-unix.sh` from that checkout.
+Use the private `reader` profile.
 From the Hub checkout, after connecting the intended Telegram account,
 run `.venv/bin/python profile_catalog.py telegram` once if no profiles exist.
 Use the actual connector name. The default reader can see **all chats on
 that account**. Review its current grants in Hub before sharing it.
 Keep the full Hub key and settings outside a restricted worker's OS account.
 
-In the RMJ checkout, run `node scripts/setup-atlas.mjs --hub-reader`
+In the RMJ checkout, run `./atlas --hub-reader`
 to preview. Add `--apply` to prepare the client, including for an existing
 profile. The default port is 18880. Use `--hub-port PORT` for another local
 port. The required files are `~/.local/bin/social-mcp-hub-bridge` and
@@ -220,6 +239,8 @@ have separate dependencies.
 
 ## Optional observation server
 
+For just two task tools, skip ahead to [task access](#follow-a-task-from-another-client).
+
 This optional MCP server runs on the same Linux or WSL host as T3 Code, the
 project checkouts and roadctl. By default it has no scheduling, claims, execution, session
 control or delivery methods. It requires Node 24, Git, an installed
@@ -269,25 +290,25 @@ names, paths, local preferences and other user-controlled data.
 
 ## Follow a task from another client
 
-Keep the CLI for shells. A client without shell access can use the same local
-board through the optional stdio server. Enable `"allowWorkDetails": true`
-inside each trusted project entry and allow the `card` and `assignment` tools
-in the client. This shares goals, handoffs, recent log text, claims and owner
-instructions for that project. Omit the flag to keep these tools disabled.
-Use the installed roadctl library and launcher from the same release.
-
-For a small tool list, launch the installed `server.mjs` with `--tasks-only`.
-This requires at least one trusted project with `allowWorkDetails`. It
-exposes only `card` and `assignment` and rejects direct calls to all other
-operations, including journal actions. Use one private executable launcher
-for all clients. For example, save this as `~/.local/bin/atlas-rmj-mcp`
-with mode 700 and substitute the absolute home, Node and server paths.
+From the RMJ checkout, select **one trusted project** already configured
+in Atlas. Replace `demo` with its board name. A connected client can read
+goals, handoffs, recent log text, claims and owner instructions for that project.
 
 ```sh
-#!/bin/sh
-export HOME=/absolute/path/to/owner-home
-exec /absolute/path/to/node /absolute/path/to/server.mjs --tasks-only
+./atlas mcp --project demo
+./atlas mcp --project demo --apply
+./atlas doctor
 ```
+
+The first command previews. The second uses npm to install SDK 1.32.2
+with lifecycle scripts disabled in `~/.local/share/atlas-rmj-mcp`.
+It prepares `~/.local/bin/atlas-rmj-mcp` for all clients. Repeating the
+command reuses matching files without downloading anything. A different
+project or edited installation requires manual review.
+
+The launcher runs `server.mjs --tasks-only` with `allowWorkDetails` enabled
+for that project. Only `card` and `assignment` are available. Direct calls
+to other operations are rejected. Register the launcher separately.
 
 | Client | Register once for this owner | Check |
 |---|---|---|

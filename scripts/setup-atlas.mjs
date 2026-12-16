@@ -1,11 +1,13 @@
 #!/usr/bin/env node
 // Prepare one private installation. Only the owner activates the chosen trigger.
-import { accessSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { discover, guide, readerConfig, wakeSources } from './atlas-onboarding.mjs';
 import { boardRequires, compareVersions, findBoard, parseHours } from './roadctl.mjs';
+import { fingerprint, readInstalledJson } from './roadctl/fingerprint.mjs';
+import { inspectAtlas } from './atlas-health.mjs';
 import { needsBoardVersion } from './roadctl/supervise.mjs';
 import { launcherTarget } from './roadctl/doctor-checks.mjs';
 import { readConductor } from './roadctl/launch.mjs';
@@ -18,11 +20,16 @@ const roles = {
   employee: 'Follow the agreed recurring duties. Report exceptions and ask before expanding scope.',
   coordinator: 'Use RMJ to check project status, advance authorized work and surface owner decisions.',
 };
-const usage = `node scripts/setup-atlas.mjs --guide [--preset FILE]
-node scripts/setup-atlas.mjs --discover
-node scripts/setup-atlas.mjs --export-preset
-node scripts/setup-atlas.mjs ROLE --export-preset [BEHAVIOR]
-node scripts/setup-atlas.mjs [ROLE] [--preset FILE] [BEHAVIOR] [--root DIR ...] [--host openclaw|hermes|codex|dsh|cli] [--machine NAME] [--goal TEXT] [--hub-reader [--hub-port PORT]] [--apply]
+const usage = `./atlas
+./atlas doctor
+./atlas repair [--apply]
+./atlas mcp --project NAME [--apply]
+./atlas hub CHECKOUT [--apply]
+./atlas --guide [--preset FILE]
+./atlas --discover
+./atlas --export-preset
+./atlas ROLE --export-preset [BEHAVIOR]
+./atlas [ROLE] [--preset FILE] [BEHAVIOR] [--root DIR ...] [--host openclaw|hermes|codex|dsh|cli] [--machine NAME] [--goal TEXT] [--hub-reader [--hub-port PORT]] [--apply]
 ROLE = assistant | employee | coordinator
 BEHAVIOR = [--level manual|suggest|authorized] [--work-hours HOURS] [--quiet-hours HOURS]`;
 const home = homedir();
@@ -85,6 +92,7 @@ function readPreset(path) {
 async function main() {
   const { values, positionals } = parseArgs({ allowPositionals: true, options: {
     host: { type: 'string' }, root: { type: 'string', multiple: true }, machine: { type: 'string' },
+    doctor: { type: 'boolean' }, repair: { type: 'boolean' },
     guide: { type: 'boolean' }, discover: { type: 'boolean' }, goal: { type: 'string' },
     'hub-reader': { type: 'boolean' }, 'hub-port': { type: 'string' },
     preset: { type: 'string' }, 'export-preset': { type: 'boolean' }, level: { type: 'string' },
@@ -103,6 +111,14 @@ async function main() {
   const dirs = [join(home, '.local/bin'), ...(process.env.PATH ?? '').split(':').filter(isAbsolute)];
   const available = [...Object.keys(wakeSources).filter(name => name !== 'cli'), 'systemctl'].filter(name => executable(name, dirs));
   const installed = ['local.json', 'profile.md'].every(name => lstatSync(join(directory, name), { throwIfNoEntry: false })?.isFile());
+  const inspect = (apply = false) => inspectAtlas({ home, directory, available, projectConfig, triggerFiles, apply });
+  if (values.doctor || values.repair) {
+    const allowed = values.doctor ? ['doctor'] : ['repair', 'apply'];
+    if (positionals.length || Object.keys(values).some(key => !allowed.includes(key))) throw Error(usage);
+    const report = inspect(Boolean(values.apply));
+    if (report.problems.length || (report.missing.length && (values.doctor || values.apply))) process.exitCode = 1;
+    return { mode: values.doctor ? 'doctor' : values.apply ? 'repair' : 'preview', ...report };
+  }
   if (values.discover) {
     if (positionals.length || Object.keys(values).length !== 1) throw Error(usage);
     const hosts = Object.keys(wakeSources).filter(name => name === 'cli' || available.includes(name));
@@ -112,12 +128,20 @@ async function main() {
   const preset = values.preset === undefined ? undefined : readPreset(values.preset);
   if (values.guide) {
     if (positionals.length || Object.keys(values).some(key => !['guide', 'preset'].includes(key))) throw Error(usage);
+    if (lstatSync(directory, { throwIfNoEntry: false })) {
+      const report = inspect();
+      if (!report.ok) {
+        process.exitCode = 1;
+        return { mode: 'incomplete', ...report };
+      }
+    }
     const choices = discover();
     if (installed) {
       if (preset) throw Error('Atlas is already configured. Preset not applied. Review ' + directory);
       const reader = existsSync(join(directory, 'hub-reader.json'));
       if (process.stdout.isTTY) {
         console.log('Atlas уже настроен · ' + JSON.stringify(directory));
+        console.log('Проверка — ./atlas doctor. Дополнительные компоненты — ./atlas --help.');
         if (!reader && choices.readerFiles) console.log('Для просмотра настроек чтения Hub запустите мастер с --hub-reader.');
         return;
       }
@@ -148,26 +172,8 @@ async function main() {
   return prepare(positionals[0] ?? 'assistant', values, available);
 }
 
-function prepare(role, values, available) {
-  if (!Object.hasOwn(roles, role) || (role !== 'employee' && values.machine !== undefined) ||
-      (values['hub-port'] !== undefined && !values['hub-reader']) ||
-      (values.host !== undefined && !Object.hasOwn(wakeSources, values.host))) throw Error(usage);
-  const goal = values.goal ?? '';
-  if (goal.length > 240 || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(goal)) throw Error('The goal must fit on one line of up to 240 characters.');
-  const host = values.host ?? available.find(name => Object.hasOwn(wakeSources, name)) ?? 'cli';
-  const behavior = behaviorFor(role, values);
-  const { level } = behavior;
-  const source = level === 'authorized' ? wakeSources[host] : 'off';
-  if (host !== 'cli' && !available.includes(host)) throw Error(host + ' not found. Check PATH or choose --host cli.');
-  const roots = values.root ?? (source === 'off' ? [] : [process.cwd()]);
-  const warnings = [];
-  const config = projectConfig(roots, source, role, values.machine, values.selectedBoard, warnings);
-  config.behavior = behavior;
-  const summary = level === 'manual' ? 'Respond only when asked. Do not start background work.'
-    : level === 'suggest' && role !== 'assistant' ? 'Suggest the next step. Wait for approval before taking action.' : roles[role];
-  const files = { 'local.json': json(config), 'profile.md': '# Atlas · ' + role + ' · v1\n\n' + summary + '\n' };
-  if (goal.trim()) files['profile.md'] += '\n' + goal.trim() + '\n';
-  if (values['hub-reader']) files['hub-reader.json'] = json(readerConfig(values['hub-port']));
+function triggerFiles(source) {
+  const files = {};
   let next = 'Use the short profile in your host if desired. Run roadctl where in a project.';
   if (source === 'native') {
     files['index.mjs'] = example('observe/rmj.mjs');
@@ -190,6 +196,32 @@ exec '${node}' "$HOME/.config/road-map-journal/atlas/rmj.mjs" --hermes
       'ExecStart="' + process.execPath + '" "%h/.config/road-map-journal/atlas/rmj.mjs"\n';
     next = 'Check existing timers before linking the prepared user units. Without systemd, schedule the same Node command once a minute.';
   }
+  return { files, next };
+}
+
+function prepare(role, values, available) {
+  if (!Object.hasOwn(roles, role) || (role !== 'employee' && values.machine !== undefined) ||
+      (values['hub-port'] !== undefined && !values['hub-reader']) ||
+      (values.host !== undefined && !Object.hasOwn(wakeSources, values.host))) throw Error(usage);
+  const goal = values.goal ?? '';
+  if (goal.length > 240 || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(goal)) throw Error('The goal must fit on one line of up to 240 characters.');
+  const host = values.host ?? available.find(name => Object.hasOwn(wakeSources, name)) ?? 'cli';
+  const behavior = behaviorFor(role, values);
+  const { level } = behavior;
+  const source = level === 'authorized' ? wakeSources[host] : 'off';
+  if (host !== 'cli' && !available.includes(host)) throw Error(host + ' not found. Check PATH or choose --host cli.');
+  const roots = values.root ?? (source === 'off' ? [] : [process.cwd()]);
+  const warnings = [];
+  const config = projectConfig(roots, source, role, values.machine, values.selectedBoard, warnings);
+  config.behavior = behavior;
+  const summary = level === 'manual' ? 'Respond only when asked. Do not start background work.'
+    : level === 'suggest' && role !== 'assistant' ? 'Suggest the next step. Wait for approval before taking action.' : roles[role];
+  const files = { 'local.json': json(config), 'profile.md': '# Atlas · ' + role + ' · v1\n\n' + summary + '\n' };
+  if (goal.trim()) files['profile.md'] += '\n' + goal.trim() + '\n';
+  if (values['hub-reader']) files['hub-reader.json'] = json(readerConfig(values['hub-port']));
+  const trigger = triggerFiles(source);
+  Object.assign(files, trigger.files);
+  let next = trigger.next;
 
   const unitDir = join(process.env.XDG_CONFIG_HOME || join(home, '.config'), 'systemd/user');
   const existingTimers = ['rmj-routines.timer', 'roadctl-conductor.timer'].filter(name => existsSync(join(unitDir, name)));
@@ -200,9 +232,13 @@ exec '${node}' "$HOME/.config/road-map-journal/atlas/rmj.mjs" --hermes
   const launcher = syncLauncher(home, helper, { apply: false });
   if (launcher.action !== 'install' && launcherTarget(launcher.file, home) !== helper) throw Error('Existing roadctl launcher differs. Review scripts/update-installed.mjs --roadctl.');
   const install = !existsSync(helper);
-  if (install && ['roadctl', 'installed.json'].some(file => lstatSync(join(dirname(helper), file), { throwIfNoEntry: false })))
+  if (install && ['roadctl.mjs', 'roadctl', 'installed.json'].some(file => lstatSync(join(dirname(helper), file), { throwIfNoEntry: false })))
     throw Error('Partial roadctl installation. Review scripts/update-installed.mjs --roadctl.');
-  if (!install) accessSync(helper, constants.R_OK);
+  if (!install) {
+    accessSync(helper, constants.R_OK);
+    const lib = dirname(helper);
+    if (readInstalledJson(lib)?.sha !== fingerprint(lib).sha) throw Error('Check roadctl files with ./atlas doctor or scripts/update-installed.mjs --roadctl.');
+  }
   if (launcher.action !== 'install') accessSync(launcher.file, constants.X_OK);
   const existing = lstatSync(directory, { throwIfNoEntry: false });
   if (existing && (!existing.isDirectory() || Object.entries(files).some(([file, data]) => {
@@ -214,8 +250,11 @@ exec '${node}' "$HOME/.config/road-map-journal/atlas/rmj.mjs" --hermes
     if (launcher.action === 'install') syncLauncher(home, helper);
     if (!existing) {
       mkdirSync(dirname(directory), { recursive: true, mode: 0o700 });
-      mkdirSync(directory, { mode: 0o700 });
-      for (const [file, data] of Object.entries(files)) writeFileSync(join(directory, file), data, { flag: 'wx', mode: 0o600 });
+      const stage = mkdtempSync(directory + '.tmp-');
+      try {
+        for (const [file, data] of Object.entries(files)) writeFileSync(join(stage, file), data, { flag: 'wx', mode: 0o600 });
+        renameSync(stage, directory);
+      } finally { rmSync(stage, { recursive: true, force: true }); }
     }
   }
   const firstTask = values['hub-reader'] ? 'Use reader to draft today’s agreements from one chosen chat. Show the draft here.'

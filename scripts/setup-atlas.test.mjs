@@ -30,7 +30,9 @@ function fixture(t) {
   };
   const guide = (input, ...args) => spawnSync(process.execPath, [join(import.meta.dirname, 'setup-atlas.mjs'), '--guide', ...args],
     { input, cwd: root, env, encoding: 'utf8', timeout: 10000 });
-  return { home, dir, workspace, bin, run, setup, plan, root, guide };
+  const atlas = (...args) => spawnSync(join(import.meta.dirname, '../atlas'), args,
+    { input: '', cwd: root, env, encoding: 'utf8', timeout: 15000 });
+  return { home, dir, workspace, bin, run, setup, plan, root, guide, atlas };
 }
 
 test('assistant previews without writes, bootstraps roadctl only and preserves custom settings', t => {
@@ -409,4 +411,53 @@ test('after a long outage, native and timer checks run one due script and preser
     assert.equal(readFileSync(log, 'utf8'), 'x');
     assert.doesNotMatch(readFileSync(file, 'utf8'), /last_run: 2020/);
   }
+});
+
+test('one entry point checks and repairs only missing files without disclosing the profile', t => {
+  const f = fixture(t);
+  if (!f) return;
+  assert.equal(f.atlas('doctor').status, 1);
+  assert.equal(f.atlas('doctor', '--apply').status, 1);
+  assert.equal(f.atlas('hub', f.root, '--apply').status, 1);
+  assert.equal(existsSync(f.dir), false);
+  const setup = f.atlas('employee', '--host', 'cli', '--machine', 'test', '--apply');
+  assert.equal(setup.status, 0, setup.stderr);
+  const profile = join(f.dir, 'profile.md');
+  writeFileSync(profile, 'personal goal');
+  const files = [join(f.bin, 'roadctl'), join(f.dir, 'rmj.mjs'), join(f.home, '.local/share/road-map-journal/roadctl/assignment.mjs')];
+  const originals = files.map(file => readFileSync(file));
+  for (const file of files) rmSync(file);
+  assert.equal(f.atlas('doctor').status, 1);
+  assert.equal(JSON.parse(f.atlas().stdout).mode, 'incomplete');
+  const preview = f.atlas('repair');
+  assert.equal(preview.status, 0, preview.stdout + preview.stderr);
+  assert.equal(JSON.parse(preview.stdout).missing.length, files.length);
+  assert.ok(files.every(file => !existsSync(file)));
+  const repair = f.atlas('repair', '--apply');
+  assert.equal(repair.status, 0, repair.stdout + repair.stderr);
+  assert.doesNotMatch(repair.stdout, /personal goal/);
+  assert.deepEqual(files.map(file => readFileSync(file)), originals);
+  assert.equal(readFileSync(profile, 'utf8'), 'personal goal');
+  assert.equal(f.atlas('doctor').status, 0);
+  assert.deepEqual(JSON.parse(f.atlas('repair', '--apply').stdout).missing, []);
+  writeFileSync(join(f.dir, 'atlas-rmj.sh'), 'old trigger');
+  rmSync(files[0]);
+  assert.match(f.atlas('repair', '--apply').stdout, /another wake source/);
+  assert.equal(existsSync(files[0]), false);
+});
+
+test('repair refuses to mix modified and missing files', t => {
+  const f = fixture(t);
+  if (!f) return;
+  f.plan('employee', '--host', 'cli', '--machine', 'test', '--apply');
+  const lib = join(f.home, '.local/share/road-map-journal');
+  const helper = join(lib, 'roadctl.mjs');
+  rmSync(helper);
+  const module = join(lib, 'roadctl/assignment.mjs');
+  writeFileSync(module, 'modified');
+  const result = f.atlas('repair', '--apply');
+  assert.equal(result.status, 1);
+  assert.match(result.stdout, /Modified roadctl/);
+  assert.equal(readFileSync(module, 'utf8'), 'modified');
+  assert.equal(existsSync(helper), false);
 });

@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { homedir, uptime } from 'node:os';
-import { join, isAbsolute } from 'node:path';
+import { dirname, join, isAbsolute } from 'node:path';
 import { realpathSync } from 'node:fs';
 import { observeHost, inventory } from './host.mjs';
 import { observeT3 } from './t3.mjs';
@@ -10,7 +10,7 @@ export function road(board, ...args) {
   const home = homedir();
   return JSON.parse(execFileSync(join(home, '.local/bin/roadctl'), [...args, '--board', board, '--json'], {
     cwd: home, timeout: 10000, maxBuffer: 2 ** 21, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
-    env: { HOME: home, PATH: home + '/.local/bin:/usr/local/bin:/usr/bin:/bin', ROADCTL_UNATTENDED: '1' },
+    env: { HOME: home, PATH: dirname(process.execPath) + ':' + home + '/.local/bin:/usr/local/bin:/usr/bin:/bin', ROADCTL_UNATTENDED: '1' },
   }));
 }
 

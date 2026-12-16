@@ -1,0 +1,95 @@
+#!/usr/bin/env node
+import { execFileSync } from 'node:child_process';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, isAbsolute, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
+
+const home = homedir();
+const target = join(home, '.local/share/atlas-rmj-mcp');
+const launcher = join(home, '.local/bin/atlas-rmj-mcp');
+const source = new URL('../examples/observe/', import.meta.url);
+const files = ['server.mjs', 'observe.mjs', 'portfolio.mjs', 'host.mjs', 't3.mjs', 'git.mjs'];
+const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
+const script = `#!/bin/sh\nexport HOME=${quote(home)}\nexec ${quote(process.execPath)} ${quote(join(target, 'server.mjs'))} --tasks-only\n`;
+const json = value => JSON.stringify(value, null, 2) + '\n';
+const stat = path => lstatSync(path, { throwIfNoEntry: false });
+const sameFile = (path, data, mode) => {
+  const s = stat(path);
+  return s?.isFile() && s.nlink === 1 && s.uid === process.getuid() && (s.mode & 0o777) === mode && readFileSync(path, 'utf8') === data;
+};
+
+const version = '1.32.2';
+function checkSdk(dir) {
+  const root = join(dir, 'node_modules/@modelcontextprotocol/sdk');
+  let sdk;
+  try { sdk = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')); } catch {}
+  if (sdk?.version !== version || ['server/index.js', 'server/stdio.js', 'types.js'].some(file => !stat(join(root, 'dist/esm', file))?.isFile()))
+    throw Error('MCP SDK is missing or differs.');
+}
+
+function installation(name) {
+  if (!name || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(name)) throw Error('Usage: ./atlas mcp --project NAME [--apply]');
+  const path = join(home, '.config/road-map-journal/atlas/local.json');
+  const settings = stat(path);
+  if (!settings?.isFile() || settings.uid !== process.getuid() || (settings.mode & 0o077) || settings.nlink !== 1)
+    throw Error('Expected a private Atlas local.json. Run ./atlas doctor.');
+  let input;
+  try { input = JSON.parse(readFileSync(path, 'utf8')); }
+  catch { throw Error('Check Atlas local.json or run ./atlas first.'); }
+  const project = Object.hasOwn(input.projects ?? {}, name) && input.projects[name];
+  if (!project || !isAbsolute(input.workspace ?? '') || !isAbsolute(project.root ?? '')) throw Error('Selected project or workspace is invalid in Atlas local.json');
+  const config = json({ workspace: input.workspace, projects: { [name]: { root: project.root, allowWorkDetails: true } } });
+  const contents = Object.fromEntries(files.map(file => [file, readFileSync(new URL(file, source), 'utf8')]));
+  contents['local.json'] = config;
+  contents['package.json'] = json({ private: true, dependencies: { '@modelcontextprotocol/sdk': version } });
+  const existing = stat(target);
+  if (existing) {
+    if (!existing.isDirectory() || existing.uid !== process.getuid() || (existing.mode & 0o777) !== 0o700 ||
+        Object.entries(contents).some(([file, data]) => !sameFile(join(target, file), data, 0o600)))
+      throw Error('Existing MCP installation differs or is incomplete: ' + target);
+    checkSdk(target);
+  }
+  if (stat(launcher) && !sameFile(launcher, script, 0o700)) throw Error('Existing MCP launcher differs: ' + launcher);
+  return { contents, existing };
+}
+
+export function inspectMcp() {
+  if (!stat(target) && !stat(launcher)) return false;
+  const config = JSON.parse(readFileSync(join(target, 'local.json'), 'utf8'));
+  installation(Object.keys(config.projects)[0]);
+  if (!stat(launcher)) throw Error('Missing MCP launcher.');
+  return true;
+}
+
+function main() {
+  const { values } = parseArgs({ options: { project: { type: 'string' }, apply: { type: 'boolean' } } });
+  const name = values.project;
+  const { contents, existing } = installation(name);
+  for (const path of [join(home, '.local/share/road-map-journal/roadctl.mjs'), join(home, '.local/share/road-map-journal/roadctl/owner-questions-data.mjs'), join(home, '.local/bin/roadctl')]) {
+    if (!existsSync(path)) throw Error('Required installed roadctl is missing: ' + path);
+  }
+  if (values.apply) {
+    mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+    mkdirSync(dirname(launcher), { recursive: true, mode: 0o700 });
+    if (!existing) {
+      const stage = mkdtempSync(join(dirname(target), '.atlas-rmj-mcp-'));
+      try {
+        chmodSync(stage, 0o700);
+        for (const [file, data] of Object.entries(contents)) writeFileSync(join(stage, file), data, { mode: 0o600, flag: 'wx' });
+        try { execFileSync('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: stage, stdio: 'ignore' }); }
+        catch { throw Error('MCP installation failed. Check npm and registry access.'); }
+        checkSdk(stage);
+        execFileSync('mv', ['-T', '--no-clobber', stage, target]);
+        if (existsSync(stage)) throw Error('MCP installation appeared concurrently: ' + target);
+      } finally { if (existsSync(stage)) rmSync(stage, { recursive: true, force: true }); }
+    }
+    if (!stat(launcher)) writeFileSync(launcher, script, { mode: 0o700, flag: 'wx' });
+  }
+  return { mode: values.apply ? 'prepared' : 'preview', project: name, directory: target, launcher,
+    installation: existing ? 'reuse' : 'install', tools: ['card', 'assignment'], next: 'Register the launcher in the desired MCP client.' };
+}
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  try { console.log(json(main())); } catch (error) { console.error(error.message); process.exitCode = 1; }
+}
