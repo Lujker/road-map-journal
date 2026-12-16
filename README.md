@@ -12,7 +12,7 @@ A portable [Agent Skill](https://agentskills.io/) that keeps a project's roadmap
 
 ## Quick start
 
-For optional [Atlas setup](examples/observe/README.md#first-setup) on Linux or WSL, run `node scripts/setup-atlas.mjs --guide` for the Russian walkthrough or `--discover` for a read-only JSON inventory. No skill or hooks required.
+For optional [Atlas setup](examples/observe/README.md#first-setup) on Linux or WSL, run `node scripts/setup-atlas.mjs --guide` for the Russian walkthrough or `--discover` for a read-only JSON inventory. Optional [behavior presets](examples/observe/README.md#behavior-and-portable-presets) carry initiative and hours across machines. No skill or hooks required.
 
 ```sh
 git clone https://github.com/Lujker/road-map-journal && cd road-map-journal   # scripts/update-installed.mjs lives in the checkout

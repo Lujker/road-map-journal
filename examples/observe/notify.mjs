@@ -10,7 +10,7 @@ const send = (channel,target,message,signal) => promisify(execFile)(process.exec
   realpathSync(join(homedir(),'.local/bin/openclaw')), 'message','send','--channel',channel,
   '--target',target,'--message',message,'--json'], {timeout:30000,signal,maxBuffer:65536});
 
-export async function notify(current, ownerKey, signal, deliver=send, dir=join(homedir(),'.local/state/rmj-atlas')) {
+export async function notify(current, ownerKey, signal, deliver=send, dir=join(homedir(),'.local/state/rmj-atlas'), allowNotice=() => true) {
   if (signal.aborted || !existsSync(join(dir,'jobs.sqlite'))) return;
   const db = openJobs(dir);
   try {
@@ -24,10 +24,15 @@ export async function notify(current, ownerKey, signal, deliver=send, dir=join(h
       for (const job of db.prepare("SELECT * FROM jobs WHERE owner=? AND state IN ('starting','running')").all(owner))
         await status(db,job);
       if (signal.aborted || ownerKey(current(),channel,target) !== owner) continue;
-      const event = claimNotice(db,owner);
-      if (!event) continue;
+      const allowed = await allowNotice();
+      if (!allowed || signal.aborted || ownerKey(current(),channel,target) !== owner) continue;
+      const events = claimNotice(db,owner);
+      if (!events.length) continue;
+      const message = events.length === 1
+        ? 'Атлас · '+events[0].state+' · /atlas status '+events[0].ref
+        : ['Атлас · события:', ...events.map(e => e.state+' · /atlas status '+e.ref)].join('\n');
       try {
-        await deliver(channel,target,'Атлас · '+event.state+' · /atlas status '+event.ref,signal);
+        await deliver(channel,target,message,signal);
       } catch { /* Leave the notice in /atlas events. Never retry ambiguous delivery. */ }
     }
   } finally { db.close(); }

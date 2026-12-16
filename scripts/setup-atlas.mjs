@@ -5,25 +5,26 @@ import { homedir, hostname } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { discover, guide, readerConfig } from './atlas-onboarding.mjs';
-import { findBoard } from './roadctl.mjs';
+import { boardRequires, compareVersions, findBoard, parseHours } from './roadctl.mjs';
+import { needsBoardVersion } from './roadctl/supervise.mjs';
 import { launcherTarget } from './roadctl/doctor-checks.mjs';
 import { readConductor } from './roadctl/launch.mjs';
 import { syncLauncher, syncRoadctl } from './update-installed.mjs';
 import { executable } from '../examples/observe/host.mjs';
-import { checkService, valid } from '../examples/observe/rmj.mjs';
+import { checkService, valid, validateBehavior } from '../examples/observe/rmj.mjs';
 
 const roles = {
   assistant: 'Help on request. Suggest a useful next step and use the host for reminders.',
   employee: 'Follow the agreed recurring duties. Report exceptions and ask before expanding scope.',
   coordinator: 'Use RMJ to check project status, advance authorized work and surface owner decisions.',
 };
-const usage = 'node scripts/setup-atlas.mjs [--guide | --discover | [assistant|employee|coordinator] [--root DIR ...] [--host openclaw|cli] [--machine NAME] [--goal TEXT] [--hub-reader [--hub-port PORT]] [--apply]]';
+const usage = 'node scripts/setup-atlas.mjs [--guide | --discover | --export-preset | [assistant|employee|coordinator] [--preset FILE] [--level manual|suggest|authorized] [--work-hours HOURS] [--quiet-hours HOURS] [--root DIR ...] [--host openclaw|cli] [--machine NAME] [--goal TEXT] [--hub-reader [--hub-port PORT]] [--apply]]';
 const home = homedir();
 const directory = join(home, '.config/road-map-journal/atlas');
 const json = obj => JSON.stringify(obj, null, 2) + '\n';
 const example = file => readFileSync(new URL('../examples/' + file, import.meta.url), 'utf8');
 
-function projectConfig(roots, source, role, machine, selectedBoard) {
+function projectConfig(roots, source, role, machine, selectedBoard, warnings) {
   const config = { projects: Object.create(null) };
   for (const path of roots) {
     const root = realpathSync(path);
@@ -38,8 +39,14 @@ function projectConfig(roots, source, role, machine, selectedBoard) {
       throw Error('Choose distinct projects in one central RMJ workspace');
     config.workspace = workspace;
     config.projects[project] = { root };
-    if (role === 'employee') config.projects[project].wake = source;
+    if (role === 'employee' && source !== 'off') {
+      const configFile = JSON.parse(readFileSync(join(board, 'config.json'), 'utf8'));
+      const reason = needsBoardVersion({ boardRequires, compareVersions }, { config: configFile });
+      if (reason) warnings.push(project + ' · ' + reason);
+      config.projects[project].wake = source;
+    }
   }
+  if (source === 'off') return config;
   if (role === 'employee') {
     config.machine = machine ?? hostname();
     if (!valid(config.machine)) throw Error('Invalid routine environment, set --machine');
@@ -60,10 +67,16 @@ async function main() {
     host: { type: 'string' }, root: { type: 'string', multiple: true }, machine: { type: 'string' },
     guide: { type: 'boolean' }, discover: { type: 'boolean' }, goal: { type: 'string' },
     'hub-reader': { type: 'boolean' }, 'hub-port': { type: 'string' },
+    preset: { type: 'string' }, 'export-preset': { type: 'boolean' }, level: { type: 'string' },
+    'work-hours': { type: 'string' }, 'quiet-hours': { type: 'string' },
     apply: { type: 'boolean' }, help: { type: 'boolean' },
   } });
   if (values.help) return console.log(usage);
   if (process.platform !== 'linux' || Number(process.versions.node.split('.')[0]) < 24) throw Error('Requires Linux or WSL and Node 24+');
+  if (values['export-preset']) {
+    if (positionals.length || Object.keys(values).length !== 1) throw Error(usage);
+    return validateBehavior(JSON.parse(readFileSync(join(directory, 'local.json'), 'utf8')).behavior, parseHours);
+  }
   const dirs = [join(home, '.local/bin'), ...(process.env.PATH ?? '').split(':').filter(isAbsolute)];
   const available = ['openclaw', 'codex', 'dsh', 'systemctl'].filter(name => executable(name, dirs));
   const installed = ['local.json', 'profile.md'].every(name => lstatSync(join(directory, name), { throwIfNoEntry: false })?.isFile());
@@ -90,6 +103,16 @@ async function main() {
     return { mode: values.apply ? 'prepared' : 'preview', directory, files: ['hub-reader.json'], next: 'Register the reader in your MCP client.' };
   }
   if (positionals.length > 1) throw Error(usage);
+  if (values.preset !== undefined) {
+    const file = lstatSync(values.preset);
+    if (!file.isFile() || file.size > 4096) throw Error('Expected a small Atlas preset file');
+    const preset = validateBehavior(JSON.parse(readFileSync(values.preset, 'utf8')), parseHours);
+    if (positionals.length && positionals[0] !== preset.role) throw Error('Conflicting Atlas roles');
+    values.level ??= preset.level;
+    values['work-hours'] ??= preset.workHours;
+    values['quiet-hours'] ??= preset.quietHours;
+    return prepare(preset.role, values, available);
+  }
   return prepare(positionals[0] ?? 'assistant', values, available);
 }
 
@@ -100,11 +123,20 @@ function prepare(role, values, available) {
   const goal = values.goal ?? '';
   if (goal.length > 240 || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(goal)) throw Error('The goal must fit on one line of up to 240 characters.');
   const host = values.host ?? (available.includes('openclaw') ? 'openclaw' : 'cli');
-  const source = role === 'assistant' ? 'off' : host === 'openclaw' ? 'native' : 'timer';
+  const level = values.level ?? (role === 'assistant' ? 'suggest' : 'authorized');
+  const behavior = { version: 1, role, level };
+  if (values['work-hours'] !== undefined) behavior.workHours = values['work-hours'];
+  if (values['quiet-hours'] !== undefined) behavior.quietHours = values['quiet-hours'];
+  validateBehavior(behavior, parseHours);
+  const source = level !== 'authorized' ? 'off' : host === 'openclaw' ? 'native' : 'timer';
   if (source === 'native' && !available.includes('openclaw')) throw Error('OpenClaw not found. Check PATH or choose --host cli.');
-  const roots = values.root ?? (role === 'assistant' ? [] : [process.cwd()]);
-  const config = projectConfig(roots, source, role, values.machine, values.selectedBoard);
-  const files = { 'local.json': json(config), 'profile.md': '# Atlas · ' + role + ' · v1\n\n' + roles[role] + '\n' };
+  const roots = values.root ?? (source === 'off' ? [] : [process.cwd()]);
+  const warnings = [];
+  const config = projectConfig(roots, source, role, values.machine, values.selectedBoard, warnings);
+  config.behavior = behavior;
+  const summary = level === 'manual' ? 'Respond only when asked. Do not start background work.'
+    : level === 'suggest' && role !== 'assistant' ? 'Suggest the next step. Wait for approval before taking action.' : roles[role];
+  const files = { 'local.json': json(config), 'profile.md': '# Atlas · ' + role + ' · v1\n\n' + summary + '\n' };
   if (goal.trim()) files['profile.md'] += '\n' + goal.trim() + '\n';
   if (values['hub-reader']) files['hub-reader.json'] = json(readerConfig(values['hub-port']));
   let next = 'Use the short profile in your host if desired. Run roadctl where in a project.';
@@ -154,7 +186,7 @@ function prepare(role, values, available) {
     : roots.length ? 'Read the selected RMJ board and suggest one next step.' : 'Describe a goal and ask for a short plan.';
   return { mode: values.apply ? 'prepared' : 'preview', role, host, source, available, existingTimers, directory,
     roadctl: install ? 'install' : 'reuse', launcher: launcher.action === 'install' ? 'install' : 'reuse', hint: launcher.hint,
-    config, files: Object.keys(files), firstTask, next };
+    config, files: Object.keys(files), warnings, firstTask, next };
 }
 
 try { const result = await main(); if (result) console.log(json(result)); } catch (error) { console.error(error.message); process.exitCode = 1; }

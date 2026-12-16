@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import * as clock from '../../scripts/roadctl.mjs';
+import { allows } from './rmj.mjs';
 import { openJobs } from './jobs.mjs';
 import { syncEvents, listEvents, ackEvent } from './events.mjs';
 
@@ -124,4 +126,68 @@ test('notifications require explicit consent, keep inbox on delivery failure and
   eventCommand(d,owner,'watch','off');
   await tick();
   assert.equal(notices.length,1);
+});
+
+test('digest claims only current unread subscribed owner events and does not replay after restart', async t => {
+  const {notify} = await import('./notify.mjs');
+  const {ownerKey} = await import('./index.mjs');
+  const cfg = {commands:{ownerAllowFrom:['telegram:7']}, channels:{telegram:{
+    allowFrom:['7'],dmPolicy:'allowlist',groupPolicy:'disabled'}}};
+  const owner = ownerKey(cfg,'telegram','7');
+  const {d,add,root,reopen} = fixture(t);
+  const now = Date.now();
+  d.prepare('INSERT INTO watches VALUES(?,?)').run(owner,now-10000);
+  add(owner,'before','blocked',now-11000);
+  add(owner,'expired','blocked',now-8*86400000);
+  add('other','foreign','failed',now-1000);
+  add(owner,'read','review',now-3000);
+  ackEvent(d,owner,listEvents(d,owner).find(e => e.ref === 'read').id);
+  add(owner,'first','blocked',now-2000);
+  add(owner,'second','failed',now-1000);
+  const notices = [];
+  const deliver = async (_channel,_target,text) => { notices.push(text); throw Error(); };
+  const tick = allow => notify(()=>cfg,ownerKey,new AbortController().signal,deliver,root,allow);
+  const config = {behavior:{version:1, role:'assistant', level:'suggest', quietHours:'fri 22:00-08:00 tz=Europe/Moscow'}};
+  const at = iso => tick(() => allows(config, 'notice', Date.parse(iso), clock));
+  await at('2026-12-18T19:00:00Z');
+  await at('2026-12-19T04:59:59Z');
+  assert.equal(notices.length,0);
+  await at('2026-12-19T05:00:00Z');
+  assert.deepEqual(notices,['Атлас · события:\nblocked · /atlas status first\nfailed · /atlas status second']);
+  reopen();
+  await tick(() => true);
+  assert.equal(notices.length,1);
+});
+
+test('concurrent ticks claim once and recheck consent and abort after async permission', async t => {
+  const {notify} = await import('./notify.mjs');
+  const {ownerKey} = await import('./index.mjs');
+  const cfg = {commands:{ownerAllowFrom:['telegram:7']}, channels:{telegram:{
+    allowFrom:['7'],dmPolicy:'allowlist',groupPolicy:'disabled'}}};
+  const owner = ownerKey(cfg,'telegram','7');
+  const {d,add,root} = fixture(t);
+  d.prepare('INSERT INTO watches VALUES(?,?)').run(owner,Date.now()-10000);
+  add(owner,'first','blocked',Date.now());
+  add(owner,'second','failed',Date.now());
+  const notices = [];
+  const controller = new AbortController();
+  const tick = allow => notify(()=>cfg,ownerKey,controller.signal,async (_c,_t,text) => notices.push(text),root,allow);
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const pending = tick(() => gate);
+  await tick(() => true);
+  release(true);
+  await pending;
+  assert.equal(notices.length,1);
+  add(owner,'third','review',Date.now()+1);
+  await tick(async () => { cfg.channels.telegram.allowFrom = []; return true; });
+  cfg.channels.telegram.allowFrom = ['7'];
+  assert.equal(notices.length,1);
+  await tick(async () => { d.prepare('DELETE FROM watches WHERE owner=?').run(owner); return true; });
+  assert.equal(notices.length,1);
+  d.prepare('INSERT INTO watches VALUES(?,?)').run(owner,Date.now()-10000);
+  await tick(async () => { controller.abort(); return true; });
+  assert.equal(notices.length,1);
+  await notify(()=>cfg,ownerKey,new AbortController().signal,async (_c,_t,text) => notices.push(text),root);
+  assert.equal(notices.length,2);
 });

@@ -3,11 +3,39 @@ import { execFile } from 'node:child_process';
 import { readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
 export const valid = value => typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(value);
 const local = () => JSON.parse(readFileSync(new URL('./local.json', import.meta.url), 'utf8'));
+
+// A portable preset contains no project selection, free text, recipients or permissions.
+export function validateBehavior(b, parseHours) {
+  if (!b || b.version !== 1 || !['assistant', 'employee', 'coordinator'].includes(b.role) ||
+      !['manual', 'suggest', 'authorized'].includes(b.level) || (b.role === 'assistant' && b.level === 'authorized') ||
+      Object.keys(b).some(key => !['version', 'role', 'level', 'workHours', 'quietHours'].includes(key)))
+    throw Error('Invalid Atlas behavior preset');
+  for (const key of ['workHours', 'quietHours']) {
+    if (!Object.hasOwn(b, key)) continue;
+    const value = b[key];
+    if (typeof value !== 'string' || value.length > 160 || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(value) ||
+        parseHours(value, { overnight: true }).error) throw Error('Invalid Atlas ' + key);
+  }
+  return b;
+}
+
+export async function allows(config, action, ms = Date.now(), clock) {
+  if (!['routine', 'initiative', 'notice'].includes(action)) throw Error('Invalid Atlas action');
+  if (!Object.hasOwn(config, 'behavior')) return true; // Pre-preset installations use their existing gates.
+  const b = config.behavior;
+  if (!clock && (b?.workHours !== undefined || b?.quietHours !== undefined))
+    clock = await import(pathToFileURL(join(homedir(), '.local/share/road-map-journal/roadctl.mjs')));
+  validateBehavior(b, clock?.parseHours);
+  const inside = value => clock.withinHours(value, ms, { overnight: true });
+  if (action === 'notice') return b.level !== 'manual' && !(b.quietHours && inside(b.quietHours));
+  return b.level === 'authorized' && b.role === (action === 'initiative' ? 'coordinator' : 'employee') &&
+    (!b.workHours || inside(b.workHours));
+}
 
 export function checkService(config, service) {
   if (service?.workspace !== config.workspace || !Array.isArray(service.projects) || !service.projects.length ||
@@ -38,7 +66,7 @@ export async function wake(config, source, signal, run = invoke) {
   if (config.initiative !== undefined) {
     if (!['native', 'timer'].includes(config.initiative) || Object.values(config.projects).some(p => p.wake !== undefined))
       throw Error('Choose a single service wake source or per-project routine checks');
-    if (config.initiative !== source || signal?.aborted) return;
+    if (config.initiative !== source || !await allows(config, 'initiative') || signal?.aborted) return;
     try { await run(config, null, ['serve', '--once', '--json']); }
     catch (error) {
       // Busy and paused are normal outcomes. Never forward process output into gateway logs.
@@ -50,6 +78,7 @@ export async function wake(config, source, signal, run = invoke) {
   for (const [name, settings] of Object.entries(config.projects)) {
     if (signal?.aborted) break;
     if (settings.wake !== source) continue;
+    if (!await allows(config, 'routine') || signal?.aborted) break;
     if (!valid(config.machine)) throw Error('Missing RMJ environment');
     try { await run(config, name, ['routine', 'run-due', '--env', config.machine]); }
     catch { failed.push(name); }

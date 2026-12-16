@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { command, draft, getJob, models, openJobs, status } from './jobs.mjs';
-import { registerWake } from './rmj.mjs';
+import { allows, registerWake } from './rmj.mjs';
 import { findPaths } from './checkout.mjs';
 
 const local = () => JSON.parse(readFileSync(new URL('./local.json', import.meta.url), 'utf8'));
@@ -26,7 +26,8 @@ export default {
         registerWake(scheduler);
         scheduler.schedule({id:'notify',delayMs:30000,everyMs:30000,async run() {
           const { notify } = await import('./notify.mjs');
-          await notify(() => api.runtime.config.current(), ownerKey, scheduler.signal);
+          await notify(() => api.runtime.config.current(), ownerKey, scheduler.signal,
+            undefined, undefined, () => allows(local(), 'notice'));
         }});
       },
     });

@@ -312,7 +312,7 @@ function targetOf(sel, as, board, timeout, model = null) {
 }
 
 /** A routine's board must say it needs a roadctl that reads `src=supervisor`: an older copy would show the line without its run. Returns a refusal text or null. */
-function needsBoardVersion(api, board) {
+export function needsBoardVersion(api, board) {
   const c = api.compareVersions(board.config?.requires ?? '', NEEDS_VERSION);
   if (c !== null && c >= 0) return api.boardRequires(board.config); // declared: but a board that asks for a roadctl newer than this copy is not ours to write either
   return `the board does not declare "requires": "${NEEDS_VERSION}" in board/config.json; the supervisor writes the Log line trailer src=supervisor, which older copies of roadctl do not read (see docs/roadctl.md, Run supervisor); install ${NEEDS_VERSION} on every machine of the board, then set it`;

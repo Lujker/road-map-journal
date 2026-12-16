@@ -487,3 +487,33 @@ test('initiative uses a single conductor turn for the machine and rejects overla
   await assert.rejects(wake(config, 'timer', undefined, run));
   assert.deepEqual(calls, [[null, ['serve', '--once', '--json']]]);
 });
+
+test('Atlas restricts background checks by role and level, independently of delivery hours', async () => {
+  const { allows } = await import('./rmj.mjs');
+  const clock = await import('../../scripts/roadctl.mjs');
+  const config = { behavior: { version: 1, role: 'employee', level: 'authorized',
+    workHours: 'mon-fri 09:00-18:00 tz=Europe/Moscow', quietHours: 'daily 22:00-10:00 tz=Europe/Moscow' },
+    projects: { demo: { wake: 'timer' } }, machine: 'test' };
+  const at = (action, time) => allows(config, action, Date.parse('2026-12-16T' + time + ':00Z'), clock);
+  assert.equal(await at('routine', '05:59'), false);
+  assert.equal(await at('routine', '06:00'), true);
+  assert.equal(await at('notice', '06:00'), false);
+  assert.equal(await at('notice', '07:00'), true);
+  assert.equal(await at('routine', '15:00'), false);
+  assert.equal(await at('initiative', '07:00'), false);
+  const calls = [];
+  delete config.behavior.workHours;
+  delete config.behavior.quietHours;
+  for (const level of ['manual', 'suggest']) {
+    config.behavior.level = level;
+    await wake(config, 'timer', undefined, async () => calls.push(level));
+    assert.equal(await at('notice', '07:00'), level === 'suggest');
+  }
+  assert.deepEqual(calls, []);
+  config.behavior.level = 'authorized';
+  config.behavior.role = 'coordinator';
+  assert.equal(await at('routine', '07:00'), false);
+  assert.equal(await at('initiative', '07:00'), true);
+  config.behavior.workHours = 'invalid';
+  await assert.rejects(at('initiative', '07:00'), /workHours/);
+});

@@ -62,7 +62,7 @@ export async function guide(available, choices, prepare) {
     const values = {};
     const { projects, readerFiles } = choices;
     for (const [i, p] of projects.entries()) console.error((i + 1) + '. ' + p.project + '  ' + JSON.stringify(p.root));
-    const selected = await ask('Проект — номер или путь' + (name === 'assistant' ? ' [Enter — без проекта]' : ' [Enter — текущая папка]'));
+    const selected = await ask('Проект — номер или путь' + (name === 'assistant' ? ' [Enter — без проекта]' : ' [Enter — текущая папка для фоновой работы]'));
     if (selected) {
       if (/^\d+$/.test(selected)) {
         const match = projects[Number(selected) - 1];
@@ -71,16 +71,28 @@ export async function guide(available, choices, prepare) {
         values.selectedBoard = match.board;
       } else values.root = [selected];
     }
-    if (name !== 'assistant' && available.includes('openclaw'))
+    const automatic = name !== 'assistant';
+    const custom = /^(да|yes|y)$/i.test(await ask('Настроить инициативу и часы? [Enter — оставить настройки роли]'));
+    if (custom) {
+      const mode = await ask('Режим [1 по запросу / 2 предлагать' + (automatic ? ' / 3 выполнять разрешённое' : '') + ']');
+      if (mode && !/^[123]$/.test(mode)) throw Error('Unknown initiative level.');
+      values.level = mode ? ['manual', 'suggest', 'authorized'][Number(mode) - 1] : undefined;
+      if (!automatic && values.level === 'authorized') throw Error('Choose an employee or coordinator for scheduled work.');
+    }
+    const scheduled = automatic && (!values.level || values.level === 'authorized');
+    if (scheduled && available.includes('openclaw'))
       values.host = await ask('Источник пробуждения [openclaw / cli, Enter — openclaw]') || 'openclaw';
-    if (name === 'employee') values.machine = await ask('Среда рутин [Enter — ' + hostname() + ']') || hostname();
+    if (scheduled && name === 'employee') values.machine = await ask('Среда рутин [Enter — ' + hostname() + ']') || hostname();
+    if (custom && scheduled) values['work-hours'] = await ask('Рабочие часы, например mon-fri 09:00-18:00 tz=Europe/Moscow [Enter — без ограничений]') || undefined;
+    if (custom && values.level !== 'manual') values['quiet-hours'] = await ask('Тишина для оповещений Atlas Control, например daily 22:00-08:00 [Enter — без ограничений]') || undefined;
     values.goal = await ask('Главная цель одной строкой, без секретов [Enter — пропустить]');
     if (readerFiles) values['hub-reader'] = /^(да|yes|y)$/i.test(await ask('Подготовить чтение всех чатов аккаунта Hub reader? [да/нет, Enter — нет]'));
     const plan = prepare(name, values);
     console.error('Atlas · ' + plan.role + ' · ' + plan.host + ' · ' + plan.source);
     console.error(JSON.stringify(plan.directory) + ' — ' + plan.files.join(', '));
     if (plan.roadctl === 'install') console.error('Будет установлен roadctl.');
-    if (plan.config.workspace) console.error(JSON.stringify(plan.config, null, 2));
+    if (plan.config.workspace || custom) console.error(JSON.stringify(plan.config, null, 2));
+    for (const warning of plan.warnings) console.error(warning);
     if (plan.existingTimers.length) console.error('Проверьте прежние таймеры перед активацией — ' + plan.existingTimers.join(', '));
     if (!/^(да|yes|y)$/i.test(await ask('Подготовить эти файлы без активации? [да/нет, Enter — нет]'))) return plan;
     return prepare(name, { ...values, apply: true });

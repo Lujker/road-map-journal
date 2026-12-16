@@ -12,7 +12,7 @@
 
 ## Быстрый старт
 
-В Linux и WSL для [первой настройки Atlas](examples/observe/README.md#first-setup) выполните `node scripts/setup-atlas.mjs --guide`. Выберите роль, проект и цель. Перед записью мастер покажет план. Для настройки через агента используйте `--discover` вместо `--guide`. Навыки и хуки подключать необязательно.
+В Linux и WSL для [первой настройки Atlas](examples/observe/README.md#first-setup) выполните `node scripts/setup-atlas.mjs --guide`. Выберите роль, проект и цель. По желанию настройте [инициативу и часы](examples/observe/README.md#behavior-and-portable-presets). Перед записью мастер покажет план. Для настройки через агента используйте `--discover` вместо `--guide`. Навыки и хуки подключать необязательно.
 
 ```sh
 git clone https://github.com/Lujker/road-map-journal && cd road-map-journal   # scripts/update-installed.mjs лежит в рабочей копии

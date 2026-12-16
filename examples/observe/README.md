@@ -37,6 +37,62 @@ the command preserves files and reports conflicting settings. Keep this
 directory outside writable project trees. Upgrades of an existing helper
 use `node scripts/update-installed.mjs --roadctl` separately.
 
+### Behavior and portable presets
+
+The guide offers one optional step for initiative and hours. The defaults
+keep the assistant on request and prepare approved duties for the employee
+or coordinator. Choose a lower level whenever the host should only advise.
+
+| Level | New background work through Atlas | Atlas Control event notices |
+|---|---|---|
+| `manual` | Off | Off, events remain available on request |
+| `suggest` | Off, suggest the next step in conversation | Only watched channels, outside quiet hours |
+| `authorized` | Employee checks routines, coordinator requests one RMJ service turn | Same as `suggest` |
+
+The assistant defaults to `suggest` and cannot use `authorized`. An
+initiative level never approves cards, routines, paid models, channels
+or external actions. Explicit owner commands retain their existing checks.
+
+```sh
+node scripts/setup-atlas.mjs employee --root ~/projects/demo --machine laptop \
+  --work-hours 'mon-fri 09:00-18:00 tz=Europe/Moscow' \
+  --quiet-hours 'daily 22:00-08:00 tz=Europe/Moscow'
+```
+
+Append `--apply` after reviewing the preview. Resolve any board version
+warnings before enabling the trigger. Setup leaves board files unchanged.
+Work hours limit new Atlas checks. A running job can finish outside the
+window. RMJ still evaluates its own hours, approvals and pauses. After
+downtime, RMJ checks current due work once per tick and records the result.
+It does not replay every missed interval.
+
+Quiet hours delay optional Atlas Control notices only. They leave the
+host's own reminders, Hub delivery and background checks alone. The light
+wake plugin and CLI timer do not send messages. Both windows use RMJ day
+ranges, start inclusive and end exclusive. Overnight windows belong to the
+starting day. Without `tz=`, the local machine's time zone applies.
+
+After setup, export a reusable preset to a new file. Preview it on another
+machine with a local project, machine name and optional overrides.
+
+```sh
+node scripts/setup-atlas.mjs --export-preset > employee-preset.json
+node scripts/setup-atlas.mjs --preset employee-preset.json --root ~/projects/demo --machine desktop
+```
+
+The version 1 preset holds only `version`, `role`, `level` and optional
+`workHours` and `quietHours`. No personal goal, project, executor, approval,
+watch subscription, Hub key or wake source travels with it. An explicit
+`--level`, `--work-hours` or `--quiet-hours` overrides that value locally.
+Use a trusted preset. Setup rejects unknown fields and preserves existing
+installations.
+
+On an existing Atlas Control installation, place the reviewed preset object
+under `behavior` in the plugin's private `local.json`. Use matching versions
+of the plugin files and installed roadctl. Existing configurations without
+`behavior` keep their wake settings. A preset alone creates no schedule.
+This small preset is separate from the private memory archive described below.
+
 ### Optional Social MCP Hub reader
 
 Use the current Hub Unix installer and its private `reader` profile.
@@ -473,9 +529,11 @@ remain unknown. Starting another worker prunes call records after 30 days.
   events for seven days, superseding obsolete states. Only future transitions
   are recorded. `/atlas watch on` enables short notices for new events here.
   `/atlas watch off` disables them. Default off. Every 30 seconds the Gateway
-  service checks subscriptions and current permissions. It claims at most one
-  notice per owner and channel before invoking `~/.local/bin/openclaw message
-  send`. An ambiguous delivery stays in the inbox without automatic retry.
+  service checks subscriptions and current permissions. Outside quiet hours
+  it claims up to twenty current events atomically and sends one summary per
+  owner and channel. A single event keeps its individual status link. Read or
+  superseded events are excluded. An ambiguous delivery stays in the inbox
+  without automatic retry, including after a restart.
   Commands never infer consent from silence.
 - Configure `profileWorkspace` as a trusted absolute directory in the private
   plugin config. `/atlas profile` explains the scope. `/atlas profile export`

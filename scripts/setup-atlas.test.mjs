@@ -59,6 +59,7 @@ test('CLI employee prepares a single user timer and runs the installed helper on
   const plan = f.plan('employee', '--machine', 'test', '--host', 'cli', '--apply');
   assert.equal(plan.config.projects.demo.wake, 'timer');
   assert.equal(plan.config.machine, 'test');
+  assert.match(plan.warnings[0], /requires.*0\.6\.0/);
   assert.equal(existsSync(join(f.dir, 'openclaw.plugin.json')), false);
   assert.equal(existsSync(join(f.home, '.config/systemd')), false);
   assert.match(readFileSync(join(f.dir, 'rmj-routines.service'), 'utf8'), /ExecStart=.*atlas\/rmj\.mjs/);
@@ -137,7 +138,7 @@ test('guide discovers projects, accepts one goal and writes only on confirmation
   assert.equal(f.setup('--discover', '--apply').status, 1);
   assert.equal(f.guide('1\n1\n').status, 1);
   assert.equal(f.guide('1\n9\n').status, 1);
-  const input = '1\n1\nСводка решений раз в неделю\n';
+  const input = '1\n1\n\nСводка решений раз в неделю\n';
   assert.equal(JSON.parse(f.guide(input + 'нет\n').stdout).mode, 'preview');
   assert.equal(existsSync(f.dir), false);
   const setup = f.guide(input + 'да\n');
@@ -187,7 +188,7 @@ test('reader is explicit and never falls back to general Hub access', t => {
   assert.equal(f.plan('--discover').readerFiles, true);
   assert.equal(f.plan().files.includes('hub-reader.json'), false);
   assert.equal(existsSync(f.dir), false);
-  const setup = f.guide('1\n\n\ny\ny\n');
+  const setup = f.guide('1\n\n\n\ny\ny\n');
   assert.equal(setup.status, 0, setup.stderr);
   assert.ok(!(setup.stdout + setup.stderr).includes(secret));
   const file = join(f.dir, 'hub-reader.json');
@@ -222,6 +223,90 @@ test('a same-name checkout board cannot silently replace the central board selec
   const f = fixture(t);
   if (!f) return;
   cpSync(join(f.workspace, 'projects/demo/board'), join(f.root, 'board'), { recursive: true });
-  assert.match(f.guide('1\n1\n\ny\n').stderr, /conflicts with roadctl where/);
+  assert.match(f.guide('1\n1\n\n\ny\n').stderr, /conflicts with roadctl where/);
   assert.equal(existsSync(f.dir), false);
+});
+
+test('portable behavior carries no local goal, machine, project or trigger and rejects extra grants', t => {
+  const from = fixture(t);
+  if (!from) return;
+  const to = fixture(t);
+  const preset = join(to.home, 'employee.json');
+  const hours = 'mon-fri 09:00-18:00 tz=Europe/Moscow';
+  const quiet = 'daily 22:00-08:00 tz=Europe/Moscow';
+  writeFileSync(join(from.bin, 'openclaw'), '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+  const result = from.guide(['2', '1', 'да', '3', 'openclaw', 'office', hours, quiet, 'Private goal', 'да', ''].join('\n'));
+  assert.equal(result.status, 0, result.stderr);
+  const exported = from.plan('--export-preset');
+  assert.deepEqual(exported, { version: 1, role: 'employee', level: 'authorized', workHours: hours, quietHours: quiet });
+  for (const bad of [{ version: 2 }, { allowEdits: true }, { role: 'assistant' }, { level: 'autonomous' },
+    { workHours: 'daily 09:00-09:00' }, { quietHours: 'daily 20:00-08:00 tz=Nowhere' }]) {
+    writeFileSync(preset, JSON.stringify({ ...exported, ...bad }));
+    assert.equal(to.setup('--preset', preset, '--apply').status, 1);
+  }
+  assert.equal(existsSync(to.dir), false);
+  writeFileSync(preset, JSON.stringify(exported));
+  const passive = to.plan('--preset', preset, '--level', 'suggest');
+  assert.equal(passive.source, 'off');
+  assert.deepEqual(passive.config.projects, {});
+  const local = to.plan('--preset', preset, '--machine', 'local', '--host', 'cli', '--apply');
+  assert.equal(local.config.machine, 'local');
+  assert.equal(local.config.projects.demo.root, to.root);
+  assert.deepEqual(local.config.behavior, exported);
+  assert.doesNotMatch(readFileSync(join(to.dir, 'profile.md'), 'utf8'), /Private goal/);
+  const check = to.run(join(to.dir, 'rmj.mjs'));
+  assert.equal(check.status, 0, check.stderr);
+});
+
+test('manual coordinator needs no service and cannot start scheduled work', t => {
+  const f = fixture(t);
+  if (!f) return;
+  const plan = f.plan('coordinator', '--level', 'manual', '--apply');
+  assert.equal(plan.source, 'off');
+  assert.deepEqual(plan.files, ['local.json', 'profile.md']);
+  assert.equal(plan.config.initiative, undefined);
+  assert.match(readFileSync(join(f.dir, 'profile.md'), 'utf8'), /only when asked/);
+});
+
+test('after a long outage, native and timer checks run one due script and preserve the result across restart', t => {
+  for (const host of ['cli', 'openclaw']) {
+    const f = fixture(t);
+    if (!f) return;
+    if (host === 'openclaw') writeFileSync(join(f.bin, host), '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+    f.plan('employee', '--machine', 'test', '--host', host, '--work-hours', 'daily 00:00-24:00 tz=UTC', '--apply');
+    const helper = join(f.home, '.local/share/road-map-journal/roadctl.mjs');
+    const agent = 'cron:watch@test';
+    const board = join(f.workspace, 'projects/demo/board');
+    const cfg = join(board, 'config.json');
+    writeFileSync(cfg, JSON.stringify({ ...JSON.parse(readFileSync(cfg)), requires: '0.6.0' }));
+    const script = join(f.home, 'check.cjs');
+    const log = join(f.home, 'calls');
+    mkdirSync(join(f.workspace, 'agents'));
+    writeFileSync(join(f.workspace, 'agents/registry.json'), JSON.stringify({
+      version: 1, roles: {}, agents: { [agent]: { host: 'script', roles: [] } },
+    }));
+    writeFileSync(join(dirname(f.dir), 'conductor.json'), JSON.stringify({
+      templates: { [agent]: { argv: [process.execPath, script] } },
+    }), { mode: 0o600 });
+    const done = [helper, 'routine', 'done', 'watch', '--as', agent, '--result', 'ok', 'checked', '--board', board];
+    writeFileSync(script, `require('node:fs').appendFileSync(${JSON.stringify(log)}, 'x');
+      require('node:child_process').execFileSync(process.execPath, ${JSON.stringify(done)});`);
+    const check = (...args) => {
+      const result = f.run(...args);
+      assert.equal(result.status, 0, result.stderr + result.stdout);
+    };
+    check(helper, 'routine', 'new', 'watch', 'Watch', '--agent', agent, '--model', 'none', '--env', 'test', '--every', '2h');
+    const file = join(board, 'routines/watch.md');
+    writeFileSync(file, readFileSync(file, 'utf8').replace('every: 2h', 'every: 2h\nlast_run: 2020-01-01T00:00:00Z\nlast_result: ok'));
+    check(helper, 'routine', 'on', 'watch', '--by', 'Owner', '--source', 'fixture');
+    check(helper, 'autonomy', 'routines', 'on', '--by', 'Owner');
+    const entry = pathToFileURL(join(f.dir, 'index.mjs')).href;
+    const tick = () => host === 'cli' ? check(join(f.dir, 'rmj.mjs')) :
+      check('--input-type=module', '-e', `import { registerWake } from '${entry}';
+        let job; registerWake({schedule(j) { job = j; }}); await job.run();`);
+    tick();
+    tick();
+    assert.equal(readFileSync(log, 'utf8'), 'x');
+    assert.doesNotMatch(readFileSync(file, 'utf8'), /last_run: 2020/);
+  }
 });

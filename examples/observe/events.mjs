@@ -46,8 +46,9 @@ export function eventCommand(db, owner, action, key) {
 
 // Claim before sending. Ambiguous delivery must not cause repeated messages.
 export function claimNotice(db, owner) {
-  return db.prepare(`UPDATE events SET announced=1 WHERE id=(
+  return db.prepare(`UPDATE events SET announced=1 WHERE id IN (
     SELECT e.id FROM events e JOIN watches w ON e.owner=w.owner
     WHERE e.owner=? AND e.at>w.since AND e.at>=? AND e.seen=0 AND e.announced=0
-    ORDER BY e.at LIMIT 1) RETURNING ref,state`).get(owner,Date.now()-retention);
+    ORDER BY e.at,e.rowid LIMIT 20) RETURNING ref,state,at`).all(owner,Date.now()-retention)
+    .sort((a,b) => a.at-b.at);
 }
