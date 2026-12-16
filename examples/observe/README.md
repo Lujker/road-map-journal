@@ -1,5 +1,65 @@
 # Project observation and optional Atlas controls
 
+## First setup
+
+On Linux or WSL, use Git and Node 24+. From the checkout, preview **one**
+profile. Add `--apply` to prepare it for the current OS user.
+
+```sh
+node scripts/setup-atlas.mjs assistant
+node scripts/setup-atlas.mjs employee --root ~/projects/demo --machine Home-wsl
+node scripts/setup-atlas.mjs coordinator --root ~/projects/demo --host cli
+```
+
+The assistant works on request, even without a board. For recurring duties
+use the routine's environment name (default is the hostname). The coordinator
+requires an existing private conductor with a service profile. Check
+`roadctl machine preview --json` before activating it. Both scheduled profiles
+use existing central boards. Repeat `--root` for additional checkouts in one
+workspace. Without it, scheduled profiles use the current directory. Confirm
+the detected boards and source in the preview.
+
+Setup reuses the installed roadctl or installs it in the user's home.
+It prepares `~/.config/road-map-journal/atlas` with a short editable
+`profile.md` and `local.json`. Optionally give the profile text to your host.
+No skill, model, hook, channel or MCP server is needed for setup. Repeating
+the command preserves files and reports conflicting settings. Keep this
+directory outside writable project trees. Upgrades of an existing helper
+use `node scripts/update-installed.mjs --roadctl` separately.
+
+**Activation is separate.** Check existing timers, cron jobs and Atlas
+Control wakeups first. Stop any overlapping trigger and reconcile its work.
+The preview reports recognized user timer files, regardless of activity.
+
+- If OpenClaw is on PATH or in `~/.local/bin`, setup prefers it. Use
+  `--host openclaw` to require it for scheduled work. Add the generated
+  `index.mjs` path to `plugins.load.paths`, allow and enable `atlas-wake`
+  in the existing OpenClaw configuration, then restart OpenClaw. This
+  service checks the scheduler API at startup and registers no model tools.
+  If already using Atlas Control, use its [wake settings](#wakeups-and-initiative)
+  instead of loading a second plugin.
+- For a CLI host such as Codex or DSH use `--host cli`, also the default
+  without OpenClaw. After checking that the unit names are free, activate
+  the prepared files in a systemd user session with the commands below.
+  Without systemd, schedule the absolute Node executable and the generated
+  `rmj.mjs` every minute with one local scheduler. Do not enable both.
+
+```sh
+cd "$HOME/.config/road-map-journal/atlas"
+systemctl --user link "$PWD/rmj-routines.service" "$PWD/rmj-routines.timer"
+systemctl --user enable --now rmj-routines.timer
+systemctl --user status rmj-routines.timer
+# To stop future checks
+# systemctl --user disable --now rmj-routines.timer
+```
+
+If a host or scheduler fails, check its logs before switching sources.
+Activation may run work already authorized in RMJ. Setup grants no new
+execution rights. The following optional MCP server and development plugin
+have separate dependencies.
+
+## Optional observation server
+
 This optional MCP server runs on the same Linux or WSL host as T3 Code, the
 project checkouts and roadctl. By default it has no scheduling, claims, execution, session
 control or delivery methods. It requires Node 24, Git, an installed

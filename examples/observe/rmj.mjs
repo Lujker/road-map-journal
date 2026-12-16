@@ -6,8 +6,13 @@ import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
-const valid = value => typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(value);
+export const valid = value => typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(value);
 const local = () => JSON.parse(readFileSync(new URL('./local.json', import.meta.url), 'utf8'));
+
+export function checkService(config, service) {
+  if (service?.workspace !== config.workspace || !Array.isArray(service.projects) || !service.projects.length ||
+      service.projects.some(name => !valid(name) || !Object.hasOwn(config.projects, name))) throw Error('Check RMJ service scope');
+}
 
 async function invoke(config, project, args) {
   const home = homedir();
@@ -15,8 +20,7 @@ async function invoke(config, project, args) {
   if (!isAbsolute(root) || realpathSync(root) !== root) throw Error('Invalid RMJ workspace');
   if (project === null) {
     const { service } = JSON.parse(readFileSync(join(home, '.config/road-map-journal/conductor.json'), 'utf8'));
-    if (service?.workspace !== root || !Array.isArray(service.projects) || !service.projects.length ||
-        service.projects.some(name => !valid(name) || !Object.hasOwn(config.projects, name))) throw Error('Check RMJ service scope');
+    checkService(config, service);
   } else {
     root = config.projects[project].root;
     const board = join(config.workspace, 'projects', project, 'board');
@@ -83,3 +87,11 @@ export async function startAssignment(db, config, project, id, guard, run = invo
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) await wake(local(), 'timer');
+
+// Standalone OpenClaw entry for schedules only. Atlas Control imports registerWake directly.
+export default {
+  id: 'atlas-wake',
+  register(api) {
+    api.registerService({ id: 'atlas-wake', apiVersion: 2, start({ scheduler }) { registerWake(scheduler); } });
+  },
+};

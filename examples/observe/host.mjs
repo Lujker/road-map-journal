@@ -1,16 +1,16 @@
-import { accessSync, constants, readFileSync, readdirSync, readlinkSync, realpathSync } from 'node:fs';
+import { accessSync, constants, readFileSync, readdirSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { homedir, uptime } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 
 const home = homedir();
 const binaries = ['codex', 'claude', 'dsh', 'grok', 'pi', 'pi-worker', 'openclaw'];
 
-function executable(name) {
-  for (const dir of [join(home, '.local/bin'), '/usr/local/bin', '/usr/bin']) {
+export function executable(name, dirs = [join(home, '.local/bin'), '/usr/local/bin', '/usr/bin']) {
+  for (const dir of dirs) {
     try {
       const file = join(dir, name);
       accessSync(file, constants.X_OK);
-      return realpathSync(file);
+      if (statSync(file).isFile()) return realpathSync(file);
     } catch { /* Try the next directory. */ }
   }
 }
