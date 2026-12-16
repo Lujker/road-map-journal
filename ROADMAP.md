@@ -4,7 +4,7 @@ The project's current development plan, not a promise of delivery dates. Evidenc
 
 ## Current state
 
-**2026-12-16 · Work resumed on the optional MCP integration.** Road-map Journal keeps the portable skill, CLI, project records and terminal interface. The [optional MCP and OpenClaw example](examples/observe/README.md) connects an existing assistant to selected projects. The assistant handles conversations and delegates development to configured agents. Users describe changes in conversation. Models maintain cards and queues under the existing approval rules.
+**2026-12-16 · Local Atlas integration.** P6.3–P6.11 have local test results. P6.12–P6.21 cover setup through isolated release checks. Live activation and the seven-day pilot require separate owner decisions. Road-map Journal keeps the portable skill, CLI, project records and terminal interface. The [optional MCP and OpenClaw example](examples/observe/README.md) connects an existing assistant to selected projects. The assistant handles conversations and delegates development to configured agents. Users describe changes in conversation. Models maintain cards and queues under the existing approval rules.
 
 The Telegram and terminal previews share scheduled checks. Further work on a standalone bot and a separate VK adapter is on hold pending feedback from the OpenClaw trial. Run the assistant entirely on one computer or entirely on a VPS. Hybrid dispatch and a web interface remain ideas. Personal memory and channel configuration stay outside RMJ.
 
@@ -152,6 +152,20 @@ Planning revision (2026-11-26, owner agreed after a grilling interview; document
 - **P5.63 — Assign work to always on.** Connect the CLI and skill into the assignment, status, takeover and return workflow. DONE.
 - **P6.3 — Assess an optional MCP interface to roadctl.** The [optional adapter](examples/observe/README.md#follow-a-task-from-another-client) reads a card or assignment by ID. Two local MCP clients saw the same assignment after a CLI clarification in an isolated test. Owner confirmation for instruction changes remains in the CLI.
 - **P6.4 — [Atlas scheduling and managed start](examples/observe/README.md#wakeups-and-initiative).** The optional adapter uses the host scheduler or a system timer and delegates a single accepted assignment to the RMJ supervisor. Local testing only. Existing installations and pilot settings stay unchanged.
+- **P6.5–P6.8 — [Atlas first setup](examples/observe/README.md#first-setup).** P6.5 selects a wake source. P6.6 guides the first task. P6.7 adds initiative levels and working hours. P6.8 exports reusable behavior presets.
+- **P6.9 — Reply tracking.** Link an RMJ assignment to an expected Hub reply and record its receipt once.
+- **P6.10 — Client compatibility.** Read the same assignment through OpenClaw, Hermes, Codex and DSH with two MCP tools.
+- **P6.11 — Installation checks.** Run `./atlas` to prepare a local profile. Check and repair reproducible files separately.
+- **P6.12** — Connect a prepared MCP server to one client with preview and rollback.
+- **P6.13** — Check component compatibility and handle installation, updates and removal.
+- **P6.14** — Offer three editable role presets without credentials or machine details.
+- **P6.15** — Resume one assignment across clients and machines with a single writer.
+- **P6.16** — Measure idle cost and reduce repeated notifications after outages.
+- **P6.17** — Recommend eligible workers with capacity and cost checks.
+- **P6.18** — Exercise Hub workflows with synthetic conversations and draft-only output.
+- **P6.19** — Keep project decisions traceable, scoped and reversible.
+- **P6.20** — Test backups and migration without carrying over credentials.
+- **P6.21** — Run three isolated onboarding paths and report timing and coverage gaps.
 - **P6.1 — Portfolio control-center TUI.** IDEA.
 - **P6.2 — Hermes desktop interface.** IDEA.
 

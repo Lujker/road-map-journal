@@ -4,6 +4,8 @@ Skill versions follow `metadata.version` in `skills/road-map-journal/SKILL.md`. 
 
 ## Unreleased
 
+- Atlas P6.3–P6.11 adds an optional local setup guide, behavior presets, one wake source per installation, task reads from MCP, Hub reply tracking and missing-file checks. Host activation remains separate.
+
 - P5.31: the core release candidate identifies itself as roadctl 0.20.0-rc1. Board version comparison ignores the prerelease suffix, so boards requiring 0.20.0 remain compatible.
 
 - P5.63 connects saved always-on assignments to board status, fresh-session recovery and project takeover. A saved assignment can be read while its executor is offline.
