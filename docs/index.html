@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Road-map Journal · Atlas &amp; Social MCP Hub</title>
+  <meta name="description" content="Keep a project roadmap across agent sessions, coordinate work with Atlas and connect messaging accounts through Social MCP Hub.">
+  <meta name="theme-color" content="#091522">
+  <link rel="icon" href="mark.svg">
+  <link rel="stylesheet" href="site.css">
+  <script defer src="site.js"></script>
+</head>
+<body>
+<header class="wrap">
+  <a class="brand" href="./"><img src="mark.svg" width="36" height="36" alt="">Road-map Journal</a>
+  <nav><a href="#start" data-ru="Установка">Install</a><a href="#atlas">Atlas</a><a href="#hub">Hub</a>
+    <a class="heart" href="https://web.tribute.tg/d/WsB">♥ Tribute</a>
+    <button id="language" hidden aria-label="Переключить на русский">RU</button>
+  </nav>
+</header>
+<main>
+<section class="hero wrap">
+  <div>
+    <div class="label"><i></i><span data-ru="Проектный журнал в Git">Project history in Git</span></div>
+    <h1><span data-ru="Новый чат.">New chat.</span><br><em data-ru="Та же задача.">Same task.</em></h1>
+    <p data-ru="Сохраните решения, проверки и следующий шаг в проекте. Откройте другую сессию и попросите агента продолжить с места остановки.">Keep decisions, checks and the next step with your project. Open another session and ask your agent to pick up where you left off.</p>
+    <div class="actions"><a class="primary" href="#start" data-ru="Начать работу ↓">Get started ↓</a><a href="https://github.com/Lujker/road-map-journal">GitHub ↗</a></div>
+  </div>
+  <article class="example">
+    <div class="topline"><b>RMJ / 042</b><span data-ru="Пример поручения">Sample assignment</span></div>
+    <h2 data-ru="Починить экспорт отчёта">Fix the report export</h2>
+    <ol>
+      <li><b data-ru="Причина найдена">Cause identified</b><small data-ru="В выгрузке пропадает последняя строка.">The last row is missing from the CSV.</small></li>
+      <li><b data-ru="Исправление проверено">Fix verified</b><small data-ru="Новый тест проходит. Правка записана.">Regression test passed. Patch recorded.</small></li>
+      <li><b data-ru="Дальше — проверка владельцем">Next up · owner review</b><small data-ru="Сверить пример отчёта с оригиналом.">Compare the sample export with the source.</small></li>
+    </ol>
+    <div class="prompt"><strong>›</strong> <span data-ru="Где мы остановились?">Where did we leave off?</span></div>
+  </article>
+</section>
+<section class="wrap setup" id="start">
+  <div class="label" data-ru="Установка">Installation</div>
+  <h2 data-ru="С чего начать">Choose a starting point</h2>
+  <div class="row" id="journal">
+    <div><h3>Road-map Journal</h3><span data-ru="Навык агента · npm">Agent skill · npm</span></div>
+    <div>
+      <p data-ru="Попросите агента найти план проекта и назвать ближайшую задачу. Для первого шага достаточно навыка. Доску и утилиту roadctl можно подключить позже.">Ask your agent to find the project plan and identify the next task. Start with the skill alone. Add a board and the roadctl CLI when you need them.</p>
+      <pre><code>npx skills add Lujker/road-map-journal --skill road-map-journal</code></pre>
+      <a href="https://github.com/Lujker/road-map-journal/blob/main/skills/road-map-journal/references/setup.md" data-ru="Настроить доску и roadctl ↗">Set up a board and roadctl ↗</a>
+    </div>
+  </div>
+  <div class="row" id="atlas">
+    <div><h3>Atlas</h3><span data-ru="Предварительная версия · Linux / WSL · Node 24+">Preview · Linux / WSL · Node 24+</span></div>
+    <div>
+      <p data-ru="Выберите роль помощника, проекты и рабочие часы. Atlas учитывает планировщик OpenClaw или Hermes. Для клиентов без планировщика можно настроить таймер RMJ. Мастер работает на русском.">Choose an assistant role, projects and working hours. Atlas can use the native scheduler in OpenClaw or Hermes. For other clients, configure an RMJ timer. The setup wizard is in Russian.</p>
+      <pre><code>git clone --branch p6.21-atlas https://github.com/Lujker/road-map-journal.git road-map-journal-atlas
+cd road-map-journal-atlas
+./atlas</code></pre>
+      <a href="https://github.com/Lujker/road-map-journal/blob/p6.21-atlas/examples/observe/README.md#first-setup" data-ru="Профили, подключение и откат ↗">Profiles, connections and rollback ↗</a>
+    </div>
+  </div>
+  <div class="row" id="hub">
+    <div><h3>Social MCP Hub</h3><span data-ru="По желанию · Linux / WSL / macOS · uv">Optional · Linux / WSL / macOS · uv</span></div>
+    <div>
+      <p data-ru="Подключите мессенджер к локальному шлюзу и попросите агента составить черновик сводки. Для моста нужен Node.js. Стандартный профиль reader может читать все чаты одного аккаунта. Отправка для него отключена.">Connect a messenger to a local gateway and ask your agent to draft a summary. The bridge needs Node.js. The default reader can read every chat on one account. It cannot send messages.</p>
+      <pre><code>git clone https://github.com/Lujker/social-mcp-hub-public.git social-mcp-hub
+cd social-mcp-hub
+./scripts/install-unix.sh
+./scripts/start-unix.sh</code></pre>
+      <a href="https://github.com/Lujker/social-mcp-hub-public" data-ru="Руководство Hub ↗">Hub on GitHub ↗</a>
+      <a href="https://github.com/Lujker/social-mcp-hub-public/blob/main/docs/windows-setup.md" data-ru="Установка на Windows ↗">Windows setup ↗</a>
+    </div>
+  </div>
+</section>
+</main>
+<footer class="wrap"><a class="heart" href="https://web.tribute.tg/d/WsB" data-ru="♥ Поддержать через Tribute">♥ Support via Tribute</a><a href="https://github.com/Lujker/road-map-journal/issues" data-ru="Сообщить о проблеме ↗">Report an issue ↗</a></footer>
+</body>
+</html>
