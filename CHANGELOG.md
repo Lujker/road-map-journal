@@ -4,6 +4,8 @@ Skill versions follow `metadata.version` in `skills/road-map-journal/SKILL.md`. 
 
 ## Unreleased
 
+- Atlas P6.12–P6.21 adds reversible MCP registration, verified updates, role presets, worker recommendations, project decisions, portable behavior backup and isolated release checks. The Hub installer can fetch a trusted commit. No additional tools are loaded into the default model context.
+
 - Atlas P6.3–P6.11 adds an optional local setup guide, behavior presets, one wake source per installation, task reads from MCP, Hub reply tracking and missing-file checks. Host activation remains separate.
 
 - P5.31: the core release candidate identifies itself as roadctl 0.20.0-rc1. Board version comparison ignores the prerelease suffix, so boards requiring 0.20.0 remain compatible.

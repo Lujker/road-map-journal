@@ -12,6 +12,8 @@ const digest = value => createHash('sha256').update(value).digest('hex');
 function location(board) {
   const dir = resolve(board);
   if (realpathSync(dir) !== dir || !lstatSync(join(dir, 'config.json')).isFile()) throw Error('Invalid board');
+  if (JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8')).board_version !== 1 || !lstatSync(join(dir, 'cards')).isDirectory())
+    throw Error('Expected an RMJ board');
   const notes = join(dir, 'notes');
   if (lstatSync(notes, { throwIfNoEntry: false }) && realpathSync(notes) !== notes) throw Error('Invalid notes directory');
   return join(notes, 'project-decisions.json');
@@ -86,5 +88,5 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     if (!command || !board || process.argv.length > 5) throw Error('Usage: project-decisions.mjs list|history|preview|apply BOARD [ID|BASE]; preview/apply read JSON request from stdin');
     const request = command === 'preview' || command === 'apply' ? JSON.parse(readFileSync(0, 'utf8')) : arg;
     console.log(JSON.stringify(execute(board, command, request, command === 'apply' ? arg : undefined), null, 2));
-  } catch (error) { console.error(error.message); process.exitCode = 1; }
+  } catch (error) { console.error(error instanceof SyntaxError ? 'Invalid JSON input' : error.message); process.exitCode = 1; }
 }

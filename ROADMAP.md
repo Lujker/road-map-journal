@@ -4,7 +4,7 @@ The project's current development plan, not a promise of delivery dates. Evidenc
 
 ## Current state
 
-**2026-12-16 · Local Atlas integration.** P6.3–P6.11 have local test results. P6.12–P6.21 cover setup through isolated release checks. Live activation and the seven-day pilot require separate owner decisions. Road-map Journal keeps the portable skill, CLI, project records and terminal interface. The [optional MCP and OpenClaw example](examples/observe/README.md) connects an existing assistant to selected projects. The assistant handles conversations and delegates development to configured agents. Users describe changes in conversation. Models maintain cards and queues under the existing approval rules.
+**2026-12-16 · Local Atlas integration.** P6.3–P6.11 have local test results. P6.12–P6.21 are integrated for [local release checks](examples/observe/README.md#local-release-checks). Live activation and the seven-day pilot require separate owner decisions. Road-map Journal keeps the portable skill, CLI, project records and terminal interface. The [optional MCP and OpenClaw example](examples/observe/README.md) connects an existing assistant to selected projects. The assistant handles conversations and delegates development to configured agents. Users describe changes in conversation. Models maintain cards and queues under the existing approval rules.
 
 The Telegram and terminal previews share scheduled checks. Further work on a standalone bot and a separate VK adapter is on hold pending feedback from the OpenClaw trial. Run the assistant entirely on one computer or entirely on a VPS. Hybrid dispatch and a web interface remain ideas. Personal memory and channel configuration stay outside RMJ.
 

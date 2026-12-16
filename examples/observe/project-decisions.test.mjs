@@ -8,7 +8,7 @@ import { execute } from './project-decisions.mjs';
 test('curated decisions are isolated, previewed, replaced and revoked with history', () => {
   const root = mkdtempSync(join(tmpdir(), 'decisions-'));
   try {
-    const board = name => { const dir = join(root, name); mkdirSync(dir); writeFileSync(join(dir, 'config.json'), '{}'); writeFileSync(join(dir, 'private-chat.txt'), 'private conversation'); return dir; };
+    const board = name => { const dir = join(root, name); mkdirSync(join(dir, 'cards'), { recursive: true }); writeFileSync(join(dir, 'config.json'), '{"board_version":1}'); writeFileSync(join(dir, 'private-chat.txt'), 'private conversation'); return dir; };
     const a = board('a'), b = board('b');
     const add = { action: 'add', id: 'D1', decision: 'First decision', source: 'owner note', date: '2026-12-16' };
     const preview = execute(a, 'preview', add);

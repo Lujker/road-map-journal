@@ -30,9 +30,10 @@ function fixture(t) {
   };
   const guide = (input, ...args) => spawnSync(process.execPath, [join(import.meta.dirname, 'setup-atlas.mjs'), '--guide', ...args],
     { input, cwd: root, env, encoding: 'utf8', timeout: 10000 });
-  const atlas = (...args) => spawnSync(join(import.meta.dirname, '../atlas'), args,
-    { input: '', cwd: root, env, encoding: 'utf8', timeout: 15000 });
-  return { home, dir, workspace, bin, run, setup, plan, root, guide, atlas };
+  const launch = (input, ...args) => spawnSync(join(import.meta.dirname, '../atlas'), args,
+    { input, cwd: root, env, encoding: 'utf8', timeout: 15000 });
+  const atlas = (...args) => launch('', ...args);
+  return { home, dir, workspace, bin, run, setup, plan, root, guide, atlas, launch, env };
 }
 
 test('assistant previews without writes, bootstraps roadctl only and preserves custom settings', t => {
@@ -508,4 +509,38 @@ test('update checks the old source, preserves local data and retires only an unp
   const result = JSON.parse(f.atlas('remove', '--apply').stdout);
   assert.equal(readFileSync(join(result.archives[0], 'profile.md'), 'utf8'), 'custom goal');
   assert.ok(!existsSync(f.dir) && existsSync(helper));
+});
+
+test('release paths reach the first local board result without model calls or host activation', t => {
+  for (const role of ['employee', 'assistant', 'coordinator']) {
+    const f = fixture(t);
+    if (!f) return;
+    if (role === 'coordinator') {
+      mkdirSync(dirname(f.dir), { recursive: true });
+      writeFileSync(join(dirname(f.dir), 'conductor.json'), JSON.stringify({
+        service: { workspace: f.workspace, projects: ['demo'], profile: 'worker' },
+        profiles: { worker: { agent: 'fake@test', model: 'fake', attempt: { timeout: '1m' } } },
+        templates: { 'fake@test': { argv: ['false'] } },
+      }), { mode: 0o600 });
+    }
+    const start = performance.now();
+    const preset = join(import.meta.dirname, '../examples/observe/presets', role + '.json');
+    const installed = role === 'assistant'
+      ? f.launch('1\n1\n\nReview the current work\ny\n')
+      : f.atlas('--preset', preset, '--host', 'cli', '--root', f.root, '--apply');
+    assert.equal(installed.status, 0, installed.stderr);
+    const plan = JSON.parse(installed.stdout);
+    assert.equal(plan.role, role);
+    assert.equal(plan.mode, 'prepared');
+    assert.equal(plan.source, role === 'assistant' ? 'off' : 'timer');
+    const first = spawnSync(join(f.bin, 'roadctl'), ['show', 'W-3', '--json'],
+      { cwd: f.root, env: f.env, encoding: 'utf8', timeout: 10000 });
+    assert.equal(first.status, 0, first.stderr);
+    assert.equal(JSON.parse(first.stdout).header.id, 'W-3');
+    t.diagnostic(role + ' setup to first fixture card (ms): ' + Math.round(performance.now() - start));
+    assert.equal(f.atlas('doctor').status, 0);
+    assert.equal(JSON.parse(f.atlas().stdout).mode, 'existing');
+    assert.equal(existsSync(join(f.home, '.config/systemd')), false);
+    assert.equal(existsSync(join(f.bin, 'atlas-rmj-mcp')), false);
+  }
 });

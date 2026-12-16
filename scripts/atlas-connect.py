@@ -71,6 +71,16 @@ def edit(host, text, name, entry):
         require(not tomllib or tomllib.loads(result) == before, 'Cannot preserve TOML settings.')
         return result
 
+    if host == 'dsh':
+        config = dict(serverName=name, transport='stdio', args=[], env={'HOME': str(HOME)})
+        config.update(entry)
+        patch = {'insert': [{'id': 'mcp-' + name, 'name': '@deepseek-ai/dsh-mcp-client', 'config': config}]}
+        addition = '- ' + json.dumps(patch, ensure_ascii=False) + '\n'
+    else:
+        addition = 'mcp_servers:\n  ' + name + ': ' + json.dumps(entry, ensure_ascii=False) + '\n'
+    if not text:
+        return addition
+
     import yaml
 
     class StrictLoader(yaml.SafeLoader):
@@ -84,10 +94,7 @@ def edit(host, text, name, entry):
     if host == 'dsh':
         items = [] if doc is None else doc
         require(isinstance(items, list) and name not in text, 'Check existing DSH patches.')
-        config = dict(serverName=name, transport='stdio', args=[], env={'HOME': str(HOME)})
-        config.update(entry)
-        patch = {'insert': [{'id': 'mcp-' + name, 'name': '@deepseek-ai/dsh-mcp-client', 'config': config}]}
-        result = prefix + '- ' + json.dumps(patch, ensure_ascii=False) + '\n'
+        result = prefix + addition
         expected = items + [patch]
     else:
         expected = {} if doc is None else doc
@@ -103,7 +110,7 @@ def edit(host, text, name, entry):
                 i = node.start_mark.index
                 result = text[:i] + block[1:-1] + '\n' + ' ' * node.start_mark.column + text[i:]
         else:
-            result = prefix + 'mcp_servers:\n  ' + name + ': ' + json.dumps(entry, ensure_ascii=False) + '\n'
+            result = prefix + addition
         expected.setdefault('mcp_servers', {})[name] = entry
     require(load(result) == expected, 'Cannot preserve YAML settings.')
     return result

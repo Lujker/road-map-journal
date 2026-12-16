@@ -6,6 +6,19 @@ On Linux or WSL, install Git and Node 24+, then clone this repository and run
 `./atlas` in the checkout. Use `./atlas --help` for options. The base setup
 works without Social MCP Hub or an MCP client.
 
+For a ready starting point, choose a [role preset](presets/README.md).
+After setup, load only the instructions needed for the current task.
+
+| Task | Where to start |
+|---|---|
+| Connect a client to RMJ or the Hub reader | [Register one client](#register-one-client) |
+| Resume an assignment from another client | [Handover](handover.md) |
+| Select an eligible worker | [Worker recommendations](worker-choice.md) |
+| Review messages and draft a summary | [Hub workflows](hub-workflows.md) |
+| Record a decision with its source | [Project decisions](project-decisions.md) |
+| Move settings to another machine | [Backup and migration](backup.md) |
+| Reproduce the local checks | [Release checks](#local-release-checks) |
+
 ### Set up a digital employee for a client
 
 Prepare a preset on your machine, even if you have no local Atlas installation.
@@ -258,6 +271,25 @@ If a host or scheduler fails, check its logs before switching sources.
 Activation may run work already authorized in RMJ. Setup grants no new
 execution rights. The following optional MCP server and development plugin
 have separate dependencies.
+
+## Local release checks
+
+From the checkout, run `scripts/testkit/atlas-check.sh`. With a Hub checkout
+and its dependencies installed, run the extended checks as well.
+
+```sh
+scripts/testkit/atlas-check.sh /absolute/path/to/social-mcp-hub
+```
+
+The tests use temporary profiles, local Git repositories and synthetic chats.
+Use Linux or WSL with Git, Node 24+, Python 3, PyYAML and tomli on Python
+before 3.11. Set `HUB_PYTHON` for a separate Hub virtual environment.
+The first-card timing starts with the dependencies, test board and optional
+conductor already present. It excludes user interaction, downloads and login.
+See [idle and recovery measurements](idle.md) for what the model stub counts.
+
+The local checks leave native Windows and macOS, physical machine transfers,
+live accounts, real model costs and the owner pilot open.
 
 ## Optional observation server
 

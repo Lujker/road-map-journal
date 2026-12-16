@@ -32,6 +32,11 @@ test('paid API needs its own known cost and agreed budget', async () => {
   assert.equal(r.chosen, 'second');
   r = await recommend(reg, need, { first: { ...good, cost: 0.1 }, second: good });
   assert.equal(r.chosen, 'first');
+  const paid = { first: { ...good, cost: 0.1 }, second: good };
+  assert.equal((await recommend(reg, { ...need, maxCost: 0.05 }, paid)).chosen, 'second');
+  assert.equal((await recommend(reg, { ...need, agent: 'first', maxCost: 0.05 }, paid)).chosen, null);
+  assert.equal((await recommend(reg, { ...need, agent: 'second' }, paid)).chosen, 'second');
+  await assert.rejects(recommend(reg, { ...need, agent: 'missing' }, paid), /requested worker/);
   delete reg.agents.first.budget;
   r = await recommend(reg, need, { first: { ...good, cost: 0.1 }, second: good });
   assert.equal(r.chosen, 'second');

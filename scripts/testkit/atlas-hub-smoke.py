@@ -50,13 +50,25 @@ async def main():
         await first.start_server()
         port = first.port
         try:
-            setup = await asyncio.create_subprocess_exec('node', str(Path(__file__).resolve().parents[1] / 'setup-atlas.mjs'), 'assistant',
+            atlas = str(Path(__file__).resolve().parents[2] / 'atlas')
+            setup = await asyncio.create_subprocess_exec(atlas, 'assistant',
                 '--hub-reader', '--hub-port', str(port), '--apply', env=env,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
             out, err = await setup.communicate()
             if setup.returncode:
                 raise RuntimeError(f'Atlas setup failed: {(out + err).decode()}')
-            client = json.loads((home / '.config/road-map-journal/atlas/hub-reader.json').read_text())
+            async def register(*args):
+                proc = await asyncio.create_subprocess_exec(atlas, 'connect', 'openclaw', '--reader', '--apply',
+                    *args, env=env, stdout=asyncio.subprocess.PIPE)
+                output, _ = await proc.communicate()
+                assert proc.returncode == 0
+                return json.loads(output)['action']
+
+            assert await register() == 'add'
+            assert await register() == 'unchanged'
+            settings = home / '.openclaw/openclaw.json'
+            client = json.loads(settings.read_text())['mcp']['servers']['atlas-reader']
+            assert client == json.loads((home / '.config/road-map-journal/atlas/hub-reader.json').read_text())
 
             async def exercise():
                 proc = await asyncio.create_subprocess_exec(client['command'], *client['args'],
@@ -93,6 +105,8 @@ async def main():
                 await exercise()
             finally:
                 await second.close()
+            assert await register('--undo') == 'undo'
+            assert not settings.exists()
             assert session.call_tool.await_count == 2
             session.call_tool.assert_any_await('get_messages', {'chat_id': 1})
             print('Atlas Hub reader smoke passed, including gateway restart')

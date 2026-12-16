@@ -29,6 +29,8 @@ const usage = `./atlas
 ./atlas mcp --project NAME [--apply]
 ./atlas connect openclaw|hermes|codex|dsh [--reader] [--undo] [--apply]
 ./atlas hub CHECKOUT [--source URL --commit SHA] [--apply]
+./atlas decisions list|history|preview|apply BOARD [ID|BASE]
+./atlas recommend REGISTRY.json NEED.json OBSERVATIONS.json
 ./atlas backup export FILE | import FILE SHA256 NEW_PRESET [--apply]
 ./atlas --guide [--preset FILE]
 ./atlas --discover

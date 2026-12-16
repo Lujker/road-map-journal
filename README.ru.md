@@ -14,7 +14,9 @@
 
 Для настройки Atlas в Linux или WSL с Node 24+ запустите в каталоге репозитория `./atlas`. Если настраиваете [цифрового сотрудника для клиента или личного помощника для другого человека](examples/observe/README.md#first-setup), передайте ему шаблон с ролью, уровнем инициативы и часами. Владелец выберет проект и подключения на своей машине. Для настройки через агента начните с `./atlas --discover`. Дополнительные навыки и хуки не нужны.
 
-Проверить установку можно через `./atlas doctor`. Команда `./atlas repair` показывает, какие файлы можно вернуть. Для [чтения поручений через MCP](examples/observe/README.md#follow-a-task-from-another-client) используйте `./atlas mcp --project NAME`, для установки Social MCP Hub из его локального репозитория — `./atlas hub CHECKOUT`. Эти команды вносят изменения только с `--apply`.
+Для первой установки есть [три готовых профиля](examples/observe/presets/README.md). Например, запустите `./atlas --guide --preset examples/observe/presets/assistant.json`. Для переноса используйте [резервную копию настроек поведения](examples/observe/backup.md). Привязка проектов и аккаунтов остаётся на каждой машине.
+
+Проверить установку можно через `./atlas doctor`. Команда `./atlas repair` показывает, какие файлы можно вернуть. Для [чтения поручений через MCP](examples/observe/README.md#follow-a-task-from-another-client) используйте `./atlas mcp --project NAME`, для установки Social MCP Hub из его локального репозитория — `./atlas hub CHECKOUT`. Предпросмотр [подключения](examples/observe/README.md#register-one-client) доступен через `./atlas connect openclaw`. Для отмены используйте `./atlas connect openclaw --undo`. Добавляйте `--apply` после проверки плана.
 
 ```sh
 git clone https://github.com/Lujker/road-map-journal && cd road-map-journal   # scripts/update-installed.mjs лежит в рабочей копии

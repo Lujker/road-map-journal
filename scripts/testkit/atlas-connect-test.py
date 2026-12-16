@@ -62,6 +62,20 @@ class Connect(unittest.TestCase):
                 self.assertEqual(path.read_text(), settings)
                 self.assertFalse(backup.exists())
 
+    def test_stacked_registrations_undo_in_reverse_with_no_initial_configuration(self):
+        for host in cli.CLIENTS:
+            with self.subTest(host=host):
+                path = cli.HOME / cli.CLIENTS[host][0]
+                self.call(host, '--apply')
+                initial = path.read_bytes()
+                self.call(host, '--reader', '--apply')
+                with self.assertRaises(SystemExit):
+                    self.call(host, '--undo', '--apply')
+                self.call(host, '--reader', '--undo', '--apply')
+                self.assertEqual(path.read_bytes(), initial)
+                self.call(host, '--undo', '--apply')
+                self.assertFalse(path.exists())
+
     def test_unmanaged_and_missing(self):
         path = cli.HOME / cli.CLIENTS['openclaw'][0]
         self.call('openclaw', '--apply')
