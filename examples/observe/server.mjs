@@ -4,6 +4,10 @@ import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprot
 import { readFileSync } from 'node:fs';
 import { query } from './observe.mjs';
 
+const mode = process.argv[2];
+if (process.argv.length > 3 || ![undefined, '--owner', '--tasks-only'].includes(mode))
+  throw Error('Expected server.mjs [--tasks-only | --owner]');
+const tasksOnly = mode === '--tasks-only';
 const config = JSON.parse(readFileSync(new URL('./local.json', import.meta.url), 'utf8'));
 const server = new Server({ name: 'rmj', version: '0.5' }, { capabilities: { tools: {} } });
 const descriptions = {
@@ -12,13 +16,14 @@ const descriptions = {
   observe: 'Read T3 running, waiting, stale and recently idle sessions by provider, and local harnesses. Select a project for Git, candidate claim matches and public CI. No session content. Session idle does not establish executor capacity.',
   inventory: 'Read local roles, models, declared reserves and working agreements. Set limits=true for subscription windows. Configured Codex and GLM Agent can query live quota without inference. Missing windows are unknown.',
 };
-const tools = Object.entries(descriptions).map(([name, description]) => ({
+const tools = tasksOnly ? [] : Object.entries(descriptions).map(([name, description]) => ({
   name, description, annotations: { readOnlyHint: true, destructiveHint: false,
     openWorldHint: name === 'observe' || (name === 'inventory' && (config.liveCodex === true || config.liveGlm === true)) },
   inputSchema: { type: 'object', additionalProperties: false, properties: name === 'inventory' ? { limits: { type: 'boolean' } } :
     { project: { type: 'string', enum: Object.keys(config.projects) } } },
 }));
 const detailProjects = Object.keys(config.projects).filter(name => config.projects[name]?.allowWorkDetails === true);
+if (tasksOnly && !detailProjects.length) throw Error('Enable allowWorkDetails for a trusted project first.');
 if (detailProjects.length) {
   for (const [name, pattern] of [['card', '^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$'], ['assignment', '^a-[a-f0-9]{32}$']]) {
     tools.push({
@@ -30,8 +35,8 @@ if (detailProjects.length) {
     });
   }
 }
-if (config.allowJournal === true) {
-  const owner = process.argv[2] === '--owner';
+if (!tasksOnly && config.allowJournal === true) {
+  const owner = mode === '--owner';
   tools.push({name: owner ? 'record_log' : 'propose_log',
     description: owner ? 'Consume a one-use native owner grant.' : 'Prepare a result for an existing RMJ card log. Show preview to the owner. Does not change the board.',
     inputSchema: { type:'object', additionalProperties:false, required: owner ? ['grantId'] : ['project','card','text'],

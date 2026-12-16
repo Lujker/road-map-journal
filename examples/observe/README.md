@@ -165,18 +165,44 @@ The test uses a temporary home and restarts a local test gateway.
 Control wakeups first. Stop any overlapping trigger and reconcile its work.
 The preview reports recognized user timer files, regardless of activity.
 
-- If OpenClaw is on PATH or in `~/.local/bin`, setup prefers it. Use
-  `--host openclaw` to require it for scheduled work. Add the generated
-  `index.mjs` path to `plugins.load.paths`, allow and enable `atlas-wake`
-  in the existing OpenClaw configuration, then restart OpenClaw. This
-  service checks the scheduler API at startup and registers no model tools.
-  If already using Atlas Control, use its [wake settings](#wakeups-and-initiative)
-  instead of loading a second plugin.
-- For a CLI host such as Codex or DSH use `--host cli`, also the default
-  without OpenClaw. After checking that the unit names are free, activate
-  the prepared files in a systemd user session with the commands below.
-  Without systemd, schedule the absolute Node executable and the generated
-  `rmj.mjs` every minute with one local scheduler. Do not enable both.
+For scheduled profiles, `--discover` lists the available `wakeSources`.
+Setup checks executable paths only. Confirm the scheduler is operational
+before enabling it. Automatic selection follows the table from top to bottom.
+Use `--host` to choose another client on a shared machine. The selected host
+does not change the executor. Manual and suggestion-only profiles stay off.
+
+| Host | Source | Prepared files |
+|---|---|---|
+| `openclaw` | `native` | OpenClaw service plugin |
+| `hermes` | `hermes` | Script for Hermes cron without a model |
+| `codex`, `dsh` or generic `cli` | `timer` | One systemd user timer and service |
+
+**OpenClaw.** Add the generated `index.mjs` path to `plugins.load.paths`,
+allow and enable `atlas-wake` in the existing configuration, then restart
+OpenClaw. The service checks the scheduler API and registers no model tools.
+If already using Atlas Control, use its [wake settings](#wakeups-and-initiative)
+instead of loading a second plugin.
+
+**Hermes.** Check `hermes cron create --help` for script support with
+`--no-agent`. If unavailable, choose `--host cli` at setup. For the default
+Hermes profile, review existing jobs with `hermes cron list`. If the job and
+script names are free, prepare the paused job once.
+
+```sh
+mkdir -p "$HOME/.hermes/scripts"
+cp -n "$HOME/.config/road-map-journal/atlas/atlas-rmj.sh" "$HOME/.hermes/scripts/atlas-rmj.sh"
+hermes cron create 'every 1m' --name atlas-rmj --script atlas-rmj.sh --no-agent --deliver local --catch-up off --paused
+```
+
+Check `hermes cron status` for a running scheduler. Use `hermes cron resume ID`
+only when ready and `hermes cron pause ID` to pause. RMJ checks what is due
+on the next tick. The check itself needs no model. Approved work can still
+launch an executor. Never schedule the same check in systemd as well.
+
+**Codex, DSH or generic CLI.** Check that the unit names are free, then activate
+the prepared files in a systemd user session with the commands below.
+Without systemd, schedule the absolute Node executable and the generated
+`rmj.mjs` every minute with one local scheduler. Do not enable both.
 
 ```sh
 cd "$HOME/.config/road-map-journal/atlas"
@@ -249,6 +275,43 @@ inside each trusted project entry and allow the `card` and `assignment` tools
 in the client. This shares goals, handoffs, recent log text, claims and owner
 instructions for that project. Omit the flag to keep these tools disabled.
 Use the installed roadctl library and launcher from the same release.
+
+For a small tool list, launch the installed `server.mjs` with `--tasks-only`.
+This requires at least one trusted project with `allowWorkDetails`. It
+exposes only `card` and `assignment` and rejects direct calls to all other
+operations, including journal actions. Use one private executable launcher
+for all clients. For example, save this as `~/.local/bin/atlas-rmj-mcp`
+with mode 700 and substitute the absolute home, Node and server paths.
+
+```sh
+#!/bin/sh
+export HOME=/absolute/path/to/owner-home
+exec /absolute/path/to/node /absolute/path/to/server.mjs --tasks-only
+```
+
+| Client | Register once for this owner | Check |
+|---|---|---|
+| OpenClaw | `openclaw mcp add atlas-rmj --command "$HOME/.local/bin/atlas-rmj-mcp"` | `openclaw mcp probe atlas-rmj --json` |
+| Hermes | `hermes mcp add atlas-rmj --command "$HOME/.local/bin/atlas-rmj-mcp"` | `hermes mcp test atlas-rmj` |
+| Codex | `codex mcp add atlas-rmj -- "$HOME/.local/bin/atlas-rmj-mcp"` | `codex mcp get atlas-rmj` checks settings |
+| DSH | Add the patch below once to `~/.dsh/cordis.patch.yml` | `dsh --profile headless --dump-config` checks settings |
+
+```yaml
+- insert:
+    - id: mcp-atlas-rmj
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: atlas-rmj
+        transport: stdio
+        command: /absolute/path/to/atlas-rmj-mcp
+        args: []
+        env:
+          HOME: /absolute/path/to/owner-home
+```
+
+In a new session check for exactly two RMJ tools. Read the same card and
+assignment from each client and compare the IDs and start count. The first
+two rows below require the full observation server.
 
 | Question | CLI in the project | MCP arguments for the same board |
 |---|---|---|
@@ -367,8 +430,8 @@ The executor model can be different from the host that wakes the check.
 | Starting point | Configuration | Effect |
 |---|---|---|
 | Personal assistant | Leave scheduling off | Use the host's conversation, memory and reminders. Look up a project when asked. |
-| Recurring duties | Set `"wake": "native"` or `"wake": "timer"` inside the project entry | Run `routine run-due --env MACHINE` for approved checks. Set the top-level `machine` to the routine environment. A script with model `none` needs no model call. |
-| Development coordinator | Set top-level `"initiative": "native"` or `"initiative": "timer"` alone | Run one `serve --once` turn for the installation. RMJ checks schedules, pending reviews and the authorized queue. |
+| Recurring duties | Set project `wake` to `native`, `hermes` or `timer` | Run `routine run-due --env MACHINE` for approved checks. Set the top-level `machine` to the routine environment. A script with model `none` needs no model call. |
+| Development coordinator | Set top-level `initiative` to `native`, `hermes` or `timer` alone | Run one `serve --once` turn for the installation. RMJ checks schedules, pending reviews and the authorized queue. |
 
 Initiative requires an existing private `~/.config/road-map-journal/conductor.json`.
 Its service must specify the same workspace and an explicit, nonempty list of
@@ -378,6 +441,7 @@ executor and its limits there. Mixing initiative with per-project wakeups is ref
 
 * **Native** uses OpenClaw's service scheduler once a minute while the plugin
   is running. It creates no cron chat or second assistant.
+* **Hermes** uses the [script-only cron job](#activating-scheduled-work).
 * **Timer** works without OpenClaw. Place `rmj.mjs` next to the private config.
   Use the [user timer](../scheduler/rmj-routines.timer) with a oneshot service
   running `/absolute/path/to/node /absolute/path/to/rmj.mjs` as the owner.

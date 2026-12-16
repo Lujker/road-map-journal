@@ -482,6 +482,12 @@ test('initiative uses a single conductor turn for the machine and rejects overla
   const run = async (_, project, args) => calls.push([project, args]);
   await wake(config, 'native', undefined, run);
   await wake(config, 'timer', undefined, run);
+  config.initiative = 'hermes';
+  await wake(config, 'timer', undefined, run);
+  await wake(config, 'native', undefined, run);
+  assert.equal(calls.length, 1);
+  calls.length = 0;
+  await wake(config, 'hermes', undefined, run);
   config.projects.a.wake = 'native';
   await assert.rejects(wake(config, 'native', undefined, run));
   await assert.rejects(wake(config, 'timer', undefined, run));

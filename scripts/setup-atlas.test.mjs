@@ -327,11 +327,40 @@ test('manual coordinator needs no service and cannot start scheduled work', t =>
   assert.match(readFileSync(join(f.dir, 'profile.md'), 'utf8'), /only when asked/);
 });
 
+test('one selected host prepares one trigger and never runs discovery candidates', t => {
+  const f = fixture(t);
+  if (!f) return;
+  const hosts = ['openclaw', 'hermes', 'codex', 'dsh'];
+  const marker = join(f.home, 'invoked');
+  assert.match(f.setup('employee', '--host', 'hermes').stderr, /not found/);
+  for (const host of hosts)
+    writeFileSync(join(f.bin, host), '#!/bin/sh\ntouch "$HOME/invoked"\n', { mode: 0o700 });
+  const inventory = f.plan('--discover');
+  assert.deepEqual(inventory.wakeSources, { openclaw: 'native', hermes: 'hermes', codex: 'timer', dsh: 'timer', cli: 'timer' });
+  for (const host of hosts) {
+    assert.ok(inventory.available.includes(host));
+    const plan = f.plan('employee', '--host', host);
+    const source = host === 'openclaw' ? 'native' : host === 'hermes' ? 'hermes' : 'timer';
+    assert.equal(plan.host, host);
+    assert.equal(plan.source, source);
+    assert.equal(plan.config.projects.demo.wake, source);
+    assert.equal(plan.files.includes('atlas-rmj.sh'), source === 'hermes');
+    assert.equal(plan.files.includes('rmj-routines.timer'), source === 'timer');
+    assert.equal(plan.files.includes('openclaw.plugin.json'), source === 'native');
+    assert.equal(f.plan('employee', '--host', host, '--level', 'manual').source, 'off');
+  }
+  const guided = f.guide('2\n1\n\nhermes\nlaptop\n\nда\n');
+  assert.equal(guided.status, 0, guided.stderr);
+  assert.equal(JSON.parse(guided.stdout).source, 'hermes');
+  assert.equal(existsSync(join(f.home, '.hermes')), false);
+  assert.equal(existsSync(marker), false);
+});
+
 test('after a long outage, native and timer checks run one due script and preserve the result across restart', t => {
-  for (const host of ['cli', 'openclaw']) {
+  for (const host of ['cli', 'openclaw', 'hermes']) {
     const f = fixture(t);
     if (!f) return;
-    if (host === 'openclaw') writeFileSync(join(f.bin, host), '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+    if (host !== 'cli') writeFileSync(join(f.bin, host), '#!/bin/sh\nexit 1\n', { mode: 0o700 });
     f.plan('employee', '--machine', 'test', '--host', host, '--work-hours', 'daily 00:00-24:00 tz=UTC', '--apply');
     const helper = join(f.home, '.local/share/road-map-journal/roadctl.mjs');
     const agent = 'cron:watch@test';
@@ -360,9 +389,21 @@ test('after a long outage, native and timer checks run one due script and preser
     check(helper, 'routine', 'on', 'watch', '--by', 'Owner', '--source', 'fixture');
     check(helper, 'autonomy', 'routines', 'on', '--by', 'Owner');
     const entry = pathToFileURL(join(f.dir, 'index.mjs')).href;
-    const tick = () => host === 'cli' ? check(join(f.dir, 'rmj.mjs')) :
+    const tick = () => {
+      if (host === 'cli') return check(join(f.dir, 'rmj.mjs'));
+      if (host === 'hermes') {
+        const r = spawnSync('/bin/sh', [join(f.dir, 'atlas-rmj.sh')], { env: { HOME: f.home }, encoding: 'utf8' });
+        assert.equal(r.status, 0, r.stderr);
+        assert.equal(r.stdout, '');
+        return;
+      }
       check('--input-type=module', '-e', `import { registerWake } from '${entry}';
         let job; registerWake({schedule(j) { job = j; }}); await job.run();`);
+    };
+    if (host === 'hermes') {
+      check(join(f.dir, 'rmj.mjs'));
+      assert.equal(existsSync(log), false);
+    }
     tick();
     tick();
     assert.equal(readFileSync(log, 'utf8'), 'x');

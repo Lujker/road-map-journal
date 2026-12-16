@@ -5,6 +5,8 @@ import { createInterface } from 'node:readline';
 import { workspaceBoards, workspaceRoots } from './roadctl.mjs';
 import { valid } from '../examples/observe/rmj.mjs';
 
+export const wakeSources = { openclaw: 'native', hermes: 'hermes', codex: 'timer', dsh: 'timer', cli: 'timer' };
+
 const home = homedir();
 const bridge = join(home, '.local/bin/social-mcp-hub-bridge');
 const key = join(home, '.config/social-mcp-hub/reader-token');
@@ -92,8 +94,9 @@ export async function guide(available, choices, prepare, preset) {
       if (!automatic && values.level === 'authorized') throw Error('Choose an employee or coordinator for scheduled work.');
     }
     const scheduled = automatic && (!values.level || values.level === 'authorized');
-    if (scheduled && available.includes('openclaw'))
-      values.host = await ask('Источник пробуждения [openclaw / cli, Enter — openclaw]') || 'openclaw';
+    const hosts = available.filter(host => Object.hasOwn(wakeSources, host));
+    if (scheduled && (hosts.length > 1 || hosts.some(host => wakeSources[host] !== 'timer')))
+      values.host = await ask('Оболочка [' + hosts.join(' / ') + ' / cli, Enter — ' + hosts[0] + ']') || hosts[0];
     if (scheduled && name === 'employee') values.machine = await ask('Среда рутин [Enter — ' + hostname() + ']') || hostname();
     async function hours(label, current) {
       const hint = current ? 'оставить, - убрать' : 'без ограничений';
@@ -109,7 +112,7 @@ export async function guide(available, choices, prepare, preset) {
     const plan = prepare(name, values);
     const { behavior, projects: selectedProjects, machine, workspace } = plan.config;
     const initiative = { manual: 'по запросу', suggest: 'предлагать', authorized: 'выполнять разрешённое' };
-    const trigger = { off: 'без фоновых проверок', native: 'планировщик OpenClaw', timer: 'системный таймер' };
+    const trigger = { off: 'без фоновых проверок', native: 'планировщик OpenClaw', hermes: 'расписание Hermes без модели', timer: 'системный таймер' };
     console.error('Atlas · ' + plan.role + ' · ' + initiative[behavior.level] + ' · ' + trigger[plan.source]);
     if (workspace) console.error('Рабочее пространство · ' + JSON.stringify(workspace));
     for (const [project, settings] of Object.entries(selectedProjects))
@@ -127,6 +130,7 @@ export async function guide(available, choices, prepare, preset) {
     if (!confirmed) return console.log('Отменено. Файлы не изменены.');
     console.log('Файлы готовы. Откройте profile.md в своей агентной оболочке.');
     if (scheduled) console.log('Мастер не менял расписание. Перед активацией проверьте прежние запуски.');
+    if (plan.source === 'hermes') console.log('Для Hermes используйте atlas-rmj.sh в задании cron с --no-agent.');
     if (values['hub-reader']) console.log('После подключения reader попросите сводку договорённостей из одного чата.');
     else if (workspace) console.log('Первое поручение — изучи доску RMJ и предложи один следующий шаг.');
     else console.log('Первое поручение — помоги составить короткий план по моей цели.');

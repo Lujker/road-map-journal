@@ -4,7 +4,7 @@ import { accessSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, 
 import { homedir, hostname } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { discover, guide, readerConfig } from './atlas-onboarding.mjs';
+import { discover, guide, readerConfig, wakeSources } from './atlas-onboarding.mjs';
 import { boardRequires, compareVersions, findBoard, parseHours } from './roadctl.mjs';
 import { needsBoardVersion } from './roadctl/supervise.mjs';
 import { launcherTarget } from './roadctl/doctor-checks.mjs';
@@ -22,7 +22,7 @@ const usage = `node scripts/setup-atlas.mjs --guide [--preset FILE]
 node scripts/setup-atlas.mjs --discover
 node scripts/setup-atlas.mjs --export-preset
 node scripts/setup-atlas.mjs ROLE --export-preset [BEHAVIOR]
-node scripts/setup-atlas.mjs [ROLE] [--preset FILE] [BEHAVIOR] [--root DIR ...] [--host openclaw|cli] [--machine NAME] [--goal TEXT] [--hub-reader [--hub-port PORT]] [--apply]
+node scripts/setup-atlas.mjs [ROLE] [--preset FILE] [BEHAVIOR] [--root DIR ...] [--host openclaw|hermes|codex|dsh|cli] [--machine NAME] [--goal TEXT] [--hub-reader [--hub-port PORT]] [--apply]
 ROLE = assistant | employee | coordinator
 BEHAVIOR = [--level manual|suggest|authorized] [--work-hours HOURS] [--quiet-hours HOURS]`;
 const home = homedir();
@@ -101,11 +101,13 @@ async function main() {
     return behaviorFor(positionals[0], values);
   }
   const dirs = [join(home, '.local/bin'), ...(process.env.PATH ?? '').split(':').filter(isAbsolute)];
-  const available = ['openclaw', 'codex', 'dsh', 'systemctl'].filter(name => executable(name, dirs));
+  const available = [...Object.keys(wakeSources).filter(name => name !== 'cli'), 'systemctl'].filter(name => executable(name, dirs));
   const installed = ['local.json', 'profile.md'].every(name => lstatSync(join(directory, name), { throwIfNoEntry: false })?.isFile());
   if (values.discover) {
     if (positionals.length || Object.keys(values).length !== 1) throw Error(usage);
-    return { available, roles: Object.keys(roles), ...discover(), installed };
+    const hosts = Object.keys(wakeSources).filter(name => name === 'cli' || available.includes(name));
+    return { available, roles: Object.keys(roles), ...discover(), installed,
+      wakeSources: Object.fromEntries(hosts.map(host => [host, wakeSources[host]])) };
   }
   const preset = values.preset === undefined ? undefined : readPreset(values.preset);
   if (values.guide) {
@@ -149,14 +151,14 @@ async function main() {
 function prepare(role, values, available) {
   if (!Object.hasOwn(roles, role) || (role !== 'employee' && values.machine !== undefined) ||
       (values['hub-port'] !== undefined && !values['hub-reader']) ||
-      (values.host !== undefined && !['openclaw', 'cli'].includes(values.host))) throw Error(usage);
+      (values.host !== undefined && !Object.hasOwn(wakeSources, values.host))) throw Error(usage);
   const goal = values.goal ?? '';
   if (goal.length > 240 || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(goal)) throw Error('The goal must fit on one line of up to 240 characters.');
-  const host = values.host ?? (available.includes('openclaw') ? 'openclaw' : 'cli');
+  const host = values.host ?? available.find(name => Object.hasOwn(wakeSources, name)) ?? 'cli';
   const behavior = behaviorFor(role, values);
   const { level } = behavior;
-  const source = level !== 'authorized' ? 'off' : host === 'openclaw' ? 'native' : 'timer';
-  if (source === 'native' && !available.includes('openclaw')) throw Error('OpenClaw not found. Check PATH or choose --host cli.');
+  const source = level === 'authorized' ? wakeSources[host] : 'off';
+  if (host !== 'cli' && !available.includes(host)) throw Error(host + ' not found. Check PATH or choose --host cli.');
   const roots = values.root ?? (source === 'off' ? [] : [process.cwd()]);
   const warnings = [];
   const config = projectConfig(roots, source, role, values.machine, values.selectedBoard, warnings);
@@ -173,9 +175,16 @@ function prepare(role, values, available) {
       configSchema: { type: 'object', properties: {}, additionalProperties: false } });
     next = 'After checking existing schedules, allow atlas-wake and add ' + directory + '/index.mjs to OpenClaw plugins.load.paths. Restart the host.';
   }
+  if (source === 'hermes' || source === 'timer') files['rmj.mjs'] = example('observe/rmj.mjs');
+  if (source === 'hermes') {
+    const node = process.execPath.replaceAll("'", "'\\''");
+    files['atlas-rmj.sh'] = `#!/bin/sh
+exec '${node}' "$HOME/.config/road-map-journal/atlas/rmj.mjs" --hermes
+`;
+    next = 'Review existing triggers. Copy atlas-rmj.sh into Hermes scripts and use one cron job with --no-agent --deliver local.';
+  }
   if (source === 'timer') {
     if (/["\\$%\r\n]/.test(process.execPath)) throw Error('Use a plain absolute Node path for systemd');
-    files['rmj.mjs'] = example('observe/rmj.mjs');
     files['rmj-routines.timer'] = example('scheduler/rmj-routines.timer');
     files['rmj-routines.service'] = '[Unit]\nDescription=Atlas scheduled RMJ check\n\n[Service]\nType=oneshot\nUMask=0077\n' +
       'ExecStart="' + process.execPath + '" "%h/.config/road-map-journal/atlas/rmj.mjs"\n';

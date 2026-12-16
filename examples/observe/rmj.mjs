@@ -61,10 +61,11 @@ async function invoke(config, project, args) {
   return stdout;
 }
 
+const sources = ['native', 'timer', 'hermes'];
 export async function wake(config, source, signal, run = invoke) {
-  if (!['native', 'timer'].includes(source)) throw Error('Invalid wake source');
+  if (!sources.includes(source)) throw Error('Invalid wake source');
   if (config.initiative !== undefined) {
-    if (!['native', 'timer'].includes(config.initiative) || Object.values(config.projects).some(p => p.wake !== undefined))
+    if (!sources.includes(config.initiative) || Object.values(config.projects).some(p => p.wake !== undefined))
       throw Error('Choose a single service wake source or per-project routine checks');
     if (config.initiative !== source || !await allows(config, 'initiative') || signal?.aborted) return;
     try { await run(config, null, ['serve', '--once', '--json']); }
@@ -115,7 +116,7 @@ export async function startAssignment(db, config, project, id, guard, run = invo
   return `Проверь поручение RMJ ${project} · ${id} и журнал запусков. Успех не подтверждён.`;
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) await wake(local(), 'timer');
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) await wake(local(), process.argv[2] === '--hermes' ? 'hermes' : 'timer');
 
 // Standalone OpenClaw entry for schedules only. Atlas Control imports registerWake directly.
 export default {
