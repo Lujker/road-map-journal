@@ -1000,6 +1000,14 @@ A refusal or interruption may leave a claim. Reconcile it before continuing.
 Use `assignment resume` to inspect work in progress and the takeover protocol
 to transfer it. Neither a missing reply nor an expired lease proves a writer stopped.
 
+Each resumed card shows `unresolved_local_run` for an unfinished supervised
+task on that board and card. This includes reservations without a confirmed
+process start. `last_assignment_run` identifies the latest confirmed start for
+this assignment and executor, with its outcome and timestamps. A missing
+record leaves remote or older execution unknown. After a lost response,
+inspect the existing run, worktree and evidence before deciding what remains.
+These commands only read state.
+
 For a sandboxed executor, set `assignmentReport` to `"json"` on the local
 profile and key its template by `assignment:AGENT` using the full executor
 name. This keeps it separate from routine commands. The executor reads the

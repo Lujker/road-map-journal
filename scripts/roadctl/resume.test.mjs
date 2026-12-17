@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { boardIdentity, ledgerPaths } from './run-store.mjs';
 import { waitFor } from '../testkit/time.mjs';
 
 const cli = fileURLToPath(new URL('../roadctl.mjs', import.meta.url));
@@ -43,6 +44,25 @@ test('P5.63 a5: a new process reconciles an interrupted worktree before continui
     assert.equal(state.claim.agent, 'worker'); assert.equal(state.approval.includes('continue'), true);
     assert.equal(state.checks[0].author, 'worker'); assert.match(state.checks[0].text, /earlier SHA/);
     assert.equal(fs.readFileSync(path.join(work, 'feature.txt'), 'utf8'), 'base\nedited once\n');
+    const ledger = ledgerPaths(env);
+    fs.mkdirSync(ledger.dir, { recursive: true });
+    const write = event => fs.appendFileSync(ledger.runs, JSON.stringify(event) + '\n');
+    const begin = { event: 'begin', kind: 'task', id: 'P5.57', agent: 'worker', source: 'supervisor',
+      project: path.basename(dir), board_id: boardIdentity(board), started: env.ROADCTL_NOW, run_id: 'r-000000000001' };
+    const resume = () => run('assignment', 'resume', assignment.id).cards[0];
+    write({ ...begin, board_id: boardIdentity(work), run_id: 'r-000000000002' });
+    assert.equal(resume().unresolved_local_run, false);
+    write(begin);
+    assert.equal(resume().last_assignment_run, null);
+    assert.match(resume().next, /no final result/);
+    write({ event: 'process-started', process_started: env.ROADCTL_NOW, assignment_id: assignment.id, run_id: begin.run_id });
+    assert.equal(resume().last_assignment_run.run_id, begin.run_id);
+    assert.match(run('assignment', 'show', assignment.id).next, /no final result/);
+    write({ event: 'crash', outcome: 'crashed', run_id: begin.run_id });
+    assert.match(resume().next, /partial changes/);
+    write({ event: 'end', outcome: 'ok', run_id: begin.run_id, finished: env.ROADCTL_NOW });
+    assert.equal(resume().last_assignment_run.outcome, 'ok');
+    assert.match(resume().next, /a2/);
     // Continue with the first unchecked step without repeating the edit.
     fs.writeFileSync(path.join(work, 'verified'), state.criteria.find((c) => c.mark === ' ' && state.delegation.criteria.includes(c.id)).id);
     assert.equal(fs.readFileSync(path.join(work, 'verified'), 'utf8'), 'a2');

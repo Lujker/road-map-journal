@@ -1360,6 +1360,10 @@ const liveTakeover = (recipientChanged, directStage = false, offlinePush = false
       const active = out(run(p.a, ['assignment', 'show', assignmentId]));
       assert.equal(active.state, 'started');
       assert.ok(active.runs.some(run => run.assignment_id === assignmentId));
+      const recovered = out(run(p.a, ['assignment', 'resume', assignmentId])).cards[0];
+      assert.equal(recovered.unresolved_local_run, true);
+      assert.equal(recovered.last_assignment_run.run_id, active.runs[0].run_id);
+      assert.match(recovered.next, /no final result/);
       const fresh = run(p.b, ['assignment', 'show', assignmentId]);
       assert.equal(fresh.status, 0, fresh.stderr);
       assert.deepEqual(out(fresh).cards, ['W-3']);

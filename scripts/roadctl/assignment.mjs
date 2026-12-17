@@ -1,10 +1,9 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { boardIdentity, readRuns } from './run-store.mjs';
+import { boardIdentity } from './run-store.mjs';
 import { acquireLock, stateDir } from './state.mjs';
-import { assignmentApproval, nextCriterion, resumeAssignment } from './resume.mjs';
-import { reviewBoardIdentity } from './review-settings.mjs';
+import { assignmentApproval, assignmentRuns, nextCriterion, resumeAssignment, runAdvice } from './resume.mjs';
 import { serveLiveness } from './serve.mjs';
 
 const validInstruction = (value) => value === undefined || (value && text(value.text) && text(value.source));
@@ -36,8 +35,7 @@ export function assignmentForRun(board, card, agent, now) {
   } catch { return null; }
 }
 function status(board, item, api, env) {
-  const boardId = boardIdentity(reviewBoardIdentity(board.dir, env));
-  const runs = [...readRuns(env).values()].filter((r) => r.kind === 'task' && r.project === path.basename(board.project) && item.cards.includes(r.id) && r.agent === item.executor && r.source === 'supervisor' && r.board_id === boardId && r.assignment_id === item.id && r.process_started).sort((a, b) => String(b.started).localeCompare(String(a.started)));
+  const { runs, unresolved } = assignmentRuns(board, item, env);
   const cards = item.cards.map((id) => {
     const card = board.cards.find((c) => c.header.id === id);
     if (!card) return { id, missing: true };
@@ -48,6 +46,8 @@ function status(board, item, api, env) {
   try { takeover = JSON.parse(fs.readFileSync(path.join(board.dir, 'takeover.json'), 'utf8')); } catch (e) { if (e.code !== 'ENOENT') takeover = { state: 'unreadable' }; }
   const pending = cards.flatMap(card => {
     if (card.missing) return [`${card.id}: locate the assigned card.`];
+    const advice = runAdvice(card.id, runs, unresolved);
+    if (advice) return [card.id + ': ' + advice];
     if (!card.delegation || card.delegation.state === 'reported') return [`${card.id}: reconcile the delegation and handoff before further work.`];
     if (card.delegation.state !== 'claimed' || card.claim?.agent !== item.executor || api.leaseExpired(card.claim)) return [`${card.id}: verify the assigned executor and claim before further work.`];
     const next = nextCriterion(card, card.delegation);
@@ -90,7 +90,7 @@ async function command(ctx) {
       const ids = fs.existsSync(folder) ? fs.readdirSync(folder).filter((f) => /^a-[a-f0-9]{32}\.json$/.test(f)).map((f) => f.slice(0, -5)).sort() : [];
       out(JSON.stringify(ids.map((id) => status(current, readAssignment(current, id), api, env)))); return 0;
     }
-    if (op === 'resume') { out(JSON.stringify(resumeAssignment(current, args[2], api, readAssignment))); return 0; }
+    if (op === 'resume') { out(JSON.stringify(resumeAssignment(current, args[2], api, readAssignment, env))); return 0; }
     if (op === 'show') {
       const item = readAssignment(current, args[2]);
       if (!item) throw new Error('assignment not found');

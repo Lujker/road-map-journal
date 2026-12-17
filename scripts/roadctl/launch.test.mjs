@@ -181,6 +181,11 @@ test('assignment start checks ownership, takeover and one supervised start', FAK
   assert.equal(fs.existsSync(marker), false);
   const result = json(start());
   assert.equal(result.outcome, 'ok');
+  // A fresh process only has the assignment ID after a lost response.
+  const recovered = json(cli('resume', id)).cards[0];
+  assert.equal(recovered.last_assignment_run.run_id, result.run_id);
+  assert.equal(recovered.last_assignment_run.outcome, 'ok');
+  assert.equal(recovered.unresolved_local_run, false);
   const prompt = fs.readFileSync(marker, 'utf8');
   assert.ok(prompt.includes('assignment show ' + id));
   assert.doesNotMatch(prompt, /run roadctl claim|run escalate/);
