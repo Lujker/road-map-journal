@@ -153,3 +153,21 @@ test('P5.54: actual delegation and queue require a current complete basis; schem
   assert.match(r.good(['autonomy']).stdout, /mandate is missing/);
   assert.match(r.run(['delegate', 'D', '--to', 'worker', '--by', 'coordinator']).stderr, /mandate is missing/);
 });
+
+test('employee draft approval expires when the project course changes', async t => {
+  const { previewTask, recordTask } = await import('./task-list.mjs');
+  const r = rig();
+  t.after(() => fs.rmSync(r.dir, { recursive: true, force: true }));
+  const preview = () => previewTask(r.board, null, 'New draft');
+  assert.equal(preview().error, 'course');
+  r.draft('First');
+  r.confirm(r.preview());
+  const first = preview();
+  assert.ok(first.revision);
+  r.draft('Second');
+  r.confirm(r.preview());
+  assert.equal(recordTask(first, () => {}).error, 'changed');
+  const { id } = recordTask(preview(), () => {});
+  const board = loadBoard(r.board);
+  assert.equal(courseReason(board, board.cards.find(c => c.header.id === id), api), null);
+});

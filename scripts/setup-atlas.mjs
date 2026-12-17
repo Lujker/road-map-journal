@@ -206,6 +206,7 @@ function triggerFiles(source, tasksProject) {
   if (source === 'native' || tasksProject) {
     files['index.mjs'] = example('observe/rmj.mjs');
     files['openclaw.plugin.json'] = json({ id: 'atlas-wake', name: 'Atlas wake', activation: { onStartup: true },
+      ...(tasksProject ? { contracts: { tools: ['atlas_employee'] } } : {}),
       configSchema: { type: 'object', properties: {}, additionalProperties: false } });
     next = 'After checking existing schedules, allow atlas-wake and add ' + directory + '/index.mjs to OpenClaw plugins.load.paths. Restart the host.';
   }
@@ -257,7 +258,7 @@ function prepare(role, values, available) {
   Object.assign(files, trigger.files);
   let next = trigger.next;
   if (config.tasksProject) next += config.tasksLocal ? ' Open ./atlas tasks locally.'
-    : ' Check /tasks as owner in Gateway chat or private Telegram. Local fallback: ./atlas tasks.';
+    : ' Check atlas_employee in an owner chat and verify only the owner receives plugin approvals. Fallback: /tasks or ./atlas tasks.';
 
   const unitDir = join(process.env.XDG_CONFIG_HOME || join(home, '.config'), 'systemd/user');
   const existingTimers = ['rmj-routines.timer', 'roadctl-conductor.timer'].filter(name => existsSync(join(unitDir, name)));
@@ -296,6 +297,7 @@ function prepare(role, values, available) {
     }
   }
   const firstTask = values['hub-reader'] ? 'Check the operations available to the selected Hub reader before using it.'
+    : config.tasksProject && !config.tasksLocal ? 'Какие поручения сейчас открыты и что выполняется по расписанию?'
     : roots.length ? 'Read the selected RMJ board and suggest one next step.' : 'Describe a goal and ask for a short plan.';
   return { mode: values.apply ? 'prepared' : 'preview', role, host, source, available, existingTimers, directory,
     roadctl: install ? 'install' : 'reuse', launcher: launcher.action === 'install' ? 'install' : 'reuse', hint: launcher.hint,

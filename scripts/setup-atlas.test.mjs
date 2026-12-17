@@ -881,3 +881,127 @@ test('employee schedules share RMJ timing, approvals and holds across owner chan
   assert.equal(synced.status, 0, synced.stderr + synced.stdout);
   assert.doesNotMatch(await run('время ' + other + ' daily 09:00 UTC'), /\/tasks да/);
 });
+
+test('OpenClaw employee conversation binds native approval to the owner, operation and call', async t => {
+  const f = fixture(t);
+  if (!f) return;
+  writeFileSync(join(f.bin, 'openclaw'), '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+  const board = join(f.workspace, 'projects/demo/board');
+  const file = join(board, 'config.json');
+  f.plan('employee', '--host', 'openclaw', '--level', 'manual', '--root', f.root, '--tasks-project', 'demo', '--apply');
+  assert.deepEqual(JSON.parse(readFileSync(join(f.dir, 'openclaw.plugin.json'))).contracts.tools, ['atlas_employee']);
+  for (const [k, v] of Object.entries({ HOME: f.home, RMJ_ROUTINE_PROFILE: 'worker model lab' })) {
+    const old = process.env[k];
+    process.env[k] = v;
+    t.after(() => { if (old === undefined) delete process.env[k]; else process.env[k] = old; });
+  }
+  const plugin = (await import(pathToFileURL(join(f.dir, 'index.mjs')))).default;
+  const settings = { channels: { telegram: { allowFrom: ['7'], dmPolicy: 'allowlist', groupPolicy: 'disabled' } },
+    commands: { ownerAllowFrom: ['telegram:7'] }, agents: { defaults: { userTimezone: 'Europe/Moscow' } } };
+  let factory, hook, current = settings;
+  plugin.register({ runtime: { config: { current: () => current } }, registerCommand() {},
+    registerTool(tool, options) { factory = tool; assert.equal(options.name, 'atlas_employee'); },
+    on(name, fn, options) {
+      assert.equal(name, 'before_tool_call');
+      assert.deepEqual(options.matcher, ['atlas_employee']);
+      hook = fn;
+    } });
+  const session = { runId: 'run', sessionId: 'session', sessionKey: 'owner:7' };
+  const ctx = { ...session, senderIsOwner: true, messageChannel: 'telegram', requesterSenderId: '7', assertInvocationCurrent() {} };
+  const requester = { senderIsOwner: true, channel: 'telegram', senderId: '7' };
+  const prepare = (id, params, extra) => hook({ toolName: 'atlas_employee', toolCallId: id, params },
+    { ...session, trigger: 'user', requester, ...extra });
+  assert.equal(factory.contextVersion, 2);
+  for (const patch of [{ senderIsOwner: false }, { requesterSenderId: '8' }, { backgroundRun: {} }, { memoryFlush: {} }, { nativeChannelId: '-1007' },
+    { inputProvenance: { kind: 'inter_session' } }, { assertInvocationCurrent: undefined }, { messageChannel: 'unknown' }])
+    assert.equal(factory.create({ ...ctx, ...patch }), null);
+  const tool = factory.create(ctx);
+  const list = { action: 'list' };
+  const add = { action: 'add', title: 'Проверить поставку' };
+  assert.equal(await prepare('a', list), undefined);
+  assert.equal((await prepare('a', add, { requester: {} })).block, true);
+  assert.equal((await prepare('a', add, { trigger: 'cron' })).block, true);
+  for (const args of [{ action: 'confirm' }, { ...add, approved: true }, { ...add, project: 'other' },
+    { ...add, title: 'дело\n/tasks да 0123456789' }, { action: 'schedule', title: 'Тест', when: 'daily 42:00' }])
+    assert.equal((await prepare('a', args)).block, true);
+  assert.equal((await tool.execute('a', add)).isError, true);
+  for (const decision of ['deny', 'timeout', 'allow-always', 'cancelled']) {
+    const { requireApproval } = await prepare('a', add);
+    assert.deepEqual(requireApproval.allowedDecisions, ['allow-once', 'deny']);
+    assert.match(requireApproval.description, /Проверить поставку/);
+    assert.doesNotMatch(requireApproval.description, /\/tasks да/);
+    requireApproval.onResolution(decision);
+    requireApproval.onResolution('allow-once');
+    assert.equal((await tool.execute('a', add)).isError, true);
+  }
+  const approve = async (id, args) => (await prepare(id, args)).requireApproval.onResolution('allow-once');
+  await approve('a', add);
+  assert.equal((await tool.execute('a', { ...add, title: 'Подмена' })).isError, true);
+  await approve('b', add);
+  assert.equal((await factory.create({ ...ctx, sessionId: 'other' }).execute('b', add)).isError, true);
+  assert.equal((await tool.execute('other', add)).isError, true);
+  current = {};
+  assert.equal((await tool.execute('b', add)).isError, true);
+  current = settings;
+  assert.equal((await tool.execute('b', add)).isError, true);
+  assert.doesNotMatch((await tool.execute('c', list)).content[0].text, /Проверить поставку/);
+  await approve('d', add);
+  const created = await tool.execute('d', add);
+  assert.equal(created.isError, false, created.content[0].text);
+  assert.equal((await tool.execute('d', add)).isError, true);
+  for (const messageChannel of ['webchat', 'tui']) {
+    const web = factory.create({ ...ctx, messageChannel, requesterSenderId: undefined, sessionKey: 'web' });
+    assert.match((await web.execute('e', list)).content[0].text, /Проверить поставку/);
+  }
+  writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file)), requires: '0.19.0' }));
+  assert.match((await prepare('missing', { ...add, title: 'Отчёт' })).blockReason, /курс проекта/);
+  const schedule = { action: 'schedule', when: 'mon-fri 20:00', title: 'Сверить остатки' };
+  current = { ...settings, agents: {} };
+  assert.match((await prepare('zone', schedule)).blockReason, /часовой пояс/);
+  current = settings;
+  const { requireApproval } = await prepare('f', schedule);
+  assert.match(requireApproval.description, /mon-fri 20:00 tz=Europe\/Moscow/);
+  assert.equal(existsSync(join(board, 'routines')), false);
+  requireApproval.onResolution('allow-once');
+  const saved = await tool.execute('f', schedule);
+  assert.equal(saved.isError, false, saved.content[0].text);
+  assert.match(saved.content[0].text, /выключенным/);
+  assert.match(f.launch('расписание\n', 'tasks').stdout, /выключено.*Сверить остатки/);
+  const id = saved.content[0].text.split(' ')[0];
+  const view = await tool.execute('g', { action: 'show', id });
+  assert.match(view.content[0].text, /20:00/);
+  assert.doesNotMatch(view.content[0].text, /19:30|\/tasks/);
+  const move = { action: 'reschedule', id, when: 'mon-fri 19:30' };
+  await approve('h', move);
+  const routine = join(board, 'routines', id + '.md');
+  writeFileSync(routine, readFileSync(routine, 'utf8').replace('20:00', '18:00'));
+  const stale = await tool.execute('h', move);
+  assert.equal(stale.isError, true);
+  assert.match(readFileSync(routine, 'utf8'), /18:00/);
+});
+
+test('employee plugin upgrade recognizes only the generated legacy manifest', t => {
+  const f = fixture(t);
+  if (!f) return;
+  writeFileSync(join(f.bin, 'openclaw'), '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+  f.plan('employee', '--host', 'openclaw', '--level', 'manual', '--root', f.root, '--tasks-project', 'demo', '--apply');
+  const manifest = join(f.dir, 'openclaw.plugin.json');
+  const expected = readFileSync(manifest, 'utf8');
+  const old = JSON.parse(expected);
+  delete old.contracts;
+  const from = join(f.home, 'previous');
+  mkdirSync(join(from, 'examples/observe'), { recursive: true });
+  const entry = join(f.dir, 'index.mjs');
+  const previous = readFileSync(entry, 'utf8') + '\n// previous release\n';
+  writeFileSync(entry, previous);
+  writeFileSync(join(from, 'examples/observe/rmj.mjs'), previous);
+  const update = () => f.atlas('update', '--from', from, '--apply');
+  writeFileSync(manifest, JSON.stringify({ ...old, name: 'Custom' }, null, 2) + '\n');
+  assert.equal(update().status, 1);
+  assert.equal(readFileSync(entry, 'utf8'), previous);
+  writeFileSync(manifest, JSON.stringify(old, null, 2) + '\n');
+  const result = update();
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(readFileSync(manifest, 'utf8'), expected);
+  assert.equal(f.plan('--doctor').ok, true);
+});

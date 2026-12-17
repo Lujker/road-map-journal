@@ -11,10 +11,12 @@ export function maintain(options, { remove, from, apply }) {
   const { directory, home } = options;
   const changes = [];
   function upgrade(path, data, file) {
-    if (!from || !file.endsWith('.mjs')) return false;
+    const manifest = file === 'openclaw.plugin.json';
+    if (!from || (!manifest && !file.endsWith('.mjs'))) return false;
     const s = lstatSync(path);
     if (!s.isFile() || s.uid !== process.getuid() || s.nlink !== 1 || (s.mode & 0o777) !== 0o600 || realpathSync(path) !== path) return false;
-    const before = readFileSync(join(from, 'examples/observe', file), 'utf8');
+    // Earlier employee installs used the same generated manifest as wake-only installs.
+    const before = manifest ? options.triggerFiles('native').files[file] : readFileSync(join(from, 'examples/observe', file), 'utf8');
     if (readFileSync(path, 'utf8') !== before) return false;
     changes.push({ path, data, before });
     return true;

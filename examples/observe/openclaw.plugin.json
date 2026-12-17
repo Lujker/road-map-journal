@@ -2,8 +2,8 @@
   "id": "atlas-control",
   "name": "Atlas control",
   "description": "Isolated analysis, edits and reviewed worktree development with Codex, GLM and opt-in metered DSH",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "activation": { "onStartup": true },
-  "contracts": { "tools": ["atlas_task"] },
+  "contracts": { "tools": ["atlas_task", "atlas_employee"] },
   "configSchema": { "type": "object", "additionalProperties": false, "properties": {} }
 }

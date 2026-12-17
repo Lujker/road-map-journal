@@ -153,6 +153,6 @@ export async function recordSchedule(dir, change, guard) {
   });
   if (!saved) return { text: 'Не сохранено. Проверьте расписание и права, затем запросите новый предпросмотр.' };
   const [op, id] = change.argv;
-  return { text: id + (op === 'on' ? ' · Включено. Запуск проверяет RMJ.' : ' · Сохранено выключенным.') +
+  return { saved: true, text: id + (op === 'on' ? ' · Включено. Запуск проверяет RMJ.' : ' · Сохранено выключенным.') +
     (status ? ' Проверьте сводку доски.' : '') + '\n/tasks график ' + id };
 }

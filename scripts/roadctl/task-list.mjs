@@ -2,7 +2,8 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { BOARD_VERSION, autonomyOf, boardRequires, loadBoard, newCard, regenerateIfStale, sanitize, setHeader, statusOf, withRepoLock } from '../roadctl.mjs';
+import { BOARD_VERSION, autonomyOf, boardRequires, compareVersions, loadBoard, newCard, regenerateIfStale, sanitize, setHeader, statusOf, withRepoLock } from '../roadctl.mjs';
+import { currentCourseRevision } from './course.mjs';
 import { readAssignment, withAssignmentLock } from './assignment.mjs';
 
 export function current(dir) {
@@ -40,7 +41,10 @@ function check(board, id, title) {
   if (!title || title !== sanitize(title, 120) || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(title)) return { error: 'title' };
   if (board.cards.some(c => c.header.title?.toLowerCase() === title.toLowerCase() &&
     !['done', 'dropped'].includes(statusOf(board, c)))) return { error: 'duplicate' };
-  if (!id) return {};
+  if (!id) {
+    try { return { revision: currentCourseRevision(board, { compareVersions }) }; }
+    catch { return { error: 'course' }; }
+  }
   const cards = board.cards.filter(c => c.header.id === id);
   const c = cards[0];
   if (!/^T-[a-f0-9]{6}$/.test(id) || cards.length !== 1 || c.errors.length || statusOf(board, c) !== 'idea' ||

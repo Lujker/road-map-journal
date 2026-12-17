@@ -248,7 +248,9 @@ does not change the executor. Manual and suggestion-only profiles stay off.
 
 **OpenClaw.** Add the generated `index.mjs` path to `plugins.load.paths`,
 allow and enable `atlas-wake` in the existing configuration, then restart
-OpenClaw. The service checks the scheduler API and registers no model tools.
+OpenClaw. The wake service checks the scheduler API. Selecting
+`--tasks-project` also registers [the employee tool](telegram-tasks.md)
+and an OpenClaw approval hook for owner conversations.
 If already using Atlas Control, use its [wake settings](#wakeups-and-initiative)
 instead of loading a second plugin.
 
@@ -651,7 +653,9 @@ Also set `"allowDevelop": true` only for projects approved for isolated test
 execution and owner-confirmed local merges. The observation server ignores both settings.
 Configure an explicit path to the plugin entry in `plugins.load.paths`, enable
 `atlas-control` in the plugin allowlist and entries, and allow the tool
-`atlas_task`. Keep group policy disabled and DM policy set to allowlist.
+`atlas_task`. For employee conversations with `tasksProject`, also allow
+`atlas_employee` in the owner profile and verify the plugin approval route.
+Keep group policy disabled and DM policy set to allowlist.
 Set numeric sender IDs in each channel and the corresponding prefixed
 identities in `commands.ownerAllowFrom`. Validate the config before applying it.
 The controller requires live checks for subscription agents regardless of the
