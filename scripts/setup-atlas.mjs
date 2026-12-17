@@ -4,7 +4,7 @@ import { accessSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, r
 import { homedir, hostname } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { discover, guide, readerConfig, wakeSources } from './atlas-onboarding.mjs';
+import { discover, guide, preparedReader, readerConfig, readerName, wakeSources } from './atlas-onboarding.mjs';
 import { boardRequires, compareVersions, findBoard, parseHours } from './roadctl.mjs';
 import { fingerprint, readInstalledJson } from './roadctl/fingerprint.mjs';
 import { maintain } from './atlas-maintain.mjs';
@@ -29,13 +29,14 @@ const usage = `./atlas
 ./atlas mcp --project NAME [--apply]
 ./atlas control PLUGIN_DIR PROJECT PROFILE [--stage]
 ./atlas connect openclaw|hermes|codex|dsh --list-extensions
-./atlas connect openclaw|hermes|codex|dsh [--reader] [--undo] [--apply]
+./atlas connect openclaw|hermes|codex|dsh [--reader [--reader-name NAME]] [--undo] [--apply]
 ./atlas connect openclaw|hermes|codex|dsh --extension NAME [--tool TOOL ...] [--undo] [--apply]
 ./atlas reply --board DIR --assignment ID --status
-./atlas reply --board DIR --assignment ID --max CONNECTOR (--link MESSAGE_ID [--days 1..30] | --message MESSAGE_ID)
-./atlas reply --board DIR --assignment ID --telegram CONNECTOR --link MESSAGE_ID [--days 1..30]
-./atlas reply --board DIR --assignment ID --telegram CONNECTOR --message MESSAGE_ID [--record]
-./atlas reply --routine --assignment ID (--telegram CONNECTOR | --max CONNECTOR) --message MESSAGE_ID
+./atlas draft [--reader-name NAME] bind CONNECTOR | check | verify ID | status | pause | resume
+./atlas reply [--reader-name NAME] --board DIR --assignment ID --max CONNECTOR (--link MESSAGE_ID [--days 1..30] | --message MESSAGE_ID)
+./atlas reply [--reader-name NAME] --board DIR --assignment ID --telegram CONNECTOR --link MESSAGE_ID [--days 1..30]
+./atlas reply [--reader-name NAME] --board DIR --assignment ID --telegram CONNECTOR --message MESSAGE_ID [--record]
+./atlas reply [--reader-name NAME] --routine --assignment ID (--telegram CONNECTOR | --max CONNECTOR) --message MESSAGE_ID
 ./atlas hub CHECKOUT [--source URL --commit SHA] [--apply]
 ./atlas decisions list|history|preview|apply BOARD [ID|BASE]
 ./atlas recommend REGISTRY.json NEED.json OBSERVATIONS.json
@@ -44,7 +45,7 @@ const usage = `./atlas
 ./atlas --discover
 ./atlas --export-preset
 ./atlas ROLE --export-preset [BEHAVIOR]
-./atlas [ROLE] [--preset FILE] [BEHAVIOR] [--root DIR ...] [--host openclaw|hermes|codex|dsh|cli] [--machine NAME] [--goal TEXT] [--hub-reader [--hub-port PORT]] [--apply]
+./atlas [ROLE] [--preset FILE] [BEHAVIOR] [--root DIR ...] [--host openclaw|hermes|codex|dsh|cli] [--machine NAME] [--goal TEXT] [--hub-reader [--reader-name NAME] [--hub-port PORT]] [--apply]
 ROLE = assistant | employee | coordinator
 BEHAVIOR = [--level manual|suggest|authorized] [--work-hours HOURS] [--quiet-hours HOURS]`;
 const home = homedir();
@@ -110,7 +111,7 @@ async function main() {
     update: { type: 'boolean' }, remove: { type: 'boolean' }, from: { type: 'string' },
     doctor: { type: 'boolean' }, repair: { type: 'boolean' },
     guide: { type: 'boolean' }, discover: { type: 'boolean' }, goal: { type: 'string' },
-    'hub-reader': { type: 'boolean' }, 'hub-port': { type: 'string' },
+    'hub-reader': { type: 'boolean' }, 'reader-name': { type: 'string' }, 'hub-port': { type: 'string' },
     preset: { type: 'string' }, 'export-preset': { type: 'boolean' }, level: { type: 'string' },
     'work-hours': { type: 'string' }, 'quiet-hours': { type: 'string' },
     apply: { type: 'boolean' }, help: { type: 'boolean' },
@@ -161,27 +162,31 @@ async function main() {
     if (installed) {
       if (preset) throw Error('Atlas is already configured. Preset not applied. Review ' + directory);
       const reader = existsSync(join(directory, 'hub-reader.json'));
+      const pendingReaders = choices.readerNames.filter(name => !existsSync(join(directory, 'hub-' + readerName(name) + '.json')));
       if (process.stdout.isTTY) {
         console.log('Atlas уже настроен · ' + JSON.stringify(directory));
         console.log('Проверка — ./atlas doctor. Дополнительные компоненты — ./atlas --help.');
+        if (pendingReaders.length) console.log('Доступные профили для ./atlas --hub-reader --reader-name NAME · ' + pendingReaders.join(', '));
         if (!reader && choices.readerFiles) console.log('Для просмотра настроек чтения Hub запустите мастер с --hub-reader.');
         return;
       }
-      return { mode: 'existing', directory, reader, next: !reader && choices.readerFiles
+      return { mode: 'existing', directory, reader, pendingReaders, next: pendingReaders.length
+        ? 'Add a named reader with --hub-reader --reader-name NAME --apply.' : !reader && choices.readerFiles
         ? 'Add the Hub client separately with --hub-reader --apply.' : 'Keep using your existing profile.' };
     }
     return guide(available, choices, (role, options) => prepare(role, options, available), preset);
   }
   if (installed && !positionals.length && values['hub-reader'] &&
-      Object.keys(values).every(key => ['hub-reader', 'hub-port', 'apply'].includes(key))) {
+      Object.keys(values).every(key => ['hub-reader', 'hub-port', 'reader-name', 'apply'].includes(key))) {
     const dir = lstatSync(directory);
     if (!dir.isDirectory() || dir.uid !== process.getuid() || (dir.mode & 0o077)) throw Error('Expected a private Atlas directory.');
-    const file = join(directory, 'hub-reader.json');
-    const data = json(readerConfig(values['hub-port']));
+    const filename = 'hub-' + readerName(values['reader-name']) + '.json';
+    const file = join(directory, filename);
+    const data = json(readerConfig(values['hub-port'], values['reader-name']));
     const existing = lstatSync(file, { throwIfNoEntry: false });
-    if (existing && (!existing.isFile() || readFileSync(file, 'utf8') !== data)) throw Error('Existing Hub settings differ. No files replaced.');
+    if (existing && json(preparedReader(directory, values['reader-name'])) !== data) throw Error('Existing Hub settings differ. No files replaced.');
     if (values.apply && !existing) writeFileSync(file, data, { flag: 'wx', mode: 0o600 });
-    return { mode: values.apply ? 'prepared' : 'preview', directory, files: ['hub-reader.json'], next: 'Register the reader in your MCP client.' };
+    return { mode: values.apply ? 'prepared' : 'preview', directory, files: [filename], next: 'Register the reader in your MCP client.' };
   }
   if (positionals.length > 1) throw Error(usage);
   if (preset) {
@@ -223,7 +228,7 @@ exec '${node}' "$HOME/.config/road-map-journal/atlas/rmj.mjs" --hermes
 
 function prepare(role, values, available) {
   if (!Object.hasOwn(roles, role) || (role !== 'employee' && values.machine !== undefined) ||
-      (values['hub-port'] !== undefined && !values['hub-reader']) ||
+      ((values['hub-port'] !== undefined || values['reader-name'] !== undefined) && !values['hub-reader']) ||
       (values.host !== undefined && !Object.hasOwn(wakeSources, values.host))) throw Error(usage);
   const goal = values.goal ?? '';
   if (goal.length > 240 || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(goal)) throw Error('The goal must fit on one line of up to 240 characters.');
@@ -240,7 +245,7 @@ function prepare(role, values, available) {
     : level === 'suggest' && role !== 'assistant' ? 'Suggest the next step. Wait for approval before taking action.' : roles[role];
   const files = { 'local.json': json(config), 'profile.md': '# Atlas · ' + role + ' · v1\n\n' + summary + '\n' };
   if (goal.trim()) files['profile.md'] += '\n' + goal.trim() + '\n';
-  if (values['hub-reader']) files['hub-reader.json'] = json(readerConfig(values['hub-port']));
+  if (values['hub-reader']) files['hub-' + readerName(values['reader-name']) + '.json'] = json(readerConfig(values['hub-port'], values['reader-name']));
   const trigger = triggerFiles(source);
   Object.assign(files, trigger.files);
   let next = trigger.next;
@@ -279,7 +284,7 @@ function prepare(role, values, available) {
       } finally { rmSync(stage, { recursive: true, force: true }); }
     }
   }
-  const firstTask = values['hub-reader'] ? 'Use reader to draft today’s agreements from one chosen chat. Show the draft here.'
+  const firstTask = values['hub-reader'] ? 'Check the operations available to the selected Hub reader before using it.'
     : roots.length ? 'Read the selected RMJ board and suggest one next step.' : 'Describe a goal and ask for a short plan.';
   return { mode: values.apply ? 'prepared' : 'preview', role, host, source, available, existingTimers, directory,
     roadctl: install ? 'install' : 'reuse', launcher: launcher.action === 'install' ? 'install' : 'reuse', hint: launcher.hint,

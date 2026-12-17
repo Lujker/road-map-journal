@@ -194,7 +194,11 @@ a checkout successfully, retry with `./atlas hub DIR --apply`.
 
 Start Hub separately with `scripts/start-unix.sh` from that checkout.
 Use the private `reader` profile. For [manual MAX reply review](hub-workflows.md#проверка-ответа-в-max),
-choose one private MAX dialog on a fresh profile. The following instructions cover Telegram.
+choose one private MAX dialog. To use [several chats in parallel](hub-workflows.md#несколько-диалогов-в-одной-установке),
+create one named profile per chat with `--name NAME --chat-id ID` in Hub.
+Use `--reader-name NAME` with Atlas setup, `connect HOST --reader`, `reply`
+and `draft`. Without a name, Atlas uses the original reader. The following
+instructions cover the default Telegram profile.
 From the Hub checkout, after connecting the intended Telegram account,
 run `.venv/bin/python profile_catalog.py telegram --chat-id -123` once if no profiles exist.
 Use the actual connector name and the exact signed Telegram chat ID. Check
@@ -209,7 +213,7 @@ profile. The default port is 18880. Use `--hub-port PORT` for another local
 port. The required files are `~/.local/bin/social-mcp-hub-bridge` and
 `~/.config/social-mcp-hub/reader-token` (private and owned by this user).
 Discovery checks their presence and metadata only. If the installer kept an
-older bridge, check it supports `--reader` before registration.
+older bridge, check it supports `--reader` and named endpoints before registration.
 
 Use the command, arguments and both environment variables from
 `~/.config/road-map-journal/atlas/hub-reader.json` as one stdio MCP server

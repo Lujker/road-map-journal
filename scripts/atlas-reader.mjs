@@ -3,9 +3,8 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { homedir } from 'node:os';
-import { isDeepStrictEqual } from 'node:util';
 import { allows, validateBehavior } from '../examples/observe/rmj.mjs';
-import { readerConfig } from './atlas-onboarding.mjs';
+import { preparedReader } from './atlas-onboarding.mjs';
 import { parseHours, withinHours } from './roadctl.mjs';
 
 const directory = join(homedir(), '.config/road-map-journal/atlas');
@@ -22,11 +21,8 @@ export async function readingAllowed(routine = false) {
     withinHours(workHours, now, { overnight: true });
 }
 
-function callReader(tool, args) {
-  const saved = json(join(directory, 'hub-reader.json'));
-  const client = readerConfig(new URL(saved.env.SOCIAL_MCP_URL).port || '80');
-  if (!isDeepStrictEqual(saved, client))
-    throw Error('Invalid reader');
+function callReader(tool, args, name) {
+  const client = preparedReader(directory, name);
   const input = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'call',
     arguments: { id: 'tool:' + tool, arguments: args } } });
   const result = JSON.parse(execFileSync(client.command, client.args, {
@@ -41,9 +37,9 @@ function callReader(tool, args) {
 
 export const maxId = value => typeof value === 'string' && /^[1-9][0-9]{0,18}$/.test(value) && BigInt(value) < 2n ** 63n;
 
-export function readMaxWindow(target, id) {
+export function readMaxWindow(target, id, name) {
   if (!/^max(?:_[a-zA-Z0-9_]+)?$/.test(target) || !maxId(id)) throw Error('Invalid MAX request');
-  const page = callReader(target + '-reply_window', { message_id: id });
+  const page = callReader(target + '-reply_window', { message_id: id }, name);
   if (page.original_outgoing_id !== id || page.complete !== false ||
       !Number.isSafeInteger(page.sent_ms) || page.sent_ms <= 0 || page.events.length >= 50)
     throw Error('Invalid MAX window');
@@ -59,9 +55,9 @@ export function readMaxWindow(target, id) {
   return page;
 }
 
-export function readPage(target, cursor) {
+export function readPage(target, cursor, name) {
   if (!/^telegram(?:_[a-zA-Z0-9_]+)?$/.test(target)) throw Error('Invalid reader');
-  const page = callReader(target + '-chat_events', { after_id: cursor, limit: 50 });
+  const page = callReader(target + '-chat_events', { after_id: cursor, limit: 50 }, name);
   const { events, last_outgoing_id: outgoing, next_after_id: next } = page;
   if (page.after_id !== (cursor ?? null) || !position(next) || next < (cursor ?? 0) ||
       (outgoing !== null && (!position(outgoing) || outgoing <= (cursor ?? 0) || outgoing > next)))

@@ -1,17 +1,18 @@
 // One local acknowledgement template. Only the scoped Hub reader is reachable.
+import { parseArgs } from 'node:util';
+import { readerName } from './atlas-onboarding.mjs';
 import { position, readingAllowed, readPage } from './atlas-reader.mjs';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { acquireLock, stateDir } from './roadctl/state.mjs';
 
-const file = join(stateDir(), 'atlas-draft.json');
 const json = path => JSON.parse(readFileSync(path, 'utf8'));
 
 // Re-read the same window before a human reviews a draft. Keep no conversation text.
 const digest = page => createHash('sha256').update(JSON.stringify([page.source, page.events])).digest('hex');
 
-async function run([action, target, ...rest], template) {
+async function run([action, target, ...rest], template, file, name) {
   const bind = action === 'bind';
   const verify = action === 'verify';
   const needsArgument = bind || verify;
@@ -28,7 +29,7 @@ async function run([action, target, ...rest], template) {
   } else if (bind || action === 'resume') {
     if (!bind && !state.paused) throw Error('Already running');
     // Explicit start and resume ignore history, including messages received during the pause.
-    const page = readPage(state.target);
+    const page = readPage(state.target, undefined, name);
     if (!bind && page.source !== state.source) throw Error('Binding changed');
     Object.assign(state, { source: page.source, cursor: page.next_after_id, paused: false });
     result = 'ready';
@@ -37,7 +38,7 @@ async function run([action, target, ...rest], template) {
       return { status: 'stale' };
     if (state.paused) return { status: 'paused' };
     if (!await readingAllowed()) return { status: 'deferred' };
-    const page = readPage(state.target, verify ? state.proof.after : state.cursor);
+    const page = readPage(state.target, verify ? state.proof.after : state.cursor, name);
     if (page.source !== state.source) throw Error('Binding changed');
     if (verify) {
       if (page.last_outgoing_id === null && page.next_after_id === state.lastDraftId &&
@@ -64,12 +65,14 @@ async function run([action, target, ...rest], template) {
 }
 
 try {
-  const args = process.argv.slice(2);
+  const { values, positionals: args } = parseArgs({ options: { 'reader-name': { type: 'string' } }, allowPositionals: true });
+  const name = values['reader-name'];
+  const file = join(stateDir(), name === undefined ? 'atlas-draft.json' : 'atlas-draft-' + readerName(name) + '.json');
   if (args[0] === 'bind' && process.stdin.isTTY) throw Error('Provide template via stdin');
   const template = args[0] === 'bind' ? readFileSync(0, 'utf8').trim() : undefined;
   const lock = acquireLock(file + '.lock', { strict: true, staleMs: 60000, waitMs: 2000 });
   if (!lock.ok) throw Error('Busy');
-  try { console.log(JSON.stringify(await run(args, template))); }
+  try { console.log(JSON.stringify(await run(args, template, file, name))); }
   finally { lock.release(); }
 } catch {
   console.error('Check the draft binding, Atlas profile and scoped reader. Use bind TELEGRAM_CONNECTOR < template, check, verify ID, status, pause or resume.');

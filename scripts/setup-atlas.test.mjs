@@ -205,6 +205,39 @@ test('reader is explicit and never falls back to general Hub access', t => {
   assert.equal(readFileSync(file, 'utf8'), text);
 });
 
+test('named readers are opt-in, bound to separate keys and included in maintenance', t => {
+  const f = fixture(t);
+  if (!f) return;
+  const config = join(f.home, '.config/social-mcp-hub');
+  mkdirSync(config, { recursive: true });
+  writeFileSync(join(f.bin, 'social-mcp-hub-bridge'), '#!/usr/bin/env node\n', { mode: 0o700 });
+  const key = join(config, 'reader-sales-token');
+  writeFileSync(key, 's'.repeat(40), { mode: 0o600 });
+  symlinkSync(key, join(config, 'reader-other-token'));
+  assert.deepEqual(f.plan('--discover').readerNames, ['sales']);
+  assert.equal(f.setup('--reader-name', 'sales', '--apply').status, 1);
+  assert.equal(f.setup('--hub-reader', '--reader-name', '../sales', '--apply').status, 1);
+  const setup = f.guide('1\n\n\n\nreader-sales\ny\n');
+  assert.equal(setup.status, 0, setup.stderr);
+  assert.equal(existsSync(join(f.dir, 'hub-reader.json')), false);
+  assert.deepEqual(f.plan('--doctor').readers, ['reader-sales']);
+  assert.equal(f.plan('--doctor').reader, false);
+  const file = join(f.dir, 'hub-reader-sales.json');
+  chmodSync(file, 0o644);
+  assert.equal(f.setup('--hub-reader', '--reader-name', 'sales', '--apply').status, 1);
+  chmodSync(file, 0o600);
+  assert.equal(f.plan('--hub-reader', '--reader-name', 'sales', '--apply').mode, 'prepared');
+  const prepared = JSON.parse(readFileSync(file, 'utf8'));
+  assert.equal(prepared.env.SOCIAL_MCP_TOKEN_FILE, key);
+  assert.equal(prepared.env.SOCIAL_MCP_URL, 'http://127.0.0.1:18880/profiles/reader-sales/mcp');
+  assert.equal(f.setup('--hub-reader', '--reader-name', 'other', '--apply').status, 1);
+  assert.equal(f.plan('--remove').action, 'remove');
+  prepared.env.SOCIAL_MCP_URL = 'http://127.0.0.1:18880/profiles/reader/mcp';
+  writeFileSync(file, JSON.stringify(prepared));
+  assert.equal(f.setup('--doctor').status, 1);
+  assert.equal(f.setup('--hub-reader', '--reader-name', 'sales', '--apply').status, 1);
+});
+
 test('adding a reader later preserves a personalized employee profile and its wake source', t => {
   const f = fixture(t);
   if (!f) return;

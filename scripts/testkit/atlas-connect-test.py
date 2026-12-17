@@ -135,12 +135,28 @@ class Connect(unittest.TestCase):
                 self.call(host, '--apply')
                 initial = path.read_bytes()
                 self.call(host, '--reader', '--apply')
+                default = path.read_bytes()
+                named = ('--reader', '--reader-name', 'sales')
+                self.assertEqual(self.call(host, *named, '--apply')['server'], 'atlas-reader-sales')
+                with self.assertRaises(SystemExit):
+                    self.call(host, '--reader', '--undo', '--apply')
+                self.call(host, *named, '--undo', '--apply')
+                self.assertEqual(path.read_bytes(), default)
                 with self.assertRaises(SystemExit):
                     self.call(host, '--undo', '--apply')
                 self.call(host, '--reader', '--undo', '--apply')
                 self.assertEqual(path.read_bytes(), initial)
                 self.call(host, '--undo', '--apply')
                 self.assertFalse(path.exists())
+
+    def test_named_reader_first_does_not_block_shorter_names(self):
+        for host in cli.CLIENTS:
+            with self.subTest(host=host):
+                for suffix in ('sales-west', 'sales', ''):
+                    flags = ['--reader-name', suffix] if suffix else []
+                    self.assertEqual(self.call(host, '--reader', *flags, '--apply')['action'], 'add')
+        with self.assertRaises(SystemExit):
+            cli.edit('dsh', '- insert: [{id: mcp-atlas-reader}]', 'atlas-reader', self.entry)
 
     def test_openclaw_restricted_tools_and_undo(self):
         path = cli.HOME / cli.CLIENTS['openclaw'][0]

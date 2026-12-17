@@ -1,4 +1,5 @@
-import { lstatSync, realpathSync } from 'node:fs';
+import { isDeepStrictEqual } from 'node:util';
+import { lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -9,7 +10,22 @@ export const wakeSources = { openclaw: 'native', hermes: 'hermes', codex: 'timer
 
 const home = homedir();
 const bridge = join(home, '.local/bin/social-mcp-hub-bridge');
-const key = join(home, '.config/social-mcp-hub/reader-token');
+
+export function readerName(name) {
+  if (name === undefined) return 'reader';
+  if (!/^[a-z][a-z0-9-]{0,23}$/.test(name)) throw Error('Invalid Hub reader name');
+  return 'reader-' + name;
+}
+
+export function preparedReader(directory, name) {
+  const file = join(directory, 'hub-' + readerName(name) + '.json');
+  const stat = regular(file);
+  if (!stat || stat.uid !== process.getuid() || stat.nlink !== 1 || stat.mode & 0o077) throw Error('Invalid reader file');
+  const saved = JSON.parse(readFileSync(file, 'utf8'));
+  const client = readerConfig(new URL(saved.env.SOCIAL_MCP_URL).port || '80', name);
+  if (!isDeepStrictEqual(saved, client)) throw Error('Invalid reader settings');
+  return client;
+}
 
 function regular(path) {
   try {
@@ -18,13 +34,15 @@ function regular(path) {
   } catch { /* Optional local component. */ }
 }
 
-export function readerConfig(port = '18880') {
+export function readerConfig(port = '18880', name) {
+  const profile = readerName(name);
+  const key = join(home, '.config/social-mcp-hub', profile + '-token');
   if (!/^[1-9]\d{0,4}$/.test(port) || Number(port) > 65535) throw Error('Invalid Hub port');
   const token = regular(key);
-  if (!regular(bridge)?.size || !token || token.uid !== process.getuid() || (token.mode & 0o077) || token.size < 32)
+  if (!regular(bridge)?.size || !token || token.nlink !== 1 || token.uid !== process.getuid() || (token.mode & 0o077) || token.size < 32)
     throw Error('Install the local Hub bridge and a private reader-token first.');
   return { command: process.execPath, args: [bridge, '--reader'], env: {
-    SOCIAL_MCP_TOKEN_FILE: key, SOCIAL_MCP_URL: 'http://127.0.0.1:' + port + '/profiles/reader/mcp',
+    SOCIAL_MCP_TOKEN_FILE: key, SOCIAL_MCP_URL: 'http://127.0.0.1:' + port + '/profiles/' + profile + '/mcp',
   } };
 }
 
@@ -45,7 +63,19 @@ export function discover() {
   }
   let readerFiles = false;
   try { readerFiles = Boolean(readerConfig()); } catch { /* Reader is optional. */ }
-  return { projects, readerFiles };
+  const readerNames = [];
+  const hub = join(home, '.config/social-mcp-hub');
+  try {
+    if (realpathSync(hub) === hub) for (const file of readdirSync(hub).sort()) {
+      const match = /^reader-([a-z][a-z0-9-]{0,23})-token$/.exec(file);
+      if (!match) continue;
+      try {
+        readerConfig(undefined, match[1]);
+        readerNames.push(match[1]);
+      } catch { /* Ignore unprepared profiles. */ }
+    }
+  } catch { /* Hub is optional. */ }
+  return { projects, readerFiles, readerNames };
 }
 
 export async function guide(available, choices, prepare, preset) {
@@ -108,7 +138,15 @@ export async function guide(available, choices, prepare, preset) {
     if (custom && values.level !== 'manual')
       values['quiet-hours'] = await hours('Тишина для оповещений Atlas Control, например daily 22:00-08:00', preset?.quietHours);
     values.goal = await ask('Главная цель одной строкой, без секретов [Enter — пропустить]');
-    if (readerFiles) values['hub-reader'] = /^(да|yes|y)$/i.test(await ask('Подключить Hub reader? Проверьте права в Hub, профиль может видеть все чаты аккаунта. [да/нет, Enter — нет]'));
+    if (choices.readerNames?.length) {
+      const profiles = [...(readerFiles ? ['reader'] : []), ...choices.readerNames.map(readerName)];
+      const profile = await ask('Профиль Hub (' + profiles.join(', ') + '). Проверьте права в Hub. [Enter — пропустить]');
+      if (profile) {
+        if (!profiles.includes(profile)) throw Error('Choose a listed reader profile.');
+        values['hub-reader'] = true;
+        if (profile !== 'reader') values['reader-name'] = profile.slice(7);
+      }
+    } else if (readerFiles) values['hub-reader'] = /^(да|yes|y)$/i.test(await ask('Подключить Hub reader? Проверьте права в Hub, профиль может видеть все чаты аккаунта. [да/нет, Enter — нет]'));
     const plan = prepare(name, values);
     const { behavior, projects: selectedProjects, machine, workspace } = plan.config;
     const initiative = { manual: 'по запросу', suggest: 'предлагать', authorized: 'выполнять разрешённое' };
@@ -131,7 +169,7 @@ export async function guide(available, choices, prepare, preset) {
     console.log('Файлы готовы. Откройте profile.md в своей агентной оболочке.');
     if (scheduled) console.log('Мастер не менял расписание. Перед активацией проверьте прежние запуски.');
     if (plan.source === 'hermes') console.log('Для Hermes используйте atlas-rmj.sh в задании cron с --no-agent.');
-    if (values['hub-reader']) console.log('После подключения reader попросите сводку договорённостей из одного чата.');
+    if (values['hub-reader']) console.log('Проверьте доступные операции профиля ' + readerName(values['reader-name']) + ' в выбранной оболочке.');
     else if (workspace) console.log('Первое поручение — изучи доску RMJ и предложи один следующий шаг.');
     else console.log('Первое поручение — помоги составить короткий план по моей цели.');
   } finally { input.close(); }

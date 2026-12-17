@@ -163,7 +163,7 @@ function watcher(values) {
 
 async function main() {
   const { values } = parseArgs({ options: {
-    status: { type: 'boolean' }, max: { type: 'string' }, routine: { type: 'boolean' }, reader: { type: 'boolean' }, days: { type: 'string' }, telegram: { type: 'string' }, message: { type: 'string' },
+    'reader-name': { type: 'string' }, status: { type: 'boolean' }, max: { type: 'string' }, routine: { type: 'boolean' }, reader: { type: 'boolean' }, days: { type: 'string' }, telegram: { type: 'string' }, message: { type: 'string' },
     board: { type: 'string' }, assignment: { type: 'string' }, link: { type: 'string' }, record: { type: 'boolean' },
   } });
   if (values.status && Object.keys(values).some(key => !['status', 'board', 'assignment', 'reader'].includes(key)))
@@ -181,16 +181,16 @@ async function main() {
     if (values.telegram !== undefined || values.record || !maxId(id) || (values.link && values.message !== undefined))
       throw Error('Use --max CONNECTOR with --link or --message, manual review only.');
     try {
-      if (await readingAllowed(values.routine)) snapshot = { max: true, page: readMaxWindow(values.max, id), id, days: values.days };
+      if (await readingAllowed(values.routine)) snapshot = { max: true, page: readMaxWindow(values.max, id, values['reader-name']), id, days: values.days };
     } catch { throw Error('Cannot verify the MAX dialog and original. Review manually.'); }
     if (!snapshot) return finish({ status: 'deferred', changed: false });
-  } else if (values.reader || values.telegram !== undefined || values.message !== undefined || values.days !== undefined) {
+  } else if (values.reader || values['reader-name'] !== undefined || values.telegram !== undefined || values.message !== undefined || values.days !== undefined) {
     const raw = values.link ?? values.message;
     const id = Number(raw);
     if (!values.telegram || !position(id) || !id || String(id) !== raw || (values.link && values.message !== undefined))
       throw Error('Use --telegram CONNECTOR with --link MESSAGE_ID or --message MESSAGE_ID [--record].');
     try {
-      if (await readingAllowed(values.routine)) snapshot = { page: readPage(values.telegram, id - 1), id, days: values.days };
+      if (await readingAllowed(values.routine)) snapshot = { page: readPage(values.telegram, id - 1, values['reader-name']), id, days: values.days };
     } catch { throw Error('Check the Atlas profile and scoped Hub reader.'); }
     if (!snapshot) return finish({ status: 'deferred', changed: false });
   } else {

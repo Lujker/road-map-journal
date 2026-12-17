@@ -25,14 +25,15 @@ def require(condition, message):
         raise SystemExit(message)
 
 
-def server(reader):
+def server(reader, reader_name=None):
     check = subprocess.run(['node', str(Path(__file__).with_name('setup-atlas.mjs')), '--doctor'],
                            capture_output=True, timeout=30)
-    key = 'reader' if reader else 'mcp'
-    require(check.returncode == 0 and json.loads(check.stdout).get(key),
+    report = json.loads(check.stdout) if check.returncode == 0 else {}
+    profile = 'reader-' + reader_name if reader_name else 'reader'
+    require(profile in report.get('readers', []) if reader else report.get('mcp'),
             'Check ./atlas doctor and prepare the selected component first.')
     if reader:
-        return json.loads((ATLAS / 'hub-reader.json').read_bytes())
+        return json.loads((ATLAS / ('hub-' + profile + '.json')).read_bytes())
     return {'command': str(HOME / '.local/bin/atlas-rmj-mcp')}
 
 
@@ -117,7 +118,9 @@ def edit(host, text, name, entry, tools=None):
     doc = load(text)
     if host == 'dsh':
         items = [] if doc is None else doc
-        require(isinstance(items, list) and name not in text, 'Check existing DSH patches.')
+        duplicate = any(isinstance(t, yaml.tokens.ScalarToken) and t.value in (name, 'mcp-' + name)
+                        for t in yaml.scan(text, Loader=StrictLoader))
+        require(isinstance(items, list) and not duplicate, 'Check existing DSH patches.')
         result = prefix + addition
         expected = items + [patch]
     else:
@@ -173,10 +176,14 @@ def main():
     selection.add_argument('--reader', action='store_true')
     selection.add_argument('--list-extensions', action='store_true')
     selection.add_argument('--extension', metavar='NAME', help='Use your trusted ~/.local/bin/NAME-mcp launcher')
+    parser.add_argument('--reader-name', help='Select a prepared chat reader with --reader')
     parser.add_argument('--tool', action='append', default=[], help='Allowed OpenClaw tool name (repeatable)')
     for flag in ['undo', 'apply']:
         parser.add_argument('--' + flag, action='store_true')
     args = parser.parse_args()
+    if args.reader_name is not None:
+        require(args.reader and re.fullmatch(r'[a-z][a-z0-9-]{0,23}', args.reader_name),
+                'Use --reader-name NAME with --reader and a valid profile name.')
     if args.list_extensions:
         require(not (args.tool or args.undo or args.apply), 'List extensions without other flags.')
         directory = HOME / '.local/bin'
@@ -201,6 +208,8 @@ def main():
         expected = path if key.endswith('_PATH') else path.parent
         require(not os.environ.get(key) or Path(os.environ[key]) == expected, 'Review custom client paths manually.')
     name = 'atlas-reader' if args.reader else 'atlas-rmj'
+    if args.reader_name:
+        name += '-' + args.reader_name
     require(not args.tool or (args.host == 'openclaw' and args.extension and not args.undo),
             '--tool applies only when connecting an OpenClaw extension.')
     if args.extension is not None:
@@ -211,9 +220,9 @@ def main():
             require(args.tool and len(set(args.tool)) == len(args.tool) and
                     all(re.fullmatch(r'[A-Za-z0-9_-]{1,64}', t) for t in args.tool),
                     'List each permitted OpenClaw tool once with --tool NAME.')
-    tools = args.tool or OPENCLAW_TOOLS.get(name)
+    tools = args.tool or OPENCLAW_TOOLS.get('atlas-reader' if args.reader else name)
     if not args.undo:
-        entry = extension_server(args.extension) if args.extension else server(args.reader)
+        entry = extension_server(args.extension) if args.extension else server(args.reader, args.reader_name)
     backup = ATLAS / (args.host + '.bak-' + name)
     if path.parent.exists():
         parent = path.parent.stat()

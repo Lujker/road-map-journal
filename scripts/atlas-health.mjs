@@ -1,13 +1,12 @@
 // Inspect local files only. A healthy installation says nothing about a live login or scheduler.
-import { lstatSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { lstatSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
-import { isDeepStrictEqual } from 'node:util';
 import { inspectMcp } from './atlas-mcp.mjs';
 import { parseHours } from './roadctl.mjs';
 import { fingerprint, readInstalledJson } from './roadctl/fingerprint.mjs';
 import { launcherTarget } from './roadctl/doctor-checks.mjs';
 import { launcherContent, syncRoadctl } from './update-installed.mjs';
-import { readerConfig } from './atlas-onboarding.mjs';
+import { preparedReader } from './atlas-onboarding.mjs';
 import { validateBehavior } from '../examples/observe/rmj.mjs';
 
 const stat = path => lstatSync(path, { throwIfNoEntry: false });
@@ -81,16 +80,16 @@ export function inspectAtlas(options) {
   else if (!stat(launcher).isFile() || !(stat(launcher).mode & 0o111) || launcherTarget(launcher, home) !== helper)
     problems.push('Check the existing roadctl launcher.');
 
-  const client = join(directory, 'hub-reader.json');
-  const reader = Boolean(stat(client));
-  if (reader) {
+  const readers = [];
+  for (const file of readdirSync(directory).sort()) {
+    const match = /^hub-reader(?:-(.*))?\.json$/.exec(file);
+    if (!match) continue;
     try {
-      if (!privateFile(client)) throw Error();
-      const saved = JSON.parse(text(client));
-      const port = new URL(saved.env.SOCIAL_MCP_URL).port || '80';
-      if (!isDeepStrictEqual(saved, readerConfig(port))) throw Error();
-    } catch { problems.push('Check Hub reader settings, bridge and private reader-token.'); }
+      preparedReader(directory, match[1]);
+      readers.push(file.slice(4, -5));
+    } catch { problems.push('Check Hub reader settings, bridge and private reader-token for ' + file); }
   }
+  const reader = readers.includes('reader');
   let mcp = false;
   try { mcp = inspectMcp(upgrade); }
   catch { problems.push('Review the MCP installation with ./atlas mcp --project NAME.'); }
@@ -99,7 +98,7 @@ export function inspectAtlas(options) {
     for (const { path, data, mode } of pending) writeFileSync(path, data, { mode, flag: 'wx' });
     return { ...inspectAtlas({ ...options, apply: false }), restored: missing };
   }
-  return { ok: !problems.length && !missing.length, source, reader, mcp, problems, warnings, missing,
+  return { ok: !problems.length && !missing.length, source, reader, readers, mcp, problems, warnings, missing,
     next: problems.length ? 'Resolve the reported issues first.' : missing.length ? 'Review ./atlas repair before ./atlas repair --apply.'
       : 'Files checked. Confirm activation separately in the selected host.' };
 }
