@@ -120,7 +120,13 @@ export async function startAssignment(db, config, project, id, guard, run = invo
   return `Проверь поручение RMJ ${project} · ${id} и журнал запусков. Успех не подтверждён.`;
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) await wake(local(), process.argv[2] === '--hermes' ? 'hermes' : 'timer');
+// OpenClaw loads the plugin with require(), so its import graph must stay synchronous.
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+  wake(local(), process.argv[2] === '--hermes' ? 'hermes' : 'timer').catch(error => {
+    console.error(error.message);
+    process.exitCode = 1;
+  });
+}
 
 // Standalone OpenClaw entry for schedules only. Atlas Control imports registerWake directly.
 export default {

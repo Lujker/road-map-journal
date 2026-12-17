@@ -108,7 +108,7 @@ export async function guide(available, choices, prepare, preset) {
     if (custom && values.level !== 'manual')
       values['quiet-hours'] = await hours('Тишина для оповещений Atlas Control, например daily 22:00-08:00', preset?.quietHours);
     values.goal = await ask('Главная цель одной строкой, без секретов [Enter — пропустить]');
-    if (readerFiles) values['hub-reader'] = /^(да|yes|y)$/i.test(await ask('Подготовить чтение всех чатов аккаунта Hub reader? [да/нет, Enter — нет]'));
+    if (readerFiles) values['hub-reader'] = /^(да|yes|y)$/i.test(await ask('Подключить Hub reader? Проверьте права в Hub, профиль может видеть все чаты аккаунта. [да/нет, Enter — нет]'));
     const plan = prepare(name, values);
     const { behavior, projects: selectedProjects, machine, workspace } = plan.config;
     const initiative = { manual: 'по запросу', suggest: 'предлагать', authorized: 'выполнять разрешённое' };

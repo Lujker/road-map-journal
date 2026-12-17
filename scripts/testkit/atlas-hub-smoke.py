@@ -10,9 +10,10 @@ import tempfile
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-hub_dir = Path(sys.argv[1]) if len(sys.argv) == 2 else None
+scoped = sys.argv[2:] == ['--scoped']
+hub_dir = Path(sys.argv[1]) if len(sys.argv) == 2 or scoped else None
 if not hub_dir or not hub_dir.is_absolute() or not (hub_dir / 'gateway.py').is_file():
-    sys.exit('Usage: python scripts/testkit/atlas-hub-smoke.py /absolute/path/to/social-mcp-hub')
+    sys.exit('Usage: python scripts/testkit/atlas-hub-smoke.py /absolute/path/to/social-mcp-hub [--scoped]')
 sys.path.insert(0, str(hub_dir))
 from aiohttp.test_utils import TestServer
 from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool
@@ -27,7 +28,7 @@ async def main():
         config.mkdir(parents=True)
         settings = {'servers': {'telegram': {}}, 'accounts': {'telegram': 'synthetic'}}
         (config / 'gateway.json').write_text(json.dumps(settings))
-        create_reader(config, 'telegram')
+        create_reader(config, 'telegram', **({'chat_id': -123} if scoped else {}))
         bridge = home / '.local/bin/social-mcp-hub-bridge'
         bridge.parent.mkdir(parents=True)
         shutil.copyfile(hub_dir / 'scripts/social-mcp-hub-bridge.mjs', bridge)
@@ -39,7 +40,11 @@ async def main():
                 Tool(name='send_message', inputSchema={'type': 'object'})])),
             call_tool=AsyncMock(return_value=CallToolResult(content=[
                 TextContent(type='text', text='Synthetic assignment: prepare a report tomorrow')])))
-        accounts = SimpleNamespace(lock=asyncio.Lock(), settings=settings)
+        if scoped:
+            session.tool_names.add('social_chat_page')
+            session.call_tool.return_value = CallToolResult(content=[], structuredContent={
+                'chat_id': -123, 'messages': [{'id': 1, 'out': False, 'time': 42, 'text': 'Synthetic assignment'}]})
+        accounts = SimpleNamespace(lock=asyncio.Lock(), settings=settings, core=True)
 
         def server(port=None):
             gateway = Gateway('g' * 40, {'telegram': session}, accounts, profile_dir=config,
@@ -85,9 +90,16 @@ async def main():
                     assert data(await call('search', query='daily'))[0]['id'] == 'skill:daily'
                     assert data(await call('describe', id='skill:daily'))['instructions']
                     key = data(await call('search', query='history'))[0]['id']
-                    assert key == 'tool:telegram-get_messages'
-                    assert data(await call('describe', id=key))['name'] == 'telegram-get_messages'
-                    result = await call('call', id=key, arguments={'chat_id': 1})
+                    expected = 'telegram-chat_events' if scoped else 'telegram-get_messages'
+                    assert key == 'tool:' + expected
+                    assert data(await call('describe', id=key))['name'] == expected
+                    if scoped:
+                        denied = await call('call', id=key, arguments={'chat_id': -124})
+                        assert denied['error']['code'] == -32602
+                    result = await call('call', id=key, arguments={} if scoped else {'chat_id': 1})
+                    if scoped:
+                        assert data(result)['next_after_id'] == 1
+                        assert data(result)['events'][0]['id'] == '1'
                     assert 'Synthetic assignment' in result['result']['content'][0]['text']
                     assert data(await call('search', query='send')) == []
                     denied = await call('call', id='tool:telegram-send_message', arguments={'chat_id': 'me', 'message': 'draft'})
@@ -96,19 +108,23 @@ async def main():
                     proc.stdin.close()
                     await asyncio.wait_for(proc.wait(), 10)
                 assert proc.returncode == 0
+                return data(result) if scoped else result['result']
 
-            await exercise()
+            page = await exercise()
             await first.close()
             second = server(port)
             await second.start_server()
             try:
-                await exercise()
+                assert await exercise() == page
             finally:
                 await second.close()
             assert await register('--undo') == 'undo'
             assert not settings.exists()
             assert session.call_tool.await_count == 2
-            session.call_tool.assert_any_await('get_messages', {'chat_id': 1})
+            if scoped:
+                session.call_tool.assert_any_await('social_chat_page', {'chat_id': -123})
+            else:
+                session.call_tool.assert_any_await('get_messages', {'chat_id': 1})
             print('Atlas Hub reader smoke passed, including gateway restart')
         finally:
             await first.close()

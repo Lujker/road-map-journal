@@ -209,6 +209,6 @@ After the pilot, a host application can expose the same operations in a web tab 
 
 ## Queue
 
-Start with reversible P7.1 staging. Keep P5.65 feedback separate. P5.18 remains paused until its separate owner decision. No automatic launch is queued. P1.1 collects owner feedback and P4.6 awaits the launcher decision.
+P7.1 staging and the P7.2 lost-receipt exercise are ready for review. Keep the live plugin unchanged pending worker configuration and cutover. Continue with the P7.3 draft-only scenario. Keep P5.65 feedback separate. P5.18 remains paused until its separate owner decision. No automatic launch is queued. P1.1 collects owner feedback and P4.6 awaits the launcher decision.
 
 **Stage 2 history.** Stage 2 was approved by the owner on 2026-11-14 together with acceptance of stages 0–1 (P5.1, P5.5, P5.10, P5.13, P5.14) and 2.0 (P5.28); P5.16, P5.9, line A step P5.2 and line B step P5.15 were accepted on 2026-11-16 (P5.2 criterion on shared attempt limits moved to P5.7); P5.7 (line A) and P5.33 (line B) followed on the same day; P5.3 also; P5.27 also; P5.23 also; P5.6 and the P5.34 early slice also, completing the implementation for stage 2. On 2026-11-27 the owner waived the live L2 scenario (P5.34 a13) and closed stage 2. The 2026-11-14 planning revision and early L2 slice, and the 2026-11-15 revision (always-on comparison), do not start development or authorize model runs.

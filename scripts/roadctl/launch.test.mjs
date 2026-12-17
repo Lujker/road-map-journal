@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { FAKES_SKIP, installFakes, readCalls } from '../testkit/fakes.mjs';
 import { wallClock } from '../testkit/time.mjs';
 import { doctorJsonProblems } from '../testkit/doctor-schema.mjs';
@@ -189,6 +189,50 @@ test('assignment start checks ownership, takeover and one supervised start', FAK
   const item = json(cli('show', id));
   assert.equal(item.state, 'started');
   assert.deepEqual(item.runs.map(run => run.run_id), [result.run_id]);
+}));
+
+test('staged Atlas reconciles a lost receipt without restarting its assignment', FAKES_SKIP, withRig(r => {
+  sharedCard(r, 'a1');
+  const marker = path.join(r.dir, 'worker-input');
+  const stub = path.join(r.dir, 'assigned.cjs');
+  fs.writeFileSync(stub, `const fs=require('fs'); fs.appendFileSync(${JSON.stringify(marker)},fs.readFileSync(0)); require('child_process').execFileSync(process.execPath,[${JSON.stringify(SELF)},'report',${JSON.stringify(CARD)},'--board',${JSON.stringify(r.board)},'--as',${JSON.stringify(ME)},'--did','fixture']);`);
+  r.writeConductor({version:1,templates:{'claude-code':{argv:[process.execPath,stub]}},profiles:{worker:PROFILES.strong}});
+  const input = path.join(r.dir,'input.json');
+  fs.writeFileSync(input,JSON.stringify({outcome:'Export',executor:ME,completion:'CSV',cards:[CARD]}));
+  const cli = (...args) => r.roadctl(['assignment',...args,'--board',r.board]);
+  const {id} = json(cli('save',input,'--by','Owner'));
+  json(cli('accept',id,'--as',ME));
+  r.ok(['save','--board',r.board]);
+  const source = path.join(r.dir,'control'), root = path.join(r.dir,'my-app');
+  fs.mkdirSync(root); fs.mkdirSync(source);
+  fs.writeFileSync(path.join(source,'local.json'),JSON.stringify({workspace:r.ws,projects:{'my-app':{root,allowEdits:true,allowDevelop:true}}}),{mode:0o600});
+  fs.writeFileSync(path.join(source,'openclaw.plugin.json'),' {"id":"atlas-control"}');
+  const bin = path.join(r.dir,'.local/bin'); installFakes(bin);
+  fs.symlinkSync(path.join(r.dir,'config'),path.join(r.dir,'.config'));
+  const exports = Object.entries(r.env).filter(([k])=>k.startsWith('XDG_') || ['FAKE_LOG','ROADCTL_REGISTRY','ROADCTL_HOST','ROADCTL_NOW'].includes(k)).map(([k,v])=>'export '+k+'='+JSON.stringify(v)).join('\n');
+  fs.writeFileSync(path.join(bin,'roadctl'),'#!/bin/sh\n'+exports+'\n"$ROADCTL_NODE" "'+SELF+'" "$@" > "$HOME/receipt"\n',{mode:0o700});
+  const staged = json(spawnSync(process.execPath,[path.join(scripts,'atlas-control.mjs'),source,'my-app','worker','--stage'],{env:r.env,encoding:'utf8'}));
+  assert.equal(staged.profileFound,true);
+  const action = () => spawnSync(process.execPath,['--input-type=module','-e',`
+    import plugin from ${JSON.stringify(pathToFileURL(path.join(staged.candidate, 'index.mjs')).href)};
+    const config={channels:{telegram:{dmPolicy:'allowlist',groupPolicy:'disabled',allowFrom:['7']}},commands:{ownerAllowFrom:['telegram:7']}};
+    let command; plugin.register({runtime:{config:{current:()=>config}},registerTool(){},registerCommand(c){command=c;}});
+    console.log((await command.handler({channel:'telegram',senderId:'7',isAuthorizedSender:true,args:'start my-app ${id}',config})).text);
+  `],{env:r.env,encoding:'utf8'});
+  const first = action();
+  assert.equal(first.status,0,first.stderr);
+  assert.match(first.stdout,/Успех не подтверждён/);
+  const receipt = JSON.parse(fs.readFileSync(path.join(r.dir,'receipt'),'utf8'));
+  assert.equal(receipt.outcome,'ok');
+  const prompt=fs.readFileSync(marker,'utf8');
+  const item=json(cli('show',id));
+  assert.equal(item.state,'started');
+  assert.deepEqual(item.runs.map(run=>run.run_id),[receipt.run_id]);
+  const again = action();
+  assert.equal(again.status, 0, again.stderr);
+  assert.match(again.stdout,/Успех не подтверждён/);
+  assert.equal(fs.readFileSync(marker,'utf8'),prompt);
+  assert.deepEqual(json(cli('show',id)).runs.map(run=>run.run_id),[receipt.run_id]);
 }));
 
 const escalationCase = (changed) => withRig((r) => {

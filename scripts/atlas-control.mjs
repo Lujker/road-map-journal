@@ -3,7 +3,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { constants, copyFileSync, existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { createRequire } from 'node:module';
 import { pendingEdit, valid, validateBehavior } from '../examples/observe/rmj.mjs';
 import { findBoard, parseHours } from './roadctl.mjs';
 import { readConductor } from './roadctl/launch.mjs';
@@ -11,7 +11,7 @@ import { readConductor } from './roadctl/launch.mjs';
 const modules = 'index rmj jobs units limits worker runner glm edits review checkout worktree checks development parallel explore dsh deepseek accounting visual events notify profile journal journal-gate';
 const bundle = ['openclaw.plugin.json', ...modules.split(' ').map(name => name + '.mjs')];
 
-async function stage([source, project, profile, action, ...rest]) {
+function stage([source, project, profile, action, ...rest]) {
   if (!source || !valid(project) || !valid(profile) || (action !== undefined && action !== '--stage') || rest.length)
     throw Error('Usage: ./atlas control PLUGIN_DIR PROJECT PROFILE [--stage]');
   const dir = resolve(source);
@@ -56,7 +56,10 @@ async function stage([source, project, profile, action, ...rest]) {
     for (const name of bundle)
       copyFileSync(join(import.meta.dirname, '../examples/observe', name), join(candidate, name), constants.COPYFILE_EXCL);
     writeFileSync(join(candidate, 'local.json'), JSON.stringify(config, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
-    const plugin = await import(pathToFileURL(join(candidate, 'index.mjs')));
+    const { id, version } = JSON.parse(readFileSync(join(candidate, 'openclaw.plugin.json')));
+    const manifest = { name: id, version, private: true, type: 'module', openclaw: { extensions: ['./index.mjs'] } };
+    writeFileSync(join(candidate, 'package.json'), JSON.stringify(manifest) + '\n', { flag: 'wx', mode: 0o600 });
+    const plugin = createRequire(import.meta.url)(join(candidate, 'index.mjs'));
     if (plugin.default.id !== 'atlas-control') throw Error('Invalid staged plugin');
     return { ...result, mode: 'staged', candidate };
   } catch (error) {
@@ -66,7 +69,7 @@ async function stage([source, project, profile, action, ...rest]) {
 }
 
 try {
-  console.log(JSON.stringify(await stage(process.argv.slice(2)), null, 2));
+  console.log(JSON.stringify(stage(process.argv.slice(2)), null, 2));
 } catch (error) {
   console.error(error instanceof SyntaxError ? 'Invalid Atlas configuration or module' : error.message);
   process.exitCode = 1;

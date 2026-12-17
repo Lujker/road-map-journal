@@ -195,9 +195,11 @@ a checkout successfully, retry with `./atlas hub DIR --apply`.
 Start Hub separately with `scripts/start-unix.sh` from that checkout.
 Use the private `reader` profile.
 From the Hub checkout, after connecting the intended Telegram account,
-run `.venv/bin/python profile_catalog.py telegram` once if no profiles exist.
-Use the actual connector name. The default reader can see **all chats on
-that account**. Review its current grants in Hub before sharing it.
+run `.venv/bin/python profile_catalog.py telegram --chat-id -123` once if no profiles exist.
+Use the actual connector name and the exact signed Telegram chat ID. Check
+`profile_catalog.py --help` first. Upgrade Hub if the option is missing.
+Omitting the flag grants access to **all chats on that account**.
+Existing profiles retain their permissions. Review grants before sharing.
 Keep the full Hub key and settings outside a restricted worker's OS account.
 
 In the RMJ checkout, run `./atlas --hub-reader`
@@ -567,7 +569,7 @@ Use the original private plugin directory on Linux or WSL. The setup wizard writ
 ./atlas control /absolute/path/to/atlas-control demo worker --stage
 ```
 
-The first command checks the central board, aliases, old edit jobs and existing wake settings. The second creates a new private directory under your home, copies the current plugin runtime, sets only the selected project's `rmjProfile` and checks the entry point. Treat this folder as confidential. Neither command changes the loaded plugin, creates a conductor profile, enables a timer or starts work. Missing profiles allow staging for inspection only.
+The first command checks the central board, aliases, old edit jobs and existing wake settings. The second creates a new private directory under your home, copies the current plugin runtime, sets only the selected project's `rmjProfile` and writes a private package manifest. It checks that the entry point can load synchronously as required by OpenClaw. Treat this folder as confidential. Neither command changes the loaded plugin, creates a conductor profile, enables a timer or starts work. Missing profiles allow staging for inspection only.
 
 Before activation, review the diff locally without posting private settings. Check the dedicated worktree, current board, worker limits and permission scope. Confirm the worker is available on the restricted launch PATH, including its quota command. Check the old writer has stopped and the configuration is still current. The local job check cannot see external writers. Keep one trigger per duty. Resolve existing scheduling before staging. No new scheduled work is required for an explicit start.
 

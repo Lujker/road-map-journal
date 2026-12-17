@@ -570,6 +570,9 @@ test('control stages one existing project privately without enabling a scheduler
   assert.equal(statSync(candidate).mode & 0o077, 0);
   assert.equal(statSync(join(candidate, 'local.json')).mode & 0o777, 0o600);
   assert.deepEqual(JSON.parse(readFileSync(file)), config);
+  const manifest = JSON.parse(readFileSync(join(candidate, 'package.json')));
+  assert.deepEqual(manifest.openclaw.extensions, ['./index.mjs']);
+  assert.equal(manifest.name, 'atlas-control');
   const updated = JSON.parse(readFileSync(join(candidate, 'local.json')));
   assert.equal(updated.projects.demo.rmjProfile, 'worker');
   delete updated.projects.demo.rmjProfile;
