@@ -161,7 +161,8 @@ async def main():
             assert await register() == 'unchanged'
             settings = home / '.openclaw/openclaw.json'
             client = json.loads(settings.read_text())['mcp']['servers']['atlas-reader']
-            assert client == json.loads((home / '.config/road-map-journal/atlas/hub-reader.json').read_text())
+            reader = json.loads((home / '.config/road-map-journal/atlas/hub-reader.json').read_text())
+            assert client == {**reader, 'toolFilter': {'include': ['search', 'describe', 'call']}}
 
             async def exercise():
                 proc = await asyncio.create_subprocess_exec(client['command'], *client['args'],
