@@ -1,4 +1,5 @@
 // One local acknowledgement template. Only the scoped Hub reader is reachable.
+import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -13,6 +14,9 @@ const directory = join(homedir(), '.config/road-map-journal/atlas');
 const file = join(stateDir(), 'atlas-draft.json');
 const json = path => JSON.parse(readFileSync(path, 'utf8'));
 const position = n => Number.isInteger(n) && n >= 0 && n < 2 ** 31;
+
+// Re-read the same window before a human reviews a draft. Keep no conversation text.
+const digest = page => createHash('sha256').update(JSON.stringify([page.source, page.events])).digest('hex');
 
 function readPage(target, cursor) {
   const saved = json(join(directory, 'hub-reader.json'));
@@ -35,7 +39,8 @@ function readPage(target, cursor) {
   let last = cursor ?? 0;
   for (const event of events) {
     const id = Number(event.id);
-    if (!position(id) || String(id) !== event.id || id <= last || id > next) throw Error('Invalid event');
+    if (!position(id) || String(id) !== event.id || id <= last || id > next ||
+        !Number.isInteger(event.time) || typeof event.text !== 'string') throw Error('Invalid event');
     last = id;
   }
   if (Math.max(last, outgoing ?? 0) !== next) throw Error('Invalid cursor');
@@ -44,7 +49,9 @@ function readPage(target, cursor) {
 
 async function run([action, target, ...rest], template) {
   const bind = action === 'bind';
-  if (rest.length || (bind ? !target || existsSync(file) : target !== undefined || !existsSync(file)))
+  const verify = action === 'verify';
+  const needsArgument = bind || verify;
+  if (rest.length || needsArgument !== (target !== undefined) || (bind ? existsSync(file) : !existsSync(file)))
     throw Error('Check binding');
   const state = bind ? { target, template } : json(file);
   if (!state.template || state.template.length > 500 || (!bind && (!position(state.cursor) ||
@@ -61,22 +68,35 @@ async function run([action, target, ...rest], template) {
     if (!bind && page.source !== state.source) throw Error('Binding changed');
     Object.assign(state, { source: page.source, cursor: page.next_after_id, paused: false });
     result = 'ready';
-  } else if (action === 'check') {
+  } else if (action === 'check' || verify) {
+    if (verify && (String(state.lastDraftId) !== target || !state.proof || !position(state.proof.after)))
+      return { status: 'stale' };
     if (state.paused) return { status: 'paused' };
     const config = json(join(directory, 'local.json'));
     const { workHours } = validateBehavior(config.behavior, parseHours);
     const now = Date.now();
     if (!await allows(config, 'notice', now, { parseHours, withinHours }) ||
         !withinHours(workHours, now, { overnight: true })) return { status: 'deferred' };
-    const page = readPage(state.target, state.cursor);
+    const page = readPage(state.target, verify ? state.proof.after : state.cursor);
     if (page.source !== state.source) throw Error('Binding changed');
-    if (page.next_after_id === state.cursor) return { status: 'idle' };
-    state.cursor = page.next_after_id;
-    // A full page may hide a later human reply. Require review before resuming.
-    state.paused = page.last_outgoing_id !== null || page.events.length === 50;
-    result = state.paused ? 'review' : 'draft';
-    if (!state.paused) state.lastDraftId = state.cursor;
+    if (verify) {
+      if (page.last_outgoing_id === null && page.next_after_id === state.lastDraftId &&
+          digest(page) === state.proof.hash) return { status: 'current', replyTo: state.lastDraftId };
+      result = 'stale';
+      state.paused = true;
+    } else {
+      if (page.next_after_id === state.cursor) return { status: 'idle' };
+      // A full page may hide a later human reply. Require review before resuming.
+      state.paused = page.last_outgoing_id !== null || page.events.length === 50;
+      result = state.paused ? 'review' : 'draft';
+      state.cursor = page.next_after_id;
+      if (!state.paused) {
+        state.lastDraftId = state.cursor;
+        state.proof = { after: page.after_id, hash: digest(page) };
+      }
+    }
   } else throw Error('Unknown action');
+  if (state.paused || result === 'ready') delete state.proof;
   const tmp = file + '.' + process.pid;
   writeFileSync(tmp, JSON.stringify(state), { mode: 0o600, flag: 'wx', flush: true });
   renameSync(tmp, file);
@@ -92,6 +112,6 @@ try {
   try { console.log(JSON.stringify(await run(args, template))); }
   finally { lock.release(); }
 } catch {
-  console.error('Check the draft binding, Atlas profile and scoped reader. Use bind TELEGRAM_CONNECTOR < template, check, status, pause or resume.');
+  console.error('Check the draft binding, Atlas profile and scoped reader. Use bind TELEGRAM_CONNECTOR < template, check, verify ID, status, pause or resume.');
   process.exitCode = 1;
 }

@@ -51,6 +51,13 @@ async def drafts(atlas, env, session):
     assert sorted(r['status'] for r in results) == ['draft', 'idle']
     assert {'status': 'draft', 'replyTo': 2, 'draft': 'We received your request.'} in results
     assert (await run('status'))['lastDraftId'] == 2
+    assert await run('verify', '1') == {'status': 'stale'}
+    assert await run('verify', '2') == {'status': 'current', 'replyTo': 2}
+    rows[-1]['text'] = 'edited'
+    assert await run('verify', '2') == {'status': 'stale'}
+    assert await run('check') == {'status': 'paused'}
+    await run('resume')
+    assert await run('verify', '2') == {'status': 'stale'}
     rows.extend([{'id': i, 'out': i == 4, 'time': 44, 'text': 'fixture'} for i in (3, 4, 5)])
     assert await run('check') == {'status': 'review'}
     assert await run('check') == {'status': 'paused'}
@@ -76,10 +83,27 @@ async def drafts(atlas, env, session):
     profile.write_text(saved)
     session.call_tool.return_value.structured_content['chat_id'] = -123
     assert (await run('check'))['replyTo'] == 6
-    rows[:] = [{'id': i, 'out': False, 'time': 46, 'text': 'fixture'} for i in range(7, 57)]
+    rows.append({'id': 7, 'out': True, 'time': 46, 'text': 'answered'})
+    assert await run('verify', '6') == {'status': 'stale'}
+    assert await run('check') == {'status': 'paused'}
+    await run('resume')
+    rows[:] = [{'id': i, 'out': False, 'time': 46, 'text': 'fixture'} for i in range(8, 58)]
     assert await run('check') == {'status': 'review'}
     assert await run('check') == {'status': 'paused'}
     assert (await run('status'))['lastDraftId'] == 6
+    await run('resume')
+    for change in ('delete', 'new'):
+        rows[:] = [{'id': rows[-1]['id'] + 1, 'out': False, 'time': 50, 'text': 'fixture'}]
+        message = (await run('check'))['replyTo']
+        if change == 'delete':
+            rows.clear()
+        else:
+            rows.append({'id': message + 1, 'out': False, 'time': 51, 'text': 'later'})
+        assert await run('verify', str(message)) == {'status': 'stale'}
+        assert (await run('status'))['paused']
+        if not rows:
+            rows.append({'id': message - 1, 'out': False, 'time': 49, 'text': 'previous'})
+        await run('resume')
     assert not state.stat().st_mode & 0o077 and 'Send to everyone' not in state.read_text()
     assert all(call.args[0] == 'social_chat_page' for call in session.call_tool.await_args_list)
     print('Atlas draft passed, including hours, duplicate checks, manual takeover and resume')
