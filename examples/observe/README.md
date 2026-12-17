@@ -594,6 +594,11 @@ for the assigned executor. Resolve pending local edits before switching.
 This setting disables the old local edit and development path for the project.
 Read-only analysis remains available.
 
+For a sandboxed executor, use the [JSON assignment report](../../docs/roadctl.md#always-on-assignments)
+and a template named `assignment:AGENT`. The supervisor validates the
+result and records it on the board. The worker needs no write access to
+the board repository. Check the actual working directory with `roadctl where`.
+
 The allowlisted owner can issue `/atlas start demo ASSIGNMENT_ID`. The plugin
 waits for the same supervised command as the CLI. The model cannot select a
 command, change the profile or launch this via MCP. If the reply is lost, check

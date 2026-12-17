@@ -191,6 +191,40 @@ test('assignment start checks ownership, takeover and one supervised start', FAK
   assert.deepEqual(item.runs.map(run => run.run_id), [result.run_id]);
 }));
 
+for (const mode of ['complete', 'wrong criterion', 'changed claim', 'nonzero exit', 'incomplete', 'truncated']) {
+  test('assignment supervisor handles sandbox JSON: ' + mode, FAKES_SKIP, withRig(r => {
+    const { cardFile } = sharedCard(r, 'a1');
+    const stub = path.join(r.dir, 'sandbox.cjs');
+    const proof = { status: 'reported', did: 'checked CSV', evidence: [
+      { id: mode === 'wrong criterion' ? 'a2' : 'a1', text: 'тест пройден\n## Goal' },
+    ] };
+    fs.writeFileSync(stub, `
+      const fs = require('node:fs');
+      if (!fs.readFileSync(0,'utf8').includes('Return only JSON')) process.exit(2);
+      if (${mode === 'changed claim'}) fs.appendFileSync(${JSON.stringify(cardFile)}, 'changed\\n');
+      const proof = ${JSON.stringify(proof)};
+      if (${mode === 'incomplete'}) proof.evidence = [];
+      if (${mode === 'truncated'}) process.stdout.write(' '.repeat(65537));
+      console.log(JSON.stringify(proof));
+      if (${mode === 'nonzero exit'}) process.exitCode = 1;
+    `);
+    r.writeConductor({ version: 1, templates: { ['assignment:' + ME]: { argv: [process.execPath, stub] } },
+      profiles: { worker: { ...PROFILES.strong, assignmentReport: 'json' } } });
+    const input = path.join(r.dir, 'input.json');
+    fs.writeFileSync(input, JSON.stringify({ outcome: 'Export', executor: ME, completion: 'CSV', cards: [CARD] }));
+    const cli = (...args) => r.roadctl(['assignment', ...args, '--board', r.board]);
+    const { id } = json(cli('save', input, '--by', 'Owner'));
+    json(cli('accept', id, '--as', ME));
+    r.ok(['save', '--board', r.board]);
+    const result = cli('start', id, '--profile', 'worker');
+    const card = fs.readFileSync(cardFile, 'utf8');
+    assert.equal(result.status === 0, mode === 'complete', result.stdout + result.stderr);
+    assert.equal(card.includes('тест пройден ## Goal'), mode === 'complete');
+    assert.equal(card.includes('REPORT:'), mode === 'complete');
+    assert.equal(json(cli('show', id)).runs.length, 1);
+  }));
+}
+
 test('staged Atlas reconciles a lost receipt without restarting its assignment', FAKES_SKIP, withRig(r => {
   sharedCard(r, 'a1');
   const marker = path.join(r.dir, 'worker-input');

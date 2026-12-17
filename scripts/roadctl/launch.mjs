@@ -75,6 +75,7 @@ export function validateConductor(c) {
   for (const [name, p] of Object.entries(c.profiles ?? {})) {
     const w = `profiles.${name}`;
     if (!obj(p) || typeof p.agent !== 'string' || !NAME_RE.test(p.agent) || typeof p.model !== 'string' || !p.model.trim()) throw new Error(`${w} needs "agent" and "model"`);
+    if (p.assignmentReport !== undefined && p.assignmentReport !== 'json') throw new Error(`${w}.assignmentReport must be json`);
     if (!obj(p.attempt) || p.attempt.timeout === undefined) throw new Error(`${w}.attempt.timeout is required: every attempt has a time cap`);
     span(p.attempt.timeout, `${w}.attempt.timeout`);
     if (p.attempt.turns !== undefined) posInt(p.attempt.turns, `${w}.attempt.turns`);
@@ -90,7 +91,9 @@ export function validateConductor(c) {
 }
 
 export function profileCommand(cond, p, host, turns = [p.attempt.turns, p.card?.turns]) {
-  const { key, tpl } = templateFor(cond, p.agent, host);
+  // An assignment-only executable must never become the default for a scheduled routine.
+  const { key, tpl } = p.assignmentReport === 'json'
+    ? templateFor(cond, 'assignment:' + p.agent, null) : templateFor(cond, p.agent, host);
   const cap = turns.filter(x => x !== undefined);
   const max_turns = cap.length ? Math.min(...cap) : tpl.max_turns ?? null;
   const command = fill(tpl, { model: p.model, mcp_config: p.mcp_config ?? tpl.mcp_config, settings: p.settings ?? tpl.settings, max_turns }, p.agent);
@@ -101,6 +104,7 @@ export function profileCommand(cond, p, host, turns = [p.attempt.turns, p.card?.
 export function serviceDescription(cond, name, stdin, board, host) {
   const p = cond.conductor.profiles?.[name];
   if (!p) refuse(`no profile ${name} in ${cond.file}`);
+  if (p.assignmentReport) refuse('an assignment profile cannot serve as orchestrator');
   const { key, max_turns, argv, env } = profileCommand(cond, p, host, [p.attempt.turns]);
   const timeout_s = span(p.attempt.timeout, `profiles.${name}.attempt.timeout`);
   return { kind: 'orchestrator', profile: name, agent: p.agent, model: p.model, template: key, argv, stdin, env, timeout_s, max_turns, supervise_argv: ['supervise', '--orchestrator', '--as', p.agent, '--model', p.model, '--timeout', `${timeout_s}s`, '--stdin', '--board', board, '--'] };

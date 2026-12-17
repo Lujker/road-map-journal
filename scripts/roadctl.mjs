@@ -2068,10 +2068,24 @@ function restoreFailedCommit(ctx, rel, file, original) {
 }
 
 
-function writeReport(board, id, info, as, text) {
+function reportWithHooks(board, id, text, flags, env, io, evidence) {
+  const reportCtx = { board, id, as: flags.as, text, flags, env, api: moduleApi() };
+  const before = MODULE_REG.callHook('report-before', reportCtx, io); // seam (P5.13): summary fields make the report text; may refuse
+  const refusal = before.find((h) => h.value?.refuse)?.value.refuse;
+  const r = refusal ? { status: 'refused', message: refusal } : reportCard(board, id, { as: flags.as, text: before.find((h) => typeof h.value?.text === 'string')?.value.text ?? text, commit: flags.commit, evidence });
+  const after = MODULE_REG.callHook('report-after', { ...reportCtx, r }, io, before); // seam (P5.1): a report ends the run
+  return { r, after };
+}
+
+function writeReport(board, id, info, as, text, lines) {
   const c = findCard(board, id);
   let t = setHeader(readNorm(c), 'delegate', formatDelegate({ ...info.delegate, state: 'reported' }));
   t = removeHeader(t, 'claim');
+  if (lines.length) {
+    const body = lines.join('\n') + '\n';
+    t = /^## Evidence$/m.test(t) ? t.replace(/^## Evidence$/m, () => '## Evidence\n' + body)
+      : t.trimEnd() + '\n\n## Evidence\n' + body;
+  }
   writeCard(c, t);
   appendLog(board, id, `REPORT: ${text}`, { author: as, loose: true });
 }
@@ -2087,7 +2101,7 @@ function writeReport(board, id, info, as, text) {
 /** The registry, or null when it cannot be read: `report` ends the work and must not be lost to a broken registry file (the name is then taken as it is, like before P5.41). */
 const registryOrNull = () => { try { return loadRegistry(); } catch { return null; } };
 export const reportCard = repoLocked((...a) => reportCardUnlocked(...a), { fresh: true });
-function reportCardUnlocked(board, id, { as, text, commit = null, timeout = netTimeout(), registry = registryOrNull() }) {
+function reportCardUnlocked(board, id, { as, text, evidence, commit = null, timeout = netTimeout(), registry = registryOrNull() }) {
   const who = WHO.resolveAs(as, registry); // P5.41: --as/ROADCTL_AS accept an executor, a profile or orchestrator/profile
   if (who.error) return { status: 'refused', message: `${who.error}${who.hint ? `; ${who.hint}` : ''}` };
   const e = checkAgent(who.executor, '--as');
@@ -2101,7 +2115,19 @@ function reportCardUnlocked(board, id, { as, text, commit = null, timeout = netT
   if (workBasisStale(board, c)) return { status: 'refused', message: 'work basis changed: checkpoint the current work and reassess its impact before reporting' };
   // P5.41 a4: every criterion the delegation handed over must have an Evidence line
   const crits = info.delegate.criteria === 'all' ? c.criteria.map((x) => x.id) : (info.delegate.criteria ?? []);
-  const missing = crits.filter((x) => !c.evidence.has(x));
+  const supplied = new Map();
+  if (evidence !== undefined) {
+    if (!Array.isArray(evidence)) return { status: 'refused', message: 'expected an evidence list' };
+    for (const row of evidence) {
+      if (!crits.includes(row?.id) || supplied.has(row.id) || typeof row.text !== 'string' ||
+          !sanitizeText(row.text) || row.text.length > 500 || Object.keys(row).length !== 2)
+        return { status: 'refused', message: 'invalid or out-of-scope evidence' };
+      supplied.set(row.id, sanitizeText(row.text));
+    }
+    if (supplied.size !== crits.length) return { status: 'refused', message: 'expected fresh evidence for every delegated criterion' };
+  }
+  const lines = [...supplied].map(([key, value]) => `- ${key}: ${today()} [${who.display}] ${value}`);
+  const missing = crits.filter((x) => !c.evidence.has(x) && !supplied.has(x));
   if (missing.length) return { status: 'refused', message: `no Evidence for ${missing.join(', ')}; add an Evidence line for each criterion before reporting` };
   if (commit !== null && commit !== undefined && commit !== true) { // P5.41 a4: --commit <sha> must exist in the project repository (the claim's workdir)
     const wd = info.claim?.workdir;
@@ -2114,7 +2140,7 @@ function reportCardUnlocked(board, id, { as, text, commit = null, timeout = netT
   const rel = ctx ? path.relative(ctx.root, real(c.file)).split(path.sep).join('/') : null;
   if (remote && cardPending(ctx, rel)) return { status: 'refused', message: 'the card file has uncommitted changes besides the report; run roadctl save first so the report is the only change pushed' };
   let original = fs.readFileSync(c.file);
-  writeReport(board, id, info, who.display, text);
+  writeReport(board, id, info, who.display, text, lines);
   const base = { id };
   if (!ctx) return { ...base, status: 'reported-local', message: 'reported on the local board only (not a git repository): not yet visible to others' };
   if (!remote) return { ...base, status: 'reported-local', message: 'reported locally (the repository has no remote): not yet visible to others' };
@@ -2143,9 +2169,9 @@ function reportCardUnlocked(board, id, { as, text, commit = null, timeout = netT
       integrate(ctx, board, timeout);
       const b2 = loadBoard(board.dir);
       const inf = delegationInfo(findCard(b2, id));
-      if (inf.delegate?.state === 'claimed' && inf.claim?.agent === who.executor) {
+      if (!evidence && inf.delegate?.state === 'claimed' && inf.claim?.agent === who.executor) {
         original = fs.readFileSync(c.file);
-        writeReport(b2, id, inf, who.display, text);
+        writeReport(b2, id, inf, who.display, text, []);
         const again = commitFn();
         if (!again.ok) { restoreFailedCommit(ctx, rel, c.file, original); return { status: 'error', ...base, message: `git commit failed: ${failureHint(again)}` }; }
         continue;
@@ -4975,7 +5001,7 @@ TICK_KINDS.push(...Object.keys(MODULE_REG.tickKinds));
 export const ALL_COMMANDS = { ...COMMANDS, ...MODULE_REG.commands };
 /** The helpers a module may use (modules do not import this file). Extending this list is an edit of the shared file. */
 const moduleApi = () => Object.freeze({ VERSION, findBoard, loadBoard, parseCard, parseHours, withinHours, criteriaProblems, readyMilestones, milestoneSummary, milestoneLine, ruleStale, workBasisStale, checkpointWorkBasis, depMet, startCandidate, autonomyOf, autonomyRows, withRepoLock, repoLockDead, knownBoards, hasBoardSources, loadRegistry, sanitize, today, lint, appendLog, newCard,
-  boardRequires, compareVersions, nowMs, delegationInfo, approvalBasis, scopesOf, eligibility, claimable, claimCard, formatDelegate, leaseExpired, ownerUpdateContext, publishOwnerUpdate, publishPendingOwnerUpdate, returnTakeoverCard, retryTakeoverReturn, workspaceRoots, userBoardsFile, registryPath, syncContext, syncState, pullBoard, saveBoard, routineRows, routineBeginGate, providerTable, resolveTarget, splitCommand, hostOfAgent, limitsCachePath, tickLedgerPath, routineDoneWithHooks, checkLimits, reserveFor, evaluateLimits,
+  boardRequires, compareVersions, nowMs, delegationInfo, approvalBasis, scopesOf, eligibility, claimable, claimCard, reportWithHooks, formatDelegate, leaseExpired, ownerUpdateContext, publishOwnerUpdate, publishPendingOwnerUpdate, returnTakeoverCard, retryTakeoverReturn, workspaceRoots, userBoardsFile, registryPath, syncContext, syncState, pullBoard, saveBoard, routineRows, routineBeginGate, providerTable, resolveTarget, splitCommand, hostOfAgent, limitsCachePath, tickLedgerPath, routineDoneWithHooks, checkLimits, reserveFor, evaluateLimits,
   async tickSnapshot(agent, boardDirs, env, io) {
     let snapshot = null;
     const code = await tickCommand({ as: agent, _boardDirs: boardDirs }, ['tick'], io, env, (t) => {
@@ -5290,11 +5316,7 @@ async function mainRun(argv, io, audit) {
       }
       case 'report': {
         if (!args[1] || !flags.as || !(args[2] || flags.did)) throw new Error('usage: roadctl report <id> --as AGENT "text"   |   roadctl report <id> --as AGENT --did "what was done" [--decision T] [--problem "transient|permanent|unknown: key: text"] [--ask T] [--not-checked T]'); // seam (P5.13): --did instead of the text
-        const reportCtx = { board, id: args[1], as: flags.as, text: args[2], flags, env: process.env, api: moduleApi() };
-        const before = MODULE_REG.callHook('report-before', reportCtx, io); // seam (P5.13): summary fields make the report text; may refuse
-        const refusal = before.find((h) => h.value?.refuse)?.value.refuse;
-        const r = refusal ? { status: 'refused', message: refusal } : reportCard(board, args[1], { as: flags.as, text: before.find((h) => typeof h.value?.text === 'string')?.value.text ?? args[2], commit: flags.commit });
-        const after = MODULE_REG.callHook('report-after', { ...reportCtx, r }, io, before); // seam (P5.1): a report ends the run
+        const { r, after } = reportWithHooks(board, args[1], args[2], flags, process.env, io);
         const ok = ['reported', 'reported-local'].includes(r.status);
         if (flags.json) out(JSON.stringify(r, null, 2));
         else if (ok) { out(`roadctl report: ${r.status} — ${r.message}`); for (const h of after) for (const l of h.value?.print ?? []) out(l); } // seam (P5.13)

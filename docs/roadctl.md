@@ -1000,6 +1000,23 @@ A refusal or interruption may leave a claim. Reconcile it before continuing.
 Use `assignment resume` to inspect work in progress and the takeover protocol
 to transfer it. Neither a missing reply nor an expired lease proves a writer stopped.
 
+For a sandboxed executor, set `assignmentReport` to `"json"` on the local
+profile and key its template by `assignment:AGENT` using the full executor
+name. This keeps it separate from routine commands. The executor reads the
+assignment and writes code only in its dedicated working tree. On success
+it exits zero and returns a single JSON object on stdout, for example
+
+```json
+{"status":"reported","did":"Checked import","evidence":[{"id":"a1","text":"CSV import test passed"}]}
+```
+
+Include one fresh evidence entry for every delegated criterion. Use
+`"status":"blocked"` for incomplete work. RMJ rechecks the claim, card,
+assignment and pause before applying a report through the normal board
+and run ledger hooks. A missing, oversized or invalid result stops the run
+for reconciliation. Reporting does not accept a card or publish source code.
+Keep the model's stdout free of progress logs, credentials and chat text.
+
 To relay a later owner instruction, use `roadctl assignment instruct ID --by OWNER --source REF --note TEXT`. Include the original conversation turn or decision reference. Changes to assignment scope need separate authorization. After an interruption, `roadctl assignment resume ID` reads the saved instruction, card, claim and claimed Git worktree. Compare the observed SHA and diff with the board evidence. Re-run a missing or stale check against the current content before marking its criterion.
 
 The [worked CSV example](../skills/road-map-journal/references/handoff.md#continue-an-always-on-assignment) follows one ID from submission through a fresh session to project takeover and return. Use the same board operations from a terminal or a skill. Keep the written scope fixed while the executor chooses implementation details. Use the existing owner and mandate gates for additional work. Read progress, journal and report through the board without a messaging address. Addressed delivery is a separate operation.

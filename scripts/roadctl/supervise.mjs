@@ -596,7 +596,14 @@ async function runLocked(ctx, a, t, bdir, dir, lock, started) {
       if ((prior.execution_approval ?? null) !== (execution?.approval ?? null)) return { code: EXIT.notStarted, text: 'the approved execution contract changed; fresh owner confirmation is required' };
       auto = { file, reg, execution, state: { ...prior, phase: 'started-strong' }, first: false };
     }
-    const prompt = d.stdin.replace(/^Immediately before work, run roadctl claim .*$/m, localAuto && auto.first ? `Run roadctl claim ${t.id} --as ${a.as}; proceed only if the local claim succeeds.` : 'The supervisor claimed this delegation; continue within its approved scope.');
+    let prompt = d.stdin.replace(/^Immediately before work, run roadctl claim .*$/m, localAuto && auto.first ? `Run roadctl claim ${t.id} --as ${a.as}; proceed only if the local claim succeeds.` : 'The supervisor claimed this delegation; continue within its approved scope.');
+    if (cond.conductor.profiles[profile].assignmentReport === 'json') {
+      if (!assigned) return { code: EXIT.notStarted, text: 'this profile requires an accepted assignment' };
+      auto.jsonReport = true;
+      const ids = delegation.criteria === 'all' ? card.criteria.map(c => c.id) : delegation.criteria;
+      prompt = prompt.replace(/^Finish with: roadctl report .*$/m,
+        () => 'Do not write the board or run claim/report. Return only JSON with status (reported or blocked), did (short summary), and evidence (one {id,text} per delegated criterion: ' + ids.join(', ') + '). Report only verified work. Never include secrets or conversation text.');
+    }
     auto.names = d.env;
     const next = assigned ? `Read roadctl assignment show ${assigned.id} for the current goal and owner instruction. Stay within the approved delegation.`
       : auto.first ? 'If escalation is necessary, finish with roadctl run escalate --as YOUR_AGENT and JSON on stdin: {"did":"...","next":"...","in_flight":"none"}.'
@@ -652,6 +659,7 @@ async function runLocked(ctx, a, t, bdir, dir, lock, started) {
             info.claim.workdir !== process.cwd() || api.leaseExpired(info.claim, nowMs(env)) || card.header.blocked)
           return { code: EXIT.notStarted, text: 'assignment or permissions changed during claim; reconcile before continuing' };
       }
+      if (auto?.jsonReport) auto.claimed = fs.readFileSync(current.cards.find(c => c.header.id === t.id).file);
       begin = beginRun(env, params);
       if (begin.reason !== 'waiting for heavy slot') break;
       await sleep(100);
@@ -694,6 +702,7 @@ async function runLocked(ctx, a, t, bdir, dir, lock, started) {
   let killTimer = null;
   let result = { code: null, signal: null };
   let stdoutTail = '';
+  let reportOverflow = false;
   const signals = ['SIGTERM', 'SIGINT', 'SIGHUP'];
   const termGroup = () => {
     signalGroup(pgid, 'SIGTERM');
@@ -723,7 +732,13 @@ async function runLocked(ctx, a, t, bdir, dir, lock, started) {
     pgid = child.pid ?? null;
     if (pgid) {
       if (env.ROADCTL_SUPERVISE_FAULT === 'after-spawn') throw new Error('injected fault after the spawn'); // a test knob: the group must not stay without a supervisor
-      child.stdout.on('data', (c) => { log.write(c); stdoutTail = (stdoutTail + c.toString('utf8')).slice(-65536); });
+      if (auto?.jsonReport) child.stdout.setEncoding('utf8');
+      child.stdout.on('data', (c) => {
+        log.write(c);
+        const output = stdoutTail + c.toString('utf8');
+        if (output.length > 65536) reportOverflow = true;
+        stdoutTail = output.slice(-65536);
+      });
       child.stderr.on('data', (c) => log.write(c));
       // shortcut: a SIGKILL of the supervisor between the spawn and this write leaves a group whose id nobody saved, so the next supervise takes the lock for dead; closing it needs the group created by a helper that reports its id first, when this is seen in practice
       fs.writeFileSync(`${side}.tmp`, JSON.stringify({ pid: process.pid, pgid, run_id, key, started: isoAt(now), deadline: isoAt(deadlineMs) }));
@@ -757,6 +772,26 @@ async function runLocked(ctx, a, t, bdir, dir, lock, started) {
   const exitText = fatal ? `supervisor error: ${cleanText(fatal.message, 100)}` : spawnError ? `cannot start: ${spawnError.code ?? 'error'}` : result.signal ? `killed by ${result.signal}` : `exit ${result.code}`;
   const tail = log.close(`END ${isoAt(finishedMs)} ${exitText} duration=${Math.round((Date.now() - t0) / 1000)}s${stopping ? ` stopped=${stopping}` : ''}`);
   const usage = { exit_code: spawnError ? 127 : result.code ?? 'unknown', ...(result.signal ? { signal: result.signal } : {}), tail: cleanText(tail, 600), ...(wantsClaudeJson(a.argv) ? { claude: claudeResult(stdoutTail.trim().split('\n').filter(Boolean).at(-1) ?? '', result.code) } : {}) };
+
+  // The sandbox only supplies data. The supervisor owns the board, claim and ledger.
+  if (auto?.jsonReport && !reportOverflow && result.code === 0 && !stopping && !fatal && !spawnError) {
+    try {
+      const report = JSON.parse(stdoutTail);
+      if (report.status === 'reported' && typeof report.did === 'string' && report.did.trim() &&
+          report.did.length <= 500 && Array.isArray(report.evidence) && Object.keys(report).length === 3) {
+        api.withRepoLock(board, () => {
+          const fresh = api.loadBoard(bdir);
+          const card = fresh.cards.find(c => c.header.id === t.id);
+          const time = nowMs(env);
+          if (!card || !auto.claimed.equals(fs.readFileSync(card.file)) || !matchesAssignment() ||
+              api.leaseExpired(api.delegationInfo(card).claim, time) || recheck(ctx, t, fresh, dir, time) ||
+              readRuns(env).get(run_id)?.outcome !== 'started') return;
+          api.reportWithHooks(fresh, t.id, undefined, { as: a.as, did: report.did },
+            { ...env, ROADCTL_RUN_ID: run_id }, ctx.io ?? defaultIo, report.evidence);
+        });
+      }
+    } catch { /* Missing or invalid results follow the normal no-result stop below. */ }
+  }
 
   // the outcome: what the command reported itself (an end in the ledger) wins; otherwise the supervisor says why there is none
   const after = readRuns(env).get(run_id);
