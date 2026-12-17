@@ -1,4 +1,5 @@
-// Feed a fresh Hub panel expectations snapshot on stdin. No account or network access.
+// A scoped Telegram reader or, for legacy Hub, an owner-provided snapshot on stdin.
+import { readPage, readingAllowed, position } from '../../scripts/atlas-reader.mjs';
 import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
@@ -11,8 +12,8 @@ const hash = data => createHash('sha256').update(JSON.stringify(data)).digest('h
 const author = 'atlas-hub';
 const actions = {
   pending: 'Review the exact request in Hub before sending.',
-  open: 'Wait for Hub to match a reply.',
-  ambiguous: 'Choose the correct conversation and question in Hub.',
+  open: 'Check again at the next scheduled review.',
+  ambiguous: 'Review the conversation with the owner before continuing.',
   matched: 'Review the reply in Hub and decide the next project step.',
   expired: 'Review the deadline with the owner.',
   unknown: 'Verify delivery in Hub before any further action.',
@@ -30,7 +31,42 @@ function fingerprint(row) {
   return hash(identity);
 }
 
-function reconcile(dir, { assignment, link, record }, { expectations, ambiguous }) {
+function fromPanel({ expectations, ambiguous }, link, key) {
+  const rows = expectations.filter(row => link ? row?.op_id === link : row && fingerprint(row) === key);
+  if (rows.length !== 1 || expectations.filter(row => row?.op_id === rows[0].op_id).length !== 1)
+    throw Error('Missing or ambiguous Hub operation. Check the original receipt.');
+  const row = rows[0], receipt = fingerprint(row);
+  let status = row.status;
+  if (typeof status !== 'string' || !Object.hasOwn(actions, status)) throw Error('Unknown Hub status.');
+  if (status === 'open' && ambiguous.some(event => event.candidate_ids.includes(row.op_id))) status = 'ambiguous';
+  if (status === 'matched' && (typeof row.sent_at !== 'string' || !Number.isFinite(Date.parse(row.sent_at)) ||
+      typeof row.answer_id !== 'string' || !row.answer_id.trim())) throw Error('Missing Hub reply evidence.');
+  return { receipt, status, answer: row.answer_id };
+}
+
+// Observe a single original outgoing message. Never guess from chronological proximity.
+function fromChat(page, id, days) {
+  const sent = page.original_outgoing_time;
+  if (page.original_outgoing_id !== id || !Number.isSafeInteger(page.chat_id) || page.chat_id <= 0 ||
+      !Number.isSafeInteger(sent) || sent <= 0 || !position(page.last_outgoing_id) || page.last_outgoing_id < id || page.events.some(event => Number(event.id) <= id))
+    throw Error('Cannot verify the original outgoing message in this private chat.');
+  const receipt = hash(['telegram', page.source, id, sent]);
+  const deadline = days ? sent + Number(days) * 86400 : Infinity;
+  const replies = page.events.filter(event => event.reply_to === id);
+  if (page.last_outgoing_id !== id || page.events.length >= 49 || replies.length > 1 ||
+      page.events.some(event => event.time < sent || (event.reply_to !== null && (!position(event.reply_to) ||
+          !event.reply_to || event.reply_to >= Number(event.id)))))
+    return { receipt, status: 'ambiguous' };
+  if (replies.length === 1) {
+    const event = replies[0];
+    if (event.time > deadline) return { receipt, status: 'expired' };
+    return { receipt, status: 'matched', answer: hash([event.id, event.time, event.text]) };
+  }
+  if (page.events.some(event => event.reply_to === null)) return { receipt, status: 'ambiguous' };
+  return { receipt, status: Date.now() / 1000 > deadline ? 'expired' : 'open' };
+}
+
+function reconcile(dir, { assignment, link, record }, snapshot) {
   const board = loadBoard(dir);
   const reason = boardRequires(board.config);
   if (reason) throw Error(reason);
@@ -47,45 +83,57 @@ function reconcile(dir, { assignment, link, record }, { expectations, ambiguous 
   const entries = card.log.filter(e => e.author === author && e.text.startsWith(prefix)).map(e => e.text.slice(prefix.length));
   const links = entries.filter(s => s.startsWith('linked '));
   if (links.length > 1 || (!links.length && !link)) throw Error('Expected one Hub link for this assignment.');
-  const key = links[0]?.slice('linked '.length);
-  const rows = expectations.filter(row => link ? row?.op_id === link : row && fingerprint(row) === key);
-  if (rows.length !== 1 || expectations.filter(row => row?.op_id === rows[0].op_id).length !== 1)
-    throw Error('Missing or ambiguous Hub operation. Check the original receipt.');
-  const row = rows[0], receipt = fingerprint(row);
+  const saved = links[0]?.match(/^linked ([a-f0-9]{64})(?: days=([1-9]|[12][0-9]|30))?$/);
+  if (links.length && (!saved || (snapshot.days && snapshot.days !== saved[2])))
+    throw Error('Check the existing Hub link and its deadline.');
+  const key = saved?.[1], days = saved?.[2] ?? snapshot.days;
+  const { receipt, status, answer } = snapshot.page
+    ? fromChat(snapshot.page, snapshot.id, days) : fromPanel(snapshot, link, key);
   if (!receipt || (key !== undefined && key !== receipt)) throw Error('Hub receipt conflicts with this assignment.');
   if (link && board.cards.some(c => c.log.some(e => e.author === author &&
-      e.text.endsWith(' linked ' + receipt) && (c !== card || !e.text.startsWith(prefix)))))
+      e.text.split(' days=')[0].endsWith(' linked ' + receipt) && (c !== card || !e.text.startsWith(prefix)))))
     throw Error('This Hub operation already belongs to another assignment.');
-  let status = row.status;
-  if (typeof status !== 'string' || !Object.hasOwn(actions, status)) throw Error('Unknown Hub status.');
-  if (status === 'open' && ambiguous.some(event => event.candidate_ids.includes(row.op_id))) status = 'ambiguous';
   const reports = entries.filter(s => s.startsWith('reply received '));
-  const report = 'reply received ' + hash([receipt, row.answer_id]);
+  const report = 'reply received ' + hash([receipt, answer]);
   const reported = reports.length > 0;
   if (reported && (reports.length !== 1 || reports[0] !== report || status !== 'matched'))
     throw Error('Stale Hub snapshot. Check the recorded reply.');
-  if (status === 'matched' && (typeof row.sent_at !== 'string' || !Number.isFinite(Date.parse(row.sent_at)) ||
-      typeof row.answer_id !== 'string' || !row.answer_id.trim())) throw Error('Missing Hub reply evidence.');
   let entry;
-  if (link && !links.length) entry = 'linked ' + receipt;
+  if (link && !links.length) entry = 'linked ' + receipt + (days ? ' days=' + days : '');
   if (record && status === 'matched' && !reported) entry = report;
   if (entry) appendLog(board, card.header.id, prefix + entry, { author });
   return { assignment, card: card.header.id, status, changed: Boolean(entry),
     recorded: reported || entry === report, next: actions[status] };
 }
 
-function main() {
+async function main() {
   const { values } = parseArgs({ options: {
+    reader: { type: 'boolean' }, days: { type: 'string' }, telegram: { type: 'string' }, message: { type: 'string' },
     board: { type: 'string' }, assignment: { type: 'string' }, link: { type: 'string' }, record: { type: 'boolean' },
   } });
   if (!values.board || !values.assignment || (values.link !== undefined && (!values.link || values.record)))
     throw Error('Expected --board DIR --assignment ID [--link OP_ID | --record]');
   const dir = realpathSync(values.board);
   let snapshot;
-  try { snapshot = JSON.parse(readFileSync(0, 'utf8')); }
-  catch { throw Error('Expected a Hub expectations snapshot on stdin.'); }
-  if (!Array.isArray(snapshot?.expectations) || !Array.isArray(snapshot.ambiguous) ||
-      snapshot.ambiguous.some(e => !Array.isArray(e?.candidate_ids))) throw Error('Invalid Hub snapshot.');
+  if (values.days !== undefined && (!values.link || !/^(?:[1-9]|[12][0-9]|30)$/.test(values.days)))
+    throw Error('Use --days 1..30 only when linking a Telegram message.');
+  if (values.reader || values.telegram !== undefined || values.message !== undefined || values.days !== undefined) {
+    const raw = values.link ?? values.message;
+    const id = Number(raw);
+    if (!values.telegram || !position(id) || !id || String(id) !== raw || (values.link && values.message !== undefined))
+      throw Error('Use --telegram CONNECTOR with --link MESSAGE_ID or --message MESSAGE_ID [--record].');
+    try {
+      if (!await readingAllowed()) return { status: 'deferred', changed: false };
+      snapshot = { page: readPage(values.telegram, id - 1), id, days: values.days };
+    } catch { throw Error('Check the Atlas profile and scoped Hub reader.'); }
+  } else {
+    let data;
+    try { data = JSON.parse(readFileSync(0, 'utf8')); }
+    catch { throw Error('Expected a Hub expectations snapshot on stdin.'); }
+    if (!Array.isArray(data?.expectations) || !Array.isArray(data.ambiguous) ||
+        data.ambiguous.some(e => !Array.isArray(e?.candidate_ids))) throw Error('Invalid Hub snapshot.');
+    snapshot = { expectations: data.expectations, ambiguous: data.ambiguous };
+  }
   const run = () => reconcile(dir, values, snapshot);
   if (!values.link && !values.record) return run();
   // Also serialize writes on local boards outside Git.
@@ -99,5 +147,5 @@ function main() {
   } finally { lock.release(); }
 }
 
-try { console.log(JSON.stringify(main())); }
+try { console.log(JSON.stringify(await main())); }
 catch (error) { console.error(error.message); process.exitCode = 1; }

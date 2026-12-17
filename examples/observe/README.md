@@ -452,6 +452,13 @@ client tool grants. Instruction changes still require the original owner.
 
 ### Follow one Hub reply from an RMJ assignment
 
+For a new Hub installation use [the scoped Telegram reader](hub-workflows.md#ответ-на-один-вопрос).
+Run `./atlas reply` at a normal harness wake-up or from one RMJ routine. It only
+reads the bound chat and can append evidence to one accepted assignment.
+No panel token, sender, new timer or model is required.
+
+#### Legacy Hub with the automation panel
+
 Use this optional example for an accepted, single-card assignment and one
 direct Telegram or MAX question. Hub owns approval, sending, matching and
 expiry. Atlas reads a fresh panel snapshot and can append two short entries

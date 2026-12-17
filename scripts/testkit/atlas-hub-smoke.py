@@ -109,6 +109,69 @@ async def drafts(atlas, env, session):
     print('Atlas draft passed, including hours, duplicate checks, manual takeover and resume')
 
 
+async def replies(atlas, env, session, config):
+    home = Path(env['HOME'])
+    board = home / 'board'
+    (board / 'cards').mkdir(parents=True)
+    (board / 'assignments').mkdir()
+    (board / 'config.json').write_text('{"board_version":1,"title":"Test","requires":"0.18.0"}')
+    card = board / 'cards/A.md'
+    card.write_text('---\nid: A\ntitle: Test\nstatus: doing\nas_of: 2026-12-01\n---\n\n## Goal\nTest\n')
+    ident = 'a-' + '1' * 32
+    at = '2026-12-01T10:00:00Z'
+    (board / 'assignments' / (ident + '.json')).write_text(json.dumps(dict(
+        version=1, id=ident, cards=['A'], outcome='Result', by='Owner', completion='Report',
+        executor='worker', created=at, accepted={'as': 'worker', 'at': at})))
+    profile = config / 'profiles.json'
+    data = json.loads(profile.read_text())
+    data['reader']['chat_id'] = 123
+    profile.write_text(json.dumps(data))
+    page = session.call_tool.return_value.structured_content
+    rows = [dict(id=41, time=10, out=True, text='fixture-secret question', original=True)]
+    page.update(chat_id=123, messages=rows)
+
+    async def observe(*args, ok=True):
+        proc = await asyncio.create_subprocess_exec(atlas, 'reply', '--board', str(board), '--assignment',
+            ident, '--telegram', 'telegram', *args, env=env, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE)
+        out, err = await proc.communicate()
+        assert (proc.returncode == 0) == ok, (args, err)
+        assert b'fixture-secret' not in out + err + card.read_bytes()
+        return json.loads(out) if ok else None
+
+    check = ('--message', '41', '--record')
+    await observe('--link', '41', '--days', '0', ok=False)
+    assert (await observe('--link', '41', '--days', '3'))['status'] == 'expired'
+    await observe('--link', '41', '--days', '4', ok=False)
+    rows.append(dict(id=42, time=11, out=False, text='fixture-secret reply', reply_to=40))
+    assert (await observe(*check))['status'] == 'expired'
+    rows[-1].update(time=300000, reply_to=41)
+    assert (await observe(*check))['status'] == 'expired'
+    rows[-1]['time'] = 11
+    rows[-1]['reply_to'] = None
+    assert (await observe(*check))['status'] == 'ambiguous'
+    rows[-1]['reply_to'] = 41
+    rows.append(dict(id=43, time=12, out=True, text='fixture-secret takeover'))
+    assert (await observe(*check))['status'] == 'ambiguous'
+    rows.pop()
+    rows[0]['original'] = False
+    await observe(*check, ok=False)
+    rows[0]['original'] = True
+    page['chat_id'] = data['reader']['chat_id'] = 124
+    profile.write_text(json.dumps(data))
+    await observe(*check, ok=False)
+    page['chat_id'] = data['reader']['chat_id'] = 123
+    profile.write_text(json.dumps(data))
+    assert 'reply received' not in card.read_text()
+    results = await asyncio.gather(observe(*check), observe(*check))
+    assert all(r['recorded'] for r in results) and sum(r['changed'] for r in results) == 1
+    rows[-1]['text'] = 'fixture-secret edit'
+    await observe(*check, ok=False)
+    assert card.read_text().count('reply received') == 1
+    assert all(call.args[0] == 'social_chat_page' for call in session.call_tool.await_args_list)
+    print('Scoped reply passed, including ambiguity, takeover, source change, edit and replay')
+
+
 async def main():
     with tempfile.TemporaryDirectory() as tmp:
         home = Path(tmp)
@@ -208,6 +271,7 @@ async def main():
                 assert session.call_tool.await_count == 2
                 if scoped:
                     await drafts(atlas, env, session)
+                    await replies(atlas, env, session, config)
             finally:
                 await second.close()
             assert await register('--undo') == 'undo'
