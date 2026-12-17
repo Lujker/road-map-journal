@@ -1,5 +1,6 @@
 """Client files only. No account or running host required."""
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -75,6 +76,42 @@ class Connect(unittest.TestCase):
                 self.assertEqual(path.read_bytes(), initial)
                 self.call(host, '--undo', '--apply')
                 self.assertFalse(path.exists())
+
+    def test_openclaw_restricted_tools_and_undo(self):
+        path = cli.HOME / cli.CLIENTS['openclaw'][0]
+        path.parent.mkdir(mode=0o700)
+        initial = '{"tools":{"allow":["read","atlas-reader__search"],"deny":["exec"]}}'
+        path.write_text(initial)
+        path.chmod(0o600)
+        for flags, names in [(['--reader'], ['search','describe','call']), ([], ['card','assignment'])]:
+            preview = self.call('openclaw', *flags)
+            self.assertEqual(preview['tools'], [preview['server'] + '__' + n for n in names])
+            self.assertEqual(path.read_text(), initial)
+            self.call('openclaw', *flags, '--apply')
+            doc = json.loads(path.read_text())
+            entry = doc['mcp']['servers'][preview['server']]
+            self.assertEqual(entry['toolFilter'], {'include': names})
+            self.assertEqual(doc['tools']['deny'], ['exec'])
+            self.assertEqual(doc['tools']['allow'], list(dict.fromkeys(
+                ['read','atlas-reader__search', *preview['tools']])))
+            self.call('openclaw', *flags, '--undo', '--apply')
+            self.assertEqual(path.read_text(), initial)
+        self.assertNotIn('tools', json.loads(cli.edit('openclaw', '{}', 'atlas-reader', self.entry)))
+
+    def test_existing_openclaw_server_without_grants_is_not_reported_ready(self):
+        path = cli.HOME / cli.CLIENTS['openclaw'][0]
+        path.parent.mkdir(mode=0o700)
+        original = '{"tools":{"allow":["read"]}}'
+        path.write_text(json.dumps({'tools': {'allow': ['read']}, 'mcp': {'servers': {'atlas-reader': self.entry}}}))
+        path.chmod(0o600)
+        backup = cli.ATLAS / 'openclaw.bak-atlas-reader'
+        backup.write_text(json.dumps(dict(before=original, mode=0o600,
+                                          after=hashlib.sha256(path.read_bytes()).hexdigest())))
+        backup.chmod(0o600)
+        with self.assertRaisesRegex(SystemExit, 'tools.allow'):
+            self.call('openclaw', '--reader', '--apply')
+        self.call('openclaw', '--reader', '--undo', '--apply')
+        self.assertEqual(path.read_text(), original)
 
     def test_unmanaged_and_missing(self):
         path = cli.HOME / cli.CLIENTS['openclaw'][0]

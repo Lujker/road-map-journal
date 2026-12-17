@@ -16,6 +16,7 @@ CLIENTS = {
     'hermes': ('.hermes/config.yaml', 'HERMES_HOME'),
     'dsh': ('.dsh/cordis.patch.yml', 'DSH_HOME'),
 }
+OPENCLAW_TOOLS = {'atlas-reader': ['search', 'describe', 'call'], 'atlas-rmj': ['card', 'assignment']}
 
 
 def require(condition, message):
@@ -47,7 +48,15 @@ def edit(host, text, name, entry):
         require(not any(k in text for k in ('"$include"', '"__proto__"')), 'Review included settings manually.')
         servers = doc.setdefault('mcp', {}).setdefault('servers', {})
         require(name not in servers, 'Server name already configured.')
-        servers[name] = entry
+        names = OPENCLAW_TOOLS[name]
+        servers[name] = dict(entry, toolFilter={'include': names})
+        allowed = doc.get('tools', {}).get('allow', [])
+        require(isinstance(allowed, list), 'Check OpenClaw tools.allow.')
+        if allowed:
+            for tool in names:
+                full = name + '__' + tool
+                if full not in allowed:
+                    allowed.append(full)
         return json.dumps(doc, ensure_ascii=False, indent=2) + '\n'
     prefix = text + ('\n' if text and not text.endswith('\n') else '')
     if host == 'codex':
@@ -190,8 +199,15 @@ def main():
                 if read(path) == text:
                     backup.unlink()
                 raise
-    print(json.dumps(dict(mode='applied' if args.apply else 'preview', action=action, host=args.host,
-                          config=str(path), backup=str(backup), server=name)))
+    output = dict(mode='applied' if args.apply else 'preview', action=action, host=args.host,
+                  config=str(path), backup=str(backup), server=name)
+    if args.host == 'openclaw' and not args.undo:
+        output['tools'] = [name + '__' + tool for tool in OPENCLAW_TOOLS[name]]
+        if action == 'unchanged':
+            allowed = json.loads(text).get('tools', {}).get('allow', [])
+            require(not allowed or set(output['tools']).issubset(allowed),
+                    'Old OpenClaw registration lacks tool grants. Review tools.allow or undo and reconnect.')
+    print(json.dumps(output))
 
 
 if __name__ == '__main__':

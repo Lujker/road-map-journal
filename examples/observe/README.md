@@ -387,6 +387,12 @@ commands below for other formats or custom paths.
 ```
 
 Append `--reader` to connect or undo the prepared Hub reader separately.
+For OpenClaw, check the exact tool names in the preview. The connector
+filters RMJ to `card` and `assignment`, and the scoped Hub reader to
+`search`, `describe` and `call`. It extends a nonempty `tools.allow` with
+these names. Deny rules and per-agent restrictions still apply. In a fresh
+session check the available tools and try a read. A skill alone cannot
+grant MCP access.
 The preview names the server, config and backup. Applying saves a private
 copy of the previous file beside the Atlas profile. Protect these backups
 as credentials. Restart the client session to load the settings. Verify
