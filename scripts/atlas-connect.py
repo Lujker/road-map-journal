@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import stat
 import subprocess
@@ -41,14 +42,28 @@ def unique(pairs):
     return result
 
 
-def edit(host, text, name, entry):
+def extension_server(name):
+    require(ATLAS.is_dir() and ATLAS.stat().st_uid == os.getuid() and not ATLAS.stat().st_mode & 0o077,
+            'Prepare a private Atlas profile first.')
+    # A launcher owns its arguments and credentials. Registration never executes it.
+    path = HOME / '.local/bin' / (name + '-mcp')
+    require(path.resolve() == path and path.is_file() and os.access(path, os.X_OK),
+            'Prepare an executable ~/.local/bin/NAME-mcp first.')
+    for item in (path, path.parent, path.parent.parent):
+        info = item.stat()
+        require(info.st_uid == os.getuid() and not info.st_mode & 0o022,
+                'Check launcher ownership and write permissions.')
+    return {'command': str(path)}
+
+
+def edit(host, text, name, entry, tools=None):
     # Parse before and after the edit. Preserve TOML and YAML comments verbatim.
     if host == 'openclaw':
         doc = json.loads(text or '{}', object_pairs_hook=unique)
         require(not any(k in text for k in ('"$include"', '"__proto__"')), 'Review included settings manually.')
         servers = doc.setdefault('mcp', {}).setdefault('servers', {})
         require(name not in servers, 'Server name already configured.')
-        names = OPENCLAW_TOOLS[name]
+        names = tools or OPENCLAW_TOOLS[name]
         servers[name] = dict(entry, toolFilter={'include': names})
         allowed = doc.get('tools', {}).get('allow', [])
         require(isinstance(allowed, list), 'Check OpenClaw tools.allow.')
@@ -154,7 +169,11 @@ def write(path, previous, content, mode):
 def main():
     parser = argparse.ArgumentParser(prog='./atlas connect', allow_abbrev=False)
     parser.add_argument('host', choices=CLIENTS)
-    for flag in ['reader', 'undo', 'apply']:
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument('--reader', action='store_true')
+    selection.add_argument('--extension', metavar='NAME', help='Use your trusted ~/.local/bin/NAME-mcp launcher')
+    parser.add_argument('--tool', action='append', default=[], help='Allowed OpenClaw tool name (repeatable)')
+    for flag in ['undo', 'apply']:
         parser.add_argument('--' + flag, action='store_true')
     args = parser.parse_args()
     file, *overrides = CLIENTS[args.host]
@@ -163,6 +182,19 @@ def main():
         expected = path if key.endswith('_PATH') else path.parent
         require(not os.environ.get(key) or Path(os.environ[key]) == expected, 'Review custom client paths manually.')
     name = 'atlas-reader' if args.reader else 'atlas-rmj'
+    require(not args.tool or (args.host == 'openclaw' and args.extension and not args.undo),
+            '--tool applies only when connecting an OpenClaw extension.')
+    if args.extension is not None:
+        require(re.fullmatch(r'[a-z][a-z0-9-]{0,39}', args.extension) and not args.extension.startswith('atlas-'),
+                'Use a short lowercase extension name outside the atlas- namespace.')
+        name = 'atlas-ext-' + args.extension
+        if args.host == 'openclaw' and not args.undo:
+            require(args.tool and len(set(args.tool)) == len(args.tool) and
+                    all(re.fullmatch(r'[A-Za-z0-9_-]{1,64}', t) for t in args.tool),
+                    'List each permitted OpenClaw tool once with --tool NAME.')
+    tools = args.tool or OPENCLAW_TOOLS.get(name)
+    if not args.undo:
+        entry = extension_server(args.extension) if args.extension else server(args.reader)
     backup = ATLAS / (args.host + '.bak-' + name)
     if path.parent.exists():
         parent = path.parent.stat()
@@ -184,11 +216,13 @@ def main():
                     write(path, text, record['before'], record['mode'])
                 backup.unlink()
         else:
-            server(args.reader)
+            if args.extension:
+                require(edit(args.host, record['before'] or '', name, entry, tools) == text,
+                        'Registration differs. Undo it before changing tools.')
             action = 'unchanged'
     else:
         require(not args.undo, 'No managed registration to undo.')
-        result = edit(args.host, text or '', name, server(args.reader))
+        result = edit(args.host, text or '', name, entry, tools)
         if args.apply:
             mode = stat.S_IMODE(path.stat().st_mode) if text is not None else None
             record = dict(before=text, mode=mode, after=hashlib.sha256(result.encode()).hexdigest())
@@ -201,8 +235,11 @@ def main():
                 raise
     output = dict(mode='applied' if args.apply else 'preview', action=action, host=args.host,
                   config=str(path), backup=str(backup), server=name)
+    if args.extension and not args.undo:
+        output['launcher'] = str(HOME / '.local/bin' / (args.extension + '-mcp'))
+        output['scope'] = 'selected tools' if tools else 'all tools exposed by launcher'
     if args.host == 'openclaw' and not args.undo:
-        output['tools'] = [name + '__' + tool for tool in OPENCLAW_TOOLS[name]]
+        output['tools'] = [name + '__' + tool for tool in tools]
         if action == 'unchanged':
             allowed = json.loads(text).get('tools', {}).get('allow', [])
             require(not allowed or set(output['tools']).issubset(allowed),

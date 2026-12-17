@@ -2,9 +2,11 @@
 import { readPage, readingAllowed, position } from '../../scripts/atlas-reader.mjs';
 import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { appendLog, boardRequires, findCard, loadBoard, withRepoLock } from '../../scripts/roadctl.mjs';
+import { appendLog, boardRequires, findCard, loadBoard, routineDoneWithHooks, routineObserve, withRepoLock } from '../../scripts/roadctl.mjs';
+import { readRuns } from '../../scripts/roadctl/run-store.mjs';
+import { takeoverPending } from '../../scripts/roadctl/takeover.mjs';
 import { readAssignment } from '../../scripts/roadctl/assignment.mjs';
 import { acquireLock, stateDir } from '../../scripts/roadctl/state.mjs';
 
@@ -106,11 +108,43 @@ function reconcile(dir, { assignment, link, record }, snapshot) {
     recorded: reported || entry === report, next: actions[status] };
 }
 
+// Only the approved, running script can publish an observation. Leave the card
+// untouched until a client rechecks the answer and records it explicitly.
+function watcher(values) {
+  const { ROADCTL_ROUTINE_ID: id, ROADCTL_ROUTINE_AGENT: as, ROADCTL_ROUTINE_BOARD: dir, ROADCTL_RUN_ID: run } = process.env;
+  const active = readRuns().get(run);
+  if (!id || !as || !dir || !run || values.board !== undefined || values.link !== undefined || values.record ||
+      !values.message || !values.reader || active?.source !== 'supervisor' || active.outcome !== 'started' ||
+      active.kind !== 'routine' || active.model !== 'none' || active.id !== id || active.agent !== as)
+    throw Error('Expected a supervised model-free reply check with --message.');
+  const board = loadBoard(realpathSync(dir));
+  if (active.project !== basename(board.project) || takeoverPending(board))
+    throw Error('Check project and takeover before observing replies.');
+  values.board = board.dir;
+  return result => {
+    if (takeoverPending(board) || readRuns().get(run)?.outcome !== 'started')
+      throw Error('The active routine changed during the check.');
+    const { status, recorded, assignment } = result;
+    const problems = status === 'open' || recorded ? [] : [{
+      key: 'reply-' + hash([assignment, status]).slice(0, 24),
+      text: actions[status] + ' ' + assignment,
+    }];
+    const did = 'Atlas reply ' + status + (assignment ? ' ' + assignment : '');
+    // A quiet-hours skip must not clear an outstanding reply.
+    const { r } = status === 'deferred'
+      ? routineDoneWithHooks(board, id, { as, result: 'ok', text: did })
+      : routineObserve(board, id, { as, input: JSON.stringify({ did, problems }), heartbeatMs: 12 * 3600000 });
+    if (!['recorded', 'recorded-local'].includes(r.status)) throw Error('Check the RMJ routine result.');
+    return { ...result, observation: r.status };
+  };
+}
+
 async function main() {
   const { values } = parseArgs({ options: {
-    reader: { type: 'boolean' }, days: { type: 'string' }, telegram: { type: 'string' }, message: { type: 'string' },
+    routine: { type: 'boolean' }, reader: { type: 'boolean' }, days: { type: 'string' }, telegram: { type: 'string' }, message: { type: 'string' },
     board: { type: 'string' }, assignment: { type: 'string' }, link: { type: 'string' }, record: { type: 'boolean' },
   } });
+  const finish = values.routine ? watcher(values) : result => result;
   if (!values.board || !values.assignment || (values.link !== undefined && (!values.link || values.record)))
     throw Error('Expected --board DIR --assignment ID [--link OP_ID | --record]');
   const dir = realpathSync(values.board);
@@ -123,9 +157,9 @@ async function main() {
     if (!values.telegram || !position(id) || !id || String(id) !== raw || (values.link && values.message !== undefined))
       throw Error('Use --telegram CONNECTOR with --link MESSAGE_ID or --message MESSAGE_ID [--record].');
     try {
-      if (!await readingAllowed()) return { status: 'deferred', changed: false };
-      snapshot = { page: readPage(values.telegram, id - 1), id, days: values.days };
+      if (await readingAllowed(values.routine)) snapshot = { page: readPage(values.telegram, id - 1), id, days: values.days };
     } catch { throw Error('Check the Atlas profile and scoped Hub reader.'); }
+    if (!snapshot) return finish({ status: 'deferred', changed: false });
   } else {
     let data;
     try { data = JSON.parse(readFileSync(0, 'utf8')); }
@@ -135,7 +169,7 @@ async function main() {
     snapshot = { expectations: data.expectations, ambiguous: data.ambiguous };
   }
   const run = () => reconcile(dir, values, snapshot);
-  if (!values.link && !values.record) return run();
+  if (!values.link && !values.record) return finish(run());
   // Also serialize writes on local boards outside Git.
   const lock = acquireLock(join(stateDir(), 'hub-reply-' + hash(dir) + '.lock'),
     { strict: true, staleMs: 120000, waitMs: 3000 });

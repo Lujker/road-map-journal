@@ -387,6 +387,11 @@ commands below for other formats or custom paths.
 ```
 
 Append `--reader` to connect or undo the prepared Hub reader separately.
+For a [user-provided MCP or an on-demand skill](../extensions/README.md),
+start with `./atlas connect openclaw --extension stock --tool lookup_stock`.
+This previews an existing local launcher without executing it. No vendor
+integration is required by Atlas or the Hub.
+
 For OpenClaw, check the exact tool names in the preview. The connector
 filters RMJ to `card` and `assignment`, and the scoped Hub reader to
 `search`, `describe` and `call`. It extends a nonempty `tools.allow` with

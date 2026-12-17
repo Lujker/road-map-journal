@@ -32,6 +32,52 @@ class Connect(unittest.TestCase):
         self.assertNotIn('private-value', buf.getvalue())
         return json.loads(buf.getvalue())
 
+    def test_extension_is_local_opt_in_and_reversible(self):
+        launcher = cli.HOME / '.local/bin/stock-mcp'
+        launcher.parent.mkdir(parents=True)
+        launcher.parent.chmod(0o700)
+        launcher.parent.parent.chmod(0o700)
+        launcher.write_text('#!/bin/sh\ntouch "$HOME/unexpected"\n')
+        launcher.chmod(0o700)
+        for host in cli.CLIENTS:
+            flags = ['--extension', 'stock']
+            allow = ['--tool', 'lookup'] if host == 'openclaw' else []
+            path = cli.HOME / cli.CLIENTS[host][0]
+            self.assertEqual(self.call(host, *flags, *allow)['mode'], 'preview')
+            self.assertFalse(path.exists())
+            self.call(host, *flags, *allow, '--apply')
+            self.assertIn(str(launcher), path.read_text())
+            self.assertEqual(self.call(host, *flags, *allow)['action'], 'unchanged')
+            if host == 'openclaw':
+                entry = json.loads(path.read_text())['mcp']['servers']['atlas-ext-stock']
+                self.assertEqual(entry['toolFilter']['include'], ['lookup'])
+                with self.assertRaises(SystemExit):
+                    self.call(host, *flags, '--tool', 'write', '--apply')
+            self.call(host, *flags, '--undo', '--apply')
+            self.assertFalse(path.exists())
+        self.assertFalse((cli.HOME / 'unexpected').exists())
+        for name in ('../stock', 'atlas-rmj', 'stock', 'missing'):
+            with self.assertRaises(SystemExit):
+                self.call('openclaw', '--extension', name)
+        linked = launcher.with_name('other-mcp')
+        linked.symlink_to(launcher)
+        with self.assertRaises(SystemExit):
+            self.call('codex', '--extension', 'other', '--apply')
+        linked.unlink()
+        linked.write_bytes(launcher.read_bytes())
+        linked.chmod(0o700)
+        for name in ('stock', 'other'):
+            self.call('codex', '--extension', name, '--apply')
+        with self.assertRaises(SystemExit):
+            self.call('codex', '--extension', 'stock', '--undo', '--apply')
+        linked.unlink()
+        for name in ('other', 'stock'):
+            self.call('codex', '--extension', name, '--undo', '--apply')
+        self.assertFalse((cli.HOME / cli.CLIENTS['codex'][0]).exists())
+        launcher.chmod(0o777)
+        with self.assertRaises(SystemExit):
+            self.call('codex', '--extension', 'stock', '--apply')
+
     def test_clients(self):
         for host, settings in [
             ('codex', '# keep\n[features]\nname = "private-value"\n'),

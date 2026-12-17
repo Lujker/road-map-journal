@@ -109,9 +109,70 @@ async def drafts(atlas, env, session):
     print('Atlas draft passed, including hours, duplicate checks, manual takeover and resume')
 
 
+async def scheduled_reply(atlas, env, board, ident, session, record):
+    home = Path(env['HOME'])
+    workspace = home / 'workspace'
+    agent = 'cron:reply@fixture'
+    registry = home / 'registry.json'
+    registry.write_text(json.dumps({'version': 1, 'roles': {}, 'agents': {agent: {'host': 'script', 'roles': []}}}))
+    conductor = home / '.config/road-map-journal/conductor.json'
+    argv = [atlas, 'reply', '--routine', '--telegram', 'telegram', '--message', '41', '--assignment', ident]
+    conductor.write_text(json.dumps({'version': 1, 'templates': {agent: {'argv': argv}}, 'profiles': {}}))
+    conductor.chmod(0o600)
+    env = dict(env, ROADCTL_REGISTRY=str(registry), ROADCTL_WORKSPACE=str(workspace))
+    async def run(*cmd):
+        proc = await asyncio.create_subprocess_exec(*cmd, cwd=workspace, env=env,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        out, err = await proc.communicate()
+        assert proc.returncode == 0, (cmd, out, err)
+        assert b'fixture-secret' not in out + err
+    async def road(*args):
+        await run('node', str(Path(atlas).parent / 'scripts/roadctl.mjs'), *args, '--board', str(board))
+    await road('routine', 'new', 'reply', 'Observe answer', '--agent', agent, '--model', 'none',
+               '--env', 'fixture', '--every', '2h')
+    await road('routine', 'on', 'reply', '--by', 'Owner', '--source', 'fixture')
+    await road('autonomy', 'routines', 'on', '--by', 'Owner')
+    await run('git', 'init', '-q', '-b', 'main')
+    await run('git', 'config', 'user.name', 'Test')
+    await run('git', 'config', 'user.email', 'test@example.invalid')
+    await run('git', 'add', '.')
+    await run('git', 'commit', '-qm', 'fixture')
+    remote = str(home / 'remote.git')
+    await run('git', 'init', '--bare', '-q', remote)
+    await run('git', 'remote', 'add', 'origin', remote)
+    await run('git', 'push', '-qu', 'origin', 'main')
+    routine = board / 'routines/reply.md'
+    before = session.call_tool.await_count
+    local = home / '.config/road-map-journal/atlas/local.json'
+    original = local.read_text()
+    config = json.loads(original)
+    config['behavior'].update(role='employee', level='authorized')
+    local.write_text(json.dumps(config))
+    await road('routine', 'run-due', '--env', 'fixture')
+    assert session.call_tool.await_count == before + 1 and 'reply matched' in routine.read_text(), routine.read_text()
+    assert 'fixture-secret' not in routine.read_text() and ident in routine.read_text()
+    await road('routine', 'run-due', '--env', 'fixture')
+    assert session.call_tool.await_count == before + 1
+    state = home / '.local/state/road-map-journal/observe.state.json'
+    def problems():
+        return json.loads(state.read_text())['routines']['demo/reply']['problems']
+    pending = problems()
+    assert len(pending) == 1 and 'reply received' not in (board / 'cards/A.md').read_text()
+    local.write_text(original)
+    await road('routine', 'run-now', 'reply')
+    assert session.call_tool.await_count == before + 1 and 'reply deferred' in routine.read_text()
+    assert problems() == pending
+    await record()
+    local.write_text(json.dumps(config))
+    await road('routine', 'run-now', 'reply')
+    assert not problems() and 'fixture-secret' not in state.read_text() + routine.read_text()
+    local.write_text(original)
+    print('RMJ scheduled reply passed with a supervised script and local Git remote')
+
+
 async def replies(atlas, env, session, config):
     home = Path(env['HOME'])
-    board = home / 'board'
+    board = home / 'workspace/projects/demo/board'
     (board / 'cards').mkdir(parents=True)
     (board / 'assignments').mkdir()
     (board / 'config.json').write_text('{"board_version":1,"title":"Test","requires":"0.18.0"}')
@@ -162,9 +223,11 @@ async def replies(atlas, env, session, config):
     await observe(*check, ok=False)
     page['chat_id'] = data['reader']['chat_id'] = 123
     profile.write_text(json.dumps(data))
-    assert 'reply received' not in card.read_text()
-    results = await asyncio.gather(observe(*check), observe(*check))
-    assert all(r['recorded'] for r in results) and sum(r['changed'] for r in results) == 1
+    await observe('--routine', '--message', '41', ok=False)
+    async def record():
+        results = await asyncio.gather(observe(*check), observe(*check))
+        assert all(r['recorded'] for r in results) and sum(r['changed'] for r in results) == 1
+    await scheduled_reply(atlas, env, board, ident, session, record)
     rows[-1]['text'] = 'fixture-secret edit'
     await observe(*check, ok=False)
     assert card.read_text().count('reply received') == 1

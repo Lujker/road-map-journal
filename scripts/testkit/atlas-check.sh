@@ -16,3 +16,5 @@ fi
 for check in hub reply workflows; do
   "${HUB_PYTHON:-$1/.venv/bin/python}" -B "scripts/testkit/atlas-$check-smoke.py" "$1"
 done
+"${HUB_PYTHON:-$1/.venv/bin/python}" -B scripts/testkit/atlas-hub-smoke.py "$1" --scoped
+"${HUB_PYTHON:-$1/.venv/bin/python}" -B scripts/testkit/atlas-extension-smoke.py

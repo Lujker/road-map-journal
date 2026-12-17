@@ -12,11 +12,13 @@ const directory = join(homedir(), '.config/road-map-journal/atlas');
 const json = path => JSON.parse(readFileSync(path, 'utf8'));
 export const position = n => Number.isInteger(n) && n >= 0 && n < 2 ** 31;
 
-export async function readingAllowed() {
+export async function readingAllowed(routine = false) {
   const config = json(join(directory, 'local.json'));
   const { workHours } = validateBehavior(config.behavior, parseHours);
   const now = Date.now();
-  return await allows(config, 'notice', now, { parseHours, withinHours }) &&
+  const clock = { parseHours, withinHours };
+  return (!routine || await allows(config, 'routine', now, clock)) &&
+    await allows(config, 'notice', now, clock) &&
     withinHours(workHours, now, { overnight: true });
 }
 
