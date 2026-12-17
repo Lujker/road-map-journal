@@ -563,8 +563,34 @@ test('control stages one existing project privately without enabling a scheduler
   assert.equal(JSON.parse(preview.stdout).profileFound, false);
   assert.doesNotMatch(preview.stdout, /private-marker/);
   assert.equal(readdirSync(f.home).some(name => name.startsWith('.atlas-candidate-')), false);
+  assert.equal(JSON.parse(preview.stdout).helperMatches, false);
+  assert.equal(JSON.parse(preview.stdout).worker, null);
+  const registry = join(f.workspace, 'agents');
+  mkdirSync(registry);
+  writeFileSync(join(registry, 'registry.json'), JSON.stringify({
+    agents: { 'fixture@local': { host: 'runner', provider: 'local' } },
+    providers: { local: { probe: 'command', command: 'check-test-budget private-value' } }
+  }));
+  const settings = join(f.home, '.config/road-map-journal');
+  mkdirSync(settings, { recursive: true });
+  const conductor = {
+    templates: { runner: { argv: ['fixture-executor', '{model}'] } },
+    profiles: { worker: { agent: 'fixture@local', model: 'private-value', attempt: { timeout: '10m' } } }
+  };
+  writeFileSync(join(settings, 'conductor.json'), JSON.stringify(conductor), { mode: 0o600 });
+  const extra = join(f.home, 'interactive');
+  mkdirSync(extra);
+  f.env.PATH += ':' + extra;
+  const command = '#!/bin/sh\ntouch "$HOME/should-not-run"\n';
+  writeFileSync(join(extra, 'fixture-executor'), command, { mode: 0o700 });
+  assert.deepEqual(JSON.parse(run().stdout).worker, { executor: 'missing', limits: 'missing' });
+  for (const name of ['fixture-executor', 'check-test-budget'])
+    writeFileSync(join(f.bin, name), command, { mode: 0o700 });
   const staged = run('--stage');
   assert.equal(staged.status, 0, staged.stderr);
+  assert.deepEqual(JSON.parse(staged.stdout).worker, { executor: 'found', limits: 'found' });
+  assert.doesNotMatch(staged.stdout, /private-value/);
+  assert.equal(existsSync(join(f.home, 'should-not-run')), false);
   const { candidate, activated } = JSON.parse(staged.stdout);
   assert.equal(activated, false);
   assert.equal(statSync(candidate).mode & 0o077, 0);

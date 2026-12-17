@@ -89,14 +89,20 @@ export function validateConductor(c) {
   return c;
 }
 
+export function profileCommand(cond, p, host, turns = [p.attempt.turns, p.card?.turns]) {
+  const { key, tpl } = templateFor(cond, p.agent, host);
+  const cap = turns.filter(x => x !== undefined);
+  const max_turns = cap.length ? Math.min(...cap) : tpl.max_turns ?? null;
+  const command = fill(tpl, { model: p.model, mcp_config: p.mcp_config ?? tpl.mcp_config, settings: p.settings ?? tpl.settings, max_turns }, p.agent);
+  return { key, max_turns, ...command };
+}
+
 /** One local profile for the conductor's grouped non-RUN decisions. */
 export function serviceDescription(cond, name, stdin, board, host) {
   const p = cond.conductor.profiles?.[name];
   if (!p) refuse(`no profile ${name} in ${cond.file}`);
-  const { key, tpl } = templateFor(cond, p.agent, host);
+  const { key, max_turns, argv, env } = profileCommand(cond, p, host, [p.attempt.turns]);
   const timeout_s = span(p.attempt.timeout, `profiles.${name}.attempt.timeout`);
-  const max_turns = p.attempt.turns ?? tpl.max_turns ?? null;
-  const { argv, env } = fill(tpl, { model: p.model, mcp_config: p.mcp_config ?? tpl.mcp_config, settings: p.settings ?? tpl.settings, max_turns }, p.agent);
   return { kind: 'orchestrator', profile: name, agent: p.agent, model: p.model, template: key, argv, stdin, env, timeout_s, max_turns, supervise_argv: ['supervise', '--orchestrator', '--as', p.agent, '--model', p.model, '--timeout', `${timeout_s}s`, '--stdin', '--board', board, '--'] };
 }
 
@@ -205,10 +211,8 @@ export function cardDescription(ctx, cond, board, dir, reg, previous = null) {
   }
   const attemptS = span(p.attempt.timeout, 'attempt.timeout');
   const timeout_s = remaining_s === null ? attemptS : Math.min(attemptS, remaining_s);
-  const cap = [p.attempt.turns, limit.turns].filter((x) => x !== undefined);
-  const { key, tpl } = templateFor(cond, p.agent, api.hostOfAgent(p.agent, reg));
-  const max_turns = cap.length ? Math.min(...cap) : tpl.max_turns ?? null;
-  const { argv, env: names } = fill(tpl, { model: p.model, mcp_config: p.mcp_config ?? tpl.mcp_config, settings: p.settings ?? tpl.settings, max_turns }, p.agent);
+  const cap = [p.attempt.turns, limit.turns];
+  const { key, max_turns, argv, env: names } = profileCommand(cond, p, api.hostOfAgent(p.agent, reg), cap);
   const strong = !prev.length && p.strong ? p.strong : null;
   const offered = Boolean(strong && p.card?.timeout !== undefined);
   return {

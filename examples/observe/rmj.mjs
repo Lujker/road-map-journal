@@ -42,6 +42,12 @@ export function checkService(config, service) {
       service.projects.some(name => !valid(name) || !Object.hasOwn(config.projects, name))) throw Error('Check RMJ service scope');
 }
 
+export function launchEnv(config) {
+  const home = homedir();
+  return { HOME: home, PATH: dirname(process.execPath) + ':' + home + '/.local/bin:/usr/local/bin:/usr/bin:/bin',
+    ROADCTL_WORKSPACE: config.workspace, ROADCTL_NODE: process.execPath, ROADCTL_UNATTENDED: '1' };
+}
+
 async function invoke(config, project, args) {
   const home = homedir();
   let root = config.workspace;
@@ -55,8 +61,7 @@ async function invoke(config, project, args) {
     if (!valid(project) || !isAbsolute(root) || realpathSync(root) !== root || realpathSync(board) !== board) throw Error('Invalid RMJ paths');
     args = [...args, '--board', board];
   }
-  const env = { HOME: home, PATH: dirname(process.execPath) + ':' + home + '/.local/bin:/usr/local/bin:/usr/bin:/bin',
-    ROADCTL_WORKSPACE: config.workspace, ROADCTL_NODE: process.execPath, ROADCTL_UNATTENDED: '1' };
+  const env = launchEnv(config);
   const { stdout } = await promisify(execFile)(join(home, '.local/bin/roadctl'), args, { cwd: root, env });
   return stdout;
 }

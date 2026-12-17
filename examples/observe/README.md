@@ -573,6 +573,14 @@ Use the original private plugin directory on Linux or WSL. The setup wizard writ
 
 The first command checks the central board, aliases, old edit jobs and existing wake settings. The second creates a new private directory under your home, copies the current plugin runtime, sets only the selected project's `rmjProfile` and writes a private package manifest. It checks that the entry point can load synchronously as required by OpenClaw. Treat this folder as confidential. Neither command changes the loaded plugin, creates a conductor profile, enables a timer or starts work. Missing profiles allow staging for inspection only.
 
+Check the preview before replacing anything. `helperMatches` compares the installed
+roadctl files with this checkout, including its modules. A version number alone
+can miss a change to assignment handling. If they differ, inspect the changes
+and test the helper update separately. With a configured profile, `worker.executor`
+and `worker.limits` report command availability on the launch PATH. The check
+never calls the model or queries a quota. Resolve `missing` or `unresolved` results.
+A detected executable still needs a working login and sufficient quota.
+
 Before activation, review the diff locally without posting private settings. Check the dedicated worktree, current board, worker limits and permission scope. Confirm the worker is available on the restricted launch PATH, including its quota command. Check the old writer has stopped and the configuration is still current. The local job check cannot see external writers. Keep one trigger per duty. Resolve existing scheduling before staging. No new scheduled work is required for an explicit start.
 
 For a confirmed cutover, keep the original folder and a private backup of OpenClaw settings. Replace the old entry path in the existing host configuration, keep the same plugin ID and restart once. Never load both copies. Check one assignment ID against the RMJ run log. To roll back, reconcile outstanding work first, restore the previous entry path and restart. A path change cannot undo an external action.
