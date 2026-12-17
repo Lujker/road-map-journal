@@ -1,25 +1,18 @@
 import { readFileSync } from 'node:fs';
-import { createHash } from 'node:crypto';
 import { command, draft, getJob, models, openJobs, status } from './jobs.mjs';
-import { allows, registerWake } from './rmj.mjs';
+import { allows, ownerKey, registerTasks, registerWake } from './rmj.mjs';
 import { findPaths } from './checkout.mjs';
 
 const local = () => JSON.parse(readFileSync(new URL('./local.json', import.meta.url), 'utf8'));
 const refusal = 'Действие отклонено. Проверь канал, номер, срок подтверждения и состояние через /atlas.';
 
-export function ownerKey(cfg, channel, sender) {
-  if (!['telegram','vk'].includes(channel)) return null;
-  const id = String(sender).replace(new RegExp('^' + channel + ':'), '');
-  const entry = cfg?.channels?.[channel];
-  if (!/^\d+$/.test(id) || entry?.dmPolicy !== 'allowlist' || entry.groupPolicy !== 'disabled' ||
-      !entry.allowFrom?.some(value => String(value) === id) || !cfg.commands?.ownerAllowFrom?.includes(channel + ':' + id)) return null;
-  return createHash('sha256').update(channel + ':' + id).digest('hex');
-}
+export { ownerKey };
 
 export default {
   id: 'atlas-control',
   name: 'Atlas control',
   register(api) {
+    registerTasks(api);
     api.registerService?.({
       id: 'atlas-events', apiVersion: 2,
       start({scheduler}) {

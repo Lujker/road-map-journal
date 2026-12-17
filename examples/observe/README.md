@@ -11,6 +11,7 @@ After setup, load only the instructions needed for the current task.
 
 | Task | Where to start |
 |---|---|
+| Manage employee tasks in Telegram | [Owner commands and setup (RU)](telegram-tasks.md) |
 | Connect a client to RMJ or the Hub reader | [Register one client](#register-one-client) |
 | Resume an assignment from another client | [Handover](handover.md) |
 | Select an eligible worker | [Worker recommendations](worker-choice.md) |

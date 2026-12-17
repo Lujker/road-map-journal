@@ -45,7 +45,7 @@ const usage = `./atlas
 ./atlas --discover
 ./atlas --export-preset
 ./atlas ROLE --export-preset [BEHAVIOR]
-./atlas [ROLE] [--preset FILE] [BEHAVIOR] [--root DIR ...] [--host openclaw|hermes|codex|dsh|cli] [--machine NAME] [--goal TEXT] [--hub-reader [--reader-name NAME] [--hub-port PORT]] [--apply]
+./atlas [ROLE] [--preset FILE] [BEHAVIOR] [--root DIR ...] [--host openclaw|hermes|codex|dsh|cli] [--machine NAME] [--tasks-project NAME] [--goal TEXT] [--hub-reader [--reader-name NAME] [--hub-port PORT]] [--apply]
 ROLE = assistant | employee | coordinator
 BEHAVIOR = [--level manual|suggest|authorized] [--work-hours HOURS] [--quiet-hours HOURS]`;
 const home = homedir();
@@ -111,7 +111,7 @@ async function main() {
     update: { type: 'boolean' }, remove: { type: 'boolean' }, from: { type: 'string' },
     doctor: { type: 'boolean' }, repair: { type: 'boolean' },
     guide: { type: 'boolean' }, discover: { type: 'boolean' }, goal: { type: 'string' },
-    'hub-reader': { type: 'boolean' }, 'reader-name': { type: 'string' }, 'hub-port': { type: 'string' },
+    'tasks-project': { type: 'string' }, 'hub-reader': { type: 'boolean' }, 'reader-name': { type: 'string' }, 'hub-port': { type: 'string' },
     preset: { type: 'string' }, 'export-preset': { type: 'boolean' }, level: { type: 'string' },
     'work-hours': { type: 'string' }, 'quiet-hours': { type: 'string' },
     apply: { type: 'boolean' }, help: { type: 'boolean' },
@@ -199,10 +199,10 @@ async function main() {
   return prepare(positionals[0] ?? 'assistant', values, available);
 }
 
-function triggerFiles(source) {
+function triggerFiles(source, tasksProject) {
   const files = {};
   let next = 'Use the short profile in your host if desired. Run roadctl where in a project.';
-  if (source === 'native') {
+  if (source === 'native' || tasksProject) {
     files['index.mjs'] = example('observe/rmj.mjs');
     files['openclaw.plugin.json'] = json({ id: 'atlas-wake', name: 'Atlas wake', activation: { onStartup: true },
       configSchema: { type: 'object', properties: {}, additionalProperties: false } });
@@ -241,14 +241,20 @@ function prepare(role, values, available) {
   const warnings = [];
   const config = projectConfig(roots, source, role, values.machine, values.selectedBoard, warnings);
   config.behavior = behavior;
+  if (values['tasks-project'] !== undefined) {
+    if (host !== 'openclaw' || role !== 'employee' || !Object.hasOwn(config.projects, values['tasks-project']))
+      throw Error('Use --tasks-project NAME with employee --host openclaw and the selected project root.');
+    config.tasksProject = values['tasks-project'];
+  }
   const summary = level === 'manual' ? 'Respond only when asked. Do not start background work.'
     : level === 'suggest' && role !== 'assistant' ? 'Suggest the next step. Wait for approval before taking action.' : roles[role];
   const files = { 'local.json': json(config), 'profile.md': '# Atlas · ' + role + ' · v1\n\n' + summary + '\n' };
   if (goal.trim()) files['profile.md'] += '\n' + goal.trim() + '\n';
   if (values['hub-reader']) files['hub-' + readerName(values['reader-name']) + '.json'] = json(readerConfig(values['hub-port'], values['reader-name']));
-  const trigger = triggerFiles(source);
+  const trigger = triggerFiles(source, config.tasksProject);
   Object.assign(files, trigger.files);
   let next = trigger.next;
+  if (config.tasksProject) next += ' Check /tasks in the owner’s private Telegram chat.';
 
   const unitDir = join(process.env.XDG_CONFIG_HOME || join(home, '.config'), 'systemd/user');
   const existingTimers = ['rmj-routines.timer', 'roadctl-conductor.timer'].filter(name => existsSync(join(unitDir, name)));
@@ -262,6 +268,8 @@ function prepare(role, values, available) {
   if (install && ['roadctl.mjs', 'roadctl', 'installed.json'].some(file => lstatSync(join(dirname(helper), file), { throwIfNoEntry: false })))
     throw Error('Partial roadctl installation. Review scripts/update-installed.mjs --roadctl.');
   if (!install) {
+    if (config.tasksProject && !existsSync(join(dirname(helper), 'roadctl/task-list.mjs')))
+      throw Error('Update roadctl before enabling /tasks.');
     accessSync(helper, constants.R_OK);
     const lib = dirname(helper);
     if (readInstalledJson(lib)?.sha !== fingerprint(lib).sha) throw Error('Check roadctl files with ./atlas doctor or scripts/update-installed.mjs --roadctl.');

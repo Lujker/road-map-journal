@@ -355,7 +355,7 @@ export function boardRequires(config, version = VERSION) {
 const WHO_REQUIRES = '0.14.0'; // the first roadctl that reads profiles and orchestrator/profile pairs in --as and --to
 const REQUIRES_MODULE = [['0.6.0', 'approval-hash'], ['0.8.0', 'mandate'], ['0.12.0', 'outcome-policy'], ['0.13.0', 'owner-questions'], ['0.15.0', 'rule-acceptance'], ['0.15.0', 'milestone'], ['0.17.0', 'course'], ['0.18.0', 'plan'], ['0.19.0', 'calendar'], ['0.20.0', 'takeover'], ['0.20.0', 'service-policy']]; // required modules for board format versions
 
-const statusOf = (board, card) => {
+export const statusOf = (board, card) => {
   const s = card.header.status ?? '';
   return board.config.status_map?.[s] ?? s;
 };
@@ -1149,7 +1149,7 @@ export function generateBoard(board, date = today()) {
 const writeCard = (card, text) => fs.writeFileSync(card.file, card.eol === '\r\n' ? text.replace(/\n/g, '\r\n') : text, 'utf8');
 const readNorm = (card) => fs.readFileSync(card.file, 'utf8').replace(/\r\n/g, '\n');
 
-function setHeader(text, key, value) {
+export function setHeader(text, key, value) {
   const m = text.match(/^---\n([\s\S]*?)\n---/);
   const lines = m[1].split('\n');
   const i = lines.findIndex((l) => l.startsWith(`${key}:`));
@@ -1532,10 +1532,10 @@ export function repoLockFile(board) {
 }
 
 /** Run fn while holding the lock of the clone. { status: 'busy', message } when the lock is not free in time (fn did not run). */
-export function withRepoLock(board, fn) {
+export function withRepoLock(board, fn, waitMs = repoLockWaitMs()) {
   const file = STATE ? repoLockFile(board) : null;
   if (!file || heldRepoLocks.has(file)) return fn(); // no git, a lone copy, or this process already holds it (an operation inside an operation)
-  const l = STATE.acquireLock(file, { staleMs: REPO_LOCK_STALE_MS, waitMs: repoLockWaitMs(), strict: true, content: JSON.stringify({ pid: process.pid, host: os.hostname(), at: new Date().toISOString() }), isStale: repoLockDead });
+  const l = STATE.acquireLock(file, { staleMs: REPO_LOCK_STALE_MS, waitMs, strict: true, content: JSON.stringify({ pid: process.pid, host: os.hostname(), at: new Date().toISOString() }), isStale: repoLockDead });
   if (!l.ok) return { status: 'busy', message: l.reason === 'held' ? 'another roadctl process is working in this clone (repository lock); try again in a moment' : `the repository lock cannot be used (${l.reason})` };
   heldRepoLocks.add(file);
   try {
@@ -1646,7 +1646,7 @@ function mergeRoutineOff(ctx, board, file) {
 }
 
 /** Regenerate BOARD.md after a merge when it no longer matches the cards. Returns true when it wrote the file. */
-function regenerateIfStale(dir) {
+export function regenerateIfStale(dir) {
   const bf = path.join(dir, 'BOARD.md');
   const gen = generateBoard(loadBoard(dir));
   if (fs.existsSync(bf) && stripGenerated(fs.readFileSync(bf, 'utf8')) === stripGenerated(gen)) return false;

@@ -137,13 +137,17 @@ async function command(ctx) {
     out(JSON.stringify(status(current, item, api, env))); return 0;
   };
   if (['find', 'show', 'list', 'resume'].includes(op)) return execute();
-  const lock = acquireLock(path.join(stateDir(env), `assignment-${boardIdentity(fs.realpathSync(dir))}.lock`), { staleMs: 6 * 3600e3, waitMs: 2000, strict: true });
-  if (!lock.ok) throw new Error(`assignment lock unavailable: ${lock.reason}`);
-  try {
+  return withAssignmentLock(dir, env, () => {
     const result = api.withRepoLock(board, execute);
     if (typeof result !== 'number') throw new Error(result?.message ?? 'repository lock unavailable');
     return result;
-  } finally { lock.release(); }
+  });
+}
+
+export function withAssignmentLock(dir, env, fn, waitMs = 2000) {
+  const lock = acquireLock(path.join(stateDir(env), `assignment-${boardIdentity(fs.realpathSync(dir))}.lock`), { staleMs: 6 * 3600e3, waitMs, strict: true });
+  if (!lock.ok) throw new Error(`assignment lock unavailable: ${lock.reason}`);
+  try { return fn(); } finally { lock.release(); }
 }
 export default { name: 'assignment', commands: { assignment: {
   group: 'Delegate', effect: 'write', hidden: true, owner: { sub: ['save', 'instruct'] }, summary: 'save, inspect or start a fixed assignment',

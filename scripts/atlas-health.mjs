@@ -19,7 +19,7 @@ const privateFile = path => {
 export function inspectAtlas(options) {
   const { home, directory, available, projectConfig, triggerFiles, apply, upgrade } = options;
   const problems = [], warnings = [], pending = [];
-  let source;
+  let source, tasksProject;
   const add = (path, data, mode = 0o600) => {
     if (stat(path) || !stat(dirname(path))?.isDirectory() || realpathSync(dirname(path)) !== dirname(path)) problems.push('Check ' + relative(home, path));
     else pending.push({ path, data, mode });
@@ -43,9 +43,12 @@ export function inspectAtlas(options) {
     const expected = projectConfig(entries.map(([, p]) => p.root), source, role, config.machine, undefined, warnings);
     if (config.workspace !== expected.workspace || entries.some(([name, p]) => expected.projects[name]?.root !== p.root) ||
         (scheduled && role === 'employee' && expected.machine !== config.machine)) throw Error();
-    const host = { native: 'openclaw', hermes: 'hermes' }[source];
+    tasksProject = config.tasksProject;
+    if (tasksProject !== undefined && (role !== 'employee' || !['off', 'native'].includes(source) ||
+        typeof tasksProject !== 'string' || !Object.hasOwn(config.projects, tasksProject))) throw Error();
+    const host = tasksProject ? 'openclaw' : { native: 'openclaw', hermes: 'hermes' }[source];
     if (host && !available.includes(host)) problems.push('Missing host: ' + host);
-    const { files } = triggerFiles(source);
+    const { files } = triggerFiles(source, tasksProject);
     for (const file of ['openclaw.plugin.json', 'atlas-rmj.sh', 'rmj-routines.timer']) {
       if (!Object.hasOwn(files, file) && stat(join(directory, file))) problems.push('Review another wake source: ' + file);
     }
@@ -98,7 +101,7 @@ export function inspectAtlas(options) {
     for (const { path, data, mode } of pending) writeFileSync(path, data, { mode, flag: 'wx' });
     return { ...inspectAtlas({ ...options, apply: false }), restored: missing };
   }
-  return { ok: !problems.length && !missing.length, source, reader, readers, mcp, problems, warnings, missing,
+  return { ok: !problems.length && !missing.length, source, tasksProject, reader, readers, mcp, problems, warnings, missing,
     next: problems.length ? 'Resolve the reported issues first.' : missing.length ? 'Review ./atlas repair before ./atlas repair --apply.'
       : 'Files checked. Confirm activation separately in the selected host.' };
 }
