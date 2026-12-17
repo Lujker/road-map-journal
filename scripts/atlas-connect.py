@@ -171,11 +171,30 @@ def main():
     parser.add_argument('host', choices=CLIENTS)
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument('--reader', action='store_true')
+    selection.add_argument('--list-extensions', action='store_true')
     selection.add_argument('--extension', metavar='NAME', help='Use your trusted ~/.local/bin/NAME-mcp launcher')
     parser.add_argument('--tool', action='append', default=[], help='Allowed OpenClaw tool name (repeatable)')
     for flag in ['undo', 'apply']:
         parser.add_argument('--' + flag, action='store_true')
     args = parser.parse_args()
+    if args.list_extensions:
+        require(not (args.tool or args.undo or args.apply), 'List extensions without other flags.')
+        directory = HOME / '.local/bin'
+        names = []
+        if directory.is_dir() and directory.resolve() == directory:
+            for path in directory.iterdir():
+                name = path.name.removesuffix('-mcp')
+                if (path.is_symlink() or not path.name.endswith('-mcp') or not re.fullmatch(r'[a-z][a-z0-9-]{0,39}', name)
+                        or name.startswith(('atlas-', 'social-', 'rmj-')) or name in ('atlas', 'social', 'rmj')):
+                    continue
+                try:
+                    extension_server(name)
+                except (SystemExit, OSError):
+                    continue
+                names.append(name)
+        suffix = ' --tool TOOL' if args.host == 'openclaw' else ''
+        print(json.dumps({'extensions': sorted(names), 'next': './atlas connect ' + args.host + ' --extension NAME' + suffix}))
+        return
     file, *overrides = CLIENTS[args.host]
     path = HOME / file
     for key in overrides:

@@ -193,7 +193,8 @@ missing, check `uv --version` and use an up-to-date uv on PATH. After fetching
 a checkout successfully, retry with `./atlas hub DIR --apply`.
 
 Start Hub separately with `scripts/start-unix.sh` from that checkout.
-Use the private `reader` profile.
+Use the private `reader` profile. For [manual MAX reply review](hub-workflows.md#проверка-ответа-в-max),
+choose one private MAX dialog on a fresh profile. The following instructions cover Telegram.
 From the Hub checkout, after connecting the intended Telegram account,
 run `.venv/bin/python profile_catalog.py telegram --chat-id -123` once if no profiles exist.
 Use the actual connector name and the exact signed Telegram chat ID. Check
@@ -219,7 +220,7 @@ gets search, describe and call. Hub determines the allowed operations.
 To test with a separate Hub checkout and synthetic messages, run
 `/path/to/hub/.venv/bin/python scripts/testkit/atlas-hub-smoke.py /path/to/hub`.
 The test uses a temporary home and restarts a local test gateway.
-Add `--scoped` for the one-chat reader and the optional [acknowledgement
+Add `--scoped` for the one-chat Telegram reader, MAX review and the optional [acknowledgement
 draft](hub-workflows.md). This scenario runs on demand with no send access.
 
 ### Activating scheduled work
@@ -457,7 +458,9 @@ client tool grants. Instruction changes still require the original owner.
 
 ### Follow one Hub reply from an RMJ assignment
 
-For a new Hub installation use [the scoped Telegram reader](hub-workflows.md#ответ-на-один-вопрос).
+For a new Hub installation use [the scoped Telegram reader](hub-workflows.md#ответ-на-один-вопрос)
+or [review a reply in MAX](hub-workflows.md#проверка-ответа-в-max).
+If a previous command lost its response, check the [local journal](hub-workflows.md#если-сессия-прервалась) first.
 Run `./atlas reply` at a normal harness wake-up or from one RMJ routine. It only
 reads the bound chat and can append evidence to one accepted assignment.
 No panel token, sender, new timer or model is required.

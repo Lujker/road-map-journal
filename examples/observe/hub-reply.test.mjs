@@ -37,7 +37,9 @@ test('a Hub reply stays bound to its accepted assignment through ambiguity, rest
   const link = ['--link', row.op_id], record = ['--record'];
   await assert.rejects(run(link), /accepted/);
   save(id, true);
+  assert.equal((await run(['--status'], id, '')).status, 'unlinked');
   assert.equal((await run(link)).changed, true);
+  assert.equal((await run(['--status'], id, '')).status, 'linked');
   assert.equal((await run(link)).changed, false);
   const other = 'a-' + '2'.repeat(32);
   save(other, true);
@@ -64,6 +66,12 @@ test('a Hub reply stays bound to its accepted assignment through ambiguity, rest
   const pair = await Promise.all([run(record), run(record)]);
   assert.equal(pair.filter(r => r.changed).length, 1);
   assert.ok(pair.every(r => r.recorded));
+  // Simulate losing the successful CLI result and having no connector on restart.
+  const recovered = await run(['--status'], id, '');
+  assert.equal(recovered.status, 'recorded');
+  assert.deepEqual(recovered.resume, ['roadctl', 'assignment', 'resume', id, '--board', board]);
+  assert.equal(recovered.changed, false);
+  await assert.rejects(run(['--status', '--record']), /only/);
   const log = readFileSync(card, 'utf8');
   assert.equal(log.match(/reply received/g).length, 1);
   assert.doesNotMatch(log + JSON.stringify(pair), /private|answer-1|peer|receipt/);

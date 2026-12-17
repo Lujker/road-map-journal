@@ -1,5 +1,5 @@
-// A scoped Telegram reader or, for legacy Hub, an owner-provided snapshot on stdin.
-import { readPage, readingAllowed, position } from '../../scripts/atlas-reader.mjs';
+// A scoped Telegram or MAX reader or, for legacy Hub, an owner-provided snapshot on stdin.
+import { readPage, readMaxWindow, maxId, readingAllowed, position } from '../../scripts/atlas-reader.mjs';
 import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, join } from 'node:path';
@@ -15,6 +15,7 @@ const author = 'atlas-hub';
 const actions = {
   pending: 'Review the exact request in Hub before sending.',
   open: 'Check again at the next scheduled review.',
+  review: 'Check the quoted MAX reply and later activity manually before continuing.',
   ambiguous: 'Review the conversation with the owner before continuing.',
   matched: 'Review the reply in Hub and decide the next project step.',
   expired: 'Review the deadline with the owner.',
@@ -68,7 +69,19 @@ function fromChat(page, id, days) {
   return { receipt, status: Date.now() / 1000 > deadline ? 'expired' : 'open' };
 }
 
-function reconcile(dir, { assignment, link, record }, snapshot) {
+// MAX provides a bounded window without proof of completeness. Never auto-record it.
+function fromMax(page, id, days) {
+  const receipt = hash(['max', page.source, id, page.sent_ms]);
+  const deadline = days ? page.sent_ms + Number(days) * 86400000 : Infinity;
+  const replies = page.events.filter(event => event.reply_to === id);
+  if (page.events.some(event => event.out || event.time_ms === page.sent_ms || event.reply_to === null)
+      || replies.length > 1 || replies[0]?.time_ms > deadline)
+    return { receipt, status: 'ambiguous' };
+  if (replies.length === 1) return { receipt, status: 'review' };
+  return { receipt, status: Date.now() > deadline ? 'ambiguous' : 'open' };
+}
+
+function reconcile(dir, { assignment, link, record, status: local }, snapshot) {
   const board = loadBoard(dir);
   const reason = boardRequires(board.config);
   if (reason) throw Error(reason);
@@ -84,18 +97,26 @@ function reconcile(dir, { assignment, link, record }, snapshot) {
   const prefix = 'Hub ' + assignment + ' ';
   const entries = card.log.filter(e => e.author === author && e.text.startsWith(prefix)).map(e => e.text.slice(prefix.length));
   const links = entries.filter(s => s.startsWith('linked '));
-  if (links.length > 1 || (!links.length && !link)) throw Error('Expected one Hub link for this assignment.');
+  if (links.length > 1 || (!links.length && !link && !local)) throw Error('Expected one Hub link for this assignment.');
   const saved = links[0]?.match(/^linked ([a-f0-9]{64})(?: days=([1-9]|[12][0-9]|30))?$/);
   if (links.length && (!saved || (snapshot.days && snapshot.days !== saved[2])))
     throw Error('Check the existing Hub link and its deadline.');
+  const reports = entries.filter(s => s.startsWith('reply received '));
+  const resume = ['roadctl', 'assignment', 'resume', assignment, '--board', dir];
+  if (local) {
+    if (reports.length && (!saved || reports.length !== 1 || !/^reply received [a-f0-9]{64}$/.test(reports[0])))
+      throw Error('Check the existing reply record.');
+    return { assignment, card: card.header.id, status: reports.length ? 'recorded' : saved ? 'linked' : 'unlinked',
+      changed: false, recorded: Boolean(reports.length), resume,
+      next: 'Local journal only. Reconcile the existing assignment and writer before any further work.' };
+  }
   const key = saved?.[1], days = saved?.[2] ?? snapshot.days;
   const { receipt, status, answer } = snapshot.page
-    ? fromChat(snapshot.page, snapshot.id, days) : fromPanel(snapshot, link, key);
+    ? (snapshot.max ? fromMax : fromChat)(snapshot.page, snapshot.id, days) : fromPanel(snapshot, link, key);
   if (!receipt || (key !== undefined && key !== receipt)) throw Error('Hub receipt conflicts with this assignment.');
   if (link && board.cards.some(c => c.log.some(e => e.author === author &&
       e.text.split(' days=')[0].endsWith(' linked ' + receipt) && (c !== card || !e.text.startsWith(prefix)))))
     throw Error('This Hub operation already belongs to another assignment.');
-  const reports = entries.filter(s => s.startsWith('reply received '));
   const report = 'reply received ' + hash([receipt, answer]);
   const reported = reports.length > 0;
   if (reported && (reports.length !== 1 || reports[0] !== report || status !== 'matched'))
@@ -105,7 +126,8 @@ function reconcile(dir, { assignment, link, record }, snapshot) {
   if (record && status === 'matched' && !reported) entry = report;
   if (entry) appendLog(board, card.header.id, prefix + entry, { author });
   return { assignment, card: card.header.id, status, changed: Boolean(entry),
-    recorded: reported || entry === report, next: actions[status] };
+    recorded: reported || entry === report, ...(reported || entry === report ? { resume } : {}),
+    next: reported ? 'Already recorded. Reconcile the existing assignment before repeating any work.' : actions[status] };
 }
 
 // Only the approved, running script can publish an observation. Leave the card
@@ -141,17 +163,28 @@ function watcher(values) {
 
 async function main() {
   const { values } = parseArgs({ options: {
-    routine: { type: 'boolean' }, reader: { type: 'boolean' }, days: { type: 'string' }, telegram: { type: 'string' }, message: { type: 'string' },
+    status: { type: 'boolean' }, max: { type: 'string' }, routine: { type: 'boolean' }, reader: { type: 'boolean' }, days: { type: 'string' }, telegram: { type: 'string' }, message: { type: 'string' },
     board: { type: 'string' }, assignment: { type: 'string' }, link: { type: 'string' }, record: { type: 'boolean' },
   } });
+  if (values.status && Object.keys(values).some(key => !['status', 'board', 'assignment', 'reader'].includes(key)))
+    throw Error('Use --status with only --board and --assignment.');
   const finish = values.routine ? watcher(values) : result => result;
   if (!values.board || !values.assignment || (values.link !== undefined && (!values.link || values.record)))
     throw Error('Expected --board DIR --assignment ID [--link OP_ID | --record]');
   const dir = realpathSync(values.board);
+  if (values.status) return reconcile(dir, values, {});
   let snapshot;
   if (values.days !== undefined && (!values.link || !/^(?:[1-9]|[12][0-9]|30)$/.test(values.days)))
-    throw Error('Use --days 1..30 only when linking a Telegram message.');
-  if (values.reader || values.telegram !== undefined || values.message !== undefined || values.days !== undefined) {
+    throw Error('Use --days 1..30 only when linking a message.');
+  if (values.max !== undefined) {
+    const id = values.link ?? values.message;
+    if (values.telegram !== undefined || values.record || !maxId(id) || (values.link && values.message !== undefined))
+      throw Error('Use --max CONNECTOR with --link or --message, manual review only.');
+    try {
+      if (await readingAllowed(values.routine)) snapshot = { max: true, page: readMaxWindow(values.max, id), id, days: values.days };
+    } catch { throw Error('Cannot verify the MAX dialog and original. Review manually.'); }
+    if (!snapshot) return finish({ status: 'deferred', changed: false });
+  } else if (values.reader || values.telegram !== undefined || values.message !== undefined || values.days !== undefined) {
     const raw = values.link ?? values.message;
     const id = Number(raw);
     if (!values.telegram || !position(id) || !id || String(id) !== raw || (values.link && values.message !== undefined))

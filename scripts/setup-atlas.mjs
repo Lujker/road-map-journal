@@ -28,11 +28,14 @@ const usage = `./atlas
 ./atlas remove [--apply]
 ./atlas mcp --project NAME [--apply]
 ./atlas control PLUGIN_DIR PROJECT PROFILE [--stage]
+./atlas connect openclaw|hermes|codex|dsh --list-extensions
 ./atlas connect openclaw|hermes|codex|dsh [--reader] [--undo] [--apply]
 ./atlas connect openclaw|hermes|codex|dsh --extension NAME [--tool TOOL ...] [--undo] [--apply]
+./atlas reply --board DIR --assignment ID --status
+./atlas reply --board DIR --assignment ID --max CONNECTOR (--link MESSAGE_ID [--days 1..30] | --message MESSAGE_ID)
 ./atlas reply --board DIR --assignment ID --telegram CONNECTOR --link MESSAGE_ID [--days 1..30]
 ./atlas reply --board DIR --assignment ID --telegram CONNECTOR --message MESSAGE_ID [--record]
-./atlas reply --routine --assignment ID --telegram CONNECTOR --message MESSAGE_ID
+./atlas reply --routine --assignment ID (--telegram CONNECTOR | --max CONNECTOR) --message MESSAGE_ID
 ./atlas hub CHECKOUT [--source URL --commit SHA] [--apply]
 ./atlas decisions list|history|preview|apply BOARD [ID|BASE]
 ./atlas recommend REGISTRY.json NEED.json OBSERVATIONS.json

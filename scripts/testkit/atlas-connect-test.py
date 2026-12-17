@@ -78,6 +78,25 @@ class Connect(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.call('codex', '--extension', 'stock', '--apply')
 
+    def test_list_extensions(self):
+        self.assertEqual(self.call('openclaw', '--list-extensions')['extensions'], [])
+        directory = cli.HOME / '.local/bin'
+        directory.mkdir(parents=True, mode=0o700)
+        directory.parent.chmod(0o700)
+        for name in ('stock-mcp', 'atlas-rmj-mcp', 'social-hub-mcp', 'unsafe-mcp'):
+            path = directory / name
+            path.write_text('#!/bin/sh\ntouch "$HOME/unexpected"\n')
+            path.chmod(0o777 if name == 'unsafe-mcp' else 0o700)
+        (directory / 'linked-mcp').symlink_to(directory / 'stock-mcp')
+        (directory / 'cycle-mcp').symlink_to('cycle-mcp')
+        result = self.call('openclaw', '--list-extensions')
+        self.assertEqual(result['extensions'], ['stock'])
+        self.assertIn('--tool TOOL', result['next'])
+        self.assertFalse((cli.HOME / 'unexpected').exists())
+        self.assertFalse((cli.HOME / '.openclaw').exists())
+        with self.assertRaises(SystemExit):
+            self.call('codex', '--list-extensions', '--apply')
+
     def test_clients(self):
         for host, settings in [
             ('codex', '# keep\n[features]\nname = "private-value"\n'),
