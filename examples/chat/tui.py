@@ -91,7 +91,7 @@ def run_personal(engine, conversation):
                 continue
             response = manager.command(conversation, text)
             if response is None:
-                response = quick_reply(engine, conversation, text)
+                response = quick_reply(engine, conversation, text, transport='tui')
             if response is None:
                 pool.submit(execute, text)
             else:

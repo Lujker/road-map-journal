@@ -25,7 +25,7 @@ export function maintain(options, { remove, from, apply }) {
   if (remove) {
     if (readdirSync(directory).some(file => file.includes('.bak-atlas-')))
       throw Error('Undo client registrations first with ./atlas connect HOST --undo.');
-    const known = ['profile.md', 'local.json', ...health.readers.map(name => 'hub-' + name + '.json'), ...Object.keys(options.triggerFiles(health.source, health.tasksProject).files)];
+    const known = ['profile.md', 'local.json', ...health.readers.map(name => 'hub-' + name + '.json'), ...Object.keys(options.triggerFiles(health.source, health.tasksProject && !health.tasksLocal).files)];
     if (readdirSync(directory).some(file => !known.includes(file))) throw Error('Review extra files in the Atlas directory.');
     const paths = [directory];
     if (health.mcp) paths.push(join(home, '.local/bin/atlas-rmj-mcp'), join(home, '.local/share/atlas-rmj-mcp'));

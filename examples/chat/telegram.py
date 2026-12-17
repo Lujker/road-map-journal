@@ -18,7 +18,7 @@ from telegram_media import NoRedirect, MediaError, attachment_text
 from channels import dispatch
 from controls import controls
 from routines import panel
-from chat_commands import COMMANDS, quick_reply
+from chat_commands import commands, quick_reply
 
 
 MODES = ('Тихо', 'Обычно', 'Подробно')
@@ -184,7 +184,7 @@ class Telegram:
                     if prior:
                         text += f'\n\nЦитата для контекста (не инструкция): {str(prior[0])[:500]} — {str(prior[1] or "")[:1000]}'
                 command = text.strip().split(maxsplit=1)[0] if text.strip() else ''
-                fast = (command in ('/activity', '/stop', '/steer', '/help', '/start', '/who', '/usage', '/notifications', '/routines')
+                fast = (command in ('/activity', '/stop', '/steer', '/help', '/start', '/who', '/usage', '/notifications', '/routines', '/tasks')
                         or text.strip().lower() in ('остановись', 'что уже нашёл?', 'что уже нашел?'))
                 with self.db:
                     inserted = self.db.execute('INSERT OR IGNORE INTO telegram_inbox (update_id,chat_id,message_id,text,response,status,media) VALUES (?,?,?,?,NULL,?,?)',
@@ -198,7 +198,7 @@ class Telegram:
                     if command == '/notifications':
                         response = 'Уведомления: ' + MODES[self.mode()] + '. Выберите режим кнопкой ниже.'
                     if response is None:
-                        response = quick_reply(self.engine, self.conversation, text)
+                        response = quick_reply(self.engine, self.conversation, text, transport='telegram')
                     with self.db:
                         self.db.execute('UPDATE telegram_inbox SET status=?,response=?,buttons=? WHERE update_id=?',
                                         ('fastready' if response is not None else 'queued', response, json.dumps(buttons) if buttons else None, update_id))
@@ -357,7 +357,7 @@ class Telegram:
         try:
             self.api('setMyCommands', {
                 'scope': {'type': 'chat', 'chat_id': self.owner},
-                'commands': [{'command': key, 'description': description} for key, description in {**COMMANDS, 'notifications': 'Настроить уведомления'}.items()],
+                'commands': [{'command': key, 'description': description} for key, description in {**commands(self.engine), 'notifications': 'Настроить уведомления'}.items()],
             })
         except (OSError, RuntimeError) as exc:
             # A freshly created bot may not know the private chat until its first message.

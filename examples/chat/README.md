@@ -17,6 +17,12 @@ For Telegram, give the adapter process `TELEGRAM_BOT_TOKEN` and `TELEGRAM_OWNER_
 python3 examples/chat/client.py --project "$project" --db "$db" telegram
 ```
 
+If the host already handles Telegram, keep its bot there. For a missing channel,
+add `--tasks` to the chosen client command to enable [Atlas employee tasks](../observe/telegram-tasks.md)
+on the matching project. The terminal and Telegram use the same RMJ cards.
+Each client confirms its own previews. The command runs without a model call.
+For a standalone list without the chat client, use `./atlas tasks`.
+
 Use a dedicated database for this project and bot. The SQLite file holds owner messages and replies. The terminal is for the same trusted local user as the bot process. The Telegram adapter checks both the sender and private chat, and binds the bot identity on first use. Both commands default to the conversation `owner`. Ctrl-C stops the foreground adapter.
 
 Type naturally in either interface. For example, ask for a project status, then

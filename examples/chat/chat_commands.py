@@ -23,11 +23,19 @@ COMMANDS = {
 }
 
 
-def quick_reply(engine, conversation, text):
+def commands(engine):
+    if hasattr(engine, 'task_reply'):
+        return {**COMMANDS, 'tasks': 'Поручения сотрудника и расписание'}
+    return COMMANDS
+
+
+def quick_reply(engine, conversation, text, *, transport=None):
     parts = text.strip().split(maxsplit=1)
     if not parts or not re.fullmatch(r'/[a-zA-Z][a-zA-Z0-9_]*', parts[0]):
         return None
     name = parts[0][1:]
+    if name == 'tasks' and hasattr(engine, 'task_reply'):
+        return engine.task_reply(conversation, text, transport)
     if name not in COMMANDS:
         return 'Неизвестная команда. Список доступных команд — /help.'
     if name == 'routines':
@@ -38,7 +46,7 @@ def quick_reply(engine, conversation, text):
                 'напишите /steer и уточнение. Следующий запрос отправьте обычным сообщением.\n\n'
                 'В терминале Home WSL этот же разговор открывается командой rmj-tui. Все команды — /help.')
     if name == 'help':
-        return '\n'.join(f'/{key} — {description}' for key, description in COMMANDS.items())
+        return '\n'.join(f'/{key} — {description}' for key, description in commands(engine).items())
     if name == 'who':
         personal = getattr(getattr(engine, 'model', None), 'personal', False)
         return f'{MODEL_LABEL}\nРежим: {"личный агент" if personal else "проектный помощник"}\nДоска: {engine.project}'

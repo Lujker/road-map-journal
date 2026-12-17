@@ -23,6 +23,7 @@ const roles = {
 };
 const usage = `./atlas
 ./atlas doctor
+./atlas tasks
 ./atlas repair [--apply]
 ./atlas update [--from PREVIOUS_CHECKOUT] [--apply]
 ./atlas remove [--apply]
@@ -242,19 +243,21 @@ function prepare(role, values, available) {
   const config = projectConfig(roots, source, role, values.machine, values.selectedBoard, warnings);
   config.behavior = behavior;
   if (values['tasks-project'] !== undefined) {
-    if (host !== 'openclaw' || role !== 'employee' || !Object.hasOwn(config.projects, values['tasks-project']))
-      throw Error('Use --tasks-project NAME with employee --host openclaw and the selected project root.');
+    if (role !== 'employee' || !Object.hasOwn(config.projects, values['tasks-project']))
+      throw Error('Use --tasks-project NAME with employee and the selected project root.');
     config.tasksProject = values['tasks-project'];
+    if (host !== 'openclaw') config.tasksLocal = true;
   }
   const summary = level === 'manual' ? 'Respond only when asked. Do not start background work.'
     : level === 'suggest' && role !== 'assistant' ? 'Suggest the next step. Wait for approval before taking action.' : roles[role];
   const files = { 'local.json': json(config), 'profile.md': '# Atlas · ' + role + ' · v1\n\n' + summary + '\n' };
   if (goal.trim()) files['profile.md'] += '\n' + goal.trim() + '\n';
   if (values['hub-reader']) files['hub-' + readerName(values['reader-name']) + '.json'] = json(readerConfig(values['hub-port'], values['reader-name']));
-  const trigger = triggerFiles(source, config.tasksProject);
+  const trigger = triggerFiles(source, config.tasksProject && !config.tasksLocal);
   Object.assign(files, trigger.files);
   let next = trigger.next;
-  if (config.tasksProject) next += ' Check /tasks in the owner’s private Telegram chat.';
+  if (config.tasksProject) next += config.tasksLocal ? ' Open ./atlas tasks locally.'
+    : ' Check /tasks as owner in Gateway chat or private Telegram. Local fallback: ./atlas tasks.';
 
   const unitDir = join(process.env.XDG_CONFIG_HOME || join(home, '.config'), 'systemd/user');
   const existingTimers = ['rmj-routines.timer', 'roadctl-conductor.timer'].filter(name => existsSync(join(unitDir, name)));

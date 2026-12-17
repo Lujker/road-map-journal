@@ -143,10 +143,7 @@ export function ownerKey(cfg, channel, sender) {
   return createHash('sha256').update(channel + ':' + id).digest('hex');
 }
 
-function taskReply(text, actions) {
-  const buttons = actions.map(([text, command]) => ({ text, callback_data: '/tasks' + (command ? ' ' + command : '') }));
-  return { text, channelData: { telegram: { buttons: [buttons] } } };
-}
+const taskReply = (text, actions) => ({ text, actions });
 
 const taskHelp = [
   '/tasks добавить Текст поручения',
@@ -157,95 +154,120 @@ const labels = new Map(Object.entries({
   idea: 'черновик', ready: 'в очереди', doing: 'в работе', review: 'на проверке', blocked: 'заблокировано', parked: 'отложено',
 }));
 
-export function registerTasks(api) {
-  if (!api.registerCommand || !existsSync(new URL('./local.json', import.meta.url))) return;
-  const config = local();
+// Transports authenticate the owner and supply a conversation key. Only saved cards cross sessions.
+export function taskDialog(load) {
+  const config = load();
   const project = config.tasksProject;
-  if (project === undefined) return;
-  if (!valid(project) || !Object.hasOwn(config.projects, project) || !isAbsolute(config.workspace)) throw Error('Check tasksProject');
+  if (!valid(project) || !Object.hasOwn(config.projects, project) || !isAbsolute(config.projects[project].root) || !isAbsolute(config.workspace)) throw Error('Check tasksProject');
   const dir = join(config.workspace, 'projects', project, 'board');
   // No pending changes survive a restart. Only the last preview per private conversation is valid.
   const pending = new Map();
+  return async (input, key, authorize) => {
+    const guard = () => {
+      authorize();
+      const now = load();
+      if (now.tasksProject !== project || now.workspace !== config.workspace ||
+          now.projects[project]?.root !== config.projects[project].root) throw Error();
+    };
+    guard();
+    const tasks = await import(pathToFileURL(join(homedir(), '.local/share/road-map-journal/roadctl/task-list.mjs')));
+    guard();
+    const args = input.trim();
+    const now = performance.now();
+    for (const [id, preview] of pending) if (now >= preview.until) pending.delete(id);
+    const page = /^(?:(расписание|список) ?)?([1-9]\d{0,4})?$/i.exec(args);
+    if (page) {
+      const schedules = page[1]?.toLowerCase() === 'расписание';
+      const n = Number(page[2] ?? 1);
+      const { rows, routinesEnabled, total, pages } = tasks.taskPage(dir, schedules, n);
+      const lines = [project + ' · ' + (schedules ? 'Расписания' : 'Открытые дела') + ' · ' + total];
+      if (schedules && !routinesEnabled) lines.push('Запуски по расписанию на доске выключены.');
+      if (!rows.length) lines.push(total ? 'Такой страницы нет.' : 'Пока пусто.');
+      for (const r of rows) {
+        const status = schedules ? [r.held ? 'приостановлено' : r.enabled ? 'включено' : 'выключено',
+          r.once, r.every && 'интервал ' + r.every, r.calendar, r.hours].filter(Boolean).join(' · ') : labels.get(r.status) ?? 'проверить статус';
+        lines.push(r.id + ' · ' + status + ' · ' + r.title);
+      }
+      const prefix = schedules ? 'расписание ' : '';
+      const actions = [schedules ? ['Дела', ''] : ['Расписания', 'расписание']];
+      if (n > 1 && n <= pages) actions.unshift(['Назад', prefix + (n - 1)]);
+      if (n < pages) {
+        lines.push('/tasks ' + prefix + (n + 1));
+        actions.push(['Далее', prefix + (n + 1)]);
+      }
+      lines.push(schedules ? 'Настройки RMJ. Фактический запуск проверяется отдельно.\n/tasks' : taskHelp);
+      return taskReply(lines.join('\n'), actions);
+    }
+    const cancel = /^отмена(?: ([a-f0-9]{10}))?$/i.exec(args);
+    if (cancel) {
+      if (cancel[1] && pending.get(key)?.code !== cancel[1]) return { text: 'Этот предпросмотр устарел.' };
+      pending.delete(key);
+      return { text: 'Предпросмотр сброшен. /tasks' };
+    }
+    const confirm = /^да ([a-f0-9]{10})$/i.exec(args);
+    if (confirm) {
+      const p = pending.get(key);
+      if (!p || p.code !== confirm[1]) return { text: 'Подтверждение недействительно. Проверьте /tasks.' };
+      pending.delete(key);
+      const result = tasks.recordTask(p.change, guard);
+      if (result.error === 'changed') return { text: 'Дело изменилось после предпросмотра. Сверьте /tasks и повторите правку.' };
+      if (!result.id) throw Error();
+      return taskReply('Сохранено в RMJ · ' + result.id + ' · ' + p.change.title + '\nЧерновик, без запуска. /tasks', [['Все дела', '']]);
+    }
+    const edit = /^изменить (T-[0-9a-f]{6}) (.+)$/i.exec(args);
+    const title = edit?.[2] ?? /^добавить (.+)$/i.exec(args)?.[1];
+    if (!title) return { text: taskHelp };
+    const change = tasks.previewTask(dir, edit && 'T-' + edit[1].slice(2).toLowerCase(), title);
+    if (change.error === 'title') return { text: 'Напишите до 120 символов в одну строку без разметки и повторных пробелов.' };
+    if (change.error === 'duplicate') return { text: 'Такое дело уже есть. Проверьте /tasks.' };
+    if (change.error) return { text: 'Изменить можно только свободный черновик T-… без поручения исполнителю. Проверьте /tasks.' };
+    const code = randomBytes(5).toString('hex');
+    pending.set(key, { change, code, until: performance.now() + 300000 });
+    const action = change.id ? 'Изменить ' + change.id + '\nБыло · ' + change.before + '\nСтанет · ' : 'Добавить · ';
+    return taskReply(project + ' · ' + action + title +
+      '\nТолько черновик. Без запуска, таймера и отправки.\nПодтвердите за 5 минут\n/tasks да ' + code + '\n/tasks отмена',
+      [['Сохранить', 'да ' + code], ['Отмена', 'отмена ' + code]]);
+  };
+}
+
+export function registerTasks(api) {
+  if (!api.registerCommand || !existsSync(new URL('./local.json', import.meta.url)) || local().tasksProject === undefined) return;
+  const dialog = taskDialog(local);
   api.registerCommand({
-    name: 'tasks', description: 'Поручения сотрудника и расписание', channels: ['telegram'], acceptsArgs: true, requireAuth: true, activeRunSafe: true,
-    agentPromptGuidance: ['В личном Telegram предложи владельцу /tasks, /tasks расписание или подготовь строку /tasks добавить ТЕКСТ либо /tasks изменить НОМЕР ТЕКСТ. Черновик сохраняет сам владелец.'],
+    name: 'tasks', description: 'Поручения сотрудника и расписание',
+    channels: ['telegram', 'webchat', 'tui'], requiredScopes: ['operator.admin'],
+    acceptsArgs: true, requireAuth: true, activeRunSafe: true,
+    agentPromptGuidance: ['Предложи владельцу /tasks, /tasks расписание или подготовь строку /tasks добавить ТЕКСТ либо /tasks изменить НОМЕР ТЕКСТ. Черновик сохраняет сам владелец.'],
     async handler(ctx) {
+      const channel = ctx.channelId || ctx.channel;
+      const telegram = channel === 'telegram';
       const sender = String(ctx.senderId).replace(/^telegram:/, '');
-      const owner = ownerKey(ctx.config, 'telegram', sender);
+      const owner = telegram ? ownerKey(ctx.config, channel, sender) : ctx.senderId;
       const guard = () => {
-        if (!owner || (ctx.channelId || ctx.channel) !== 'telegram' || ctx.from !== 'telegram:' + sender ||
-            !ctx.isAuthorizedSender || ctx.senderIsOwner === false ||
-            ownerKey(api.runtime.config.current(), 'telegram', sender) !== owner) throw Error();
+        if (!ctx.isAuthorizedSender || ctx.senderIsOwner === false) throw Error();
+        if (telegram) {
+          if (!owner || ctx.from !== 'telegram:' + sender ||
+              ownerKey(api.runtime.config.current(), channel, sender) !== owner) throw Error();
+        } else {
+          // Gateway TUI and Control UI can both arrive as webchat. Do not trust a channel label alone.
+          if (!['webchat', 'tui'].includes(channel) || !['webchat', 'tui'].includes(ctx.channel) ||
+              !ctx.sessionKey || !Array.isArray(ctx.gatewayClientScopes) || !ctx.gatewayClientScopes.includes('operator.admin') ||
+              ctx.senderIsOwner !== true || typeof ctx.assertOwnerCurrent !== 'function') throw Error();
+        }
         ctx.assertOwnerCurrent?.();
-        const now = local();
-        if (now.tasksProject !== project || now.workspace !== config.workspace ||
-            now.projects[project]?.root !== config.projects[project].root) throw Error();
       };
       try {
-        guard();
-        const tasks = await import(pathToFileURL(join(homedir(), '.local/share/road-map-journal/roadctl/task-list.mjs')));
-        guard();
-        const key = JSON.stringify([owner, ctx.accountId, ctx.messageThreadId]);
-        const args = (ctx.args ?? '').trim();
-        const page = /^(?:(расписание|список) ?)?([1-9]\d{0,4})?$/i.exec(args);
-        if (page) {
-          const schedules = page[1]?.toLowerCase() === 'расписание';
-          const n = Number(page[2] ?? 1);
-          const { rows, routinesEnabled, total, pages } = tasks.taskPage(dir, schedules, n);
-          const lines = [project + ' · ' + (schedules ? 'Расписания' : 'Открытые дела') + ' · ' + total];
-          if (schedules && !routinesEnabled) lines.push('Запуски по расписанию на доске выключены.');
-          if (!rows.length) lines.push(total ? 'Такой страницы нет.' : 'Пока пусто.');
-          for (const r of rows) {
-            const status = schedules ? [r.held ? 'приостановлено' : r.enabled ? 'включено' : 'выключено',
-              r.once, r.every && 'интервал ' + r.every, r.calendar, r.hours].filter(Boolean).join(' · ') : labels.get(r.status) ?? 'проверить статус';
-            lines.push(r.id + ' · ' + status + ' · ' + r.title);
-          }
-          const prefix = schedules ? 'расписание ' : '';
-          const actions = [schedules ? ['Дела', ''] : ['Расписания', 'расписание']];
-          if (n > 1 && n <= pages) actions.unshift(['Назад', prefix + (n - 1)]);
-          if (n < pages) {
-            lines.push('/tasks ' + prefix + (n + 1));
-            actions.push(['Далее', prefix + (n + 1)]);
-          }
-          lines.push(schedules ? 'Настройки RMJ. Фактический запуск проверяется отдельно.\n/tasks' : taskHelp);
-          return taskReply(lines.join('\n'), actions);
-        }
-        const cancel = /^отмена(?: ([a-f0-9]{10}))?$/i.exec(args);
-        if (cancel) {
-          if (cancel[1] && pending.get(key)?.code !== cancel[1]) return { text: 'Этот предпросмотр устарел.' };
-          pending.delete(key);
-          return { text: 'Предпросмотр сброшен. /tasks' };
-        }
-        const confirm = /^да ([a-f0-9]{10})$/i.exec(args);
-        if (confirm) {
-          const p = pending.get(key);
-          if (!p || p.code !== confirm[1] || performance.now() >= p.until) return { text: 'Подтверждение недействительно. Проверьте /tasks.' };
-          pending.delete(key);
-          const result = tasks.recordTask(p.change, guard);
-          if (result.error === 'changed') return { text: 'Дело изменилось после предпросмотра. Сверьте /tasks и повторите правку.' };
-          if (!result.id) throw Error();
-          return taskReply('Сохранено в RMJ · ' + result.id + ' · ' + p.change.title + '\nЧерновик, без запуска. /tasks', [['Все дела', '']]);
-        }
-        const edit = /^изменить (T-[0-9a-f]{6}) (.+)$/i.exec(args);
-        const title = edit?.[2] ?? /^добавить (.+)$/i.exec(args)?.[1];
-        if (!title) return { text: taskHelp };
-        const change = tasks.previewTask(dir, edit && 'T-' + edit[1].slice(2).toLowerCase(), title);
-        if (change.error === 'title') return { text: 'Напишите до 120 символов в одну строку без разметки и повторных пробелов.' };
-        if (change.error === 'duplicate') return { text: 'Такое дело уже есть. Проверьте /tasks.' };
-        if (change.error) return { text: 'Изменить можно только свободный черновик T-… без поручения исполнителю. Проверьте /tasks.' };
-        const code = randomBytes(5).toString('hex');
-        pending.set(key, { change, code, until: performance.now() + 300000 });
-        const action = change.id ? 'Изменить ' + change.id + '\nБыло · ' + change.before + '\nСтанет · ' : 'Добавить · ';
-        return taskReply(project + ' · ' + action + title +
-          '\nТолько черновик. Без запуска, таймера и отправки.\nПодтвердите за 5 минут\n/tasks да ' + code + '\n/tasks отмена',
-          [['Сохранить', 'да ' + code], ['Отмена', 'отмена ' + code]]);
+        const key = JSON.stringify([channel, owner, ctx.accountId, ctx.messageThreadId, telegram ? undefined : ctx.sessionKey]);
+        const { text, actions } = await dialog(ctx.args ?? '', key, guard);
+        if (!telegram || !actions) return { text };
+        const buttons = actions.map(([text, command]) => ({ text, callback_data: '/tasks' + (command ? ' ' + command : '') }));
+        return { text, channelData: { telegram: { buttons: [buttons] } } };
       } catch {
         return { text: 'Не удалось проверить доступ или состояние списка. Перед повтором проверьте /tasks.' };
       }
     },
   });
 }
-
 
 export default {
   id: 'atlas-wake',

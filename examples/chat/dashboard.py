@@ -226,7 +226,7 @@ def run(engine, conversation):
                 state['actions'] = []
                 result = manager.command(conversation, draft)
                 if result is None:
-                    result = quick_reply(engine, conversation, draft)
+                    result = quick_reply(engine, conversation, draft, transport='tui')
                 if result is None and state['working']:
                     state.update(scroll=0, error=True, notice='Агент занят. Текст остался во вводе. Для уточнения — /steer текст.')
                     continue

@@ -675,7 +675,7 @@ test('control stages one existing project privately without enabling a scheduler
   assert.match(run('--stage').stderr, /development project/);
 });
 
-test('Telegram task list uses the selected RMJ board and only confirms private owner drafts', async t => {
+test('OpenClaw task list shares saved work across owner interfaces and isolates confirmations', async t => {
   const f = fixture(t);
   if (!f) return;
   writeFileSync(join(f.bin, 'openclaw'), '#!/bin/sh\nexit 1\n', { mode: 0o700 });
@@ -696,12 +696,28 @@ test('Telegram task list uses the selected RMJ board and only confirms private o
   let command, current = settings;
   plugin.register({ registerCommand: c => command = c, runtime: { config: { current: () => current } } });
   assert.equal(command.name, 'tasks');
+  assert.deepEqual(command.requiredScopes, ['operator.admin']);
+  const gateway = { channel: 'webchat', senderId: undefined, from: undefined, sessionKey: 'owner:web',
+    gatewayClientScopes: ['operator.admin'], senderIsOwner: true, assertOwnerCurrent() {} };
+  const tui = { ...gateway, channel: 'tui', sessionKey: 'owner:tui' };
   const run = async (args, patch) => (await command.handler({ ...ctx, args, ...patch })).text;
   const code = text => text.match(/\/tasks (да [a-f0-9]{10})/)[1];
   for (const patch of [{ channel: 'vk' }, { from: 'telegram:group:-1' }, { senderIsOwner: false },
       { senderId: '9', from: 'telegram:9' }, { isAuthorizedSender: false }])
     assert.doesNotMatch(await run('', patch), /Открытые дела/);
+  for (const patch of [{ gatewayClientScopes: ['operator.read'] }, { senderIsOwner: false }, { assertOwnerCurrent: undefined },
+      { channel: 'vk', channelId: 'webchat' }, { sessionKey: undefined }])
+    assert.doesNotMatch(await run('', { ...gateway, ...patch }), /Открытые дела/);
   assert.match(await run('расписание'), /server-watch.*выключено.*30m/);
+  assert.equal(await run('расписание', tui), await run('расписание'));
+  const proposal = await command.handler({ ...ctx, ...gateway, args: 'добавить Уточнить остатки' });
+  assert.equal(proposal.channelData, undefined);
+  const proof = code(proposal.text);
+  for (const other of [tui, {}, { ...gateway, sessionKey: 'other' }])
+    assert.match(await run(proof, other), /недействительно/);
+  let checks = 0;
+  assert.doesNotMatch(await run(proof, { ...gateway, assertOwnerCurrent() { if (++checks === 3) throw Error(); } }), /Сохранено/);
+  assert.doesNotMatch(await run('', tui), /Уточнить остатки/);
   const title = 'Сверить остатки до пятницы';
   assert.match(await run('добавить ' + 'x'.repeat(121)), /120/);
   const preview = await command.handler({ ...ctx, args: 'добавить ' + title });
@@ -725,7 +741,9 @@ test('Telegram task list uses the selected RMJ board and only confirms private o
   const cancel = code(await run(edit));
   await run('отмена');
   assert.match(await run(cancel), /недействительно/);
-  assert.match(await run(code(await run(edit))), /Сохранено/);
+  assert.match(await run('', gateway), /до пятницы/);
+  assert.match(await run(code(await run(edit, tui)), tui), /Сохранено/);
+  assert.match(f.launch('', 'tasks').stdout, /до четверга/);
   assert.match(await run(''), /до четверга/);
   const stale = code(await run(edit + ' утром'));
   assert.match(await run(buttons[1].callback_data.slice(7)), /устарел/);
@@ -747,4 +765,21 @@ test('Telegram task list uses the selected RMJ board and only confirms private o
   writeFileSync(file, text.replace('status: idea', 'status: doing'));
   assert.match(await run(edit + ' утром'), /только свободный/);
   assert.equal(f.plan('--remove').action, 'remove');
+});
+
+test('local employee tasks need no OpenClaw plugin, timer or model', t => {
+  const f = fixture(t);
+  if (!f) return;
+  const plan = f.plan('employee', '--host', 'cli', '--root', f.root, '--level', 'manual', '--tasks-project', 'demo', '--apply');
+  assert.equal(plan.source, 'off');
+  assert.deepEqual(readdirSync(f.dir).sort(), ['local.json', 'profile.md']);
+  assert.equal(f.plan('--doctor').tasksLocal, true);
+  assert.equal(f.plan('--remove').action, 'remove');
+  assert.match(f.launch('добавить Сверка\nотмена\n', 'tasks').stdout, /Добавить · Сверка[\s\S]*сброшен/);
+  const chat = spawnSync('python3', ['-B', join(import.meta.dirname, '../examples/chat/client.py'),
+    '--db', join(f.home, 'chat.db'), '--project', f.root, '--tasks', 'tui'],
+    { input: '/tasks\n/tasks добавить Сверка\n/tasks отмена\n', env: f.env, timeout: 10000, encoding: 'utf8' });
+  assert.equal(chat.status, 0, chat.stderr);
+  assert.match(chat.stdout, /Открытые дела[\s\S]*Добавить · Сверка[\s\S]*сброшен/);
+  assert.doesNotMatch(f.launch('"/tasks"\n', 'tasks', '--chat', f.home).stdout, /Открытые дела/);
 });

@@ -8,6 +8,7 @@ fi
 case "${1-}" in
   '') set -- --guide ;;
   doctor|repair|update|remove) action=$1; shift; set -- "--$action" "$@" ;;
+  tasks) shift; exec node "$root/scripts/atlas-tasks.mjs" "$@" ;;
   decisions) shift; exec node "$root/examples/observe/project-decisions.mjs" "$@" ;;
   recommend) shift; exec node "$root/examples/observe/worker-choice.mjs" "$@" ;;
   backup) shift; exec node "$root/scripts/atlas-backup.mjs" "$@" ;;

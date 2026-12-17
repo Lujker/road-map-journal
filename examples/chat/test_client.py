@@ -31,6 +31,15 @@ class TelegramTests(unittest.TestCase):
         self.bot = client.Telegram('secret', 7, self.path, self.engine, self.tmp.name)
         self.addCleanup(lambda: self.bot.db.close())
 
+    def test_tasks_only_from_direct_owner_once(self):
+        self.engine.task_reply = mock.Mock(return_value='Список')
+        messages = [update(1, sender=8), update(2, kind='group'), update(3)]
+        for message in messages:
+            message['message']['text'] = '/tasks добавить Сверка'
+        self.bot.ingest(messages + [messages[-1]])
+        self.engine.task_reply.assert_called_once_with('owner', '/tasks добавить Сверка', 'telegram')
+        self.assertFalse(self.engine.calls)
+
     def test_owner_only_durable_offset_and_redelivery(self):
         self.bot.ingest([update(1, sender=8), update(2, chat=8), update(3, kind='group'), update(4)])
         self.bot.db.close()
