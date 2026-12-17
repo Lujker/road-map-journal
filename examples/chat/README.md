@@ -19,7 +19,7 @@ python3 examples/chat/client.py --project "$project" --db "$db" telegram
 
 If the host already handles Telegram, keep its bot there. For a missing channel,
 add `--tasks` to the chosen client command to enable [Atlas employee tasks](../observe/telegram-tasks.md)
-on the matching project. The terminal and Telegram use the same RMJ cards.
+on the matching project. The terminal and Telegram use the same RMJ cards and schedules.
 Each client confirms its own previews. The command runs without a model call.
 For a standalone list without the chat client, use `./atlas tasks`.
 

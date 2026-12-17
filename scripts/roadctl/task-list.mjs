@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { BOARD_VERSION, autonomyOf, boardRequires, loadBoard, newCard, regenerateIfStale, sanitize, setHeader, statusOf, withRepoLock } from '../roadctl.mjs';
 import { readAssignment, withAssignmentLock } from './assignment.mjs';
 
-function current(dir) {
+export function current(dir) {
   if (realpathSync(dir) !== dir) throw Error();
   for (const sub of ['cards', 'routines', 'assignments']) {
     const folder = join(dir, sub);

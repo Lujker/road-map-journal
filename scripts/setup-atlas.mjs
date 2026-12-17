@@ -271,7 +271,7 @@ function prepare(role, values, available) {
   if (install && ['roadctl.mjs', 'roadctl', 'installed.json'].some(file => lstatSync(join(dirname(helper), file), { throwIfNoEntry: false })))
     throw Error('Partial roadctl installation. Review scripts/update-installed.mjs --roadctl.');
   if (!install) {
-    if (config.tasksProject && !existsSync(join(dirname(helper), 'roadctl/task-list.mjs')))
+    if (config.tasksProject && !['task-list', 'task-schedules'].every(name => existsSync(join(dirname(helper), 'roadctl', name + '.mjs'))))
       throw Error('Update roadctl before enabling /tasks.');
     accessSync(helper, constants.R_OK);
     const lib = dirname(helper);

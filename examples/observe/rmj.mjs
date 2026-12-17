@@ -154,7 +154,7 @@ const labels = new Map(Object.entries({
   idea: 'черновик', ready: 'в очереди', doing: 'в работе', review: 'на проверке', blocked: 'заблокировано', parked: 'отложено',
 }));
 
-// Transports authenticate the owner and supply a conversation key. Only saved cards cross sessions.
+// Transports authenticate the owner and supply a conversation key. Only saved board changes cross sessions.
 export function taskDialog(load) {
   const config = load();
   const project = config.tasksProject;
@@ -168,10 +168,12 @@ export function taskDialog(load) {
       const now = load();
       if (now.tasksProject !== project || now.workspace !== config.workspace ||
           now.projects[project]?.root !== config.projects[project].root) throw Error();
+      return now;
     };
     guard();
     const tasks = await import(pathToFileURL(join(homedir(), '.local/share/road-map-journal/roadctl/task-list.mjs')));
-    guard();
+    const schedules = await import(pathToFileURL(join(homedir(), '.local/share/road-map-journal/roadctl/task-schedules.mjs')));
+    const settings = guard();
     const args = input.trim();
     const now = performance.now();
     for (const [id, preview] of pending) if (now >= preview.until) pending.delete(id);
@@ -195,7 +197,7 @@ export function taskDialog(load) {
         lines.push('/tasks ' + prefix + (n + 1));
         actions.push(['Далее', prefix + (n + 1)]);
       }
-      lines.push(schedules ? 'Настройки RMJ. Фактический запуск проверяется отдельно.\n/tasks' : taskHelp);
+      lines.push(schedules ? 'Настройки RMJ. Фактический запуск проверяется отдельно.\n/tasks график ID\n/tasks регулярно будни 20:00 Europe/Moscow | Сверить остатки\n/tasks' : taskHelp);
       return taskReply(lines.join('\n'), actions);
     }
     const cancel = /^отмена(?: ([a-f0-9]{10}))?$/i.exec(args);
@@ -209,11 +211,20 @@ export function taskDialog(load) {
       const p = pending.get(key);
       if (!p || p.code !== confirm[1]) return { text: 'Подтверждение недействительно. Проверьте /tasks.' };
       pending.delete(key);
+      if (p.change.schedule) return schedules.recordSchedule(dir, p.change, guard);
       const result = tasks.recordTask(p.change, guard);
       if (result.error === 'changed') return { text: 'Дело изменилось после предпросмотра. Сверьте /tasks и повторите правку.' };
       if (!result.id) throw Error();
       return taskReply('Сохранено в RMJ · ' + result.id + ' · ' + p.change.title + '\nЧерновик, без запуска. /tasks', [['Все дела', '']]);
     }
+    const preview = (change, text) => {
+      const code = randomBytes(5).toString('hex');
+      pending.set(key, { change, code, until: performance.now() + 300000 });
+      return taskReply(project + ' · ' + text + '\nПодтвердите за 5 минут\n/tasks да ' + code + '\n/tasks отмена',
+        [['Сохранить', 'да ' + code], ['Отмена', 'отмена ' + code]]);
+    };
+    const schedule = schedules.previewSchedule(dir, args, settings);
+    if (schedule) return schedule.change ? preview(schedule.change, schedule.text) : schedule;
     const edit = /^изменить (T-[0-9a-f]{6}) (.+)$/i.exec(args);
     const title = edit?.[2] ?? /^добавить (.+)$/i.exec(args)?.[1];
     if (!title) return { text: taskHelp };
@@ -221,12 +232,8 @@ export function taskDialog(load) {
     if (change.error === 'title') return { text: 'Напишите до 120 символов в одну строку без разметки и повторных пробелов.' };
     if (change.error === 'duplicate') return { text: 'Такое дело уже есть. Проверьте /tasks.' };
     if (change.error) return { text: 'Изменить можно только свободный черновик T-… без поручения исполнителю. Проверьте /tasks.' };
-    const code = randomBytes(5).toString('hex');
-    pending.set(key, { change, code, until: performance.now() + 300000 });
     const action = change.id ? 'Изменить ' + change.id + '\nБыло · ' + change.before + '\nСтанет · ' : 'Добавить · ';
-    return taskReply(project + ' · ' + action + title +
-      '\nТолько черновик. Без запуска, таймера и отправки.\nПодтвердите за 5 минут\n/tasks да ' + code + '\n/tasks отмена',
-      [['Сохранить', 'да ' + code], ['Отмена', 'отмена ' + code]]);
+    return preview(change, action + title + '\nТолько черновик. Без запуска, таймера и отправки.');
   };
 }
 
