@@ -544,3 +544,71 @@ test('release paths reach the first local board result without model calls or ho
     assert.equal(existsSync(join(f.bin, 'atlas-rmj-mcp')), false);
   }
 });
+
+test('control stages one existing project privately without enabling a scheduler or changing the old plugin', async t => {
+  const f = fixture(t);
+  if (!f) return;
+  const dir = join(f.home, 'control');
+  mkdirSync(dir);
+  writeFileSync(join(dir, 'openclaw.plugin.json'), '{"id":"atlas-control"}');
+  const file = join(dir, 'local.json');
+  const config = { workspace: f.workspace, projects: {
+    demo: { root: f.root, allowEdits: true, allowDevelop: true }, other: { root: dir }
+  }, profileWorkspace: 'private-marker' };
+  const save = () => writeFileSync(file, JSON.stringify(config), { mode: 0o600 });
+  const run = (...args) => f.atlas('control', dir, 'demo', 'worker', ...args);
+  save();
+  const preview = run();
+  assert.equal(preview.status, 0, preview.stderr);
+  assert.equal(JSON.parse(preview.stdout).profileFound, false);
+  assert.doesNotMatch(preview.stdout, /private-marker/);
+  assert.equal(readdirSync(f.home).some(name => name.startsWith('.atlas-candidate-')), false);
+  const staged = run('--stage');
+  assert.equal(staged.status, 0, staged.stderr);
+  const { candidate, activated } = JSON.parse(staged.stdout);
+  assert.equal(activated, false);
+  assert.equal(statSync(candidate).mode & 0o077, 0);
+  assert.equal(statSync(join(candidate, 'local.json')).mode & 0o777, 0o600);
+  assert.deepEqual(JSON.parse(readFileSync(file)), config);
+  const updated = JSON.parse(readFileSync(join(candidate, 'local.json')));
+  assert.equal(updated.projects.demo.rmjProfile, 'worker');
+  delete updated.projects.demo.rmjProfile;
+  assert.deepEqual(updated, config);
+  const { default: plugin } = await import(pathToFileURL(join(candidate, 'index.mjs')));
+  const schedules = [];
+  plugin.register({ registerTool() {}, registerCommand() {}, registerService(s) {
+    s.start({ scheduler: { schedule: job => schedules.push(job.id) } });
+  } });
+  assert.deepEqual(schedules, ['notify']);
+  // A lost receipt must not launch a second writer or a legacy fallback.
+  const marker = join(f.home, 'attempts');
+  writeFileSync(join(f.bin, 'roadctl'), '#!/bin/sh\necho "$@" >> "$HOME/attempts"\nexit 1\n', { mode: 0o700 });
+  const id = 'a-' + '1'.repeat(32);
+  const result = f.run('--input-type=module', '-e', `
+    import plugin from ${JSON.stringify(pathToFileURL(join(candidate, 'index.mjs')).href)};
+    const config = { channels: { telegram: { dmPolicy: 'allowlist', groupPolicy: 'disabled', allowFrom: ['7'] } },
+      commands: { ownerAllowFrom: ['telegram:7'] } };
+    let command;
+    plugin.register({ runtime: { config: { current: () => config } },
+      registerTool() {}, registerCommand(c) { command = c; } });
+    const {text} = await command.handler({ channel: 'telegram', senderId: '7', isAuthorizedSender: true,
+      args: 'start demo ${id}', config });
+    console.log(text);
+  `);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Успех не подтверждён/);
+  assert.equal(readFileSync(marker, 'utf8'), `assignment start ${id} --profile worker --json --board ${f.workspace}/projects/demo/board\n`);
+  config.projects.other.wake = 'native';
+  save();
+  assert.match(run('--stage').stderr, /wake sources/);
+  delete config.projects.other.wake;
+  const { openJobs } = await import('../examples/observe/jobs.mjs');
+  const db = openJobs(join(f.home, '.local/state/rmj-atlas'));
+  db.prepare("INSERT INTO jobs (project, edit, state) VALUES ('demo','{}','review')").run();
+  db.close();
+  save();
+  assert.match(run('--stage').stderr, /unfinished Atlas edits/);
+  config.projects.demo.allowDevelop = false;
+  save();
+  assert.match(run('--stage').stderr, /development project/);
+});

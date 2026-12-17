@@ -27,6 +27,7 @@ const usage = `./atlas
 ./atlas update [--from PREVIOUS_CHECKOUT] [--apply]
 ./atlas remove [--apply]
 ./atlas mcp --project NAME [--apply]
+./atlas control PLUGIN_DIR PROJECT PROFILE [--stage]
 ./atlas connect openclaw|hermes|codex|dsh [--reader] [--undo] [--apply]
 ./atlas hub CHECKOUT [--source URL --commit SHA] [--apply]
 ./atlas decisions list|history|preview|apply BOARD [ID|BASE]

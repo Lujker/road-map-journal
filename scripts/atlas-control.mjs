@@ -1,0 +1,73 @@
+// Stage a replacement in a private directory outside the loaded plugin. Never edit OpenClaw or start a worker.
+import { DatabaseSync } from 'node:sqlite';
+import { constants, copyFileSync, existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { pendingEdit, valid, validateBehavior } from '../examples/observe/rmj.mjs';
+import { findBoard, parseHours } from './roadctl.mjs';
+import { readConductor } from './roadctl/launch.mjs';
+
+const modules = 'index rmj jobs units limits worker runner glm edits review checkout worktree checks development parallel explore dsh deepseek accounting visual events notify profile journal journal-gate';
+const bundle = ['openclaw.plugin.json', ...modules.split(' ').map(name => name + '.mjs')];
+
+async function stage([source, project, profile, action, ...rest]) {
+  if (!source || !valid(project) || !valid(profile) || (action !== undefined && action !== '--stage') || rest.length)
+    throw Error('Usage: ./atlas control PLUGIN_DIR PROJECT PROFILE [--stage]');
+  const dir = resolve(source);
+  const file = join(dir, 'local.json');
+  const stat = lstatSync(file);
+  if (!stat.isFile() || stat.uid !== process.getuid() || stat.mode & 0o077 || realpathSync(dir) !== dir)
+    throw Error('Use a private local.json in the original Atlas Control directory');
+  if (JSON.parse(readFileSync(join(dir, 'openclaw.plugin.json'))).id !== 'atlas-control')
+    throw Error('Expected Atlas Control');
+  const config = JSON.parse(readFileSync(file));
+  const entry = Object.hasOwn(config.projects, project) && config.projects[project];
+  if (entry?.allowEdits !== true || entry.allowDevelop !== true || Object.hasOwn(entry, 'rmjProfile'))
+    throw Error('Select one existing development project without a managed profile');
+  if (Object.hasOwn(config, 'initiative') || Object.values(config.projects).some(p => Object.hasOwn(p, 'wake')))
+    throw Error('Reconcile existing wake sources first');
+  if (config.behavior) validateBehavior(config.behavior, parseHours);
+  const { root } = entry;
+  const board = join(config.workspace, 'projects', project, 'board');
+  const home = homedir();
+  const env = { HOME: home, PATH: process.env.PATH, ROADCTL_WORKSPACE: config.workspace };
+  if (realpathSync(root) !== root || realpathSync(board) !== board || findBoard(root, undefined, env) !== board ||
+      Object.values(config.projects).some(p => p !== entry && realpathSync(p.root) === root))
+    throw Error('Check the project root, aliases and board mapping');
+  const jobs = join(home, '.local/state/rmj-atlas/jobs.sqlite');
+  if (existsSync(jobs)) {
+    const db = new DatabaseSync(jobs, { readOnly: true });
+    try {
+      if (pendingEdit(db, project, root)) throw Error('Reconcile unfinished Atlas edits first');
+    } finally { db.close(); }
+  }
+  const conductor = readConductor(env);
+  const result = {
+    project, profile, projects: Object.keys(config.projects).length,
+    conductor: conductor.state, profileFound: Object.hasOwn(conductor.conductor?.profiles ?? {}, profile),
+    activated: false, mode: 'preview',
+  };
+  if (!action) return result;
+
+  entry.rmjProfile = profile;
+  const candidate = mkdtempSync(join(home, '.atlas-candidate-'));
+  try {
+    for (const name of bundle)
+      copyFileSync(join(import.meta.dirname, '../examples/observe', name), join(candidate, name), constants.COPYFILE_EXCL);
+    writeFileSync(join(candidate, 'local.json'), JSON.stringify(config, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+    const plugin = await import(pathToFileURL(join(candidate, 'index.mjs')));
+    if (plugin.default.id !== 'atlas-control') throw Error('Invalid staged plugin');
+    return { ...result, mode: 'staged', candidate };
+  } catch (error) {
+    rmSync(candidate, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+try {
+  console.log(JSON.stringify(await stage(process.argv.slice(2)), null, 2));
+} catch (error) {
+  console.error(error instanceof SyntaxError ? 'Invalid Atlas configuration or module' : error.message);
+  process.exitCode = 1;
+}

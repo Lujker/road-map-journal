@@ -11,6 +11,7 @@ case "${1-}" in
   decisions) shift; exec node "$root/examples/observe/project-decisions.mjs" "$@" ;;
   recommend) shift; exec node "$root/examples/observe/worker-choice.mjs" "$@" ;;
   backup) shift; exec node "$root/scripts/atlas-backup.mjs" "$@" ;;
+  control) shift; exec node "$root/scripts/atlas-control.mjs" "$@" ;;
   connect) shift; exec python3 "$root/scripts/atlas-connect.py" "$@" ;;
   mcp) shift; exec node "$root/scripts/atlas-mcp.mjs" "$@" ;;
   hub) shift; exec node "$root/scripts/atlas-hub.mjs" "$@" ;;

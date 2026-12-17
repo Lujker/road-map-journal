@@ -558,6 +558,21 @@ source and restart the selected host or timer. A missing or failed scheduler
 never starts a replacement automatically. RMJ retains due times and run history.
 Use `roadctl pause` to block new work. Changing a wake source grants no permissions.
 
+## Staging an existing Atlas Control installation
+
+Use the original private plugin directory on Linux or WSL. The setup wizard writes a separate behavior profile. Replacing the plugin's local configuration with it would lose existing host settings. Pick one existing development project and an explicit worker profile.
+
+```sh
+./atlas control /absolute/path/to/atlas-control demo worker
+./atlas control /absolute/path/to/atlas-control demo worker --stage
+```
+
+The first command checks the central board, aliases, old edit jobs and existing wake settings. The second creates a new private directory under your home, copies the current plugin runtime, sets only the selected project's `rmjProfile` and checks the entry point. Treat this folder as confidential. Neither command changes the loaded plugin, creates a conductor profile, enables a timer or starts work. Missing profiles allow staging for inspection only.
+
+Before activation, review the diff locally without posting private settings. Check the dedicated worktree, current board, worker limits and permission scope. Confirm the worker is available on the restricted launch PATH, including its quota command. Check the old writer has stopped and the configuration is still current. The local job check cannot see external writers. Keep one trigger per duty. Resolve existing scheduling before staging. No new scheduled work is required for an explicit start.
+
+For a confirmed cutover, keep the original folder and a private backup of OpenClaw settings. Replace the old entry path in the existing host configuration, keep the same plugin ID and restart once. Never load both copies. Check one assignment ID against the RMJ run log. To roll back, reconcile outstanding work first, restore the previous entry path and restart. A path change cannot undo an external action.
+
 ## Managed start
 
 For a project with an existing [RMJ assignment](../../docs/roadctl.md#always-on-assignments),

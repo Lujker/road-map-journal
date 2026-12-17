@@ -100,12 +100,16 @@ export function registerWake(scheduler, load = local, run = invoke) {
   } });
 }
 
+export function pendingEdit(db, project, root) {
+  const previous = db.prepare("SELECT project, edit FROM jobs WHERE edit IS NOT NULL AND state IN ('starting','running','review','applying','verify','interrupted')").all();
+  return previous.some(job => job.project === project || JSON.parse(job.edit).root === root);
+}
+
 export async function startAssignment(db, config, project, id, guard, run = invoke) {
   if (!valid(project) || !Object.hasOwn(config.projects, project) || typeof id !== 'string' || !/^a-[a-f0-9]{32}$/.test(id)) throw Error();
   const { rmjProfile, root } = config.projects[project];
   if (!valid(rmjProfile)) throw Error();
-  const previous = db.prepare("SELECT project, edit FROM jobs WHERE edit IS NOT NULL AND state IN ('starting','running','review','applying','verify','interrupted')").all();
-  if (previous.some(job => job.project === project || JSON.parse(job.edit).root === root))
+  if (pendingEdit(db, project, root))
     return 'Сначала сверь предыдущую работу Atlas и незавершённые правки. Запуска не было.';
   guard();
   try {

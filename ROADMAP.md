@@ -4,6 +4,8 @@ The project's current development plan, not a promise of delivery dates. Evidenc
 
 ## Current state
 
+**2026-12-17 · Component boundaries.** Atlas selects behavior on the installed host. RMJ owns durable assignments, worker admission and results. Social MCP Hub owns account access, approvals and delivery receipts. A message can inform an assignment but cannot authorize it. Keep one trigger per duty. Test migration in isolation before changing a running installation.
+
 **2026-12-16 · Local Atlas integration.** P6.3–P6.11 have local test results. P6.12–P6.21 are integrated for [local release checks](examples/observe/README.md#local-release-checks). Live activation and the seven-day pilot require separate owner decisions. Road-map Journal keeps the portable skill, CLI, project records and terminal interface. The [optional MCP and OpenClaw example](examples/observe/README.md) connects an existing assistant to selected projects. The assistant handles conversations and delegates development to configured agents. Users describe changes in conversation. Models maintain cards and queues under the existing approval rules.
 
 The Telegram and terminal previews share scheduled checks. Further work on a standalone bot and a separate VK adapter is on hold pending feedback from the OpenClaw trial. Run the assistant entirely on one computer or entirely on a VPS. Hybrid dispatch and a web interface remain ideas. Personal memory and channel configuration stay outside RMJ.
@@ -166,6 +168,10 @@ Planning revision (2026-11-26, owner agreed after a grilling interview; document
 - **P6.19** — Keep project decisions traceable, scoped and reversible.
 - **P6.20** — Test backups and migration without carrying over credentials.
 - **P6.21** — Run three isolated onboarding paths and report timing and coverage gaps.
+- **P7.1** — Stage an existing Atlas Control installation for RMJ-managed development. Preserve identity, project access and rollback. Check old work and avoid duplicate triggers.
+- **P7.2** — Route one accepted assignment through a configured RMJ worker from OpenClaw. Reconcile interrupted starts and verify handover with the CLI.
+- **P7.3** — Move a messaging workflow from Hub into an optional Atlas scenario and an RMJ duty. Verify duplicate events, manual takeover, quiet hours and recovery.
+- **P7.4** — Validate independent upgrades, a second installation and a pilot with owner review before release.
 - **P6.1 — Portfolio control-center TUI.** IDEA.
 - **P6.2 — Hermes desktop interface.** IDEA.
 
@@ -203,6 +209,6 @@ After the pilot, a host application can expose the same operations in a web tab 
 
 ## Queue
 
-P6.3 can proceed independently of P5.65 feedback. P5.18 remains paused until its separate owner decision. No automatic launch is queued. P1.1 collects owner feedback and P4.6 awaits the launcher decision.
+Start with reversible P7.1 staging. Keep P5.65 feedback separate. P5.18 remains paused until its separate owner decision. No automatic launch is queued. P1.1 collects owner feedback and P4.6 awaits the launcher decision.
 
 **Stage 2 history.** Stage 2 was approved by the owner on 2026-11-14 together with acceptance of stages 0–1 (P5.1, P5.5, P5.10, P5.13, P5.14) and 2.0 (P5.28); P5.16, P5.9, line A step P5.2 and line B step P5.15 were accepted on 2026-11-16 (P5.2 criterion on shared attempt limits moved to P5.7); P5.7 (line A) and P5.33 (line B) followed on the same day; P5.3 also; P5.27 also; P5.23 also; P5.6 and the P5.34 early slice also, completing the implementation for stage 2. On 2026-11-27 the owner waived the live L2 scenario (P5.34 a13) and closed stage 2. The 2026-11-14 planning revision and early L2 slice, and the 2026-11-15 revision (always-on comparison), do not start development or authorize model runs.
