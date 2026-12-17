@@ -219,6 +219,8 @@ gets search, describe and call. Hub determines the allowed operations.
 To test with a separate Hub checkout and synthetic messages, run
 `/path/to/hub/.venv/bin/python scripts/testkit/atlas-hub-smoke.py /path/to/hub`.
 The test uses a temporary home and restarts a local test gateway.
+Add `--scoped` for the one-chat reader and the optional [acknowledgement
+draft](hub-workflows.md). This scenario runs on demand with no send access.
 
 ### Activating scheduled work
 
