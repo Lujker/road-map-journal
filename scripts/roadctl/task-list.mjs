@@ -3,7 +3,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { BOARD_VERSION, autonomyOf, boardRequires, compareVersions, loadBoard, newCard, regenerateIfStale, sanitize, setHeader, statusOf, withRepoLock } from '../roadctl.mjs';
-import { currentCourseRevision } from './course.mjs';
+import { currentCourseRevision, personalInbox } from './course.mjs';
 import { readAssignment, withAssignmentLock } from './assignment.mjs';
 
 export function current(dir) {
@@ -37,13 +37,26 @@ export function taskPage(dir, schedules, page) {
   return { rows, routinesEnabled: autonomyOf(board).routines, total: items.length, pages: Math.max(1, Math.ceil(items.length / size)) };
 }
 
-function check(board, id, title) {
-  if (!title || title !== sanitize(title, 120) || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(title)) return { error: 'title' };
-  if (board.cards.some(c => c.header.title?.toLowerCase() === title.toLowerCase() &&
-    !['done', 'dropped'].includes(statusOf(board, c)))) return { error: 'duplicate' };
-  if (!id) {
-    try { return { revision: currentCourseRevision(board, { compareVersions }) }; }
-    catch { return { error: 'course' }; }
+export function taskDetail(dir, id) {
+  const board = current(dir);
+  const items = board.cards.filter(c => c.header.id === id && !['done', 'dropped'].includes(statusOf(board, c)));
+  if (items.length !== 1) return null;
+  const [item] = items;
+  return { id, title: sanitize(item.header.title, 120), status: statusOf(board, item) };
+}
+
+function check(board, id, title, archive) {
+  if (archive) {
+    if (!id || !personalInbox(board) || (board.config.status_map?.dropped ?? 'dropped') !== 'dropped') return { error: 'fixed' };
+  } else {
+    if (!title || title !== sanitize(title, 120) || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(title)) return { error: 'title' };
+    if (board.cards.some(c => c.header.title?.toLowerCase() === title.toLowerCase() &&
+      !['done', 'dropped'].includes(statusOf(board, c)))) return { error: 'duplicate' };
+    if (!id) {
+      if (personalInbox(board)) return { revision: 'personal-inbox' };
+      try { return { revision: currentCourseRevision(board, { compareVersions }) }; }
+      catch { return { error: 'course' }; }
+    }
   }
   const cards = board.cards.filter(c => c.header.id === id);
   const c = cards[0];
@@ -57,30 +70,30 @@ function check(board, id, title) {
   return { before: c.header.title, revision: createHash('sha256').update(raw).digest('hex'), file: c.file, raw };
 }
 
-export function previewTask(dir, id, title) {
-  const { before, revision, error } = check(current(dir), id, title);
-  return error ? { error } : { dir, id, title, before, revision };
+export function previewTask(dir, id, title, archive = false) {
+  const { before, revision, error } = check(current(dir), id, title, archive);
+  return error ? { error } : { dir, id, title, before, revision, archive };
 }
 
-export function recordTask({ dir, id, title, revision }, guard) {
+export function recordTask({ dir, id, title, revision, archive }, guard) {
   return withAssignmentLock(dir, process.env, () => withRepoLock({ dir, project: join(dir, '..') }, () => {
     const board = current(dir);
-    const item = check(board, id, title);
+    const item = check(board, id, title, archive);
     if (item.error || item.revision !== revision) return { error: 'changed' };
     guard();
     if (!id) {
       id = 'T-' + randomBytes(3).toString('hex');
       newCard(board, id, title, 'idea');
-      regenerateIfStale(dir);
     } else {
       const eol = item.raw.includes('\r\n') ? '\r\n' : '\n';
       const date = new Date().toISOString().slice(0, 10);
-      const updated = setHeader(setHeader(item.raw.replace(/\r\n/g, '\n'), 'title', title), 'as_of', date);
+      const updated = setHeader(setHeader(item.raw.replace(/\r\n/g, '\n'), archive ? 'status' : 'title', archive ? 'dropped' : title), 'as_of', date);
       const tmp = item.file + '.' + randomBytes(8).toString('hex');
       writeFileSync(tmp, updated.replace(/\n/g, eol), { flag: 'wx', mode: 0o600 });
       try { renameSync(tmp, item.file); }
       finally { rmSync(tmp, { force: true }); }
     }
+    regenerateIfStale(dir);
     return { id };
   }, 0), 0);
 }

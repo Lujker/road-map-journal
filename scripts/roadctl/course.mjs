@@ -60,6 +60,15 @@ export function activeCourseStale(board, card, api) {
     return Boolean(c && (card.header.work_course ? card.header.work_course !== hash(c) : courseReason(board, card, api) !== null));
   } catch { return true; }
 }
+// A personal inbox may collect unassigned ideas before a project exists.
+// Never use this exception for admission, an existing course or a mandate.
+export function personalInbox(board) {
+  return board.config.personal_inbox === true && (board.config.status_map?.idea ?? 'idea') === 'idea' &&
+    board.config.autonomy?.enabled === false &&
+    board.config.autonomy.routines === false && !fs.lstatSync(path.join(board.dir, FILE), { throwIfNoEntry: false }) &&
+    !fs.lstatSync(path.join(board.dir, 'mandate.md'), { throwIfNoEntry: false });
+}
+
 export function currentCourseRevision(board, api) { const c = courseState(board, api)?.current; return c ? hash(c) : null; }
 export function basisLines(board, api) {
   const c = courseState(board, api)?.current;
@@ -168,7 +177,8 @@ export default {
     'start-admit'({ board, card, api }) { const reason = courseReason(board, card, api); return reason ? { admit: false, reason } : {}; },
     'board-lint'({ board, api }) {
       const findings = [];
-      try { courseState(board, api); } catch (e) { findings.push({ level: /course (is missing|is not active)/.test(e.message) ? 'warning' : 'error', file: FILE, text: e.message }); }
+      const draftsOnly = personalInbox(board) && board.cards.every(c => ['idea', 'dropped'].includes(status(board, c)));
+      try { if (!draftsOnly) courseState(board, api); } catch (e) { findings.push({ level: /course (is missing|is not active)/.test(e.message) ? 'warning' : 'error', file: FILE, text: e.message }); }
       const md = path.join(board.dir, 'milestones');
       const milestones = fs.existsSync(md) ? fs.readdirSync(md).filter((f) => f.endsWith('.md')).map((f) => api.parseCard(path.join(md, f))) : [];
       for (const item of [...board.cards, ...milestones]) for (const problem of basisProblems(item.header)) findings.push({ level: 'error', file: item.name, text: problem });

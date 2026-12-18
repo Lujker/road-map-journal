@@ -90,7 +90,7 @@ try {
   if (e?.code !== 'ERR_MODULE_NOT_FOUND' || !/roadctl[\\/]who-takes\.mjs/.test(String(e.message))) throw e;
 }
 
-export const VERSION = '0.20.0-rc1'; // raised with every change of a format (card/routine/config keys); see docs/developing-roadctl.md
+export const VERSION = '0.21.0-rc1'; // raised with every change of a format (card/routine/config keys); see docs/developing-roadctl.md
 export const BOARD_VERSION = 1;
 export const STATUSES = ['idea', 'ready', 'doing', 'review', 'blocked', 'done', 'parked', 'dropped'];
 const KNOWN_KEYS = new Set(['id', 'title', 'status', 'depends_on', 'blocked', 'approved', 'accepted', 'as_of', 'delegate', 'claim']);
@@ -343,6 +343,8 @@ export function compareVersions(a, b) {
 /** null when the board may be used by this copy, else a one-line reason (`version` is a parameter so a test can play an older copy). */
 export function boardRequires(config, version = VERSION) {
   const req = config?.requires;
+  if (config?.personal_inbox !== undefined && (typeof config.personal_inbox !== 'boolean' || (compareVersions(req, '0.21.0') ?? -1) < 0))
+    return 'personal_inbox needs a boolean and requires 0.21.0 or newer';
   if (req === undefined || req === null) return null;
   const c = typeof req === 'string' || typeof req === 'number' ? compareVersions(version, req) : null;
   if (c === null) return `board requires an unreadable roadctl version (${sanitize(typeof req === 'object' ? JSON.stringify(req) : req, 30)}); this is ${version}`;
@@ -1136,7 +1138,7 @@ export function generateBoard(board, date = today()) {
   const readyLines = ready.map((c) => line(c, `approved: ${approvedText(c)}${nextOpen(c) ? `; next: ${nextOpen(c)}` : ''}`));
   // Routines: static facts only (no last_run, no last_result), so a run of a routine never makes BOARD.md stale
   const rr = routineRows(board);
-  const routineLines = rr.length ? [`## Routines (board switch ${autonomyOf(board).routines ? 'on' : 'off'})`, ...rr.map((r) => `- [${sanitize(r.id ?? '?', 40)}] ${r.enabled ? 'on' : 'off'}; every ${sanitize(r.every ?? '?', 10)}; ${sanitize(r.agent ?? 'no agent', 50)}`), ''] : [];
+  const routineLines = rr.length ? [`## Routines (board switch ${autonomyOf(board).routines ? 'on' : 'off'})`, ...rr.map((r) => `- [${sanitize(r.id ?? '?', 40)}] ${r.enabled ? 'on' : 'off'}; ${r.calendar ? sanitize(r.calendar, 100) : 'every ' + sanitize(r.every ?? '?', 10)}; ${sanitize(r.agent ?? 'no agent', 50)}`), ''] : [];
   const routinesCollapsed = rr.length ? [`Routines (collapsed, board is over its size limit): ${rr.length}, ${rr.filter((r) => r.enabled).length} on`, ''] : [];
   let text = [...body, ...(ready.length ? ['## Ready', ...readyLines, ''] : []), ...routineLines, collapsed(), ''].join('\n');
   if (Buffer.byteLength(text) > limit && ready.length) text = [...body, `Ready (collapsed, board is over its size limit): ${ready.length}`, '', ...routineLines, collapsed(), ''].join('\n');
@@ -1215,7 +1217,7 @@ export function newCard(board, id, title, status = 'ready', date = today()) {
   if (board.cards.some((c) => c.header.id === id)) throw new Error(`id ${id} already exists`);
   if (!['idea', 'ready'].includes(status)) throw new Error('new cards start as idea or ready');
   const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'card';
-  const basis = COURSE?.basisLines(board, moduleApi()) ?? '';
+  const basis = status === 'idea' && COURSE?.personalInbox?.(board) ? '' : COURSE?.basisLines(board, moduleApi()) ?? '';
   const dir = path.join(board.dir, 'cards');
   fs.mkdirSync(dir, { recursive: true });
   const file = path.join(dir, `${id}-${slug}.md`);

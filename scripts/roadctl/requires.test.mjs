@@ -75,6 +75,10 @@ test('parseVersion and compareVersions are tolerant: v prefix, missing parts, pr
 });
 
 test('boardRequires: an older copy (version parameter) is refused with a one-line reason; equal or newer copies and boards without requires pass', () => {
+  const personal = { requires: '0.21.0', personal_inbox: true };
+  assert.match(boardRequires(personal, '0.20.0-rc1'), /requires roadctl 0\.21/);
+  assert.match(boardRequires({ personal_inbox: true }), /requires 0\.21/);
+  assert.equal(boardRequires(personal), null);
   const older = boardRequires({ requires: '0.3.0' }, '0.2.0');
   assert.match(older, /^board requires roadctl 0\.3\.0 or newer; this is 0\.2\.0$/);
   assert.doesNotMatch(older, /\n/);

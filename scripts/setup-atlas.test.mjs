@@ -955,6 +955,27 @@ test('OpenClaw employee conversation binds native approval to the owner, operati
   }
   writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file)), requires: '0.19.0' }));
   assert.match((await prepare('missing', { ...add, title: 'Отчёт' })).blockReason, /курс проекта/);
+  const inbox = { ...JSON.parse(readFileSync(file)), requires: '0.21.0', personal_inbox: true, autonomy: { enabled: false, routines: false } };
+  writeFileSync(file, JSON.stringify(inbox));
+  const idea = { ...add, title: 'Личное дело' };
+  await approve('personal', idea);
+  assert.equal((await tool.execute('personal', idea)).isError, false);
+  assert.match((await tool.execute('read', list)).content[0].text, /черновик · Личное дело/);
+  const personalId = (await tool.execute('list', list)).content[0].text.match(/(T-[0-9a-f]+) · черновик · Личное дело/)[1];
+  assert.match((await tool.execute('detail', { action: 'show', id: personalId })).content[0].text, /без автоматического запуска/);
+  const archive = { action: 'archive', id: personalId };
+  assert.equal((await tool.execute('archive', archive)).isError, true);
+  await approve('archive', archive);
+  assert.match((await tool.execute('archive', archive)).content[0].text, /Убрано/);
+  assert.doesNotMatch((await tool.execute('list', list)).content[0].text, /Личное дело/);
+  assert.equal((await prepare('again', archive)).block, true);
+  await approve('stale', { ...add, title: 'Отчёт' });
+  writeFileSync(file, JSON.stringify({ ...inbox, autonomy: { enabled: true, routines: false } }));
+  assert.equal((await tool.execute('stale', { ...add, title: 'Отчёт' })).isError, true);
+  writeFileSync(file, JSON.stringify(inbox));
+  writeFileSync(join(board, 'course.json'), '{}');
+  assert.match((await prepare('invalid', { ...add, title: 'Отчёт' })).blockReason, /курс проекта/);
+  rmSync(join(board, 'course.json'));
   const schedule = { action: 'schedule', when: 'mon-fri 20:00', title: 'Сверить остатки' };
   current = { ...settings, agents: {} };
   assert.match((await prepare('zone', schedule)).blockReason, /часовой пояс/);
@@ -967,6 +988,7 @@ test('OpenClaw employee conversation binds native approval to the owner, operati
   assert.equal(saved.isError, false, saved.content[0].text);
   assert.match(saved.content[0].text, /выключенным/);
   assert.match(f.launch('расписание\n', 'tasks').stdout, /выключено.*Сверить остатки/);
+  assert.match(readFileSync(join(board, 'BOARD.md'), 'utf8'), /mon-fri 20:00 tz=Europe\/Moscow/);
   const id = saved.content[0].text.split(' ')[0];
   const view = await tool.execute('g', { action: 'show', id });
   assert.match(view.content[0].text, /20:00/);

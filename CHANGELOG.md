@@ -4,11 +4,13 @@ Skill versions follow `metadata.version` in `skills/road-map-journal/SKILL.md`. 
 
 ## Unreleased
 
+- roadctl 0.21.0-rc1 adds an optional personal inbox for owner-confirmed drafts and archiving. Boards using `personal_inbox` require `0.21.0`. Older clients refuse those boards. Drafts carry no permission to run. Calendar schedules now show their time and zone in the board summary.
+
 - Atlas P6.12–P6.21 adds reversible MCP registration, verified updates, role presets, worker recommendations, project decisions, portable behavior backup and isolated release checks. The Hub installer can fetch a trusted commit. No additional tools are loaded into the default model context.
 
 - Atlas P6.3–P6.11 adds an optional local setup guide, behavior presets, one wake source per installation, task reads from MCP, Hub reply tracking and missing-file checks. Host activation remains separate.
 
-- P5.31: the core release candidate identifies itself as roadctl 0.20.0-rc1. Board version comparison ignores the prerelease suffix, so boards requiring 0.20.0 remain compatible.
+- P5.31: the previous core release candidate identified itself as roadctl 0.20.0-rc1. Board version comparison ignores the prerelease suffix, so boards requiring 0.20.0 remain compatible.
 
 - P5.63 connects saved always-on assignments to board status, fresh-session recovery and project takeover. A saved assignment can be read while its executor is offline.
 
