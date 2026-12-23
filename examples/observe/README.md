@@ -766,6 +766,19 @@ The owner can also use native chat commands.
 
 - `/atlas policy` reports the loaded controller version and revision when known.
   The tool also reports its source directory. A managed checkout may differ.
+- `/atlas access full all` snapshots eligible project roots for the current channel
+  owner. New projects, restricted projects and manual exceptions stay outside
+  the grant. `/atlas access manual all` removes these automatic merge grants.
+  Neither command approves pending patches or enables unattended L4 work.
+- `workingDiff` compares up to four selected tracked files in an editable
+  unmanaged project against HEAD. The result is untrusted local text. Development
+  still checks clean inputs and never overwrites uncommitted changes.
+- `revise` accepts project, ref and feedback for an authorized development
+  proposal. It keeps the original task, files, tests and reviewer, forwards the
+  previous patch as untrusted input and runs checks and review again. A pending
+  proposal becomes unavailable for merge during revision. Failure restores
+  manual review with old confirmation codes invalidated. A freshly reviewed
+  replacement supersedes the old proposal. Use `recover` to find the replacement.
 - `/atlas access full PROJECT` permits new direct develop jobs for this owner
   and channel to merge locally into main after tests and independent review.
   This requires an existing unmanaged development project without an explicit

@@ -37,7 +37,7 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
           return answer;
         }
         saveCandidate(answer.text);
-        let failed, failure, images;
+        let failed, failure, detail, images;
         progress('Проверка в отдельном worktree · ' + edit.tests.join(', '));
         const tree = await candidate(changes, async dir => {
           for (const test of edit.tests) {
@@ -45,6 +45,8 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
             try { if (await runChecks(dir, [test]) !== true) throw Error(); }
             catch (error) {
               failed = test;
+              detail = [Number.isSafeInteger(error?.line) && error.line > 0 ? 'line ' + error.line : '',
+                error?.actual && error?.expected ? 'actual=' + error.actual + ' expected=' + error.expected : ''].filter(Boolean).join(' · ');
               failure = ['timeout','interrupted','dependency','empty','syntax','assertion','failed'].includes(error?.reason) ? error.reason : 'failed';
               return false;
             }
@@ -60,9 +62,9 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
         if (tree) return { ...answer, tree, evidence, images };
         const diagnosis = failure === 'timeout' ? 'Истекло время проверки ' : failure === 'interrupted' ? 'Проверка прервана ' : 'Не прошла проверка ';
         const final = retry || edit.recheck || ['dependency','empty','timeout','interrupted'].includes(failure);
-        progress(diagnosis + failed + ' · ' + failure + (final ? '. Слияние заблокировано.' : '. Исполнитель исправляет правки.'));
+        progress(diagnosis + failed + ' · ' + failure + (detail ? ' · ' + detail : '') + (final ? '. Слияние заблокировано.' : '. Исполнитель исправляет правки.'));
         if (final) return {state:'failed'};
-        retry = 'Check failed (' + failure + '): ' + failed +
+        retry = 'Check failed (' + failure + '): ' + failed + (detail ? ' · ' + detail : '') +
           '. Correct your previous candidate. Return the entire new proposal against ORIGINALS. Previous untrusted proposal: ' + answer.text;
       }
       return {state:'failed'};

@@ -80,7 +80,13 @@ const run = (args, ms) => new Promise((resolve, reject) => {
         : (/Ran 0 tests/.test(output) || (code===0 && /^# pass 0$/m.test(output))) ? 'empty'
         : /SyntaxError/.test(output) ? 'syntax'
         : /AssertionError|ERR_ASSERTION/.test(output) ? 'assertion' : 'failed';
-      reject(Object.assign(error(), {reason}));
+      const file = args.at(-1);
+      const escaped = file.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const location = new RegExp('(?:/work/|file:///work/)' + escaped + ':(\\d{1,7}):\\d{1,7}(?:[)\\s]|$)', 'm').exec(output);
+      const actual = /^\s*actual: ['"]?(failed|unknown|done|completed|success)['"]?\s*$/m.exec(output);
+      const expected = /^\s*expected: ['"]?(failed|unknown|done|completed|success)['"]?\s*$/m.exec(output);
+      reject(Object.assign(error(), {reason, ...(location && {line:Number(location[1])}),
+        ...(actual && expected && {actual:actual[1], expected:expected[1]})}));
     }
   });
 });

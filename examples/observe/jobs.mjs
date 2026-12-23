@@ -46,6 +46,17 @@ export function openJobs(dir = join(homedir(), '.local/state/rmj-atlas')) {
     CREATE UNIQUE INDEX IF NOT EXISTS one_transfer ON jobs(parent) WHERE state <> 'draft';`);
   if (!db.prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='edit'").get()) db.exec('ALTER TABLE jobs ADD COLUMN edit TEXT');
   if (!db.prepare("SELECT 1 FROM pragma_table_info('direct_jobs') WHERE name='scope'").get()) db.exec('ALTER TABLE direct_jobs ADD COLUMN scope TEXT');
+  db.exec(`CREATE TABLE IF NOT EXISTS revisions(child TEXT PRIMARY KEY, source TEXT, feedback TEXT);
+    CREATE INDEX IF NOT EXISTS revision_source ON revisions(source);
+    CREATE TRIGGER IF NOT EXISTS finish_revision AFTER UPDATE OF state ON jobs
+      WHEN old.state IN ('starting','running') AND new.state NOT IN ('starting','running') BEGIN
+      UPDATE jobs SET state=CASE WHEN new.state='review' THEN 'superseded' ELSE 'review' END,
+        updated=new.updated,nonce=NULL
+        WHERE id=(SELECT source FROM revisions WHERE child=new.id) AND state='revising';
+    END;
+    CREATE TRIGGER IF NOT EXISTS remove_revision AFTER DELETE ON jobs BEGIN
+      DELETE FROM revisions WHERE child=old.id OR source=old.id;
+    END;`);
   usageSchema(db);
   eventSchema(db);
   return db;
@@ -105,7 +116,7 @@ export async function preflight(db,config,args,guard,budget=quota) {
 export function draft(db, config, owner, args, parent = null) {
   const {project,agent,task,files,mode,create,tests,page,sources,reviewer,revision,branch,truncated,edit} = inspect(config,args,parent);
   const now = Date.now();
-  db.prepare("DELETE FROM jobs WHERE (state='draft' AND created<?) OR (state NOT IN ('starting','running','review','applying','verify') AND updated<?)")
+  db.prepare("DELETE FROM jobs WHERE (state='draft' AND created<?) OR (state NOT IN ('starting','running','review','revising','applying','verify') AND updated<?)")
     .run(now - ttl, now - 7 * 86400000);
   if (db.prepare("SELECT count(*) AS n FROM jobs WHERE state='draft' AND owner=?").get(owner).n >= 10) throw Error();
   const id = random(16);
@@ -390,7 +401,10 @@ export function recoverJob(db,config,owner,{project,ref}) {
   if (!job || job.project!==project || !Object.hasOwn(config.projects,project)) throw Error();
   const edit = job.edit && JSON.parse(job.edit);
   if (edit && config.projects[project].root!==edit.root) throw Error();
-  const parent = db.prepare('SELECT ref FROM jobs WHERE id=? AND owner=? AND project=?').get(job.parent,owner,project);
+  const revision = db.prepare('SELECT source,feedback FROM revisions WHERE child=?').get(job.id);
+  const parent = db.prepare('SELECT ref FROM jobs WHERE id=? AND owner=? AND project=?').get(revision?.source ?? job.parent,owner,project);
+  const replacement = db.prepare(`SELECT ref,state FROM revisions JOIN jobs ON child=jobs.id
+    WHERE source=? AND owner=? AND project=? ORDER BY jobs.rowid DESC LIMIT 1`).get(job.id,owner,project);
   const successor = db.prepare("SELECT ref,state FROM jobs WHERE parent=? AND owner=? AND project=? AND state<>'draft'").get(job.id,owner,project);
   const calls = db.prepare('SELECT role,model,result,duration FROM calls WHERE job=? AND owner=? ORDER BY id DESC LIMIT 10').all(job.id,owner);
   const available = !!(edit?.candidate || edit?.answer || edit?.resume);
@@ -399,20 +413,21 @@ export function recoverJob(db,config,owner,{project,ref}) {
     ['terra','glm'].includes(job.agent) && !!db.prepare('SELECT 1 FROM direct_jobs WHERE id=?').get(job.id);
   return {ref,project,task:job.task,state:job.state,agent:job.agent,revision:job.revision,mode:modeOf(edit),
     files:JSON.parse(job.files),create:edit?.create,context:edit?.context,tests:edit?.tests,reviewer:edit?.reviewer,
-    parent:parent?.ref,successor,calls,available,recheck,commit:edit?.commit,reviewErrors:edit?.reviewErrors,
+    parent:parent?.ref,feedback:revision?.feedback,replacement,successor,calls,available,recheck,commit:edit?.commit,reviewErrors:edit?.reviewErrors,
     warnings:edit?.tests ? dependencyWarnings(edit.root,job.revision,edit.tests) : [],
-    next:successor ? 'inspect_successor' : job.state==='review' ? 'owner_review' :
+    next:['superseded','revising'].includes(job.state) ? 'inspect_replacement' : successor ? 'inspect_successor' : job.state==='review' ? 'owner_review' :
       ['starting','running','queued','applying','verify','interrupted'].includes(job.state) ? 'verify_status' :
       available ? 'inspect_candidate' : 'status'};
 }
 
 // Recheck the stored proposal against precisely the original inputs. No caller-supplied patch or model.
-export async function savedWork(db,config,owner,{project,ref,action,offset=0},guard,manage=unit,budget=quota) {
+export async function savedWork(db,config,owner,{project,ref,action,offset=0,feedback},guard,manage=unit,budget=quota) {
   guard();
   const job = getJob(db,owner,ref);
   const settings = config.projects[project];
   if (!job || job.project!==project || !config.directLaunch || !settings || !job.edit ||
-      !['failed','blocked','interrupted','limit','review'].includes(job.state) ||
+      !(['failed','blocked','interrupted','limit','review'].includes(job.state) ||
+        (action==='candidate' && ['revising','superseded'].includes(job.state))) ||
       !Number.isSafeInteger(offset) || offset<0) throw Error();
   const edit = JSON.parse(job.edit), files = JSON.parse(job.files);
   const answer = edit.candidate ?? edit.answer ?? edit.resume;
@@ -424,6 +439,36 @@ export async function savedWork(db,config,owner,{project,ref,action,offset=0},gu
     if (sensitive.test(diff)) throw Error();
     return {ref,state:job.state,revision:job.revision,diff:diff.slice(offset,offset+5000),
       nextOffset:offset+5000<diff.length ? offset+5000 : null};
+  }
+  if (action==='revise') {
+    if (!clean(feedback) || !feedback.trim() || feedback.length>1000 || sensitive.test(feedback) ||
+        !['failed','review','limit','blocked'].includes(job.state) || !edit.tests?.length ||
+        !['terra','glm'].includes(job.agent) || edit.reviewer!==other(job.agent) ||
+        !db.prepare('SELECT 1 FROM direct_jobs WHERE id=?').get(job.id)) throw Error();
+    if (!['absent','ended'].includes((await manage('status',job.id)).state)) throw Error();
+    guard();
+    let next;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const current=getJob(db,owner,ref);
+      if (current.state!==job.state || current.edit!==job.edit) throw Error();
+      const prior=db.prepare(`SELECT ref,state FROM jobs JOIN revisions ON jobs.id=child WHERE source=?
+        AND (state IN ('draft','starting','running','review','merged','applying','verify') OR (feedback=? AND created>?)) ORDER BY jobs.rowid DESC LIMIT 1`).get(job.id,feedback,Date.now()-ttl);
+      if (prior) { db.exec('COMMIT'); return {...prior,duplicate:true}; }
+      next=draft(db,config,owner,{project,task:job.task,agent:job.agent,mode:'develop',files,
+        create:edit.create,tests:edit.tests,context:edit.context,page:edit.page},job);
+      const child=getJob(db,owner,next.ref);
+      const data={...JSON.parse(child.edit),resume:answer,feedback};
+      db.prepare('UPDATE jobs SET parent=NULL,edit=? WHERE id=?').run(JSON.stringify(data),child.id);
+      db.prepare('INSERT INTO revisions VALUES(?,?,?)').run(child.id,job.id,feedback);
+      // A replacement of a manual proposal never inherits a later permission upgrade.
+      const permitted=db.prepare('SELECT merge_allowed FROM direct_jobs WHERE id=?').get(job.id).merge_allowed;
+      const merge=permitted && settings.trustedMerge===true && settings.trustedBranch===next.branch;
+      db.prepare('UPDATE direct_jobs SET merge_allowed=0 WHERE id=?').run(job.id);
+      db.prepare('INSERT INTO direct_jobs(id,merge_allowed,scope) VALUES(?,?,?)').run(child.id,Number(merge),scopeOf(config,settings));
+      db.exec('COMMIT');
+    } catch (e) { db.exec('ROLLBACK'); throw e; }
+    return startDirect(db,config,owner,next.ref,guard,manage,budget);
   }
   if (action!=='recheck' || job.result.startsWith('Ревью отклонило') || job.parent || job.state==='review' || !edit.tests?.length ||
       !['terra','glm'].includes(job.agent) || edit.reviewer!==other(job.agent) ||

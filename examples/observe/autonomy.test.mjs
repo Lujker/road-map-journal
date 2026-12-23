@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { openJobs, launch } from './jobs.mjs';
-import { advance, planBatch, stopped, revoke } from './autonomy.mjs';
+import { advance, planBatch, stopped, revoke, setAccess, ownerConfig } from './autonomy.mjs';
 
 const config={workspace:'/workspace',directLaunch:true,projects:{demo:{root:'/demo',rmjProfile:'worker'}}};
 const guard=()=>{};
@@ -78,4 +78,29 @@ test('adaptive delay retains the full accepted queue without a task count cap',a
   assert.equal(row.state,'ready');
   assert.deepEqual(JSON.parse(row.ids),ids);
   assert.ok(db.prepare('SELECT until_ms FROM atlas_break').get().until_ms>Date.now()+59000);
+});
+
+test('all-project access snapshots eligible roots and respects explicit manual choices', t=>{
+  const db=openJobs(store(t));
+  t.after(()=>db.close());
+  const cfg={directLaunch:true,projects:{
+    a:{root:'/a',allowEdits:true,allowDevelop:true},
+    b:{root:'/b',allowEdits:true,allowDevelop:true},
+    managed:{root:'/m',allowEdits:true,allowDevelop:true,rmjProfile:'worker'},
+    restricted:{root:'/r',allowEdits:true,allowDevelop:true,trustedMerge:false},
+    readonly:{root:'/x',allowEdits:true},
+  }};
+  setAccess(db,cfg,'owner','b','manual');
+  db.prepare("INSERT INTO jobs(id,ref,owner,project,state) VALUES('j','j','owner','a','review')").run();
+  db.prepare("INSERT INTO direct_jobs(id,merge_allowed) VALUES('j',1)").run();
+  assert.equal(setAccess(db,cfg,'owner','all','full'),1);
+  assert.equal(ownerConfig(db,cfg,'owner').projects.a.trustedMerge,true);
+  assert.equal(ownerConfig(db,cfg,'owner').projects.b.trustedMerge,false);
+  assert.equal(ownerConfig(db,cfg,'owner').projects.restricted.trustedMerge,false);
+  assert.equal(db.prepare("SELECT merge_allowed FROM direct_jobs WHERE id='j'").get().merge_allowed,0);
+  assert.equal(ownerConfig(db,cfg,'other').projects.a.trustedMerge,undefined);
+  assert.equal(ownerConfig(db,{...cfg,projects:{...cfg.projects,a:{...cfg.projects.a,root:'/new'}}},'owner').projects.a.trustedMerge,undefined);
+  assert.equal(setAccess(db,cfg,'owner','all','manual'),2);
+  assert.ok(!ownerConfig(db,cfg,'owner').projects.a.trustedMerge);
+  assert.equal(setAccess(db,cfg,'owner','all','full'),1);
 });

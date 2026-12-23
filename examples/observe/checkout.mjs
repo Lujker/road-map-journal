@@ -145,3 +145,27 @@ export function unchangedInputs(root, old, base, paths) {
   git('merge-base', '--is-ancestor', old.revision, base.revision);
   return git('diff', '--name-only', '--no-ext-diff', '--no-textconv', old.revision, base.revision, '--', ...paths).length === 0;
 }
+
+// Compare explicitly selected tracked files without staging anything or invoking repository filters.
+export function workingDiff(project, files, offset=0) {
+  if (project?.allowEdits!==true || 'rmjProfile' in project || !Array.isArray(files) ||
+      !files.length || files.length>4 || !files.every(validPath) || new Set(files).size!==files.length ||
+      !Number.isSafeInteger(offset) || offset<0) throw Error('Invalid scope');
+  const {root}=project;
+  const {revision,branch}=readBase(root,[]);
+  const git=gitFor(root), originals={}, changes={};
+  for (const file of files) {
+    const path=join(root,file), entry=output(git('ls-tree',revision,'--',file));
+    const blob=/^100(?:644|755) blob ([a-f0-9]+)\t(.+)$/.exec(entry);
+    if (!blob || blob[2]!==file || realpathSync(path)!==path) throw Error('Untracked or unsafe path');
+    const stat=lstatSync(path);
+    if (!stat.isFile() || stat.nlink!==1 || stat.size>1048576) throw Error('Unsafe file');
+    const original=text(git('cat-file','blob',blob[1])), current=text(readFileSync(path));
+    if (sensitive.test(original) || sensitive.test(current)) throw Error('Sensitive input');
+    originals[file]=original;
+    changes[file]=current;
+  }
+  const diff=renderDiff(originals,changes);
+  if (offset>diff.length || sensitive.test(diff)) throw Error('Invalid page');
+  return {branch,revision,files,diff:diff.slice(offset,offset+5000),nextOffset:offset+5000<diff.length?offset+5000:null};
+}

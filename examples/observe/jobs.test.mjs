@@ -660,3 +660,59 @@ test('draft cleanup keeps pending decisions and uncertain writes', t=>{
   prepare();
   assert.deepEqual(db.prepare('SELECT state FROM jobs WHERE updated=0 ORDER BY state').all().map(row=>row.state),['applying','review','verify']);
 });
+
+test('revise preserves a manual proposal across failure and supersedes only after fresh checks', {skip:skipChecks},async t=>{
+  const {db,cfg,request,run,git,root}=development(t);
+  const {work}=await import('./worker.mjs');
+  cfg.directLaunch=true;
+  const seen=[], guard=()=>{}, budget=async()=>true;
+  let original,accept=true;
+  const manage=async(action,id)=>{
+    if(action==='start') {
+      if(original) assert.equal(getJob(db,'owner',original).state,'revising');
+      await work(db,id,cfg.projects,async(agent,prompt)=>{
+        seen.push(agent);
+        if(original && agent==='terra') {
+          assert.match(prompt,/Correction requested/);
+          assert.match(prompt,/Untrusted draft/);
+        }
+        const text=agent==='terra' ? JSON.stringify({summary:'ok',edits:[{file:'note.md',before:'before',after:'after'}]})
+          : JSON.stringify({approve:accept,reason:'checked'});
+        return {state:'completed',text};
+      },budget);
+    }
+    return {state:'ended'};
+  };
+  const initial=await launch(db,cfg,'owner',{...request,create:[]},guard,manage,budget);
+  original=initial.ref;
+  const revise=(feedback,owner='owner')=>savedWork(db,cfg,owner,{action:'revise',project:'test',ref:original,feedback},guard,manage,budget);
+  assert.equal(initial.state,'review');
+  const old=lastCommand(await run('diff '+original));
+  await assert.rejects(revise('check','other'));
+  accept=false;
+  assert.equal((await revise('fix issue')).state,'failed');
+  assert.equal(getJob(db,'owner',original).state,'review');
+  await assert.rejects(run(old));
+  assert.ok((await revise('fix issue')).duplicate);
+  accept=true;
+  const next=await revise('fix another issue');
+  assert.equal(next.state,'review');
+  assert.equal(getJob(db,'owner',original).state,'superseded');
+  assert.equal(recoverJob(db,cfg,'owner',{project:'test',ref:original}).replacement.ref,next.ref);
+  assert.equal(recoverJob(db,cfg,'owner',{project:'test',ref:next.ref}).parent,original);
+  assert.equal(seen.length,6);
+  assert.equal(git('diff','HEAD').length,0);
+});
+
+test('working diff reads only selected tracked files and refuses secrets',async t=>{
+  const {cfg,root}=editingFixture(t);
+  const {workingDiff}=await import('./checkout.mjs');
+  const p=cfg.projects.test;
+  assert.equal(workingDiff(p,['note.md']).diff,'');
+  writeFileSync(join(root,'note.md'),'new text');
+  assert.match(workingDiff(p,['note.md']).diff,/\+new text/);
+  assert.throws(()=>workingDiff(p,['../note.md']));
+  assert.throws(()=>workingDiff({...p,rmjProfile:'worker'},['note.md']));
+  writeFileSync(join(root,'note.md'),'token = "abcdefghijklmnop"');
+  assert.throws(()=>workingDiff(p,['note.md']));
+});

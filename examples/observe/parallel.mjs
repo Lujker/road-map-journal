@@ -39,8 +39,17 @@ function claim(db, job, nonce, now, ttl, projects, allowQueue) {
       AND created>? AND created<=?`).get(job.id, nonce, allowQueue && nonce===null ? 'queued' : 'draft', now - ttl, now);
     let state = 'expired';
     if (current) {
+      const source = db.prepare('SELECT jobs.* FROM revisions JOIN jobs ON source=jobs.id WHERE child=?').get(current.id);
+      if (source && (source.owner!==current.owner || source.project!==current.project ||
+          !['review','failed','blocked','limit'].includes(source.state))) throw Error('Stale revision');
+      if (source?.state==='review')
+        db.prepare("UPDATE jobs SET state='revising',nonce=NULL WHERE id=?").run(source.id);
       const reason = capacityReason(db, current, projects);
       state = !reason ? 'starting' : allowQueue && !current.edit && reason === 'busy' ? 'queued' : 'conflict';
+      if (state==='conflict' && source?.state==='review') {
+        db.exec('ROLLBACK');
+        return state;
+      }
       if (state !== 'conflict') {
         db.prepare('UPDATE jobs SET state=?,updated=?,nonce=NULL WHERE id=?').run(state, now, job.id);
       }

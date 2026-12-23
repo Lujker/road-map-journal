@@ -120,3 +120,10 @@ test('dependency warnings inspect committed tests and use fixed codes', t => {
     ['python-telethon-unavailable','python-pytest-unavailable','external-rmj-checkout-unavailable']);
   assert.deepEqual(dependencyWarnings(repo,revision,['plain.test.mjs']),[]);
 });
+
+test('failure diagnostics expose bounded test line and allowlisted statuses only', {skip}, async t=>{
+  const dir=worktree(t,{'case.test.mjs':"import assert from 'node:assert/strict';\nimport test from 'node:test';\ntest('private-secret',()=>assert.equal('unknown','failed'));\n"});
+  await assert.rejects(runChecks(dir,['case.test.mjs']), e=>
+    e.reason==='assertion' && e.line===3 && e.actual==='unknown' && e.expected==='failed' &&
+    !JSON.stringify(e).includes('private-secret'));
+});

@@ -102,6 +102,29 @@ export async function maintain(load, current, signal, dir) {
 
 // A channel owner may opt into reviewed local main merges only for an existing development project.
 export function setAccess(db,config,owner,project,mode) {
+  if (project==='all') {
+    if (!config.directLaunch || !['full','manual'].includes(mode) || (mode==='full' && stopped(db))) throw Error();
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      let count=0;
+      const existing = db.prepare('SELECT mode FROM owner_access WHERE owner=? AND project=? AND root=?');
+      const put = db.prepare('INSERT OR REPLACE INTO owner_access(owner,project,root,mode) VALUES(?,?,?,?)');
+      const revokePending = db.prepare('UPDATE direct_jobs SET merge_allowed=0 WHERE id IN (SELECT id FROM jobs WHERE owner=? AND project=?)');
+      for (const [name,p] of Object.entries(config.projects)) {
+        if (!p || typeof p.root!=='string' || p.allowDevelop!==true || p.allowEdits!==true ||
+            'rmjProfile' in p || 'trustedMerge' in p || 'trustedBranch' in p || 'reviewedMain' in p) continue;
+        if (mode==='full' && existing.get(owner,name,p.root)?.mode==='manual') continue;
+        // Bulk disable must not turn every entry into a permanent per-project exception.
+        if (mode==='manual' && existing.get(owner,name,p.root)?.mode!=='manual')
+          db.prepare('DELETE FROM owner_access WHERE owner=? AND project=?').run(owner,name);
+        else put.run(owner,name,p.root,mode);
+        revokePending.run(owner,name);
+        count++;
+      }
+      db.exec('COMMIT');
+      return count;
+    } catch (e) { db.exec('ROLLBACK'); throw e; }
+  }
   const p = config.projects[project];
   if (!Object.hasOwn(config.projects,project) || !config.directLaunch || !['full','manual'].includes(mode)) throw Error();
   if (mode==='full' && (stopped(db) || !p.allowDevelop || !p.allowEdits || 'rmjProfile' in p ||
