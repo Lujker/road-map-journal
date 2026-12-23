@@ -560,7 +560,10 @@ test('preflight is read-only and direct analyses wait once, with live revalidati
   const submit = name => launch(db,cfg,'owner',{...task,task:name},guard,manage,async()=>true);
   const resume = (ok=true) => resumeQueued(db,cfg,'owner',guard,manage,async()=>ok);
   const state = job => getJob(db,'owner',job.ref).state;
-  assert.equal((await preflight(db,cfg,task,guard,async()=>false)).reason,'quota');
+  const unavailable=await preflight(db,cfg,task,guard,async()=>false);
+  assert.equal(unavailable.reason,'quota');
+  assert.equal(unavailable.unavailable[0].agent,task.agent);
+  assert.equal(unavailable.unavailable[0].role,'worker');
   assert.equal(db.prepare('SELECT count(*) n FROM jobs').get().n,0);
   await submit('a'); await submit('b');
   assert.ok((await preflight(db,cfg,{...task,task:'c'},guard,async()=>true)).canQueue);

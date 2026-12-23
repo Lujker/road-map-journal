@@ -1,9 +1,9 @@
 import { execFile, fork } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { statfsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
-import { homedir, uptime } from 'node:os';
+import { homedir, uptime, loadavg, availableParallelism, release } from 'node:os';
 import { discoverProjects } from './projects.mjs';
 import { adapterDoctor, adapterStatus } from './host-adapters.mjs';
 import { readBase, sensitive } from './checkout.mjs';
@@ -25,6 +25,7 @@ function log(db,owner,action,outcome) {
 }
 
 export function pilotOwner(cfg) {
+  if (cfg?.tools?.elevated?.enabled===true) return null;
   const owners=(cfg.commands?.ownerAllowFrom??[]).filter(s=>/^telegram:[0-9]+$/.test(s))
     .map(s=>ownerKey(cfg,'telegram',s)).filter(Boolean);
   return owners.length===1?owners[0]:null;
@@ -35,6 +36,32 @@ function projectScope({project,settings}) {
       settings?.allowDevelop!==true || settings.allowEdits!==true || 'rmjProfile' in settings ||
       typeof settings.root!=='string') throw Error('Unsupported project');
   return createHash('sha256').update(JSON.stringify([project,settings.root])).digest('hex');
+}
+
+// A persistent project grant is a snapshot, never a wildcard over future repositories.
+// Keep it incompatible with old readers, which only accept their current Linux boot ID.
+const projectGrant='atlas-projects-v1', pendingGrant='atlas-pending-v1';
+export function activateProjects(db,owner,config,cfg) {
+  if (config.directLaunch!==true || pilotOwner(cfg)!==owner || cfg.tools?.elevated?.enabled!==false ||
+      process.platform!=='linux' || process.getuid()===0 || process.geteuid()===0) throw Error();
+  const result=db.prepare(`UPDATE host_pilot SET boot=?,token=?,issued=?
+    WHERE owner=? AND instance=? AND boot=? AND NOT EXISTS(SELECT 1 FROM atlas_stop)`)
+    .run(projectGrant,randomUUID(),Date.now(),owner,instance,pendingGrant);
+  if (!result.changes) throw Error();
+  log(db,owner,'projects','activated');
+}
+function grantProjects(db,owner,config,pending) {
+  if (!owner || blocked(db) || process.platform!=='linux' || process.getuid()===0 ||
+      process.geteuid()===0 || config.directLaunch!==true) throw Error();
+  const projects=[];
+  for (const [project,settings] of Object.entries(config.projects)) {
+    if (settings?.allowDevelop!==true || settings.allowEdits!==true || 'rmjProfile' in settings) continue;
+    projects.push(projectScope({project,settings}));
+  }
+  if (!projects.length) throw Error();
+  db.prepare('INSERT OR REPLACE INTO host_pilot(owner,instance,boot,issued,token,scope) VALUES(?,?,?,?,?,?)')
+    .run(owner,instance,pending?pendingGrant:projectGrant,Date.now(),randomUUID(),JSON.stringify(projects));
+  log(db,owner,'projects',pending?'prepared':'granted');
 }
 
 // The model has no grant operation. Only the local CLI calls this function.
@@ -56,16 +83,31 @@ export function revokePilot(db,owner) {
 
 function lease(db,owner) {
   const grant=db.prepare('SELECT * FROM host_pilot WHERE owner=? AND instance=?').get(owner,instance);
-  if (!grant || blocked(db) || process.getuid()===0 || grant.boot!==boot() || Date.now()<grant.issued ||
-      Date.now()>=grant.expires || uptime()*1000>=grant.deadline) return null;
+  if (!grant || blocked(db) || process.platform!=='linux' || process.getuid()===0 || process.geteuid()===0 ||
+      Date.now()<grant.issued) return null;
+  if (grant.boot===projectGrant) {
+    let projects;
+    try { projects=JSON.parse(grant.scope); } catch { return null; }
+    if (!Array.isArray(projects) || !projects.length || !projects.every(v=>typeof v==='string' && /^[a-f0-9]{64}$/.test(v))) return null;
+    return {...grant,projects};
+  }
+  if (grant.boot!==boot() || Date.now()>=grant.expires || uptime()*1000>=grant.deadline) return null;
   return grant;
 }
 
 const capabilities={hostTerminal:'terminal',hostPreview:'preview'};
-const operations=['hostCheck','hostService','hostTests',...Object.keys(capabilities)];
-function permitted(scope,op) {
+const operations=['hostCheck','hostService','hostSystem','hostTests',...Object.keys(capabilities)];
+function permitted({scope,projects},op) {
+  if (projects) return true;
+  if (op==='hostSystem') return false;
   if (Object.hasOwn(capabilities,op)) return !!scope?.startsWith(capabilities[op]+':');
   return op!=='hostTests'||/^[a-f0-9]{64}$/.test(scope);
+}
+function projectAllowed(grant,action,request) {
+  if (!permitted(grant,action)) return false;
+  if (action!=='hostTests' && !Object.hasOwn(capabilities,action)) return true;
+  const hash=projectScope(request);
+  return grant.projects?grant.projects.includes(hash):grant.scope.split(':').at(-1)===hash;
 }
 const startTime=pid=>readFileSync('/proc/'+pid+'/stat','utf8').split(') ').at(-1).split(' ')[19];
 
@@ -81,9 +123,12 @@ function active(db) {
 
 export function hostStatus(db,owner,cfg,direct=true) {
   const grant=direct && (!cfg || pilotOwner(cfg)===owner)?lease(db,owner):null, current=active(db);
-  return {profile:!direct||blocked(db)?'RESTRICTED':'TRUSTED',mode:grant?'pilot':'off',fullAccess:false,expires:grant?.expires,
+  return {profile:!direct||blocked(db)?'RESTRICTED':grant?.projects?'ATLAS_FULL':'TRUSTED',
+    mode:grant?.projects?'projects':grant?'pilot':'off',fullAccess:false,expires:grant?.expires??undefined,
+    projectCount:grant?.projects?.length,systemPrivileges:false,
+    projectsPrepared:direct && !blocked(db) && !!db.prepare('SELECT 1 FROM host_pilot WHERE owner=? AND instance=? AND boot=?').get(owner,instance,pendingGrant),
     adapters:adapterStatus(cfg),running:current?.owner===owner?current.action:undefined,
-    operations:grant?operations.filter(op=>permitted(grant.scope,op)):[],
+    operations:grant?operations.filter(op=>permitted(grant,op)):[],
     recent:db.prepare('SELECT at,action,outcome FROM host_audit WHERE owner=? ORDER BY rowid DESC LIMIT 6').all(owner)};
 }
 
@@ -113,8 +158,7 @@ export async function pilotAction(db,owner,action,guard,signal,request) {
     log(db,owner,action,'denied');
     return {ran:false,reason:'pilot_off'};
   }
-  if (!permitted(grant.scope,action) || ((action==='hostTests'||capabilities[action]) &&
-      grant.scope.split(':').at(-1)!==projectScope(request))) {
+  if (!projectAllowed(grant,action,request)) {
     log(db,owner,action,'denied');
     return {ran:false,reason:'project_not_granted'};
   }
@@ -134,7 +178,7 @@ export async function pilotAction(db,owner,action,guard,signal,request) {
   try {
     check();
     log(db,owner,action,'started');
-    const runAction={hostCheck:probe,hostService:gatewayState,hostTests:projectTests,hostTerminal:sessionRequest,hostPreview:sessionRequest}[action];
+    const runAction={hostCheck:probe,hostService:gatewayState,hostSystem:systemInfo,hostTests:projectTests,hostTerminal:sessionRequest,hostPreview:sessionRequest}[action];
     const result=await runAction(check,controller.signal,id,request,owner,token,action);
     check();
     log(db,owner,action,result.passed===false?'test_failed':action==='hostTerminal'&&result.exitCode!==0?'command_failed':'ok');
@@ -195,7 +239,7 @@ async function sessionSupervisor({id,owner,token,project,files,command,page,acti
     const config=discoverProjects(JSON.parse(readFileSync(join(instance,'local.json'),'utf8')));
     const settings=config.projects[project];
     if (config.directLaunch!==true || !Object.hasOwn(config.projects,project) ||
-        grant.scope!==capabilities[action]+':'+projectScope({project,settings}) ||
+        !projectAllowed(grant,action,{project,settings}) ||
         pilotOwner(JSON.parse(readFileSync(join(homedir(),'.openclaw/openclaw.json'),'utf8')))!==owner) throw Error();
     return settings.root;
   };
@@ -225,6 +269,19 @@ async function sessionSupervisor({id,owner,token,project,files,command,page,acti
     db.close();
     if(cwd) rmSync(cwd,{recursive:true,force:true});
   }
+}
+
+async function systemInfo(check,signal) {
+  check();
+  const mem=readFileSync('/proc/meminfo','utf8');
+  const disk=statfsSync(homedir());
+  const mib=key=>Math.floor(Number(mem.match(new RegExp('^'+key+':\\s+(\\d+)','m'))?.[1])/1024);
+  const gateway=await gatewayState(check,signal);
+  check();
+  return {...gateway,platform:process.platform,kernel:release(),cores:availableParallelism(),
+    load:loadavg().map(n=>Number(n.toFixed(2))),memoryMiB:mib('MemTotal'),availableMiB:mib('MemAvailable'),
+    homeFreeMiB:Math.floor(disk.bavail*disk.bsize/1048576),uptimeSeconds:Math.floor(uptime()),
+    elevated:process.geteuid()===0,adapters:await adapterDoctor(JSON.parse(readFileSync(join(homedir(),'.openclaw/openclaw.json'),'utf8')),signal)};
 }
 
 async function gatewayState(check,signal) {
@@ -273,7 +330,7 @@ async function main() {
       return;
     }
     const granting=['pilot','terminal','preview'].includes(action);
-    if (extra.length || (!granting && (duration!==undefined || !['status','off','test','doctor'].includes(action))))
+    if (extra.length || (!granting && (duration!==undefined || !['status','off','test','doctor','projects','prepare-projects'].includes(action))))
       throw Error();
     if (action==='off') {
       // Local emergency stop must survive a changed owner list or unreadable configuration.
@@ -294,6 +351,10 @@ async function main() {
       if (!owner) throw Error();
       const db=openJobs();
       try {
+        if (action==='projects'||action==='prepare-projects') {
+          if (cfg.tools?.elevated?.enabled!==false) throw Error();
+          grantProjects(db,owner,discoverProjects(JSON.parse(readFileSync(join(instance,'local.json'),'utf8'))),action==='prepare-projects');
+        }
         if (granting) {
           const config=discoverProjects(JSON.parse(readFileSync(join(instance,'local.json'),'utf8')));
           if (!/^([1-9]|[12][0-9]|30)$/.test(duration) || config.directLaunch!==true ||
@@ -305,7 +366,7 @@ async function main() {
       } finally { db.close(); }
     }
   } catch {
-    console.error('Host pilot unavailable. Use the installed module with one Telegram owner: init /workspace | doctor | status | test | pilot MINUTES (1–30) [PROJECT] | terminal MINUTES PROJECT | preview MINUTES PROJECT | off');
+    console.error('Host pilot unavailable. Use the installed module with one Telegram owner: init /workspace | doctor | status | prepare-projects | projects | test | pilot MINUTES (1–30) [PROJECT] | terminal MINUTES PROJECT | preview MINUTES PROJECT | off');
     process.exitCode=1;
   }
 }

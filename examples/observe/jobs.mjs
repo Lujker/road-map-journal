@@ -111,10 +111,14 @@ export async function preflight(db,config,args,guard,budget=quota) {
   };
   const selected = await selectAgent(args,guard,check);
   const {project,agent,task,files,edit,revision,truncated,reviewer} = inspect(config,selected);
-  const enough = await check(agent) && (!reviewer || await check(reviewer));
+  const unavailable=[];
+  for (const name of [agent,reviewer].filter(Boolean)) {
+    if (!await check(name)) unavailable.push({agent:name,model:models[name],role:name===agent?'worker':'reviewer'});
+  }
+  const enough=unavailable.length===0;
   const reason = enough ? capacityReason(db,{project,task,files:JSON.stringify(files),edit},config.projects) : 'quota';
   const warnings = args.tests ? dependencyWarnings(config.projects[project].root,revision,args.tests) : [];
-  return {ready:!reason,reason,warnings,canQueue:reason==='busy' && !edit,agent,model:models[agent],reviewer,revision,truncated};
+  return {ready:!reason,reason,warnings,unavailable,canQueue:reason==='busy' && !edit,agent,model:models[agent],reviewer,revision,truncated};
 }
 
 export function draft(db, config, owner, args, parent = null) {
@@ -181,12 +185,20 @@ export async function quota(agent) {
   if (Object.hasOwn(deepseekModels, agent)) {
     try { return Boolean(deepseekKey()); } catch { return false; }
   }
-  if (!Object.hasOwn(models, agent)) return false;
-  if (agent === 'glm' && !existsSync(new URL('./glm.mjs', import.meta.url))) return false;
-  const provider = agent === 'terra' ? 'codex' : 'z.ai';
-  const [q] = await observeLimits([provider], { liveCodex: true, liveGlm: true });
-  return q.state === 'observed' && q.source === (agent === 'terra' ? 'codex' : 'glm-agent') &&
-    q.windows.length > 0 && q.windows.every(w => w.remainingPercent > 30);
+  if (!['terra','glm'].includes(agent)) return false;
+  return (await subscriptionStatus(agent)).ready;
+}
+
+export async function subscriptionStatus(agent,observe=observeLimits) {
+  if (!['terra','glm'].includes(agent)) throw Error('Subscription required');
+  const model=models[agent], terra=agent==='terra';
+  if (!terra && !existsSync(new URL('./glm.mjs', import.meta.url)))
+    return {agent,model,ready:false,reason:'adapter_missing'};
+  const [q]=await observe([terra?'codex':'z.ai'],{liveCodex:true,liveGlm:true});
+  if (q.state!=='observed' || q.source!==(terra?'codex':'glm-agent') || !q.windows.length)
+    return {agent,model,ready:false,reason:q.state==='stale'?'stale':'unverified'};
+  const ready=q.windows.every(w=>w.remainingPercent>30);
+  return {agent,model,ready,reason:ready?undefined:'quota_reserve',measuredAt:q.measuredAt,windows:q.windows};
 }
 
 export async function status(db, job, manage = unit) {

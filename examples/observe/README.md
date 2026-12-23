@@ -990,6 +990,30 @@ synthetic classification and redaction tasks before sharing any personal data.
 These options do not enable external connectors, automatic model fallback
 or microphone access.
 
+### Persistent project access
+
+New private installations start in TRUSTED. For a personal Telegram installation
+with direct assignments and OpenClaw elevation explicitly disabled, run
+`node host-access.mjs prepare-projects` in the installed plugin directory.
+The owner can then use `/atlas host projects` once in their allowlisted DM.
+No model tool can activate this profile. The local equivalent for immediate
+activation is `node host-access.mjs projects`. Either replaces the previous grant.
+
+ATLAS_FULL combines the existing project test, terminal and offline layout
+operations for the snapshot of eligible development projects. Each request
+rechecks the project name, root, permissions and owner. New or moved projects
+require a fresh snapshot. Managed RMJ projects keep their assignment rules.
+A restart preserves the profile. `/atlas host off`, local `off` or Atlas halt
+revokes both prepared and active access. Re-enabling automation does not restore it.
+
+`hostSystem` reports user gateway state, available memory, disk space, CPU load
+and adapter diagnostics. The `agents` action checks the Terra and GLM subscriptions
+without a model call. Preflight identifies the unavailable worker or reviewer.
+The terminal drops capabilities and sets no_new_privs. The project profile
+does not enable global exec, sudo, arbitrary desktop control, metered API calls,
+publishing, unattended L4 or automatic merges. `host.fullAccess` describes
+unrestricted host access and remains false. The limits below still apply.
+
 ### Local host access pilot
 
 The WSL pilot is disabled by default. The owner command

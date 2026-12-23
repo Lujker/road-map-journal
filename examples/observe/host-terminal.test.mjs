@@ -13,7 +13,7 @@ test('terminal runs in a read-only checkout and supports cancellation', async ()
     assert.match(result.output, /hello/);
     assert.doesNotMatch(result.output, /secret/);
     assert.notEqual(result.exitCode, 0);
-    const limited=await runTerminal(cwd,'test ! -e /run/user && test ! -e /mnt/c && test ! -e /home && test ! -e /etc/passwd && ! grep -q eth /proc/net/dev && head -c 9000 /dev/zero');
+    const limited=await runTerminal(cwd,"test $(id -u) -ne 0 && grep -q '^NoNewPrivs:.*1' /proc/self/status && test ! -e /run/user && test ! -e /mnt/c && test ! -e /home && test ! -e /etc/passwd && ! grep -q eth /proc/net/dev && head -c 9000 /dev/zero");
     assert.equal(limited.exitCode,0);
     assert.equal(limited.truncated,true);
     assert.equal(limited.output.length,8192);

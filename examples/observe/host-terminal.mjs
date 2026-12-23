@@ -16,8 +16,8 @@ export async function runTerminal(cwd, command, signal) {
       const unit='atlas-terminal-'+randomUUID()+'.scope';
       const env={XDG_RUNTIME_DIR:'/run/user/'+process.getuid(),PATH:'/usr/bin:/bin'};
       const args = ['--user','--scope','--quiet','--unit='+unit,'-p','MemoryMax=384M','-p','TasksMax=24','-p','RuntimeMaxSec=20s',
-        '--','/usr/bin/nice','-n', '15', '/usr/bin/prlimit', '--cpu=10', '--fsize=8388608', '--nofile=256', '--', '/usr/bin/bwrap',
-        '--unshare-all', '--die-with-parent', '--new-session', '--clearenv',
+        '--','/usr/bin/nice','-n', '15', '/usr/bin/setpriv','--no-new-privs','--', '/usr/bin/prlimit', '--cpu=10', '--fsize=8388608', '--nofile=256', '--', '/usr/bin/bwrap',
+        '--unshare-all', '--cap-drop','ALL','--die-with-parent', '--new-session', '--clearenv',
         '--setenv', 'PATH', '/runtime:/usr/bin:/bin', '--setenv', 'HOME', '/tmp', '--setenv', 'LANG', 'C.UTF-8',
         '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp',
         '--symlink', 'usr/bin', '/bin', '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib64', '/lib64',

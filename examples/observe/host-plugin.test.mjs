@@ -17,7 +17,7 @@ test('new private installation defaults to TRUSTED, respects live identity and l
     assert.throws(()=>cli('init',cwd));
     mkdirSync(join(cwd,'.openclaw'));
     const config=join(cwd,'.openclaw/openclaw.json');
-    writeFileSync(config,JSON.stringify({channels:{telegram:{allowFrom:['7'],dmPolicy:'allowlist',groupPolicy:'disabled'}},
+    writeFileSync(config,JSON.stringify({tools:{elevated:{enabled:false}},channels:{telegram:{allowFrom:['7'],dmPolicy:'allowlist',groupPolicy:'disabled'}},
       commands:{ownerAllowFrom:['telegram:7']}}));
     assert.equal(JSON.parse(cli('status')).mode,'off');
     assert.equal(typeof JSON.parse(cli('doctor')).sandbox,'boolean');
@@ -59,8 +59,8 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       import plugin from './index.mjs';
       import {readFileSync} from 'node:fs';
       const config=JSON.parse(readFileSync('.openclaw/openclaw.json'));
-      let tool;
-      plugin.register({registerTool(f,n){if(n.name==='atlas_task')tool=f},registerCommand(){},runtime:{config:{current:()=>config}}});
+      let tool,cmd;
+      plugin.register({registerTool(f,n){if(n.name==='atlas_task')tool=f},registerCommand(c){if(c.name==='atlas')cmd=c},runtime:{config:{current:()=>config}}});
       const api=tool.create({config,messageChannel:'telegram',requesterSenderId:'7',senderIsOwner:true,assertInvocationCurrent(){}});
       const args={action:'hostTests',project:'demo',tests:['demo.test.mjs']};
       assert.equal((await api.execute('check',{...args,task:'extra'})).isError,true);
@@ -75,8 +75,8 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       import {readFileSync} from 'node:fs';
       import {execFileSync} from 'node:child_process';
       const config=JSON.parse(readFileSync('.openclaw/openclaw.json'));
-      let tool;
-      plugin.register({registerTool(f,n){if(n.name==='atlas_task')tool=f},registerCommand(){},runtime:{config:{current:()=>config}}});
+      let tool,cmd;
+      plugin.register({registerTool(f,n){if(n.name==='atlas_task')tool=f},registerCommand(c){if(c.name==='atlas')cmd=c},runtime:{config:{current:()=>config}}});
       const api=tool.create({config,messageChannel:'telegram',requesterSenderId:'7',senderIsOwner:true,assertInvocationCurrent(){}});
       const args={action:'hostTerminal',project:'demo',files:['demo.test.mjs'],command:'node --version; wc -l demo.test.mjs; test ! -e /home && test ! -e /run/user && test ! -e /mnt/c'};
       const call=async a=>JSON.parse((await api.execute('check',a)).content[0].text);
@@ -99,7 +99,38 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.equal((await slow).isError,true);
       assert.equal((await call(args)).ran,false);
     `);
-    cli('pilot','1');
+    const prepared=JSON.parse(cli('prepare-projects'));
+    assert.equal(prepared.projectsPrepared,true);
+    assert.deepEqual(prepared.operations,[]);
+    node('--input-type=module','-e',session+`
+      const command={channel:'telegram',config,senderId:'7',isAuthorizedSender:true,args:'host projects'};
+      await cmd.handler(command);
+      assert.equal((await call({action:'hostStatus'})).mode,'off');
+      command.assertOwnerCurrent=()=>{};
+      await cmd.handler({...command,backgroundRun:true});
+      assert.equal((await call({action:'hostStatus'})).mode,'off');
+      assert.match((await cmd.handler(command)).text,/ATLAS_FULL/);
+      await cmd.handler({...command,args:'host off'});
+      await cmd.handler(command);
+      assert.equal((await call({action:'hostStatus'})).mode,'off');
+    `);
+    const projects=JSON.parse(cli('projects'));
+    assert.equal(projects.profile,'ATLAS_FULL');
+    assert.equal(projects.projectCount,1);
+    assert.deepEqual(projects.operations,['hostCheck','hostService','hostSystem','hostTests','hostTerminal','hostPreview']);
+    assert.equal(JSON.parse(cli('status')).mode,'projects');
+    node('--input-type=module','-e',session+`
+      assert.equal((await call(args)).exitCode,0);
+      assert.equal((await call({action:'hostTests',project:'demo',tests:args.files})).passed,true);
+      assert.equal((await call({action:'hostStatus'})).fullAccess,false);
+      const {writeFileSync}=await import('node:fs');
+      const local=JSON.parse(readFileSync('local.json'));
+      local.projects.other=local.projects.demo;
+      writeFileSync('local.json',JSON.stringify(local));
+      assert.equal((await call({...args,project:'other'})).reason,'project_not_granted');
+      await api.execute('check',{action:'halt'});
+      assert.equal((await call({action:'hostStatus'})).profile,'RESTRICTED');
+    `);
     rmSync(config);
     assert.equal(JSON.parse(cli('off')).mode,'off');
   });

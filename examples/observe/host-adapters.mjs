@@ -28,7 +28,7 @@ export function adapterStatus(cfg = {}) {
 }
 
 // Fixed local probes only. Never invoke a configured MCP server or open the browser.
-export async function adapterDoctor(cfg) {
+export async function adapterDoctor(cfg,signal) {
   const {execFile}=await import('node:child_process');
   const {promisify}=await import('node:util');
   const {browser}=await import('./visual.mjs');
@@ -38,7 +38,7 @@ export async function adapterDoctor(cfg) {
   };
   const probe=async (file,args,env={})=>{
     try {
-      const {stdout}=await promisify(execFile)(file,args,{cwd:'/',env,timeout:3000,maxBuffer:4096,encoding:'buffer'});
+      const {stdout}=await promisify(execFile)(file,args,{cwd:'/',env,signal,timeout:3000,maxBuffer:4096,encoding:'buffer'});
       return stdout;
     } catch { return null; }
   };

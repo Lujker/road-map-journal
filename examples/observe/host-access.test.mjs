@@ -84,3 +84,13 @@ test('one project check at HEAD, owner revocation while running and restart reco
   assert.equal(hostStatus(db,'owner').recent[0].outcome,'unknown_after_restart');
   assert.equal(hostStatus(db,'owner').running,undefined);
 });
+
+test('subscription status distinguishes stale data from reserve and excludes metered models',async()=>{
+  const {subscriptionStatus}=await import('./jobs.mjs');
+  const read=(state,remainingPercent)=>async()=>[{state,source:'codex',windows:[{remainingPercent}]}];
+  assert.equal((await subscriptionStatus('terra',read('observed',31))).ready,true);
+  assert.equal((await subscriptionStatus('terra',read('observed',30))).reason,'quota_reserve');
+  assert.equal((await subscriptionStatus('terra',read('stale',100))).reason,'stale');
+  assert.equal((await subscriptionStatus('glm',read('observed',99))).reason,'unverified');
+  await assert.rejects(subscriptionStatus('deepseek',read('observed',100)));
+});

@@ -12,10 +12,15 @@ New private installations start in TRUSTED with no enrolled projects.
 The owner requested Full Access on the personal installation once development
 and acceptance are complete. Keep the shared gateway policy and L4 unchanged.
 
+Control 0.16 adds a persistent Telegram owner profile for approved development
+projects. It combines project tools without repeated local leases and exposes
+live subscription diagnostics. It requires no sudo, extra OS account or root
+service. New installations stay TRUSTED. Native OS access is separate.
+
 Control 0.15 adds supervised single-command sessions and offline browser
 layout checks to the scoped project tests and adapter diagnostics. The
 supervisor runs outside the shell, with cancellation and resource limits.
-Persistent interactive sessions, independent OS credential boundaries,
+Persistent interactive sessions, per-channel native tool policies,
 native Windows and MCP controls and live channel acceptance remain open.
 
 1. Verify channel and account isolation, local grants and emergency stop.
