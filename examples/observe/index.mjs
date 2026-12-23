@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { activateProjects, hostStatus, pilotAction, pilotOwner, revokePilot } from './host-access.mjs';
+import { activateProjects, hostStatus, pilotAction, pilotOwner, revokePilot, useTrusted } from './host-access.mjs';
 import { boardRead } from './board-read.mjs';
 import { ownerConfig, setAccess, maintain, planBatch, stopped, revoke } from './autonomy.mjs';
 import { discoverProjects } from './projects.mjs';
@@ -78,8 +78,9 @@ export default {
       },
     });
     api.registerCommand({
-      name: 'atlas', description: 'Атлас · запуск, состояние, управление и проверка правок',
-      channels: ['telegram', 'vk'], acceptsArgs: true, requireAuth: true, activeRunSafe: true,
+      name: 'atlas', description: 'Атлас · режим доступа (/atlas mode), задания и проверка правок',
+      // OpenClaw exposes assertOwnerCurrent to external command handlers with an operator scope.
+      channels: ['telegram', 'vk'], acceptsArgs: true, requireAuth: true, requiredScopes:['operator.write'], activeRunSafe: true,
       async handler(ctx) {
         const channel = ctx.channelId || ctx.channel;
         const owner = ownerKey(ctx.config, channel, ctx.senderId);
@@ -93,20 +94,37 @@ export default {
           guard();
           db = openJobs();
           const control = (ctx.args ?? '').trim();
-          if (control==='host off' || control==='host status' || control==='host projects') {
-            if (control==='host projects') {
-              if (channel!=='telegram' || typeof ctx.assertOwnerCurrent!=='function' || ctx.backgroundRun) throw Error();
-              const config=local();
+          const mode=/^mode(?:\s+(status|trusted|full|full-access|atlas_full))?$/i.exec(control);
+          if (mode || ['host projects','host status','host off'].includes(control)) {
+            const target=mode ? (mode[1]??'status').toLowerCase() : control.slice(5);
+            const config=local();
+            if (target==='off') revokePilot(db,owner);
+            else if (target!=='status') {
+              if (typeof ctx.assertOwnerCurrent!=='function' || ctx.senderIsOwner===false || ctx.backgroundRun) throw Error();
               guard();
-              activateProjects(db,owner,config,api.runtime.config.current());
+              if (target==='trusted') useTrusted(db,owner);
+              else {
+                if (stopped(db) || config.directLaunch!==true)
+                  return {text:'RESTRICTED · прямой запуск отключён. Режим не изменён.'};
+                const cfg=api.runtime.config.current();
+                if (pilotOwner(cfg,channel)!==owner) throw Error();
+                const before=hostStatus(db,owner,cfg);
+                if (!before.projectsPrepared && before.mode!=='projects')
+                  return {text:'Для этого канала нет подготовленного доступа. Локально в каталоге Atlas Control выполни node host-access.mjs prepare-projects '+channel};
+                activateProjects(db,owner,config,cfg);
+              }
             }
-            if (control==='host off') revokePilot(db,owner);
-            const state=hostStatus(db,owner,api.runtime.config.current(),local().directLaunch===true);
-            if (state.projectsPrepared) return {text:'TRUSTED · подготовлен доступ к проектам без повышения прав. Включить /atlas host projects · отменить /atlas host off'};
-            if (state.mode==='projects') return {text:'ATLAS_FULL · проектов '+state.projectCount+' · '+state.operations.join(', ')+' · без повышения прав · /atlas host off'};
-            return {text:state.profile+' · '+(state.mode==='pilot' ? 'Пилот WSL до '+new Date(state.expires).toISOString()+' · '+state.operations.join(', ')+' · Full Access выключен' :
-              'Пилот WSL и Full Access выключены.')};
+            const state=hostStatus(db,owner,api.runtime.config.current(),config.directLaunch===true);
+            const lines=[channel+' · '+state.profile];
+            if (state.mode==='projects') lines.push('Проектов · '+state.projectCount+' · без повышения прав','/atlas mode trusted — вернуться к TRUSTED');
+            else if (state.projectsPrepared) lines.push('/atlas mode full — включить инструменты проектов');
+            else if (state.mode==='pilot') lines.push('Пилот WSL до '+new Date(state.expires).toISOString());
+            else if (state.profile==='RESTRICTED') lines.push('Прямой запуск отключён.');
+            else lines.push('Доступ к инструментам проектов не подготовлен.');
+            if (state.projectsPrepared || state.mode!=='off') lines.push('/atlas host off — отозвать доступ и локальную подготовку');
+            return {text:lines.join('\n')};
           }
+          if (/^mode(?:\s|$)/i.test(control)) return {text:'Используй /atlas mode, /atlas mode full или /atlas mode trusted.'};
           const grant = /^mandate (\S+)(?: approve (sha256-v1:[0-9a-f]{64}))?$/.exec(control);
           if (grant) {
             const config = local();
@@ -156,7 +174,7 @@ export default {
             const mediaUrls = screenPaths(getJob(db, owner, screen[1]));
             return { text:'Статический HTML без JavaScript · 1280×800 и 390×844. Проверь вручную.', mediaUrls };
           }
-          const text = await command(db, local(), owner, ctx.args || '', guard);
+          const text = (control?'':'/atlas mode — режим доступа в этом канале\n') + await command(db, local(), owner, ctx.args || '', guard);
           guard();
           return { text };
         } catch { return { text: refusal }; }
@@ -207,7 +225,7 @@ export default {
                 ctx.assertInvocationCurrent();
                 const live = ownerConfig(db,local(),owner);
                 const current=api.runtime.config.current();
-                if (['hostCheck','hostService','hostSystem','hostTests','hostTerminal','hostPreview'].includes(args.action) && pilotOwner(current)!==owner) throw Error();
+                if (['hostCheck','hostService','hostSystem','hostTests','hostTerminal','hostPreview'].includes(args.action) && pilotOwner(current,ctx.messageChannel)!==owner) throw Error();
                 if (signal?.aborted || ctx.backgroundRun || ctx.senderIsOwner !== true ||
                     ownerKey(current, ctx.messageChannel, ctx.requesterSenderId) !== owner ||
                     live.directLaunch !== true || (!readOnly && stopped(db))) throw Error();
@@ -228,22 +246,22 @@ export default {
                 }
                 else if (args.action === 'hostStatus') result=hostStatus(db,owner,api.runtime.config.current());
                 else if (args.action==='hostPreview') {
-                  if (ctx.messageChannel!=='telegram' || Object.keys(args).sort().join(',')!=='action,files,page,project' ||
+                  if (Object.keys(args).sort().join(',')!=='action,files,page,project' ||
                       typeof args.project!=='string' || !Object.hasOwn(config.projects,args.project)) throw Error();
                   result=await pilotAction(db,owner,args.action,guard,signal,{project:args.project,settings,files:args.files,page:args.page});
                 }
                 else if (args.action==='hostTerminal') {
-                  if (ctx.messageChannel!=='telegram' || Object.keys(args).sort().join(',')!=='action,command,files,project' ||
+                  if (Object.keys(args).sort().join(',')!=='action,command,files,project' ||
                       typeof args.project!=='string' || !Object.hasOwn(config.projects,args.project)) throw Error();
                   result=await pilotAction(db,owner,args.action,guard,signal,{project:args.project,settings,files:args.files,command:args.command});
                 }
                 else if (args.action==='hostTests') {
-                  if (ctx.messageChannel!=='telegram' || Object.keys(args).sort().join(',')!=='action,project,tests' ||
+                  if (Object.keys(args).sort().join(',')!=='action,project,tests' ||
                       typeof args.project!=='string' || !Object.hasOwn(config.projects,args.project)) throw Error();
                   result=await pilotAction(db,owner,args.action,guard,signal,{project:args.project,settings,tests:args.tests});
                 }
                 else if (args.action==='hostCheck' || args.action==='hostService' || args.action==='hostSystem') {
-                  if (ctx.messageChannel!=='telegram' || Object.keys(args).length!==1) throw Error();
+                  if (Object.keys(args).length!==1) throw Error();
                   result=await pilotAction(db,owner,args.action,guard,signal);
                 }
                 else if (args.action === 'controller') result = controlSource(args);

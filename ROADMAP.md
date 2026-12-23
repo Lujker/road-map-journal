@@ -12,6 +12,10 @@ New private installations start in TRUSTED with no enrolled projects.
 The owner requested Full Access on the personal installation once development
 and acceptance are complete. Keep the shared gateway policy and L4 unchanged.
 
+Control 0.17 lets the owner switch between TRUSTED and ATLAS_FULL in each
+enrolled Telegram or VK direct conversation. Returning to TRUSTED preserves
+the local project selection. Revoking the enrollment remains a separate action.
+
 Control 0.16 adds a persistent Telegram owner profile for approved development
 projects. It combines project tools without repeated local leases and exposes
 live subscription diagnostics. It requires no sudo, extra OS account or root

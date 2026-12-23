@@ -992,19 +992,26 @@ or microphone access.
 
 ### Persistent project access
 
-New private installations start in TRUSTED. For a personal Telegram installation
-with direct assignments and OpenClaw elevation explicitly disabled, run
-`node host-access.mjs prepare-projects` in the installed plugin directory.
-The owner can then use `/atlas host projects` once in their allowlisted DM.
-No model tool can activate this profile. The local equivalent for immediate
-activation is `node host-access.mjs projects`. Either replaces the previous grant.
+New installations start in TRUSTED. Enroll each personal channel independently
+with `node host-access.mjs prepare-projects telegram` or
+`node host-access.mjs prepare-projects vk` in the installed plugin directory.
+The default channel for the CLI is Telegram. Direct assignments must be enabled,
+elevation disabled and exactly one owner allowlisted for that channel.
+The command handler requires live owner verification. Model tools cannot switch modes.
+
+- `/atlas mode` shows the current channel's profile and available switches.
+- `/atlas mode full` enables ATLAS_FULL for that channel's enrolled projects.
+  The previous `/atlas host projects` command still works.
+- `/atlas mode trusted` revokes the active project grant and preserves its
+  enrollment for later reactivation. Repeating the current mode is harmless.
+- `/atlas host off` removes the current channel's enrollment. Local CLI
+  `off` clears all grants for the installation. Atlas halt remains global.
 
 ATLAS_FULL combines the existing project test, terminal and offline layout
 operations for the snapshot of eligible development projects. Each request
 rechecks the project name, root, permissions and owner. New or moved projects
 require a fresh snapshot. Managed RMJ projects keep their assignment rules.
-A restart preserves the profile. `/atlas host off`, local `off` or Atlas halt
-revokes both prepared and active access. Re-enabling automation does not restore it.
+A restart preserves the profile. Re-enabling automation after halt does not restore grants.
 
 `hostSystem` reports user gateway state, available memory, disk space, CPU load
 and adapter diagnostics. The `agents` action checks the Terra and GLM subscriptions

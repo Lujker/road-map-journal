@@ -24,11 +24,16 @@ function log(db,owner,action,outcome) {
   db.exec('DELETE FROM host_audit WHERE rowid IN (SELECT rowid FROM host_audit ORDER BY rowid DESC LIMIT -1 OFFSET 200)');
 }
 
-export function pilotOwner(cfg) {
+export function pilotOwner(cfg,channel='telegram') {
+  if (!['telegram','vk'].includes(channel) || cfg?.channels?.[channel]?.enabled===false) return null;
   if (cfg?.tools?.elevated?.enabled===true) return null;
-  const owners=(cfg.commands?.ownerAllowFrom??[]).filter(s=>/^telegram:[0-9]+$/.test(s))
-    .map(s=>ownerKey(cfg,'telegram',s)).filter(Boolean);
+  const owners=(cfg.commands?.ownerAllowFrom??[]).filter(s=>typeof s==='string' && s.startsWith(channel+':') && /^\d+$/.test(s.slice(channel.length+1)))
+    .map(s=>ownerKey(cfg,channel,s)).filter(Boolean);
   return owners.length===1?owners[0]:null;
+}
+
+function configuredOwner(cfg,owner) {
+  return !!owner && ['telegram','vk'].some(channel=>pilotOwner(cfg,channel)===owner);
 }
 
 function projectScope({project,settings}) {
@@ -42,14 +47,24 @@ function projectScope({project,settings}) {
 // Keep it incompatible with old readers, which only accept their current Linux boot ID.
 const projectGrant='atlas-projects-v1', pendingGrant='atlas-pending-v1';
 export function activateProjects(db,owner,config,cfg) {
-  if (config.directLaunch!==true || pilotOwner(cfg)!==owner || cfg.tools?.elevated?.enabled!==false ||
+  if (config.directLaunch!==true || !configuredOwner(cfg,owner) || cfg.tools?.elevated?.enabled!==false ||
       process.platform!=='linux' || process.getuid()===0 || process.geteuid()===0) throw Error();
+  if (lease(db,owner)?.projects) return;
   const result=db.prepare(`UPDATE host_pilot SET boot=?,token=?,issued=?
     WHERE owner=? AND instance=? AND boot=? AND NOT EXISTS(SELECT 1 FROM atlas_stop)`)
     .run(projectGrant,randomUUID(),Date.now(),owner,instance,pendingGrant);
   if (!result.changes) throw Error();
   log(db,owner,'projects','activated');
 }
+// Keep the locally enrolled roots, but invalidate any in-flight call immediately.
+export function useTrusted(db,owner) {
+  const changed=db.prepare('UPDATE host_pilot SET boot=?,token=?,issued=? WHERE owner=? AND instance=? AND boot=?')
+    .run(pendingGrant,randomUUID(),Date.now(),owner,instance,projectGrant);
+  if (changed.changes) log(db,owner,'projects','suspended');
+  else if (db.prepare('SELECT 1 FROM host_pilot WHERE owner=? AND instance=? AND boot<>?').get(owner,instance,pendingGrant))
+    revokePilot(db,owner);
+}
+
 function grantProjects(db,owner,config,pending) {
   if (!owner || blocked(db) || process.platform!=='linux' || process.getuid()===0 ||
       process.geteuid()===0 || config.directLaunch!==true) throw Error();
@@ -122,7 +137,7 @@ function active(db) {
 }
 
 export function hostStatus(db,owner,cfg,direct=true) {
-  const grant=direct && (!cfg || pilotOwner(cfg)===owner)?lease(db,owner):null, current=active(db);
+  const grant=direct && (!cfg || configuredOwner(cfg,owner))?lease(db,owner):null, current=active(db);
   return {profile:!direct||blocked(db)?'RESTRICTED':grant?.projects?'ATLAS_FULL':'TRUSTED',
     mode:grant?.projects?'projects':grant?'pilot':'off',fullAccess:false,expires:grant?.expires??undefined,
     projectCount:grant?.projects?.length,systemPrivileges:false,
@@ -240,7 +255,7 @@ async function sessionSupervisor({id,owner,token,project,files,command,page,acti
     const settings=config.projects[project];
     if (config.directLaunch!==true || !Object.hasOwn(config.projects,project) ||
         !projectAllowed(grant,action,{project,settings}) ||
-        pilotOwner(JSON.parse(readFileSync(join(homedir(),'.openclaw/openclaw.json'),'utf8')))!==owner) throw Error();
+        !configuredOwner(JSON.parse(readFileSync(join(homedir(),'.openclaw/openclaw.json'),'utf8')),owner)) throw Error();
     return settings.root;
   };
   const timer=setInterval(()=>{try{check();}catch{cancel();}},500);
@@ -321,7 +336,9 @@ export async function probe(check,signal) {
 
 async function main() {
   try {
-    const [action,duration,project,...extra]=process.argv.slice(2);
+    const [action,value,project,...extra]=process.argv.slice(2);
+    const channelArg=['prepare-projects','projects','status'].includes(action) && ['telegram','vk'].includes(value);
+    const channel=channelArg?value:'telegram', duration=channelArg?undefined:value;
     if (action==='init' && duration && isAbsolute(duration) && project===undefined) {
       // Only a new installation. Preserve every existing local policy, including preview-only.
       writeFileSync(join(instance,'local.json'),JSON.stringify({workspace:duration,directLaunch:true,projects:{}},null,2)+'\n',
@@ -330,7 +347,7 @@ async function main() {
       return;
     }
     const granting=['pilot','terminal','preview'].includes(action);
-    if (extra.length || (!granting && (duration!==undefined || !['status','off','test','doctor','projects','prepare-projects'].includes(action))))
+    if (extra.length || (!granting && (project!==undefined || duration!==undefined || !['status','off','test','doctor','projects','prepare-projects'].includes(action))))
       throw Error();
     if (action==='off') {
       // Local emergency stop must survive a changed owner list or unreadable configuration.
@@ -347,7 +364,7 @@ async function main() {
     else {
       const cfg=JSON.parse(readFileSync(join(homedir(),'.openclaw/openclaw.json'),'utf8'));
       if (action==='doctor') { console.log(JSON.stringify(await adapterDoctor(cfg))); return; }
-      const owner=pilotOwner(cfg);
+      const owner=pilotOwner(cfg,channel);
       if (!owner) throw Error();
       const db=openJobs();
       try {
@@ -366,7 +383,7 @@ async function main() {
       } finally { db.close(); }
     }
   } catch {
-    console.error('Host pilot unavailable. Use the installed module with one Telegram owner: init /workspace | doctor | status | prepare-projects | projects | test | pilot MINUTES (1–30) [PROJECT] | terminal MINUTES PROJECT | preview MINUTES PROJECT | off');
+    console.error('Host pilot unavailable. Use the installed module with one allowlisted owner per channel: init /workspace | doctor | status [telegram|vk] | prepare-projects [telegram|vk] | projects [telegram|vk] | test | pilot MINUTES (1–30) [PROJECT] | terminal MINUTES PROJECT | preview MINUTES PROJECT | off');
     process.exitCode=1;
   }
 }

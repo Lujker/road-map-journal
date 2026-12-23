@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { readFileSync, copyFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 test('new private installation defaults to TRUSTED, respects live identity and local emergency stop',
@@ -99,6 +99,11 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.equal((await slow).isError,true);
       assert.equal((await call(args)).ran,false);
     `);
+    const channels=JSON.parse(readFileSync(config));
+    channels.channels.vk={...channels.channels.telegram};
+    channels.commands.ownerAllowFrom.push('vk:7');
+    writeFileSync(config,JSON.stringify(channels));
+    assert.throws(()=>cli('prepare-projects','unknown'));
     const prepared=JSON.parse(cli('prepare-projects'));
     assert.equal(prepared.projectsPrepared,true);
     assert.deepEqual(prepared.operations,[]);
@@ -109,7 +114,30 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       command.assertOwnerCurrent=()=>{};
       await cmd.handler({...command,backgroundRun:true});
       assert.equal((await call({action:'hostStatus'})).mode,'off');
+      assert.deepEqual(cmd.requiredScopes,['operator.write']);
       assert.match((await cmd.handler(command)).text,/ATLAS_FULL/);
+      const mode=async (channel,args)=> (await cmd.handler({...command,channel,args})).text;
+      assert.match(await mode('vk','mode full'),/prepare-projects vk/);
+      execFileSync(process.execPath,['host-access.mjs','prepare-projects','vk']);
+      assert.match(await mode('vk','mode'),/TRUSTED/);
+      assert.match(await mode('vk','mode full'),/ATLAS_FULL/);
+      assert.match(await mode('vk','mode full'),/ATLAS_FULL/);
+      assert.match(await mode('telegram','mode trusted'),/TRUSTED/);
+      assert.match(await mode('vk','mode status'),/ATLAS_FULL/);
+      const vk=tool.create({config,messageChannel:'vk',requesterSenderId:'7',senderIsOwner:true,assertInvocationCurrent(){}});
+      const run=async()=>JSON.parse((await vk.execute('vk',args)).content[0].text);
+      assert.equal((await run()).exitCode,0);
+      assert.equal((await call(args)).ran,false);
+      assert.match(await mode('telegram','mode full'),/ATLAS_FULL/);
+      const running=vk.execute('vk',{...args,command:'sleep 10'});
+      await new Promise(resolve=>setTimeout(resolve,400));
+      assert.match(await mode('vk','mode trusted'),/TRUSTED/);
+      assert.equal((await running).isError,true);
+      assert.equal((await run()).ran,false);
+      assert.match(await mode('vk','mode full'),/ATLAS_FULL/);
+      assert.match(await mode('vk','host off'),/TRUSTED/);
+      assert.match(await mode('vk','mode full'),/prepare-projects vk/);
+      assert.match(await mode('telegram','mode'),/ATLAS_FULL/);
       await cmd.handler({...command,args:'host off'});
       await cmd.handler(command);
       assert.equal((await call({action:'hostStatus'})).mode,'off');
