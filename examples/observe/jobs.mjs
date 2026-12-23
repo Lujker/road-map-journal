@@ -93,6 +93,21 @@ export function draft(db, config, owner, args, parent = null) {
     revision, branch, state: 'draft', preview: '/atlas show ' + ref };
 }
 
+// Only launch work created by this invocation. Existing drafts still require their own confirmation.
+export async function launch(db, config, owner, args, guard, manage, budget) {
+  guard();
+  if (config.directLaunch !== true || args.ref !== undefined || !['terra', 'glm'].includes(args.agent))
+    throw Error();
+  const project = config.projects[args.project];
+  if (args.mode && args.mode !== 'analysis' && project && Object.hasOwn(project, 'rmjProfile'))
+    throw Error('Use the RMJ assignment');
+  const { ref } = draft(db, config, owner, args);
+  const nonce = random(6);
+  db.prepare("UPDATE jobs SET nonce=? WHERE owner=? AND ref=? AND state='draft'").run(nonce, owner, ref);
+  const message = await command(db, config, owner, 'run ' + nonce, guard, manage, budget);
+  return { ref, state: getJob(db, owner, ref).state, message };
+}
+
 export async function quota(agent) {
   if (Object.hasOwn(deepseekModels, agent)) {
     try { return Boolean(deepseekKey()); } catch { return false; }

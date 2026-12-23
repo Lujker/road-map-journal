@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { registerWake, startAssignment, wake } from './rmj.mjs';
 import plugin, { ownerKey } from './index.mjs';
-import { command, draft, getJob, openJobs, status } from './jobs.mjs';
+import { command, draft, launch, getJob, openJobs, status } from './jobs.mjs';
 
 const task = { project: 'test', agent: 'terra', task: 'Check changes' };
 function fixture(t) {
@@ -522,4 +522,29 @@ test('Atlas restricts background checks by role and level, independently of deli
   assert.equal(await at('initiative', '07:00'), true);
   config.behavior.workHours = 'invalid';
   await assert.rejects(at('initiative', '07:00'), /workHours/);
+});
+
+test('owner launch starts only fresh subscription work and retains quota and live checks', async t => {
+  const { db, cfg, prepare } = fixture(t);
+  const ref = prepare();
+  const starts = [];
+  const run = (args = task, budget = async () => true, guard = () => {}) =>
+    launch(db, cfg, 'owner', args, guard, async (action, id) => {
+      if (action === 'start') starts.push(id);
+      return { state: 'running' };
+    }, budget);
+  await assert.rejects(run());
+  cfg.directLaunch = true;
+  cfg.allowDsh = true;
+  for (const agent of ['dsh', 'dsh-pro']) await assert.rejects(run({ ...task, agent }));
+  await assert.rejects(run({ ...task, ref }));
+  assert.equal((await run(task, async () => false)).state, 'blocked');
+  let live = true;
+  await assert.rejects(run(task, async () => { live = false; return true; }, () => assert.ok(live)));
+  assert.deepEqual(starts, []);
+  const result = await run();
+  assert.equal(result.state, 'starting');
+  assert.deepEqual(starts, [getJob(db, 'owner', result.ref).id]);
+  assert.equal(getJob(db, 'owner', ref).state, 'draft');
+  assert.doesNotMatch(JSON.stringify(result), /atlas (run|show)/);
 });

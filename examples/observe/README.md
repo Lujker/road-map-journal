@@ -687,7 +687,16 @@ the two tracked files below.
 }
 ```
 
-The owner controls execution using native chat commands.
+In a personal installation set `"directLaunch": true` in the plugin's private
+`local.json` to delegate subscription launches to the assistant in owner DMs.
+For a direct assignment use `action: "launch"` instead of `prepare`, with the
+same arguments. The assistant interprets intent. Use this only if you trust it
+to distinguish requests from discussion. The plugin checks live ownership,
+quota and revision. Existing drafts, metered DSH and applying or merging
+changes retain manual confirmation. Managed edits still use RMJ assignments.
+Disable the setting to restore preview-only delegation.
+
+The owner can also use native chat commands.
 
 | Command | Effect |
 | --- | --- |
