@@ -1,7 +1,7 @@
 import { eligibleIds, queueControl } from './queue-control.mjs';
 import { trustedMerge } from './trusted-merge.mjs';
 import { ownerKey } from './rmj.mjs';
-import { openJobs, status } from './jobs.mjs';
+import { openJobs, status, resumeQueued } from './jobs.mjs';
 
 export function stopped(db) {
   return !!db.prepare('SELECT 1 FROM atlas_stop').get();
@@ -11,6 +11,7 @@ export function revoke(db) {
   db.exec(`BEGIN IMMEDIATE;
     INSERT OR IGNORE INTO atlas_stop VALUES(1);
     UPDATE direct_jobs SET merge_allowed=0;
+    UPDATE jobs SET state='stopped' WHERE state='queued';
     UPDATE atlas_batches SET state='cancelled' WHERE state IN ('ready','starting','verify');
     COMMIT;`);
   return 'Прямые запуски, очереди Atlas и автослияния остановлены. Уже запущенные процессы и отдельные таймеры RMJ продолжаются. Для возврата /atlas autonomy on.';
@@ -88,6 +89,7 @@ export async function maintain(load, current, signal, dir) {
         if (job.state==='review') await trustedMerge(db,config,owner,job.ref,guard);
         else await status(db,job);
       }
+      await resumeQueued(db,config,owner,guard);
       await advance(db,config,owner,guard);
     }
   } finally { db.close(); }

@@ -1,10 +1,11 @@
 import { selectAgent } from './select-agent.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, realpathSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import { homedir, uptime } from 'node:os';
 import { join } from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { context } from './analysis-context.mjs';
+export { context };
 import { unit } from './units.mjs';
 import { observeLimits } from './limits.mjs';
 import { sensitive, validPath, unchangedInputs } from './checkout.mjs';
@@ -13,12 +14,13 @@ import { deepseekModels } from './dsh.mjs';
 import { deepseekKey } from './deepseek.mjs';
 import { elapsed, usageSchema, formatReport, usageReport } from './accounting.mjs';
 import { eventSchema, eventCommand } from './events.mjs';
-import { reserve } from './parallel.mjs';
+import { capacityReason, reserve, reserveOrQueue } from './parallel.mjs';
 
 export const models = { terra: 'gpt-6.1-terra', glm: 'glm-5.3-flash', ...deepseekModels };
 const other = agent => agent === 'terra' ? 'glm' : 'terra';
 const modeOf = edit => edit?.tests ? 'develop' : edit ? 'edit' : 'analysis';
 const ttl = 600_000;
+const scopeOf = (config, project) => createHash('sha256').update(JSON.stringify([config.workspace,project])).digest('hex');
 const random = bytes => randomBytes(bytes).toString('hex');
 const terminal = ['limit', 'failed', 'stopped', 'interrupted', 'blocked'];
 const pending = ['starting', 'running'];
@@ -33,57 +35,71 @@ export function openJobs(dir = join(homedir(), '.local/state/rmj-atlas')) {
     result TEXT DEFAULT '', checkpoint TEXT DEFAULT '', edit TEXT);
     CREATE TABLE IF NOT EXISTS direct_jobs(id TEXT PRIMARY KEY, merge_allowed INTEGER DEFAULT 0, fingerprint TEXT);
     CREATE TRIGGER IF NOT EXISTS remove_direct AFTER DELETE ON jobs BEGIN DELETE FROM direct_jobs WHERE id=old.id; END;
+    CREATE TABLE IF NOT EXISTS launch_failures(owner TEXT, code TEXT, at INTEGER);
     CREATE TABLE IF NOT EXISTS atlas_stop(id INTEGER PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS atlas_break(id INTEGER PRIMARY KEY, until_ms INTEGER);
     CREATE TABLE IF NOT EXISTS atlas_batches(project TEXT PRIMARY KEY, owner TEXT, scope TEXT, ids TEXT, state TEXT, expires INTEGER);
     DROP INDEX IF EXISTS one_active;
     CREATE UNIQUE INDEX IF NOT EXISTS one_transfer ON jobs(parent) WHERE state <> 'draft';`);
   if (!db.prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='edit'").get()) db.exec('ALTER TABLE jobs ADD COLUMN edit TEXT');
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('direct_jobs') WHERE name='scope'").get()) db.exec('ALTER TABLE direct_jobs ADD COLUMN scope TEXT');
   usageSchema(db);
   eventSchema(db);
   return db;
 }
 
-// Include only explicitly named, committed text blobs. Never read working-tree files or follow links.
-export function context(root, files, expected) {
-  if (!files.length) return { revision: '', text: '' };
-  if (realpathSync(root) !== root) throw Error();
-  const git = (...args) => execFileSync('/usr/bin/git', ['--no-optional-locks', '--no-replace-objects', ...args],
-    { cwd: root, encoding: 'utf8', timeout: 2500, maxBuffer: 49152, stdio: ['ignore','pipe','ignore'],
-      env: { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CEILING_DIRECTORIES: join(root, '..'), GIT_NO_LAZY_FETCH: '1' } });
-  if (git('rev-parse', '--show-toplevel').trim() !== root) throw Error();
-  const revision = git('rev-parse', '--verify', 'HEAD').trim();
-  if (expected && revision !== expected) throw Error();
-  let text = '';
-  for (const file of files) {
-    if (!validPath(file)) throw Error();
-    const blob = git('cat-file', 'blob', revision + ':' + file);
-    if (blob.includes('\0') || sensitive.test(blob)) throw Error();
-    text += '\n--- ' + file + ' ---\n' + blob;
-    if (text.length > 40000) throw Error();
-  }
-  return { revision, text };
-}
-
 export const getJob = (db, owner, ref) => db.prepare('SELECT * FROM jobs WHERE owner=? AND ref=?').get(owner, ref);
 
-export function draft(db, config, owner, args, parent = null) {
+function reject(code) { throw Object.assign(Error(code),{code}); }
+
+function inspect(config, args, parent) {
   const { project, agent, task, files = [], mode = 'analysis', create = [], tests, page, context: sources = [] } = args;
   if (!Object.hasOwn(config.projects, project) || !Object.hasOwn(models, agent) ||
-      ![project, agent, task].every(clean) || !task.trim() || task.length > 1000 || sensitive.test(task) ||
+      ![project, agent, task].every(clean) || !task.trim() || task.length > 1000 ||
       !['edit','analysis','develop'].includes(mode) || !Array.isArray(create) || (mode === 'analysis' && create.length) ||
       (mode === 'develop' ? !Array.isArray(tests) : tests !== undefined) ||
-      !Array.isArray(sources) || (mode !== 'develop' && sources.length) || !Array.isArray(files) || files.length > 4) throw Error();
+      !Array.isArray(sources) || (mode !== 'develop' && sources.length) || !Array.isArray(files) || files.length > 4) reject('ATLAS_ARGUMENTS');
+  if (sensitive.test(task)) reject('ATLAS_TASK_SENSITIVE');
   if (page !== undefined && (mode !== 'develop' || !validPath(page) || !page.endsWith('.html') ||
       ![...files, ...create, ...sources].includes(page))) throw Error();
   if (Object.hasOwn(deepseekModels, agent) && config.allowDsh !== true) throw Error();
   const settings = config.projects[project];
   const previous = parent?.edit ? { ...JSON.parse(parent.edit), revision: parent.revision } : undefined;
   const reviewer = tests ? other(agent) : undefined;
-  const { revision, branch } = mode !== 'analysis' ? editBase(settings, files, create, previous, tests, sources)
-    : context(settings.root, files, parent?.revision);
+  let base;
+  if (mode === 'analysis') base = context(settings.root,files,parent?.revision,task);
+  else {
+    try { base = editBase(settings,files,create,previous,tests,sources); }
+    catch { reject('ATLAS_EDIT_SCOPE'); }
+  }
+  const { revision, branch, truncated } = base;
   const edit = mode !== 'analysis' ? JSON.stringify({ root: settings.root, branch, create, tests, reviewer, context: sources,
     page, resume: previous?.candidate ?? previous?.resume }) : null;
+  return {project,agent,task,files,mode,create,tests,page,sources,reviewer,revision,branch,truncated,edit};
+}
+
+export async function preflight(db,config,args,guard,budget=quota) {
+  guard();
+  if (config.directLaunch!==true || !['terra','glm','auto'].includes(args.agent) || args.ref!==undefined)
+    return {ready:false,reason:'subscription_required'};
+  if (db.prepare('SELECT 1 FROM atlas_stop').get()) return {ready:false,reason:'stopped'};
+  if (args.mode && args.mode!=='analysis' && config.projects[args.project]?.rmjProfile)
+    return {ready:false,reason:'rmj_assignment_required'};
+  const available = new Map();
+  const check = async agent => {
+    if (!available.has(agent)) available.set(agent,await budget(agent));
+    guard();
+    return available.get(agent)===true;
+  };
+  const selected = await selectAgent(args,guard,check);
+  const {project,agent,task,files,edit,revision,truncated,reviewer} = inspect(config,selected);
+  const enough = await check(agent) && (!reviewer || await check(reviewer));
+  const reason = enough ? capacityReason(db,{project,task,files:JSON.stringify(files),edit},config.projects) : 'quota';
+  return {ready:!reason,reason,canQueue:reason==='busy' && !edit,agent,model:models[agent],reviewer,revision,truncated};
+}
+
+export function draft(db, config, owner, args, parent = null) {
+  const {project,agent,task,files,mode,create,tests,page,sources,reviewer,revision,branch,truncated,edit} = inspect(config,args,parent);
   const now = Date.now();
   db.prepare("DELETE FROM jobs WHERE (state='draft' AND created<?) OR (state NOT IN ('starting','running') AND updated<?)")
     .run(now - ttl, now - 7 * 86400000);
@@ -96,7 +112,7 @@ export function draft(db, config, owner, args, parent = null) {
     VALUES(?,?,?,?,?,?,?,?,?,?,?,'draft',?,?)`)
     .run(id, ref, owner, project, agent, task, JSON.stringify(files), revision, parent?.id ?? null, now, now, checkpoint, edit);
   return { ref, project, agent, model: models[agent], task, files, mode, create, context: sources, tests, page, reviewer: models[reviewer],
-    revision, branch, state: 'draft', preview: '/atlas show ' + ref };
+    revision, branch, truncated, state: 'draft', preview: '/atlas show ' + ref };
 }
 
 // Only launch work created by this invocation. Existing drafts still require their own confirmation.
@@ -115,7 +131,7 @@ export async function launch(db, config, owner, args, guard, manage, budget) {
   db.exec('BEGIN IMMEDIATE');
   try {
     const prior = db.prepare(`SELECT ref,state FROM direct_jobs JOIN jobs USING(id) WHERE owner=? AND fingerprint=?
-      AND (state IN ('starting','running','review','applying','verify') OR (created>? AND state<>'blocked'))
+      AND (state IN ('queued','starting','running','review','applying','verify') OR (created>? AND state<>'blocked'))
       ORDER BY created DESC LIMIT 1`).get(owner,fingerprint,Date.now()-ttl);
     if (prior) {
       db.exec('COMMIT');
@@ -124,16 +140,16 @@ export async function launch(db, config, owner, args, guard, manage, budget) {
     const job = draft(db, config, owner, args);
     ref = job.ref;
     const merge = args.mode==='develop' && project.trustedMerge===true && project.trustedBranch===job.branch;
-    db.prepare('INSERT INTO direct_jobs(id,merge_allowed,fingerprint) VALUES(?,?,?)')
-      .run(getJob(db,owner,ref).id,Number(merge),fingerprint);
+    db.prepare('INSERT INTO direct_jobs(id,merge_allowed,fingerprint,scope) VALUES(?,?,?,?)')
+      .run(getJob(db,owner,ref).id,Number(merge),fingerprint,scopeOf(config,project));
     db.exec('COMMIT');
   } catch (error) { db.exec('ROLLBACK'); throw error; }
   const nonce = random(6);
   db.prepare("UPDATE jobs SET nonce=? WHERE owner=? AND ref=? AND state='draft'").run(nonce, owner, ref);
   let message;
-  try { message = await command(db, config, owner, 'run ' + nonce, guard, manage, budget); }
+  try { message = await command(db, config, owner, 'run ' + nonce, guard, manage, budget, true); }
   finally {
-    db.prepare("UPDATE jobs SET state='blocked',nonce=NULL WHERE owner=? AND ref=? AND state='draft'").run(owner,ref);
+    db.prepare("UPDATE jobs SET state='blocked',nonce=NULL,result=? WHERE owner=? AND ref=? AND state='draft'").run(message || 'Запуск прерван до резервирования.',owner,ref);
   }
   return { ref, state: getJob(db, owner, ref).state, message };
 }
@@ -168,12 +184,13 @@ export async function status(db, job, manage = unit) {
   const edit = job.edit && JSON.parse(job.edit);
   return { ref: job.ref, project: job.project, model: models[job.agent], state, mode: modeOf(edit),
     ...(edit?.tests ? { reviewer: models[edit.reviewer], tests: edit.tests, commit: edit.commit } : {}),
+    ...(state === 'queued' ? {expiresAt:new Date(job.created+ttl).toISOString()} : {}),
     ...(state === 'review' && edit?.screens ? { screen: '/atlas screen ' + job.ref } : {}),
     ...(state === 'review' ? { preview: '/atlas diff ' + job.ref } : {}),
     updatedAt: new Date(job.updated).toISOString(), result: job.result };
 }
 
-export async function command(db, config, owner, args, guard, manage = unit, budget = quota) {
+export async function command(db, config, owner, args, guard, manage = unit, budget = quota, direct = false) {
   const [action, key, target, ...extra] = args.trim().split(/\s+/);
   if (action === 'start' && !extra.length) {
     const { startAssignment } = await import('./rmj.mjs');
@@ -279,6 +296,7 @@ export async function command(db, config, owner, args, guard, manage = unit, bud
           ...(edit.context ?? []).map(f => 'Только чтение ' + f),
           ...edit.tests.map(f => 'Запустить без сети ' + f)] : [
           edit ? 'Подготовка правок до 30 мин. Запись только после отдельного просмотра и подтверждения.' : 'Анализ до 30 мин, без изменений проекта.',
+          ...(!edit && !paid && files.length ? ['До трёх вызовов подписки с поиском и чтением только перечисленных файлов.'] : []),
           'Исполнителю уйдут задание и перечисленные материалы.']),
         'Задание ' + JSON.stringify(task), ...(edit ? [edit.branch, job.revision, ...files.map(f => 'Изменить ' + f),
           ...edit.create.map(f => 'Создать ' + f)] : files.length ? [job.revision, ...files] : []),
@@ -290,17 +308,20 @@ export async function command(db, config, owner, args, guard, manage = unit, bud
       await status(db, active, manage);
     if ((!edit?.recheck && !await budget(agent)) || (edit?.tests && !await budget(edit.reviewer))) {
       guard();
-      if (!db.prepare("UPDATE jobs SET state='blocked',nonce=NULL,updated=? WHERE id=? AND nonce=? AND state='draft'")
+      if (!db.prepare("UPDATE jobs SET state='blocked',nonce=NULL,result='Нет подтверждённого резерва подписки или доступа к модели.',updated=? WHERE id=? AND nonce=? AND state='draft'")
         .run(Date.now(), id, key).changes) throw Error();
       if (paid) return 'DSH или подписка для ревью недоступны. Запуска не было.';
       return 'Нет свежего остатка выше резерва 30%. Запуска не было. ' + (edit?.tests
         ? 'Для разработки нужны обе подписки.' : '/atlas handoff ' + ref + ' ' + other(agent));
     }
     if (edit) editBase(config.projects[project], files, edit.create, { ...edit, revision: job.revision });
-    else context(config.projects[project].root, files, job.revision);
+    else context(config.projects[project].root, files, job.revision, task);
     guard();
     const now = Date.now();
-    if (!reserve(db, job, key, now, ttl, config.projects))
+    const claim = direct ? reserveOrQueue : reserve;
+    const outcome = claim(db, job, key, now, Math.min(ttl, uptime()*1000), config.projects);
+    if (outcome === 'queued') return ref + ' · В очереди до ' + new Date(job.created+ttl).toISOString();
+    if (outcome !== true && outcome !== 'starting')
       return 'Запуск отклонён. Проверь срок, лимит двух задач и пересечения с активными или ожидающими проверки файлами.';
     const result = await manage('start', id, guard);
     const current = getJob(db, owner, ref).state;
@@ -310,6 +331,11 @@ export async function command(db, config, owner, args, guard, manage = unit, bud
   if (action === 'status') {
     const s = await status(db, job, manage);
     return [ref, s.model, s.reviewer && 'Ревью · ' + s.reviewer, s.state, s.updatedAt, s.result.slice(-2600), s.commit, s.screen, s.preview].filter(Boolean).join('\n');
+  }
+  if (action==='stop' && job.state==='queued') {
+    guard();
+    if (!db.prepare("UPDATE jobs SET state='stopped',updated=? WHERE id=? AND state='queued'").run(Date.now(),id).changes) throw Error();
+    return ref+' · stopped';
   }
   if (!pending.includes(job.state) || !['pause','resume','stop'].includes(action) ||
       (job.state === 'starting' && action !== 'stop')) throw Error();
@@ -322,4 +348,30 @@ export async function command(db, config, owner, args, guard, manage = unit, bud
     db.prepare("UPDATE jobs SET state='stopped',updated=? WHERE id=? AND state IN ('running','starting')").run(Date.now(), id);
   const current = getJob(db, owner, ref).state;
   return ref + ' · ' + (pending.includes(current) ? state : current);
+}
+
+// A queued item is still the owner's original request. Never refresh its expiry or retry an uncertain start.
+export async function resumeQueued(db,config,owner,guard,manage=unit,budget=quota) {
+  if (!config.directLaunch) return;
+  const job = db.prepare(`SELECT j.*,d.scope FROM jobs j JOIN direct_jobs d USING(id)
+    WHERE owner=? AND state='queued' ORDER BY created,j.rowid LIMIT 1`).get(owner);
+  if (!job) return;
+  const block = result => db.prepare("UPDATE jobs SET state='blocked',result=?,updated=? WHERE id=? AND state='queued'")
+    .run(result,Date.now(),job.id);
+  const settings = config.projects[job.project];
+  if (!settings || job.edit || !['terra','glm'].includes(job.agent) ||
+      scopeOf(config,settings)!==job.scope) return block('Изменились права или проект.');
+  guard(job.project);
+  const lifetime = () => Math.min(ttl,uptime()*1000);
+  if (Date.now()-job.created >= lifetime() || Date.now()<job.created) return block('Истёк срок ожидания.');
+  const reason = capacityReason(db,job,config.projects);
+  if (reason==='busy') return;
+  if (reason==='conflict') return block('Пересечение с другой задачей.');
+  if (!await budget(job.agent)) return block('Нет подтверждённого резерва подписки.');
+  guard(job.project);
+  try { context(settings.root,JSON.parse(job.files),job.revision,job.task); }
+  catch { return block('Изменилась ревизия или недоступны файлы.'); }
+  const state = reserveOrQueue(db,job,null,Date.now(),lifetime(),config.projects);
+  if (state==='starting') await manage('start',job.id,()=>guard(job.project));
+  else if (state!=='queued') block('Истёк срок или пересекаются файлы.');
 }

@@ -642,7 +642,7 @@ Codex CLI with ChatGPT sign-in, the installed roadctl helper and GLM Agent
 1.21.1 with its Coding Plan login. Keep the code, config, credentials and
 job store outside the assistant's writable workspace.
 
-Copy `index.mjs`, `projects.mjs`, `l4.mjs`, `l4-merge.mjs`, `autonomy.mjs`, `queue-control.mjs`, `trusted-merge.mjs`, `select-agent.mjs`, `rmj.mjs`, `openclaw.plugin.json`, `jobs.mjs`, `units.mjs`, `limits.mjs`,
+Copy `index.mjs`, `analysis-context.mjs`, `analysis-session.mjs`, `proposal.mjs`, `projects.mjs`, `l4.mjs`, `l4-merge.mjs`, `autonomy.mjs`, `queue-control.mjs`, `trusted-merge.mjs`, `select-agent.mjs`, `rmj.mjs`, `openclaw.plugin.json`, `jobs.mjs`, `units.mjs`, `limits.mjs`,
 `worker.mjs`, `runner.mjs`, `glm.mjs`, `edits.mjs`, `review.mjs`, `checkout.mjs`,
 `worktree.mjs`, `checks.mjs`, `development.mjs`, `parallel.mjs`, `explore.mjs`,
 `dsh.mjs`, `deepseek.mjs`, `accounting.mjs`, `visual.mjs`, `events.mjs`,
@@ -708,7 +708,17 @@ for direct assignments. Explicit entries take precedence. Use
 a trusted directory. New repositories there also become available for
 analysis, edits and isolated development. No RMJ mandate is inherited.
 
-Use `atlas_task` with `action: "policy"` for local capabilities. On a managed
+Use `/atlas policy` or `atlas_task` with `action: "policy"` for local capabilities.
+Use `preflight` with the launch fields to check subscription availability, scope,
+revision, excerpts and capacity without creating a job. Direct analysis can use two
+slots. A third analysis waits for up to ten minutes from submission. Cancel with
+`/atlas stop ID`. The queue rechecks authority, project settings, quota and HEAD.
+Never resubmit a queued or uncertain launch. The policy response includes recent
+refusal codes without task contents. Use `propose` with a managed project and
+`goal` to look up related cards. Add up to five `subtasks` with dependencies and
+verification criteria for an RMJ plan check. This neither writes nor approves cards.
+
+On a managed
 project, `overview` reads the assignment list and `next` attempts a single
 unambiguous accepted assignment. `batch` snapshots authorized IDs on explicit
 request. A ready batch expires after an hour of inactivity beyond its break.
@@ -763,8 +773,10 @@ The owner can also use native chat commands.
 | `/atlas handoff ID glm` | Preview a new attempt with the other agent after a quota refusal, limit, failure, interruption or stop. Confirm separately. Use `terra` for the reverse direction |
 
 Review what the provider will receive. A task may include up to four committed
-text files (40,000 characters total) and the last 1,000 characters of a prior
-answer. File checks cannot detect every secret. Never approve sensitive input.
+text files (40,000 characters in the initial context) and the last 1,000 characters of a prior
+answer. In analysis, larger files up to 1 MiB are scanned in full and excerpted.
+Terra and GLM can request two further reads or searches at that revision, with
+a quota check before each additional subscription call. File checks cannot detect every secret. Never approve sensitive input.
 The harness runs with a temporary filesystem and its own login mounted read-only.
 Network access is required for subscriptions. No project directory is mounted.
 The model returns exact text replacements. Only the owner command can write.

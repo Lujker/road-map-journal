@@ -10,25 +10,53 @@ const conflict = (a, b) => {
     right.write.some(x => left.read.some(y => overlap(x, y)));
 };
 
-export function reserve(db, job, nonce, now, ttl, projects) {
+export function capacityReason(db, job, projects) {
+  const active = db.prepare("SELECT * FROM jobs WHERE state IN ('starting','running')").all();
+  const sameProject = other => {
+    const a = projects[job.project]?.root, b = projects[other.project]?.root;
+    return !a || !b || a === b;
+  };
+  const pending = db.prepare("SELECT * FROM jobs WHERE state IN ('review','applying','verify')").all();
+  if (pending.some(other => sameProject(other) && conflict(job, other))) return 'conflict';
+  const develop = job.edit && Array.isArray(JSON.parse(job.edit).tests);
+  let busy = active.length >= 2;
+  for (const other of active) {
+    if (!job.edit && !other.edit) {
+      if (job.task && job.task === other.task && sameProject(other) && job.files === other.files) return 'conflict';
+      continue;
+    }
+    if (sameProject(other) && conflict(job, other)) return 'conflict';
+    if (!develop || !other.edit || !Array.isArray(JSON.parse(other.edit).tests)) busy = true;
+  }
+  return busy ? 'busy' : null;
+}
+
+function claim(db, job, nonce, now, ttl, projects, allowQueue) {
+  if (nonce===null && !allowQueue) return 'expired';
   db.exec('BEGIN IMMEDIATE');
   try {
-    const active = db.prepare("SELECT * FROM jobs WHERE state IN ('starting','running')").all();
-    const develop = job.edit && Array.isArray(JSON.parse(job.edit).tests);
-    const sameProject = other => {
-      const a = projects[job.project]?.root, b = projects[other.project]?.root;
-      return !a || !b || a === b;
-    };
-    const pending = db.prepare("SELECT * FROM jobs WHERE state IN ('review','applying','verify')").all();
-    const blocked = active.length >= 2 || active.some(other =>
-      !develop || !other.edit || !Array.isArray(JSON.parse(other.edit).tests) || (sameProject(other) && conflict(job, other))) ||
-      pending.some(other => sameProject(other) && conflict(job, other));
-    const updated = !blocked && db.prepare(`UPDATE jobs SET state='starting',updated=?,nonce=NULL
-      WHERE id=? AND nonce=? AND state='draft' AND created>?`).run(now, job.id, nonce, now - ttl).changes;
+    const current = db.prepare(`SELECT * FROM jobs WHERE id=? AND nonce IS ? AND state=?
+      AND created>? AND created<=?`).get(job.id, nonce, allowQueue && nonce===null ? 'queued' : 'draft', now - ttl, now);
+    let state = 'expired';
+    if (current) {
+      const reason = capacityReason(db, current, projects);
+      state = !reason ? 'starting' : allowQueue && !current.edit && reason === 'busy' ? 'queued' : 'conflict';
+      if (state !== 'conflict') {
+        db.prepare('UPDATE jobs SET state=?,updated=?,nonce=NULL WHERE id=?').run(state, now, job.id);
+      }
+    }
     db.exec('COMMIT');
-    return !!updated;
+    return state;
   } catch (error) {
     db.exec('ROLLBACK');
     throw error;
   }
+}
+
+export function reserve(db, job, nonce, now, ttl, projects) {
+  return claim(db, job, nonce, now, ttl, projects, false) === 'starting';
+}
+
+export function reserveOrQueue(db, job, nonce, now, ttl, projects) {
+  return claim(db, job, nonce, now, ttl, projects, true);
 }

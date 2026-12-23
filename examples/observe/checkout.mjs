@@ -12,7 +12,7 @@ const text = data => {
   return value;
 };
 const guards = ['--no-optional-locks', '--no-replace-objects', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null'];
-const gitFor = root => (...args) => execFileSync('/usr/bin/git', [...guards, ...args], {
+export const gitFor = root => (...args) => execFileSync('/usr/bin/git', [...guards, ...args], {
   cwd: root, timeout: 2500, maxBuffer: 1024 * 1024, stdio: ['pipe', 'pipe', 'ignore'],
   env: { PATH: '/usr/bin:/bin', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CEILING_DIRECTORIES: join(root, '..'), GIT_NO_LAZY_FETCH: '1' },
 });

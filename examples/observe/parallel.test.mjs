@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openJobs } from './jobs.mjs';
-import { reserve } from './parallel.mjs';
+import { capacityReason, reserve, reserveOrQueue } from './parallel.mjs';
 
 test('reservation is atomic, bounded, and respects writes, reads and pending reviews', t => {
   const dir = mkdtempSync(join(tmpdir(), 'atlas-parallel-'));
@@ -51,4 +51,34 @@ test('openJobs migrates the old active index and retains transfer protection', t
   t.after(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
   assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name='one_active'").get().n, 0);
   assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name='one_transfer'").get().n, 1);
+});
+
+test('two read-only jobs share capacity and only busy analysis may queue once', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'atlas-readers-'));
+  const db = openJobs(dir), peer = openJobs(dir);
+  t.after(() => { db.close(); peer.close(); rmSync(dir, { recursive: true, force: true }); });
+  const projects = { a: { root: '/a' }, alias: { root: '/a' }, b: { root: '/b' } };
+  const add = (id, project, task = id, edit = null) => {
+    db.prepare(`INSERT INTO jobs(id,ref,project,task,files,edit,state,nonce,created)
+      VALUES(?,?,?,?,'["source.js"]',?,'draft',?,100)`).run(id,id,project,task,edit,id);
+    return db.prepare('SELECT * FROM jobs WHERE id=?').get(id);
+  };
+  const claim = job => reserveOrQueue(peer, job, job.id, 101, 100, projects);
+  const a = add('1','a'), b = add('2','b'), c = add('3','alias');
+  assert.equal(claim(a),'starting');
+  assert.equal(capacityReason(db,b,projects),null);
+  assert.equal(claim(b),'starting');
+  assert.equal(capacityReason(db,c,projects),'busy');
+  assert.equal(claim(add('4','alias','1')),'conflict');
+  assert.equal(claim(add('5','a','edit','{}')),'conflict');
+  assert.equal(reserveOrQueue(db,c,'bad',101,100,projects),'expired');
+  assert.equal(reserveOrQueue(db,c,c.id,200,100,projects),'expired');
+  assert.equal(reserve(db,c,c.id,101,100,projects),false);
+  assert.equal(claim(c),'queued');
+  assert.equal(claim(c),'expired');
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM jobs WHERE state='queued' AND nonce IS NULL").get().n,1);
+  db.exec("UPDATE jobs SET state='completed' WHERE id='2'");
+  assert.equal(capacityReason(db,c,projects),null);
+  db.exec("UPDATE jobs SET state='draft',nonce='resume' WHERE id='3'");
+  assert.equal(reserveOrQueue(peer,c,'resume',102,100,projects),'starting');
 });

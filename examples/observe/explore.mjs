@@ -70,13 +70,17 @@ export function explore(cwd, files, request) {
   let real;
   try { real = realpathSync(cwd); } catch { throw Error('Invalid root'); }
   if (real !== cwd) throw Error('Invalid root');
+  return exploreFiles(files, request, file => lines(cwd, file));
+}
+
+export function exploreFiles(files, request, loadRows) {
   if (!Array.isArray(files) || files.length > MAX_FILES || !files.every(validPath) ||
       new Set(files).size !== files.length) throw Error('Invalid files');
   const agreed = new Set(files);
   const want = wanted(request);
   if (want.action === 'read') {
     if (!agreed.has(want.file)) throw Error('Unknown file');
-    const all = lines(cwd, want.file);
+    const all = loadRows(want.file);
     const window = all.slice(want.start - 1, want.start - 1 + MAX_LINES)
       .map((text, at) => [want.start + at, clip(text)]);
     return fitted(n => {
@@ -90,7 +94,7 @@ export function explore(cwd, files, request) {
   let skipped = 0, overflow = false;
   for (const file of files) {
     let rows;
-    try { rows = lines(cwd, file); } catch { skipped++; continue; }
+    try { rows = loadRows(file); } catch { skipped++; continue; }
     for (let at = 0; at < rows.length; at++) {
       if (!rows[at].includes(want.query)) continue;
       if (matches.length === MAX_MATCHES) { overflow = true; break; }

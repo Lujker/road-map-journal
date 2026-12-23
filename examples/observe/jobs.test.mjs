@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { registerWake, startAssignment, wake } from './rmj.mjs';
 import plugin, { ownerKey } from './index.mjs';
-import { command, draft, launch, getJob, openJobs, status } from './jobs.mjs';
+import { command, draft, launch, preflight, resumeQueued, getJob, openJobs, status } from './jobs.mjs';
 
 const task = { project: 'test', agent: 'terra', task: 'Check changes' };
 function fixture(t) {
@@ -91,7 +91,7 @@ test('stale active record reconciles without restart, handoff requires a fresh o
 
 test('isolated worker uses only approved inputs and reports quota exhaustion', { skip: process.platform !== 'linux' || !existsSync('/usr/bin/bwrap') }, async t => {
   const { db, root, cfg, prepare, run, confirm } = fixture(t);
-  for (const f of ['runner','jobs','projects','select-agent','units','limits','worker','review','edits','checkout','worktree','checks','parallel','deepseek','dsh','development','accounting','events']) copyFileSync(new URL('./' + f + '.mjs', import.meta.url), join(root, f + '.mjs'));
+  for (const f of ['analysis-context','analysis-session','explore','runner','jobs','projects','select-agent','units','limits','worker','review','edits','checkout','worktree','checks','parallel','deepseek','dsh','development','accounting','events']) copyFileSync(new URL('./' + f + '.mjs', import.meta.url), join(root, f + '.mjs'));
   writeFileSync(join(root,'local.json'), JSON.stringify(cfg));
   mkdirSync(join(root,'.local/bin'), { recursive: true });
   mkdirSync(join(root,'.codex'));
@@ -547,4 +547,64 @@ test('owner launch starts only fresh subscription work and retains quota and liv
   assert.deepEqual(starts, [getJob(db, 'owner', result.ref).id]);
   assert.equal(getJob(db, 'owner', ref).state, 'draft');
   assert.doesNotMatch(JSON.stringify(result), /atlas (run|show)/);
+});
+
+test('preflight is read-only and direct analyses wait once, with live revalidation and cancellation', async t => {
+  const {db,cfg,run} = fixture(t);
+  cfg.directLaunch = true;
+  const guard = () => {}, starts = [];
+  const manage = async (action,id) => {
+    if (action==='start') starts.push(id);
+    return {state:'running'};
+  };
+  const submit = name => launch(db,cfg,'owner',{...task,task:name},guard,manage,async()=>true);
+  const resume = (ok=true) => resumeQueued(db,cfg,'owner',guard,manage,async()=>ok);
+  const state = job => getJob(db,'owner',job.ref).state;
+  assert.equal((await preflight(db,cfg,task,guard,async()=>false)).reason,'quota');
+  assert.equal(db.prepare('SELECT count(*) n FROM jobs').get().n,0);
+  await submit('a'); await submit('b');
+  assert.ok((await preflight(db,cfg,{...task,task:'c'},guard,async()=>true)).canQueue);
+  const c = await submit('c');
+  assert.equal(c.state,'queued');
+  assert.equal((await submit('c')).ref,c.ref);
+  await resume();
+  assert.equal(starts.length,2);
+  const d = await submit('d');
+  await run('stop '+d.ref);
+  assert.equal(state(d),'stopped');
+  db.prepare("UPDATE jobs SET state='completed' WHERE id=?").run(starts[0]);
+  await Promise.all([resume(),resume()]);
+  assert.equal(starts.length,3);
+  assert.equal(state(c),'starting');
+  const e=await submit('e'), f=await submit('f'), g=await submit('g');
+  db.exec("UPDATE jobs SET state='completed' WHERE state='starting'");
+  await resume(false);
+  assert.equal(state(e),'blocked');
+  db.prepare('UPDATE jobs SET created=0 WHERE ref=?').run(f.ref);
+  await resume();
+  assert.equal(state(f),'blocked');
+  cfg.projects.test.root+='/elsewhere';
+  await resume();
+  assert.equal(state(g),'blocked');
+  assert.equal(starts.length,3);
+});
+
+test('queued analysis survives reopen but a changed HEAD or revoked grant prevents dispatch', async t => {
+  const {root,db,cfg} = fixture(t);
+  const git = (...args) => execFileSync('git',['-c','user.name=test','-c','user.email=test@example.org',...args],{cwd:root});
+  git('init','-q');
+  writeFileSync(join(root,'a.txt'),'a');
+  git('add','a.txt'); git('commit','-qm','initial');
+  cfg.directLaunch=true;
+  const guard=()=>{}, budget=async()=>true, manage=async()=>({state:'running'});
+  for (const name of ['one','two','three','four'])
+    await launch(db,cfg,'owner',{...task,task:name,files:['a.txt']},guard,manage,budget);
+  const reopened=openJobs(join(root,'.local/state/rmj-atlas'));
+  t.after(()=>reopened.close());
+  reopened.exec("UPDATE jobs SET state='completed' WHERE state='starting'");
+  git('commit','--allow-empty','-qm','advance');
+  await resumeQueued(reopened,cfg,'owner',guard,()=>assert.fail('stale'),budget);
+  const {revoke}=await import('./autonomy.mjs');
+  revoke(reopened);
+  assert.deepEqual(db.prepare("SELECT state FROM jobs WHERE task IN ('three','four') ORDER BY rowid").all().map(row=>row.state),['blocked','stopped']);
 });
