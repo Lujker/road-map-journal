@@ -12,6 +12,10 @@ New private installations start in TRUSTED with no enrolled projects.
 The owner requested Full Access on the personal installation once development
 and acceptance are complete. Keep the shared gateway policy and L4 unchanged.
 
+Control 0.18 adds per-channel user service controls and bounded text exchange
+between dedicated Linux and Windows folders. Interactive Windows control is
+on hold pending security review. No helper is shipped with this version.
+
 Control 0.17 lets the owner switch between TRUSTED and ATLAS_FULL in each
 enrolled Telegram or VK direct conversation. Returning to TRUSTED preserves
 the local project selection. Revoking the enrollment remains a separate action.

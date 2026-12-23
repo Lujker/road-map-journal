@@ -642,7 +642,7 @@ Codex CLI with ChatGPT sign-in, the installed roadctl helper and GLM Agent
 1.21.1 with its Coding Plan login. Keep the code, config, credentials and
 job store outside the assistant's writable workspace.
 
-Copy `index.mjs`, `host-access.mjs`, `host-terminal.mjs`, `host-adapters.mjs`, `board-read.mjs`, `analysis-context.mjs`, `analysis-session.mjs`, `proposal.mjs`, `projects.mjs`, `l4.mjs`, `l4-merge.mjs`, `autonomy.mjs`, `queue-control.mjs`, `trusted-merge.mjs`, `select-agent.mjs`, `rmj.mjs`, `openclaw.plugin.json`, `jobs.mjs`, `units.mjs`, `limits.mjs`,
+Copy `index.mjs`, `host-access.mjs`, `host-files.mjs`, `host-services.mjs`, `host-terminal.mjs`, `host-adapters.mjs`, `board-read.mjs`, `analysis-context.mjs`, `analysis-session.mjs`, `proposal.mjs`, `projects.mjs`, `l4.mjs`, `l4-merge.mjs`, `autonomy.mjs`, `queue-control.mjs`, `trusted-merge.mjs`, `select-agent.mjs`, `rmj.mjs`, `openclaw.plugin.json`, `jobs.mjs`, `units.mjs`, `limits.mjs`,
 `worker.mjs`, `runner.mjs`, `glm.mjs`, `edits.mjs`, `review.mjs`, `checkout.mjs`,
 `worktree.mjs`, `checks.mjs`, `development.mjs`, `parallel.mjs`, `explore.mjs`,
 `dsh.mjs`, `deepseek.mjs`, `accounting.mjs`, `visual.mjs`, `events.mjs`,
@@ -1020,6 +1020,40 @@ The terminal drops capabilities and sets no_new_privs. The project profile
 does not enable global exec, sudo, arbitrary desktop control, metered API calls,
 publishing, unattended L4 or automatic merges. `host.fullAccess` describes
 unrestricted host access and remains false. The limits below still apply.
+
+### User services and file exchange
+
+ATLAS_FULL can use additional tools only for channels configured in private
+`local.json`. Enabling a channel profile does not select services or directories
+by itself. For example, create two dedicated directories, then configure:
+
+```json
+{
+  "hostControl": {
+    "telegram": {
+      "services": ["example-panel.service"],
+      "exchange": {
+        "linux": "/home/demo/Atlas Exchange",
+        "windows": "/mnt/c/Users/demo/Documents/Atlas Exchange"
+      }
+    }
+  }
+}
+```
+
+Use `hostStatus` for operations and directory aliases. `services` lists the
+configured user units. `serviceStatus`, `serviceStart`, `serviceStop` and
+`serviceRestart` take a literal `target` from that list. Select only services
+whose complete lifecycle, dependencies and start hooks the owner trusts.
+The gateway and Atlas controller cannot be selected. Revoking access cannot
+undo a systemd request already accepted. Check status before any retry.
+
+`storageStatus` and `fileList` take a directory alias as `target`. For
+`fileRead`, `fileCreate` or `fileCopy`, use a target such as `linux/notes.md`,
+plus `content` for creation or `destination` such as `windows/notes.md` for
+a copy. The exchange accepts UTF-8 text up to 16 KiB in .txt and .md files,
+without nested paths, overwrites or deletion. Keep sensitive data out.
+These operations use mounted folders and do not control Windows GUI sessions.
 
 ### Local host access pilot
 

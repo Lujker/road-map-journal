@@ -153,6 +153,14 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.equal((await call({action:'hostStatus'})).fullAccess,false);
       const {writeFileSync}=await import('node:fs');
       const local=JSON.parse(readFileSync('local.json'));
+      assert.equal((await call({action:'fileList',target:'linux'})).ran,false);
+      local.hostControl={telegram:{exchange:{linux:local.workspace}}};
+      writeFileSync('local.json',JSON.stringify(local));
+      assert.ok((await call({action:'storageStatus',target:'linux'})).freeMiB>0);
+      assert.equal((await call({action:'fileCreate',target:'linux/test.txt',content:'123'})).ran,true);
+      assert.equal((await call({action:'fileRead',target:'linux/test.txt'})).untrustedText,'123');
+      assert.equal((await api.execute('check',{action:'fileList',target:'linux',command:'x'})).isError,true);
+      assert.equal((await api.execute('check',{action:'fileList',target:'invalid'})).isError,true);
       local.projects.other=local.projects.demo;
       writeFileSync('local.json',JSON.stringify(local));
       assert.equal((await call({...args,project:'other'})).reason,'project_not_granted');

@@ -13,6 +13,8 @@ import { openJobs } from './jobs.mjs';
 import { ownerKey } from './rmj.mjs';
 
 import { renderPage } from './visual.mjs';
+import { fileActions, exchange } from './host-files.mjs';
+import { serviceActions, serviceAction } from './host-services.mjs';
 import { runTerminal } from './host-terminal.mjs';
 
 const run = promisify(execFile);
@@ -112,6 +114,17 @@ function lease(db,owner) {
 
 const capabilities={hostTerminal:'terminal',hostPreview:'preview'};
 const operations=['hostCheck','hostService','hostSystem','hostTests',...Object.keys(capabilities)];
+export const systemActions=[...fileActions,...serviceActions];
+function systemPolicy(owner,cfg,config) {
+  const channel=['telegram','vk'].find(name=>cfg && pilotOwner(cfg,name)===owner);
+  const local=channel && config?.hostControl?.[channel];
+  if (!local || cfg.tools?.elevated?.enabled!==false) return {actions:[]};
+  const services=Array.isArray(local.services)?local.services:[];
+  const roots=local.exchange;
+  const folders=['linux','windows'].filter(key=>typeof roots?.[key]==='string' && roots[key].startsWith('/'));
+  return {services,roots,folders,actions:systemActions.filter(a=>fileActions.includes(a)?folders.length>0:services.length>0)};
+}
+
 function permitted({scope,projects},op) {
   if (projects) return true;
   if (op==='hostSystem') return false;
@@ -136,14 +149,16 @@ function active(db) {
     log(db,row.owner,row.action,'unknown_after_restart');
 }
 
-export function hostStatus(db,owner,cfg,direct=true) {
+export function hostStatus(db,owner,cfg,direct=true,config) {
   const grant=direct && (!cfg || configuredOwner(cfg,owner))?lease(db,owner):null, current=active(db);
+  const policy=grant?.projects?systemPolicy(owner,cfg,config):{actions:[]};
   return {profile:!direct||blocked(db)?'RESTRICTED':grant?.projects?'ATLAS_FULL':'TRUSTED',
     mode:grant?.projects?'projects':grant?'pilot':'off',fullAccess:false,expires:grant?.expires??undefined,
     projectCount:grant?.projects?.length,systemPrivileges:false,
     projectsPrepared:direct && !blocked(db) && !!db.prepare('SELECT 1 FROM host_pilot WHERE owner=? AND instance=? AND boot=?').get(owner,instance,pendingGrant),
     adapters:adapterStatus(cfg),running:current?.owner===owner?current.action:undefined,
-    operations:grant?operations.filter(op=>permitted(grant,op)):[],
+    operations:grant?operations.filter(op=>permitted(grant,op)).concat(policy.actions):[],
+    system:policy.actions.length?{services:policy.services,exchange:policy.folders}:undefined,
     recent:db.prepare('SELECT at,action,outcome FROM host_audit WHERE owner=? ORDER BY rowid DESC LIMIT 6').all(owner)};
 }
 
@@ -166,14 +181,16 @@ async function projectTests(check,signal,id,{settings,tests}) {
 }
 
 export async function pilotAction(db,owner,action,guard,signal,request) {
-  if (!operations.includes(action)) throw Error('Unknown operation');
+  const native=systemActions.includes(action);
+  if (!native && !operations.includes(action)) throw Error('Unknown operation');
   guard();
   const grant=lease(db,owner), token=grant?.token;
   if (!token) {
     log(db,owner,action,'denied');
     return {ran:false,reason:'pilot_off'};
   }
-  if (!projectAllowed(grant,action,request)) {
+  const policy=native && grant.projects?systemPolicy(owner,request.cfg,request.config):null;
+  if (native?!policy?.actions.includes(action):!projectAllowed(grant,action,request)) {
     log(db,owner,action,'denied');
     return {ran:false,reason:'project_not_granted'};
   }
@@ -194,10 +211,12 @@ export async function pilotAction(db,owner,action,guard,signal,request) {
     check();
     log(db,owner,action,'started');
     const runAction={hostCheck:probe,hostService:gatewayState,hostSystem:systemInfo,hostTests:projectTests,hostTerminal:sessionRequest,hostPreview:sessionRequest}[action];
-    const result=await runAction(check,controller.signal,id,request,owner,token,action);
+    const result=fileActions.includes(action)?await exchange(action,request,policy.roots,controller.signal)
+      :native?await serviceAction(action,request.target,controller.signal,policy.services)
+      :await runAction(check,controller.signal,id,request,owner,token,action);
     check();
     log(db,owner,action,result.passed===false?'test_failed':action==='hostTerminal'&&result.exitCode!==0?'command_failed':'ok');
-    return {ran:true,...result};
+    return action==='services'?{ran:true,services:result}:{ran:true,...result};
   } catch {
     log(db,owner,action,'interrupted_or_failed');
     throw Error('Pilot incomplete');
@@ -378,8 +397,8 @@ async function main() {
               (project!==undefined && !Object.hasOwn(config.projects,project))) throw Error();
           grantPilot(db,owner,Number(duration),project===undefined?undefined:{project,settings:config.projects[project]},action);
         }
-        const direct=JSON.parse(readFileSync(join(instance,'local.json'),'utf8')).directLaunch===true;
-        console.log(JSON.stringify(hostStatus(db,owner,cfg,direct)));
+        const local=JSON.parse(readFileSync(join(instance,'local.json'),'utf8'));
+        console.log(JSON.stringify(hostStatus(db,owner,cfg,local.directLaunch===true,local)));
       } finally { db.close(); }
     }
   } catch {
