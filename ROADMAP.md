@@ -4,6 +4,19 @@ The project's current development plan, not a promise of delivery dates. Evidenc
 
 ## Current state
 
+**2026-12-23 · Full Access development under P7.4.** Keep the Trusted project
+merge policy, host access and autonomous work separate. The first
+[WSL pilot](examples/observe/README.md#local-host-access-pilot) exercises
+owner identity, expiry, revocation, audit, temporary files and Git. Activation
+on a personal installation needs a separate owner decision.
+
+1. Verify channel and account isolation, local grants and emergency stop.
+2. Run a temporary Git exercise and a read-only service check.
+3. Add user-level terminal sessions, cancellation, project files and test dependencies.
+4. Add WSL service controls, Windows applications, browser and MCP adapters separately.
+5. Test privilege boundaries, tool-output injection, offline recovery and cost controls.
+6. Verify revocation and rollback in the owner's channel before broader activation.
+
 **2026-12-17 · Component boundaries.** Atlas selects behavior on the installed host. RMJ owns durable assignments, worker admission and results. Social MCP Hub owns account access, approvals and delivery receipts. A message can inform an assignment but cannot authorize it. Keep one trigger per duty. Test migration in isolation before changing a running installation.
 
 **2026-12-16 · Local Atlas integration.** P6.3–P6.11 have local test results. P6.12–P6.21 are integrated for [local release checks](examples/observe/README.md#local-release-checks). Live activation and the seven-day pilot require separate owner decisions. Road-map Journal keeps the portable skill, CLI, project records and terminal interface. The [optional MCP and OpenClaw example](examples/observe/README.md) connects an existing assistant to selected projects. The assistant handles conversations and delegates development to configured agents. Users describe changes in conversation. Models maintain cards and queues under the existing approval rules.

@@ -10,6 +10,8 @@ export function stopped(db) {
 export function revoke(db) {
   db.exec(`BEGIN IMMEDIATE;
     INSERT OR IGNORE INTO atlas_stop VALUES(1);
+    INSERT INTO host_audit SELECT owner,CAST(unixepoch('subsec')*1000 AS INTEGER),'pilot','halted' FROM host_pilot;
+    DELETE FROM host_pilot;
     UPDATE direct_jobs SET merge_allowed=0;
     DELETE FROM owner_access WHERE mode='full';
     UPDATE jobs SET state='stopped' WHERE state='queued';

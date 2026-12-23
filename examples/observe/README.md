@@ -642,7 +642,7 @@ Codex CLI with ChatGPT sign-in, the installed roadctl helper and GLM Agent
 1.21.1 with its Coding Plan login. Keep the code, config, credentials and
 job store outside the assistant's writable workspace.
 
-Copy `index.mjs`, `board-read.mjs`, `analysis-context.mjs`, `analysis-session.mjs`, `proposal.mjs`, `projects.mjs`, `l4.mjs`, `l4-merge.mjs`, `autonomy.mjs`, `queue-control.mjs`, `trusted-merge.mjs`, `select-agent.mjs`, `rmj.mjs`, `openclaw.plugin.json`, `jobs.mjs`, `units.mjs`, `limits.mjs`,
+Copy `index.mjs`, `host-access.mjs`, `board-read.mjs`, `analysis-context.mjs`, `analysis-session.mjs`, `proposal.mjs`, `projects.mjs`, `l4.mjs`, `l4-merge.mjs`, `autonomy.mjs`, `queue-control.mjs`, `trusted-merge.mjs`, `select-agent.mjs`, `rmj.mjs`, `openclaw.plugin.json`, `jobs.mjs`, `units.mjs`, `limits.mjs`,
 `worker.mjs`, `runner.mjs`, `glm.mjs`, `edits.mjs`, `review.mjs`, `checkout.mjs`,
 `worktree.mjs`, `checks.mjs`, `development.mjs`, `parallel.mjs`, `explore.mjs`,
 `dsh.mjs`, `deepseek.mjs`, `accounting.mjs`, `visual.mjs`, `events.mjs`,
@@ -985,3 +985,27 @@ a billing export before allowing automated costs. Evaluate a local model on
 synthetic classification and redaction tasks before sharing any personal data.
 These options do not enable external connectors, automatic model fallback
 or microphone access.
+
+### Local host access pilot
+
+The WSL pilot is disabled by default. The existing `/atlas access full`
+command controls reviewed project merges only. The pilot leaves L4, global
+OpenClaw tools, workspace boundaries and elevated execution unchanged.
+
+In the private installed plugin directory, `node host-access.mjs test` runs a
+standalone smoke check without issuing a grant. For an explicitly authorized
+trial, a local operator can use `node host-access.mjs pilot 5` to grant five
+minutes to the single allowlisted Telegram owner. The supported interval is
+1–30 minutes. Use `node host-access.mjs status` or `node host-access.mjs off`
+to inspect or revoke it. The installation path, boot ID, monotonic deadline
+and wall clock must all match. The pilot requires Linux and a non-root user.
+
+In a direct owner conversation, `atlas_task` supports `hostStatus`,
+`hostCheck` and `hostService`. The latter two take no arguments. They exercise
+a newly created temporary Git index and read the state of the current user's
+OpenClaw gateway. Neither runs user-supplied commands. The last 200 audit
+events store only owner hashes, timestamps, operations and outcomes.
+Use `/atlas host off` to revoke the pilot. Global Atlas halt also clears grants.
+Expiry or revocation blocks the next step and suppresses unfinished results.
+A fixed subprocess already running can take up to 2.5 seconds to exit.
+General desktop and terminal access is still in development.
