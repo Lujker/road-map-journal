@@ -1,5 +1,6 @@
+import { selectAgent } from './select-agent.mjs';
 import { DatabaseSync } from 'node:sqlite';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, realpathSync } from 'node:fs';
 import { homedir, uptime } from 'node:os';
 import { join } from 'node:path';
@@ -30,6 +31,10 @@ export function openJobs(dir = join(homedir(), '.local/state/rmj-atlas')) {
     id TEXT PRIMARY KEY, ref TEXT UNIQUE, owner TEXT, project TEXT, agent TEXT, task TEXT, files TEXT,
     revision TEXT, parent TEXT, created INTEGER, updated INTEGER, state TEXT, nonce TEXT UNIQUE,
     result TEXT DEFAULT '', checkpoint TEXT DEFAULT '', edit TEXT);
+    CREATE TABLE IF NOT EXISTS direct_jobs(id TEXT PRIMARY KEY, merge_allowed INTEGER DEFAULT 0, fingerprint TEXT);
+    CREATE TRIGGER IF NOT EXISTS remove_direct AFTER DELETE ON jobs BEGIN DELETE FROM direct_jobs WHERE id=old.id; END;
+    CREATE TABLE IF NOT EXISTS atlas_stop(id INTEGER PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS atlas_batches(project TEXT PRIMARY KEY, owner TEXT, scope TEXT, ids TEXT, state TEXT, expires INTEGER);
     DROP INDEX IF EXISTS one_active;
     CREATE UNIQUE INDEX IF NOT EXISTS one_transfer ON jobs(parent) WHERE state <> 'draft';`);
   if (!db.prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='edit'").get()) db.exec('ALTER TABLE jobs ADD COLUMN edit TEXT');
@@ -96,15 +101,39 @@ export function draft(db, config, owner, args, parent = null) {
 // Only launch work created by this invocation. Existing drafts still require their own confirmation.
 export async function launch(db, config, owner, args, guard, manage, budget) {
   guard();
-  if (config.directLaunch !== true || args.ref !== undefined || !['terra', 'glm'].includes(args.agent))
+  if (config.directLaunch !== true || args.ref !== undefined || !['terra', 'glm', 'auto'].includes(args.agent))
     throw Error();
   const project = config.projects[args.project];
   if (args.mode && args.mode !== 'analysis' && project && Object.hasOwn(project, 'rmjProfile'))
     throw Error('Use the RMJ assignment');
-  const { ref } = draft(db, config, owner, args);
+  const fingerprint = createHash('sha256').update(JSON.stringify([args.project,args.agent,args.task,args.mode ?? 'analysis',
+    args.files ?? [],args.create ?? [],args.tests,args.context ?? [],args.page])).digest('hex');
+  args = await selectAgent(args, guard, budget ?? quota);
+  guard();
+  let ref;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const prior = db.prepare(`SELECT ref,state FROM direct_jobs JOIN jobs USING(id) WHERE owner=? AND fingerprint=?
+      AND (state IN ('starting','running','review','applying','verify') OR (created>? AND state<>'blocked'))
+      ORDER BY created DESC LIMIT 1`).get(owner,fingerprint,Date.now()-ttl);
+    if (prior) {
+      db.exec('COMMIT');
+      return {...prior, message:'Задание уже зарегистрировано. Повторного запуска нет.'};
+    }
+    const job = draft(db, config, owner, args);
+    ref = job.ref;
+    const merge = args.mode==='develop' && project.trustedMerge===true && project.trustedBranch===job.branch;
+    db.prepare('INSERT INTO direct_jobs(id,merge_allowed,fingerprint) VALUES(?,?,?)')
+      .run(getJob(db,owner,ref).id,Number(merge),fingerprint);
+    db.exec('COMMIT');
+  } catch (error) { db.exec('ROLLBACK'); throw error; }
   const nonce = random(6);
   db.prepare("UPDATE jobs SET nonce=? WHERE owner=? AND ref=? AND state='draft'").run(nonce, owner, ref);
-  const message = await command(db, config, owner, 'run ' + nonce, guard, manage, budget);
+  let message;
+  try { message = await command(db, config, owner, 'run ' + nonce, guard, manage, budget); }
+  finally {
+    db.prepare("UPDATE jobs SET state='blocked',nonce=NULL WHERE owner=? AND ref=? AND state='draft'").run(owner,ref);
+  }
   return { ref, state: getJob(db, owner, ref).state, message };
 }
 

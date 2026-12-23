@@ -44,7 +44,7 @@ async function probeCodex(home) {
 // Pin the reviewed T3 client. Never follow a user-supplied import path or send a prompt.
 async function probeGlm(home) {
   const { QuotaClient } = await import(join(home,
-    '.t3/tools/glm-acp-agent/1.21.0/npm/lib/node_modules/glm-acp-agent/dist/llm/quota-client.js'));
+    '.t3/tools/glm-acp-agent/1.21.1/npm/lib/node_modules/glm-acp-agent/dist/llm/quota-client.js'));
   const snapshot = await new QuotaClient({ timeoutMs: 6000 }).getUsage();
   if (snapshot.unavailable || snapshot.stale !== false) return null;
   const windows = snapshot.windows.filter(w => w.unit !== 'calls' && [300, 10080].includes(w.windowDurationMins))

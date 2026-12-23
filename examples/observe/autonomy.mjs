@@ -1,0 +1,88 @@
+import { eligibleIds, queueControl } from './queue-control.mjs';
+import { trustedMerge } from './trusted-merge.mjs';
+import { ownerKey } from './rmj.mjs';
+import { openJobs, status } from './jobs.mjs';
+
+export function stopped(db) {
+  return !!db.prepare('SELECT 1 FROM atlas_stop').get();
+}
+
+export function revoke(db) {
+  db.exec(`BEGIN IMMEDIATE;
+    INSERT OR IGNORE INTO atlas_stop VALUES(1);
+    UPDATE direct_jobs SET merge_allowed=0;
+    UPDATE atlas_batches SET state='cancelled' WHERE state IN ('ready','starting','verify');
+    COMMIT;`);
+  return 'Прямые запуски, очереди Atlas и автослияния остановлены. Уже запущенные процессы и отдельные таймеры RMJ продолжаются. Для возврата /atlas autonomy on.';
+}
+
+export async function planBatch(db, config, owner, project, guard, read=eligibleIds) {
+  guard();
+  const ids = await read(config, project);
+  guard();
+  if (!ids.length) return 'Нет принятых назначений с разрешением на автозапуск. Проверь паузу и назначения RMJ.';
+  if (ids.length > 10) return 'В очереди больше 10 назначений. Выбери одно или сократи очередь.';
+  const {root,rmjProfile} = config.projects[project];
+  const result = db.prepare(`INSERT INTO atlas_batches(project,owner,scope,ids,state,expires)
+    VALUES(?,?,?,?,'ready',?) ON CONFLICT(project) DO UPDATE SET owner=excluded.owner,
+    scope=excluded.scope,ids=excluded.ids,state='ready',expires=excluded.expires
+    WHERE state IN ('done','cancelled','expired')`)
+    .run(project,owner,JSON.stringify([config.workspace,root,rmjProfile]),JSON.stringify(ids),Date.now()+3600000);
+  return result.changes ? 'Принято назначений RMJ на ближайший час: '+ids.length+'. Запуск по одному.' :
+    'Очередь уже существует. Проверь состояние перед повтором.';
+}
+
+export async function advance(db, config, owner, guard, run=queueControl) {
+  db.prepare("UPDATE atlas_batches SET state='expired' WHERE state='ready' AND expires<=?").run(Date.now());
+  const batch = db.prepare("SELECT * FROM atlas_batches WHERE owner=? AND state='ready' ORDER BY expires LIMIT 1").get(owner);
+  if (!batch) return;
+  const {project,scope,expires} = batch;
+  const settings = config.projects[project];
+  if (!settings || scope !== JSON.stringify([config.workspace,settings.root,settings.rmjProfile])) return;
+  guard(project);
+  // Consume before invoking RMJ. A crash during dispatch requires reconciliation, never replay.
+  if (!db.prepare(`UPDATE atlas_batches SET state='starting' WHERE project=? AND owner=?
+      AND state='ready' AND expires=? AND ids=? AND NOT EXISTS(SELECT 1 FROM atlas_batches WHERE state='starting')`)
+      .run(project,owner,expires,batch.ids).changes) return;
+  const [assignmentId,...rest] = JSON.parse(batch.ids);
+  const check = () => {
+    guard(project);
+    if (Date.now()>=expires || !db.prepare("SELECT 1 FROM atlas_batches WHERE project=? AND state='starting' AND expires=?").get(project,expires)) throw Error();
+  };
+  let ok = false;
+  try {
+    const result = await run(config,'next',project,check,{assignmentId});
+    ok = / · r-[a-f0-9]+ · получен отчёт исполнителя$/.test(result);
+  } finally {
+    db.prepare(`UPDATE atlas_batches SET state=?,ids=? WHERE project=? AND state='starting' AND expires=?`)
+      .run(ok ? (rest.length ? 'ready':'done') : 'verify',ok ? JSON.stringify(rest):batch.ids,project,expires);
+  }
+}
+
+export async function maintain(load, current, signal, dir) {
+  const config = load();
+  if (!config.directLaunch) return;
+  const db = openJobs(dir);
+  try {
+    if (stopped(db)) return;
+    for (const entry of current().commands?.ownerAllowFrom ?? []) {
+      const match = /^(telegram|vk):(\d+)$/.exec(entry);
+      if (!match) continue;
+      const identify = () => ownerKey(current(),match[1],match[2]);
+      const owner = identify();
+      if (!owner) continue;
+      const guard = project => {
+        const live = load();
+        if (signal.aborted || stopped(db) || identify()!==owner || live.directLaunch!==true ||
+            live.workspace!==config.workspace || JSON.stringify(live.projects[project])!==JSON.stringify(config.projects[project])) throw Error();
+      };
+      for (const job of db.prepare(`SELECT j.* FROM direct_jobs d JOIN jobs j USING(id)
+          WHERE j.owner=? AND (j.state IN ('starting','running') OR
+          (j.state='review' AND d.merge_allowed=1 AND j.updated>?))`).all(owner,Date.now()-600000)) {
+        if (job.state==='review') await trustedMerge(db,config,owner,job.ref,guard);
+        else await status(db,job);
+      }
+      await advance(db,config,owner,guard);
+    }
+  } finally { db.close(); }
+}

@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { sandbox } from './worker.mjs';
 
-const install = '.t3/tools/glm-acp-agent/1.21.0/npm/lib/node_modules/glm-acp-agent';
+const install = '.t3/tools/glm-acp-agent/1.21.1/npm/lib/node_modules/glm-acp-agent';
 const skip = !existsSync('/usr/bin/bwrap') || !existsSync(join(homedir(), install));
 
 test('pinned ACP session runs offline without tools, notices, reasoning or credential access outside the fixture', { skip }, t => {

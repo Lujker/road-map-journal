@@ -14,7 +14,7 @@ import { dshInstall, deepseekKey } from './deepseek.mjs';
 import { cleanText, editPrompt, parseEdits } from './edits.mjs';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
-const glmInstall = '.t3/tools/glm-acp-agent/1.21.0/npm/lib/node_modules/glm-acp-agent';
+const glmInstall = '.t3/tools/glm-acp-agent/1.21.1/npm/lib/node_modules/glm-acp-agent';
 
 // The provider CLI sees its own login, an empty scratch directory and the approved prompt.
 // No checkout, jobs database, shell, user config, MCP servers or gateway environment.

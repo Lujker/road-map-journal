@@ -15,7 +15,7 @@ export async function runGlm({ cwd, prompt, onProgress }) {
     async *streamChat(messages, signal, options) {
       if (requested || options.model !== model || options.tools?.length) throw Error('Unexpected request');
       requested = true;
-      // null removes tool calling altogether in glm-acp-agent 1.21.0.
+      // null removes tool calling altogether in glm-acp-agent 1.21.1.
       const client = new GlmClient();
       for await (const chunk of client.streamChat(messages, signal, { ...options, tools: null })) {
         if (chunk.usage) usage = {inputTokens:chunk.usage.inputTokens, outputTokens:chunk.usage.outputTokens};
@@ -40,7 +40,7 @@ export async function runGlm({ cwd, prompt, onProgress }) {
   const agent = new AnalysisAgent(connection, { glm, maxTurns: 1, sessionStore: null, visionClient: null });
   try {
     const init = await agent.initialize({ protocolVersion: 1, clientCapabilities: {} });
-    if (init.protocolVersion !== 1 || init.agentInfo?.version !== '1.21.0') throw Error('Unexpected ACP version');
+    if (init.protocolVersion !== 1 || init.agentInfo?.version !== '1.21.1') throw Error('Unexpected ACP version');
     await agent.authenticate({ methodId: 'z-ai-api-key' });
     const session = await agent.newSession({ cwd, mcpServers: [] });
     if (session.models?.currentModelId !== model || session.modes?.currentModeId !== 'default')

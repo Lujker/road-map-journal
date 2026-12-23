@@ -121,7 +121,7 @@ test('a missing, broken or failed probe falls back to the cache; liveCodex=false
 
 test('GLM only reports fresh model windows, excluding unrelated tool quotas', async t => {
   const home = fixture(t);
-  const path = join(home, '.t3/tools/glm-acp-agent/1.21.0/npm/lib/node_modules/glm-acp-agent');
+  const path = join(home, '.t3/tools/glm-acp-agent/1.21.1/npm/lib/node_modules/glm-acp-agent');
   mkdirSync(join(path, 'dist/llm'), { recursive: true });
   writeFileSync(join(path, 'package.json'), '{"type":"module"}');
   writeFileSync(join(path, 'dist/llm/quota-client.js'), `

@@ -27,7 +27,7 @@ export function editBase(project, files, create, expected, tests = expected?.tes
 }
 
 // Rebuild the proposed files from the exact committed inputs. No caller-supplied patch or path reaches Git.
-function proposal(project, job, edit) {
+export function proposal(project, job, edit) {
   const base = editBase(project, JSON.parse(job.files), edit.create, { ...edit, revision: job.revision });
   const { changes } = parseEdits(edit.answer, base.originals);
   const diff = renderDiff(base.originals, changes);
@@ -67,19 +67,7 @@ export function reviewCommand(db, project, job, action, guard) {
     // Consume first. After a crash the owner must inspect the checkout, never replay the write.
     if (!db.prepare("UPDATE jobs SET state='applying',nonce=NULL,updated=? WHERE id=? AND state='review' AND nonce=? AND edit=?")
       .run(Date.now(), id, job.nonce, job.edit).changes) throw Error();
-    try {
-      if (edit.tests) edit.commit = mergeWorktree(project.root, id, patch.base, patch.changes, edit.tree);
-      else applyChanges(project.root, patch.base, patch.changes);
-    } catch {
-      db.prepare("UPDATE jobs SET state='verify',updated=? WHERE id=?").run(Date.now(), id);
-      return ref + ' · Применение не подтверждено. Проверь файлы в Git. Автоматического повтора не будет.';
-    }
-    if (edit.tests) {
-      db.prepare("UPDATE jobs SET state='merged',edit=?,updated=? WHERE id=?").run(JSON.stringify(edit), Date.now(), id);
-      return ref + ' · Локальный коммит в ' + edit.branch + ' · ' + edit.commit + '. Без push.';
-    }
-    db.prepare("UPDATE jobs SET state='applied',updated=? WHERE id=?").run(Date.now(), id);
-    return [ref + ' · Правки записаны в рабочую папку. Коммита нет.', ...Object.keys(patch.changes)].join('\n');
+    return writeReviewed(db, project, job, edit, patch);
   }
   const offset = action === 'diff' ? 0 : edit.next;
   const { diff, hash } = patch;
@@ -103,4 +91,21 @@ export function reviewCommand(db, project, job, action, guard) {
     next !== null ? 'Продолжение\n/atlas more ' + nonce : edit.tests
       ? 'Добавить один локальный коммит в ' + edit.branch + ' в течение 10 минут, без push\n/atlas merge ' + nonce
       : 'Записать эти изменения в течение 10 минут\n/atlas apply ' + nonce].join('\n');
+}
+
+// Both approval paths must atomically consume the review before attempting a write.
+export function writeReviewed(db, project, { id, ref }, edit, patch) {
+  try {
+    if (edit.tests) edit.commit = mergeWorktree(project.root, id, patch.base, patch.changes, edit.tree);
+    else applyChanges(project.root, patch.base, patch.changes);
+  } catch {
+    db.prepare("UPDATE jobs SET state='verify',updated=? WHERE id=?").run(Date.now(), id);
+    return ref + ' · Применение не подтверждено. Проверь файлы в Git. Автоматического повтора не будет.';
+  }
+  if (edit.tests) {
+    db.prepare("UPDATE jobs SET state='merged',edit=?,updated=? WHERE id=?").run(JSON.stringify(edit), Date.now(), id);
+    return ref + ' · Локальный коммит в ' + edit.branch + ' · ' + edit.commit + '. Без push.';
+  }
+  db.prepare("UPDATE jobs SET state='applied',updated=? WHERE id=?").run(Date.now(), id);
+  return [ref + ' · Правки записаны в рабочую папку. Коммита нет.', ...Object.keys(patch.changes)].join('\n');
 }
