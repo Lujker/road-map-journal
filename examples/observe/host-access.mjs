@@ -1,9 +1,14 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { homedir, uptime } from 'node:os';
+import { discoverProjects } from './projects.mjs';
+import { adapterDoctor, adapterStatus } from './host-adapters.mjs';
+import { readBase } from './checkout.mjs';
+import { developInWorktree } from './worktree.mjs';
+import { runChecks, validTest, dependencyWarnings } from './checks.mjs';
 import { openJobs } from './jobs.mjs';
 import { ownerKey } from './rmj.mjs';
 
@@ -16,13 +21,26 @@ function log(db,owner,action,outcome) {
   db.exec('DELETE FROM host_audit WHERE rowid IN (SELECT rowid FROM host_audit ORDER BY rowid DESC LIMIT -1 OFFSET 200)');
 }
 
+export function pilotOwner(cfg) {
+  const owners=(cfg.commands?.ownerAllowFrom??[]).filter(s=>/^telegram:[0-9]+$/.test(s))
+    .map(s=>ownerKey(cfg,'telegram',s)).filter(Boolean);
+  return owners.length===1?owners[0]:null;
+}
+
+function projectScope({project,settings}) {
+  if (typeof project!=='string' || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(project) ||
+      settings?.allowDevelop!==true || settings.allowEdits!==true || 'rmjProfile' in settings ||
+      typeof settings.root!=='string') throw Error('Unsupported project');
+  return createHash('sha256').update(JSON.stringify([project,settings.root])).digest('hex');
+}
+
 // The model has no grant operation. Only the local CLI calls this function.
-export function grantPilot(db,owner,minutes) {
+export function grantPilot(db,owner,minutes,request) {
   if (!owner || !Number.isInteger(minutes) || minutes<1 || minutes>30 || blocked(db) ||
       process.platform!=='linux' || process.getuid()===0) throw Error('Pilot unavailable');
   const now=Date.now(), duration=minutes*60000;
-  db.prepare('INSERT OR REPLACE INTO host_pilot(owner,instance,boot,issued,expires,deadline,token) VALUES(?,?,?,?,?,?,?)')
-    .run(owner,instance,boot(),now,now+duration,uptime()*1000+duration,randomUUID());
+  db.prepare('INSERT OR REPLACE INTO host_pilot(owner,instance,boot,issued,expires,deadline,token,scope) VALUES(?,?,?,?,?,?,?,?)')
+    .run(owner,instance,boot(),now,now+duration,uptime()*1000+duration,randomUUID(),request?projectScope(request):null);
   log(db,owner,'pilot','granted');
 }
 
@@ -38,34 +56,85 @@ function lease(db,owner) {
   return grant;
 }
 
-export function hostStatus(db,owner) {
-  const grant=lease(db,owner);
-  return {mode:grant?'pilot':'off',fullAccess:false,expires:grant?.expires,
-    operations:grant?['hostCheck','hostService']:[],
+const operations=['hostCheck','hostService','hostTests'];
+const startTime=pid=>readFileSync('/proc/'+pid+'/stat','utf8').split(') ').at(-1).split(' ')[19];
+
+function active(db) {
+  const row=db.prepare('SELECT * FROM host_operation WHERE slot=1').get();
+  if (!row) return;
+  try {
+    if (row.boot===boot() && row.started===startTime(row.pid)) return row;
+  } catch (e) { if (e.code!=='ENOENT') throw e; }
+  if (db.prepare('DELETE FROM host_operation WHERE id=?').run(row.id).changes)
+    log(db,row.owner,row.action,'unknown_after_restart');
+}
+
+export function hostStatus(db,owner,cfg,direct=true) {
+  const grant=direct && (!cfg || pilotOwner(cfg)===owner)?lease(db,owner):null, current=active(db);
+  return {profile:!direct||blocked(db)?'RESTRICTED':'TRUSTED',mode:grant?'pilot':'off',fullAccess:false,expires:grant?.expires,
+    adapters:adapterStatus(cfg),running:current?.owner===owner?current.action:undefined,
+    operations:grant?operations.filter(op=>op!=='hostTests'||grant.scope):[],
     recent:db.prepare('SELECT at,action,outcome FROM host_audit WHERE owner=? ORDER BY rowid DESC LIMIT 6').all(owner)};
 }
 
-export async function pilotAction(db,owner,action,guard,signal) {
-  if (!['hostCheck','hostService'].includes(action)) throw Error('Unknown operation');
+async function projectTests(check,signal,id,{settings,tests}) {
+  if (!Array.isArray(tests) || tests.length!==1 || !validTest(tests[0])) throw Error();
+  const root=settings.root, base=readBase(root,tests);
+  const warnings=dependencyWarnings(root,base.revision,tests);
+  check();
+  return developInWorktree(root,id,base,async cwd=>{
+    check();
+    const result={revision:base.revision,warnings};
+    try {
+      await runChecks(cwd,tests,15000,signal);
+      return {...result,passed:true};
+    } catch (e) {
+      if (!e.reason) throw e;
+      return {...result,passed:false,reason:e.reason,line:e.line};
+    }
+  });
+}
+
+export async function pilotAction(db,owner,action,guard,signal,request) {
+  if (!operations.includes(action)) throw Error('Unknown operation');
   guard();
-  const token=lease(db,owner)?.token;
+  const grant=lease(db,owner), token=grant?.token;
   if (!token) {
     log(db,owner,action,'denied');
     return {ran:false,reason:'pilot_off'};
   }
+  if (action==='hostTests' && (!grant.scope || grant.scope!==projectScope(request))) {
+    log(db,owner,action,'denied');
+    return {ran:false,reason:'project_not_granted'};
+  }
+  const id=randomUUID().replaceAll('-',''), controller=new AbortController();
+  const abort=()=>controller.abort();
   const check=()=>{
     guard();
-    if (signal?.aborted || lease(db,owner)?.token!==token) throw Error('Pilot revoked');
+    if (signal?.aborted || controller.signal.aborted || lease(db,owner)?.token!==token) throw Error('Pilot revoked');
   };
-  log(db,owner,action,'started');
+  active(db);
+  const claimed=db.prepare(`INSERT OR IGNORE INTO host_operation
+    SELECT 1,owner,?,?,?,?,boot FROM host_pilot WHERE owner=? AND token=? AND NOT EXISTS(SELECT 1 FROM atlas_stop)`)
+    .run(id,action,process.pid,startTime(process.pid),owner,token);
+  if (!claimed.changes) return {ran:false,reason:'busy_or_revoked'};
+  signal?.addEventListener('abort',abort,{once:true});
+  const watch=setInterval(()=>{try { check(); } catch { abort(); }},250);
   try {
-    const result=action==='hostCheck' ? await probe(check,signal) : await gatewayState(check,signal);
     check();
-    log(db,owner,action,'ok');
+    log(db,owner,action,'started');
+    const runAction={hostCheck:probe,hostService:gatewayState,hostTests:projectTests}[action];
+    const result=await runAction(check,controller.signal,id,request);
+    check();
+    log(db,owner,action,result.passed===false?'test_failed':'ok');
     return {ran:true,...result};
   } catch {
     log(db,owner,action,'interrupted_or_failed');
     throw Error('Pilot incomplete');
+  } finally {
+    clearInterval(watch);
+    signal?.removeEventListener('abort',abort);
+    db.prepare('DELETE FROM host_operation WHERE id=?').run(id);
   }
 }
 
@@ -106,28 +175,47 @@ export async function probe(check,signal) {
 
 async function main() {
   try {
-    const [action,duration,...extra]=process.argv.slice(2);
-    if (extra.length || !['status','off','pilot','test'].includes(action) || (action!=='pilot' && duration!==undefined))
+    const [action,duration,project,...extra]=process.argv.slice(2);
+    if (action==='init' && duration && isAbsolute(duration) && project===undefined) {
+      // Only a new installation. Preserve every existing local policy, including preview-only.
+      writeFileSync(join(instance,'local.json'),JSON.stringify({workspace:duration,directLaunch:true,projects:{}},null,2)+'\n',
+        {flag:'wx',mode:0o600});
+      console.log('TRUSTED · 0 projects · host off');
+      return;
+    }
+    if (extra.length || (project!==undefined && action!=='pilot') || !['status','off','pilot','test','doctor'].includes(action) || (action!=='pilot' && duration!==undefined))
       throw Error();
+    if (action==='off') {
+      // Local emergency stop must survive a changed owner list or unreadable configuration.
+      const db=openJobs();
+      try {
+        db.exec('BEGIN IMMEDIATE');
+        for (const {owner} of db.prepare('SELECT owner FROM host_pilot WHERE instance=?').all(instance)) revokePilot(db,owner);
+        db.exec('COMMIT');
+        console.log(JSON.stringify({mode:'off',fullAccess:false}));
+      } finally { db.close(); }
+      return;
+    }
     if (action==='test') console.log(JSON.stringify(await probe(()=>{})));
     else {
       const cfg=JSON.parse(readFileSync(join(homedir(),'.openclaw/openclaw.json'),'utf8'));
-      const owners=(cfg.commands?.ownerAllowFrom??[]).filter(s=>/^telegram:[0-9]+$/.test(s))
-        .map(s=>ownerKey(cfg,'telegram',s)).filter(Boolean);
-      if (owners.length!==1) throw Error();
+      if (action==='doctor') { console.log(JSON.stringify(await adapterDoctor(cfg))); return; }
+      const owner=pilotOwner(cfg);
+      if (!owner) throw Error();
       const db=openJobs();
       try {
         if (action==='pilot') {
-          if (!/^([1-9]|[12][0-9]|30)$/.test(duration) ||
-              JSON.parse(readFileSync(join(instance,'local.json'),'utf8')).directLaunch!==true) throw Error();
-          grantPilot(db,owners[0],Number(duration));
+          const config=discoverProjects(JSON.parse(readFileSync(join(instance,'local.json'),'utf8')));
+          if (!/^([1-9]|[12][0-9]|30)$/.test(duration) || config.directLaunch!==true ||
+              (project!==undefined && !Object.hasOwn(config.projects,project))) throw Error();
+          grantPilot(db,owner,Number(duration),project===undefined?undefined:{project,settings:config.projects[project]});
         }
-        if (action==='off') revokePilot(db,owners[0]);
-        console.log(JSON.stringify(hostStatus(db,owners[0])));
+        const direct=JSON.parse(readFileSync(join(instance,'local.json'),'utf8')).directLaunch===true;
+        console.log(JSON.stringify(hostStatus(db,owner,cfg,direct)));
       } finally { db.close(); }
     }
   } catch {
-    console.error('Host pilot unavailable. Use the installed module with one Telegram owner: status | test | pilot MINUTES (1–30) | off');
+    console.error('Host pilot unavailable. Use the installed module with one Telegram owner: init /workspace | doctor | status | test | pilot MINUTES (1–30) [PROJECT] | off');
     process.exitCode=1;
   }
 }

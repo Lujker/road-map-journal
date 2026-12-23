@@ -1,0 +1,51 @@
+import { existsSync, readFileSync } from 'node:fs';
+
+// Configuration is a prerequisite. Per-agent, channel and runtime policies can still deny access.
+export function adapterStatus(cfg = {}) {
+  const tools = cfg.tools ?? {};
+  const allow = Array.isArray(tools.allow) ? tools.allow : null;
+  const deny = Array.isArray(tools.deny) ? tools.deny : [];
+  const permitted = name => {
+    const group = name==='exec'?'group:runtime':name==='browser'?'group:ui':'group:fs';
+    const matches = list => list.includes(name) || list.includes(group) || list.includes('*');
+    if (matches(deny)) return 'denied';
+    if (allow && !matches(allow)) return 'not-allowed';
+    return 'requires-runtime-check';
+  };
+  let windowsInterop = false;
+  try {
+    windowsInterop = process.platform === 'linux' && /microsoft/i.test(readFileSync('/proc/sys/kernel/osrelease','utf8')) &&
+      existsSync('/proc/sys/fs/binfmt_misc/WSLInterop');
+  } catch { /* No WSL interop. */ }
+  return {
+    windows: { interopDetected: windowsInterop, access: 'requires-runtime-check' },
+    browser: { enabled: cfg.browser?.enabled === true, access: permitted('browser') },
+    mcp: { configured: Object.keys(cfg.mcp?.servers ?? {}).length > 0, access: 'requires-runtime-check' },
+    fs: { workspaceOnly: tools.fs?.workspaceOnly === true, read: permitted('read'), write: permitted('write'), edit: permitted('edit') },
+    exec: { access: permitted('exec') },
+    elevated: { enabled: tools.elevated?.enabled === true, access: 'requires-runtime-check' },
+  };
+}
+
+// Local diagnostics only. No shell, user arguments, MCP calls or browser launch.
+export async function adapterDoctor(cfg) {
+  const {execFile}=await import('node:child_process');
+  const {promisify}=await import('node:util');
+  const {browser}=await import('./visual.mjs');
+  const status=adapterStatus(cfg);
+  const probe=async (file,args,env={})=>{
+    try {
+      const {stdout}=await promisify(execFile)(file,args,{cwd:'/',env,timeout:3000,maxBuffer:4096,encoding:'buffer'});
+      return stdout;
+    } catch { return null; }
+  };
+  if (status.windows.interopDetected) {
+    const data=await probe('/mnt/c/Windows/System32/wsl.exe',['--version'],{WSL_INTEROP:process.env.WSL_INTEROP});
+    const version=data?.toString('utf16le').split('\n')[0].match(/\b\d+(?:\.\d+){2,3}\b/)?.[0];
+    status.windows.wslVersion=version??'unverified';
+  }
+  status.browser.offlineRendererPresent=existsSync(browser()+'/chrome-headless-shell');
+  status.sandbox=!!await probe('/usr/bin/bwrap',['--unshare-all','--die-with-parent','--ro-bind','/usr','/usr',
+    '--symlink','usr/lib','/lib','--symlink','usr/lib64','/lib64','--','/usr/bin/true']);
+  return status;
+}

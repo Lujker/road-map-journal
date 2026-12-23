@@ -49,3 +49,38 @@ test('revocation interrupts the probe and audit excludes request data',{skip},as
   assert.equal(state.recent[0].outcome,'interrupted_or_failed');
   assert.doesNotMatch(JSON.stringify(state),/\/tmp|token|owner/);
 });
+
+test('one project check at HEAD, owner revocation while running and restart recovery',{skip}, async t=>{
+  const {execFileSync}=await import('node:child_process');
+  const {writeFileSync}=await import('node:fs');
+  const db=fixture(t), root=mkdtempSync('/tmp/atlas-host-repo-');
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const git=(...args)=>execFileSync('/usr/bin/git',args,{cwd:root,env:{PATH:'/usr/bin:/bin',HOME:root,GIT_CONFIG_NOSYSTEM:'1'}}).toString();
+  git('init','-q','--template=');
+  writeFileSync(join(root,'fast.test.mjs'),"import test from 'node:test'; test('ok',()=>{});");
+  writeFileSync(join(root,'slow.test.mjs'),"import test from 'node:test'; test('slow',()=>new Promise(r=>setTimeout(r,12000)));");
+  git('add','.');
+  git('-c','user.name=Atlas','-c','user.email=test@localhost','commit','-qm','tests');
+  grantPilot(db,'owner',2);
+  const settings={root,allowDevelop:true,allowEdits:true};
+  const run=(file,p=settings)=>pilotAction(db,'owner','hostTests',()=>{},undefined,{project:'demo',settings:p,tests:[file]});
+  assert.equal((await run('fast.test.mjs')).reason,'project_not_granted');
+  grantPilot(db,'owner',2,{project:'demo',settings});
+  assert.equal((await run('fast.test.mjs',{...settings,root:'/other'})).reason,'project_not_granted');
+  await assert.rejects(run('../fast.test.mjs'));
+  await assert.rejects(run('fast.test.mjs',{...settings,rmjProfile:'worker'}));
+  assert.equal((await run('fast.test.mjs')).passed,true);
+  const slow=run('slow.test.mjs');
+  assert.equal(hostStatus(db,'owner').running,'hostTests');
+  assert.equal((await run('fast.test.mjs')).reason,'busy_or_revoked');
+  const timer=setTimeout(()=>revokePilot(db,'owner'),450);
+  t.after(()=>clearTimeout(timer));
+  const now=Date.now();
+  await assert.rejects(slow,/incomplete/);
+  assert.ok(Date.now()-now<5000);
+  assert.equal(git('worktree','list','--porcelain').match(/^worktree /gm).length,1);
+  assert.equal(git('status','--porcelain'),'');
+  db.exec("INSERT INTO host_operation VALUES(1,'owner','old','hostTests',1,'0','old')");
+  assert.equal(hostStatus(db,'owner').recent[0].outcome,'unknown_after_restart');
+  assert.equal(hostStatus(db,'owner').running,undefined);
+});

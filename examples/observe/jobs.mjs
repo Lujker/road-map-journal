@@ -40,6 +40,7 @@ export function openJobs(dir = join(homedir(), '.local/state/rmj-atlas')) {
     CREATE TABLE IF NOT EXISTS launch_failures(owner TEXT, code TEXT, at INTEGER);
     CREATE TABLE IF NOT EXISTS owner_access(owner TEXT,project TEXT,root TEXT,mode TEXT,PRIMARY KEY(owner,project));
     CREATE TABLE IF NOT EXISTS host_pilot(owner TEXT PRIMARY KEY,instance TEXT,boot TEXT,issued INTEGER,expires INTEGER,deadline REAL,token TEXT);
+    CREATE TABLE IF NOT EXISTS host_operation(slot INTEGER PRIMARY KEY,owner TEXT,id TEXT,action TEXT,pid INTEGER,started TEXT,boot TEXT);
     CREATE TABLE IF NOT EXISTS host_audit(owner TEXT,at INTEGER,action TEXT,outcome TEXT);
     CREATE TABLE IF NOT EXISTS atlas_stop(id INTEGER PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS atlas_break(id INTEGER PRIMARY KEY, until_ms INTEGER);
@@ -48,6 +49,7 @@ export function openJobs(dir = join(homedir(), '.local/state/rmj-atlas')) {
     CREATE UNIQUE INDEX IF NOT EXISTS one_transfer ON jobs(parent) WHERE state <> 'draft';`);
   if (!db.prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='edit'").get()) db.exec('ALTER TABLE jobs ADD COLUMN edit TEXT');
   if (!db.prepare("SELECT 1 FROM pragma_table_info('direct_jobs') WHERE name='scope'").get()) db.exec('ALTER TABLE direct_jobs ADD COLUMN scope TEXT');
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('host_pilot') WHERE name='scope'").get()) db.exec('ALTER TABLE host_pilot ADD COLUMN scope TEXT');
   db.exec(`CREATE TABLE IF NOT EXISTS revisions(child TEXT PRIMARY KEY, source TEXT, feedback TEXT);
     CREATE INDEX IF NOT EXISTS revision_source ON revisions(source);
     CREATE TRIGGER IF NOT EXISTS finish_revision AFTER UPDATE OF state ON jobs

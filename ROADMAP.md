@@ -7,8 +7,14 @@ The project's current development plan, not a promise of delivery dates. Evidenc
 **2026-12-23 · Full Access development under P7.4.** Keep the Trusted project
 merge policy, host access and autonomous work separate. The first
 [WSL pilot](examples/observe/README.md#local-host-access-pilot) exercises
-owner identity, expiry, revocation, audit, temporary files and Git. Activation
-on a personal installation needs a separate owner decision.
+owner identity, expiry, revocation, audit, temporary files and Git.
+New private installations start in TRUSTED with no enrolled projects.
+The owner requested Full Access on the personal installation once development
+and acceptance are complete. Keep the shared gateway policy and L4 unchanged.
+
+The 0.14 candidate adds one explicitly scoped offline project test, cancellation,
+stale operation detection and local adapter diagnostics. Interactive sessions,
+a separate permission controller and live channel acceptance remain open.
 
 1. Verify channel and account isolation, local grants and emergency stop.
 2. Run a temporary Git exercise and a read-only service check.

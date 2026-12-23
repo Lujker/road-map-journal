@@ -642,7 +642,7 @@ Codex CLI with ChatGPT sign-in, the installed roadctl helper and GLM Agent
 1.21.1 with its Coding Plan login. Keep the code, config, credentials and
 job store outside the assistant's writable workspace.
 
-Copy `index.mjs`, `host-access.mjs`, `board-read.mjs`, `analysis-context.mjs`, `analysis-session.mjs`, `proposal.mjs`, `projects.mjs`, `l4.mjs`, `l4-merge.mjs`, `autonomy.mjs`, `queue-control.mjs`, `trusted-merge.mjs`, `select-agent.mjs`, `rmj.mjs`, `openclaw.plugin.json`, `jobs.mjs`, `units.mjs`, `limits.mjs`,
+Copy `index.mjs`, `host-access.mjs`, `host-adapters.mjs`, `board-read.mjs`, `analysis-context.mjs`, `analysis-session.mjs`, `proposal.mjs`, `projects.mjs`, `l4.mjs`, `l4-merge.mjs`, `autonomy.mjs`, `queue-control.mjs`, `trusted-merge.mjs`, `select-agent.mjs`, `rmj.mjs`, `openclaw.plugin.json`, `jobs.mjs`, `units.mjs`, `limits.mjs`,
 `worker.mjs`, `runner.mjs`, `glm.mjs`, `edits.mjs`, `review.mjs`, `checkout.mjs`,
 `worktree.mjs`, `checks.mjs`, `development.mjs`, `parallel.mjs`, `explore.mjs`,
 `dsh.mjs`, `deepseek.mjs`, `accounting.mjs`, `visual.mjs`, `events.mjs`,
@@ -687,7 +687,11 @@ the two tracked files below.
 }
 ```
 
-In a personal installation set `"directLaunch": true` in the plugin's private
+In a fresh private plugin directory, `node host-access.mjs init /absolute/workspace`
+creates a TRUSTED configuration with direct assignments enabled, no projects,
+no host grant and no automatic merges. It refuses to overwrite an existing
+configuration. Add only projects approved by the owner. Existing preview-only
+installations stay restricted. To enable TRUSTED in such an installation set `"directLaunch": true` in the plugin's private
 `local.json` to delegate subscription launches to the assistant in owner DMs.
 For a direct assignment use `action: "launch"` instead of `prepare`, with the
 same arguments. The assistant interprets intent. Use this only if you trust it
@@ -988,8 +992,9 @@ or microphone access.
 
 ### Local host access pilot
 
-The WSL pilot is disabled by default. The existing `/atlas access full`
-command controls reviewed project merges only. The pilot leaves L4, global
+The WSL pilot is disabled by default. The owner command
+`/atlas access trusted PROJECT` (legacy spelling `/atlas access full PROJECT`)
+controls reviewed project merges only. The pilot leaves L4, global
 OpenClaw tools, workspace boundaries and elevated execution unchanged.
 
 In the private installed plugin directory, `node host-access.mjs test` runs a
@@ -1000,12 +1005,33 @@ minutes to the single allowlisted Telegram owner. The supported interval is
 to inspect or revoke it. The installation path, boot ID, monotonic deadline
 and wall clock must all match. The pilot requires Linux and a non-root user.
 
+Run `node host-access.mjs doctor` locally for a fixed WSL version probe,
+sandbox check, offline renderer detection and OpenClaw configuration summary.
+No browser session or MCP call is started. The inventory in `hostStatus` reports
+configuration only. It cannot certify effective channel permissions.
+
 In a direct owner conversation, `atlas_task` supports `hostStatus`,
 `hostCheck` and `hostService`. The latter two take no arguments. They exercise
 a newly created temporary Git index and read the state of the current user's
 OpenClaw gateway. Neither runs user-supplied commands. The last 200 audit
 events store only owner hashes, timestamps, operations and outcomes.
 Use `/atlas host off` to revoke the pilot. Global Atlas halt also clears grants.
-Expiry or revocation blocks the next step and suppresses unfinished results.
-A fixed subprocess already running can take up to 2.5 seconds to exit.
+Local `off` works even with an unreadable OpenClaw configuration.
+
+The default pilot cannot run project tests. A local grant with
+`node host-access.mjs pilot 5 PROJECT` also permits `hostTests` with that
+project and one tracked Node or Python unittest file in `tests`. The project
+must allow edits and development and have no managed RMJ profile. The grant
+binds the project name and root. Tests use a temporary detached checkout
+of HEAD, a read-only offline sandbox, low priority, a 15-second timeout and
+per-process limits on CPU, file size and descriptors. No dependencies are
+installed. Only the revision, fixed diagnostics and result leave the runner.
+
+One pilot operation can run at a time per jobs database. The controller checks
+revocation between steps and every 250 ms during asynchronous work, aborts
+the active probe or sandbox and suppresses unfinished results. Synchronous Git
+setup and cleanup may delay cancellation. After a process restart the next
+status or claim marks stale work unknown without replaying it. Inspect leftover
+worktrees manually after a crash. This is not a security boundary against
+another process running as the same OS user.
 General desktop and terminal access is still in development.

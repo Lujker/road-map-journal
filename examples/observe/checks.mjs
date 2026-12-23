@@ -58,9 +58,15 @@ const argv = (cwd, dotgit, file) => {
     python ? '/runtime/python3' : '/runtime/node', ...(python ? ['-I', '-B', '-c', unittest] : ['--test', '--test-reporter=tap', '--']), file];
 };
 
-const run = (args, ms) => new Promise((resolve, reject) => {
+const run = (args, ms, signal) => new Promise((resolve, reject) => {
   const node = !args.at(-1).endsWith('.py');
-  const child = spawn('/usr/bin/bwrap', args, { env: {}, stdio: ['ignore', node ? 'pipe' : 'ignore', 'pipe'] });
+  signal?.throwIfAborted();
+  const cmd = signal ? ['/usr/bin/nice','-n','15','/usr/bin/prlimit','--cpu=10','--fsize=8388608','--nofile=256','--','/usr/bin/bwrap']
+    : ['/usr/bin/bwrap'];
+  const child = spawn(cmd[0], [...cmd.slice(1), ...args], { env: {}, stdio: ['ignore', node ? 'pipe' : 'ignore', 'pipe'] });
+  // bwrap owns a private PID namespace. Killing its supervisor tears down that namespace.
+  const cancel = () => child.kill('SIGKILL');
+  signal?.addEventListener('abort',cancel,{once:true});
   // Retain only the TAP footer in memory. An all-skipped run is inconclusive.
   let tail = '';
   child.stdout?.on('data', chunk => { tail = (tail + chunk).slice(-4096); });
@@ -71,7 +77,8 @@ const run = (args, ms) => new Promise((resolve, reject) => {
   child.once('error', () => { clearTimeout(timer); reject(error()); });
   child.once('close', code => {
     clearTimeout(timer);
-    if (code === 0 && (!node || /^# pass [1-9]\d*$/m.test(tail))) resolve();
+    signal?.removeEventListener('abort',cancel);
+    if (!signal?.aborted && code === 0 && (!node || /^# pass [1-9]\d*$/m.test(tail))) resolve();
     else {
       // Only fixed classifications leave the sandbox. Never expose test output to the model.
       const output = tail + stderr;
@@ -91,7 +98,7 @@ const run = (args, ms) => new Promise((resolve, reject) => {
   });
 });
 
-export async function runChecks(cwd, tests, ms = timeout) {
+export async function runChecks(cwd, tests, ms = timeout, signal) {
   if (typeof cwd !== 'string' || !absolute(cwd) || realpathSync(cwd) !== cwd || !Array.isArray(tests) ||
       tests.length < 1 || tests.length > 4 || !tests.every(validTest) || new Set(tests).size !== tests.length ||
       !Number.isSafeInteger(ms) || ms <= 0) throw error();
@@ -100,7 +107,7 @@ export async function runChecks(cwd, tests, ms = timeout) {
   const scratch = mkdtempSync('/tmp/atlas-checks-');
   closeSync(openSync(join(scratch, 'git'), 'wx'));
   try {
-    for (const file of tests) await run(argv(cwd, join(scratch, 'git'), file), ms);
+    for (const file of tests) await run(argv(cwd, join(scratch, 'git'), file), ms, signal);
   } finally { rmSync(scratch, { recursive: true, force: true }); }
   return true;
 }
