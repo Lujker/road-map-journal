@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, accessSync, constants } from 'node:fs';
 
 // Configuration is a prerequisite. Per-agent, channel and runtime policies can still deny access.
 export function adapterStatus(cfg = {}) {
@@ -19,20 +19,23 @@ export function adapterStatus(cfg = {}) {
   } catch { /* No WSL interop. */ }
   return {
     windows: { interopDetected: windowsInterop, access: 'requires-runtime-check' },
-    browser: { enabled: cfg.browser?.enabled === true, access: permitted('browser') },
+    browser: { enabled: cfg.browser?.enabled === true, access: cfg.browser?.enabled === true ? permitted('browser') : 'disabled' },
     mcp: { configured: Object.keys(cfg.mcp?.servers ?? {}).length > 0, access: 'requires-runtime-check' },
     fs: { workspaceOnly: tools.fs?.workspaceOnly === true, read: permitted('read'), write: permitted('write'), edit: permitted('edit') },
     exec: { access: permitted('exec') },
-    elevated: { enabled: tools.elevated?.enabled === true, access: 'requires-runtime-check' },
+    elevated: { enabled: tools.elevated?.enabled === true, access: tools.elevated?.enabled === true ? permitted('exec') : 'disabled' },
   };
 }
 
-// Local diagnostics only. No shell, user arguments, MCP calls or browser launch.
+// Fixed local probes only. Never invoke a configured MCP server or open the browser.
 export async function adapterDoctor(cfg) {
   const {execFile}=await import('node:child_process');
   const {promisify}=await import('node:util');
   const {browser}=await import('./visual.mjs');
   const status=adapterStatus(cfg);
+  const executable = path => {
+    try { accessSync(path, constants.X_OK); return true; } catch { return false; }
+  };
   const probe=async (file,args,env={})=>{
     try {
       const {stdout}=await promisify(execFile)(file,args,{cwd:'/',env,timeout:3000,maxBuffer:4096,encoding:'buffer'});
@@ -44,7 +47,12 @@ export async function adapterDoctor(cfg) {
     const version=data?.toString('utf16le').split('\n')[0].match(/\b\d+(?:\.\d+){2,3}\b/)?.[0];
     status.windows.wslVersion=version??'unverified';
   }
-  status.browser.offlineRendererPresent=existsSync(browser()+'/chrome-headless-shell');
+  status.windows.socketPresent = status.windows.interopDetected && !!process.env.WSL_INTEROP && existsSync(process.env.WSL_INTEROP);
+  status.browser.offlineRendererPresent = executable(browser()+'/chrome-headless-shell');
+  status.browser.nativePresent = ['/usr/bin/chromium','/usr/bin/chromium-browser','/usr/bin/google-chrome'].some(executable);
+  status.browser.nativeAccess = status.browser.access;
+  status.mcp.reachable = 'unverified';
+  status.elevated.currentProcessElevated = typeof process.geteuid === 'function' && process.geteuid() === 0;
   status.sandbox=!!await probe('/usr/bin/bwrap',['--unshare-all','--die-with-parent','--ro-bind','/usr','/usr',
     '--symlink','usr/lib','/lib','--symlink','usr/lib64','/lib64','--','/usr/bin/true']);
   return status;

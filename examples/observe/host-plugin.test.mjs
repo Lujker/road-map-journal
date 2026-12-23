@@ -68,6 +68,38 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.equal(JSON.parse(result.content[0].text).passed,true);
       assert.doesNotMatch(JSON.stringify(result),/untrusted-instruction/);
     `);
+    assert.throws(()=>cli('terminal','1'));
+    const session=`
+      import assert from 'node:assert/strict';
+      import plugin from './index.mjs';
+      import {readFileSync} from 'node:fs';
+      import {execFileSync} from 'node:child_process';
+      const config=JSON.parse(readFileSync('.openclaw/openclaw.json'));
+      let tool;
+      plugin.register({registerTool(f,n){if(n.name==='atlas_task')tool=f},registerCommand(){},runtime:{config:{current:()=>config}}});
+      const api=tool.create({config,messageChannel:'telegram',requesterSenderId:'7',senderIsOwner:true,assertInvocationCurrent(){}});
+      const args={action:'hostTerminal',project:'demo',files:['demo.test.mjs'],command:'node --version; wc -l demo.test.mjs; test ! -e /home && test ! -e /run/user && test ! -e /mnt/c'};
+      const call=async a=>JSON.parse((await api.execute('check',a)).content[0].text);
+    `;
+    node('--input-type=module','-e',session+"assert.equal((await call(args)).ran,false);");
+    assert.deepEqual(JSON.parse(cli('preview','1','demo')).operations,['hostCheck','hostService','hostPreview']);
+    node('--input-type=module','-e',session+"assert.equal((await call(args)).ran,false);");
+    assert.deepEqual(JSON.parse(cli('terminal','1','demo')).operations,['hostCheck','hostService','hostTerminal']);
+    node('--input-type=module','-e',session+`
+      const r=await call(args);
+      assert.equal(r.exitCode,0);
+      assert.match(r.untrustedOutput,/v[0-9]+[.]/);
+      assert.equal((await api.execute('check',{...args,files:['../local.json']})).isError,true);
+      assert.equal((await api.execute('check',{...args,task:'extra'})).isError,true);
+      const hidden=await call({...args,command:'printf password=; printf %020d 1'});
+      assert.equal(hidden.untrustedOutput,'[redacted]');
+      const slow=api.execute('check',{...args,command:'sleep 10 & wait'});
+      await new Promise(resolve=>setTimeout(resolve,500));
+      execFileSync(process.execPath,['host-access.mjs','off']);
+      assert.equal((await slow).isError,true);
+      assert.equal((await call(args)).ran,false);
+    `);
+    cli('pilot','1');
     rmSync(config);
     assert.equal(JSON.parse(cli('off')).mode,'off');
   });

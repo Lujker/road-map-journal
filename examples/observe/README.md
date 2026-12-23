@@ -642,7 +642,7 @@ Codex CLI with ChatGPT sign-in, the installed roadctl helper and GLM Agent
 1.21.1 with its Coding Plan login. Keep the code, config, credentials and
 job store outside the assistant's writable workspace.
 
-Copy `index.mjs`, `host-access.mjs`, `host-adapters.mjs`, `board-read.mjs`, `analysis-context.mjs`, `analysis-session.mjs`, `proposal.mjs`, `projects.mjs`, `l4.mjs`, `l4-merge.mjs`, `autonomy.mjs`, `queue-control.mjs`, `trusted-merge.mjs`, `select-agent.mjs`, `rmj.mjs`, `openclaw.plugin.json`, `jobs.mjs`, `units.mjs`, `limits.mjs`,
+Copy `index.mjs`, `host-access.mjs`, `host-terminal.mjs`, `host-adapters.mjs`, `board-read.mjs`, `analysis-context.mjs`, `analysis-session.mjs`, `proposal.mjs`, `projects.mjs`, `l4.mjs`, `l4-merge.mjs`, `autonomy.mjs`, `queue-control.mjs`, `trusted-merge.mjs`, `select-agent.mjs`, `rmj.mjs`, `openclaw.plugin.json`, `jobs.mjs`, `units.mjs`, `limits.mjs`,
 `worker.mjs`, `runner.mjs`, `glm.mjs`, `edits.mjs`, `review.mjs`, `checkout.mjs`,
 `worktree.mjs`, `checks.mjs`, `development.mjs`, `parallel.mjs`, `explore.mjs`,
 `dsh.mjs`, `deepseek.mjs`, `accounting.mjs`, `visual.mjs`, `events.mjs`,
@@ -1034,4 +1034,25 @@ setup and cleanup may delay cancellation. After a process restart the next
 status or claim marks stale work unknown without replaying it. Inspect leftover
 worktrees manually after a crash. This is not a security boundary against
 another process running as the same OS user.
-General desktop and terminal access is still in development.
+Two additional local grants replace any previous grant. Neither enables
+`hostTests` or the other adapter. Both retain the temporary Git and service
+probes. Check available operations in `hostStatus` or `/atlas host status`.
+
+- `node host-access.mjs terminal 5 PROJECT` permits `hostTerminal` with
+  `project`, `files` and `command`. A separate supervisor checks the owner,
+  lease and project during execution. Each command runs in a fresh offline
+  shell in bubblewrap under a transient systemd user scope. The scope limits
+  the group to 384 MiB and 24 tasks. Cancellation targets the process group
+  and scope. The command deadline is 15 seconds with a 20-second scope limit.
+  The combined output is untrusted, capped at 8192 bytes and screened for known
+  secret patterns. Never pass credentials. No shell state persists between calls.
+- `node host-access.mjs preview 5 PROJECT` permits `hostPreview` with
+  `project`, `files` and an HTML `page` from that list. Offline Chromium checks
+  horizontal overflow at desktop and mobile widths without scripts, cookies
+  from the owner's browser or access to remote sites. Only layout data returns.
+
+Both take a snapshot of one to four clean tracked text files, excluding the
+rest of the repository. The command cannot modify the checkout. The supervisor
+has the gateway's OS identity, so it cannot protect against a compromised
+gateway. The terminal and offline renderer are separate from native OpenClaw
+exec, Windows GUI control and connected MCP accounts. Full Access stays off.

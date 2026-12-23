@@ -1,16 +1,19 @@
-import { execFile } from 'node:child_process';
+import { execFile, fork } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { dirname, isAbsolute, join } from 'node:path';
 import { homedir, uptime } from 'node:os';
 import { discoverProjects } from './projects.mjs';
 import { adapterDoctor, adapterStatus } from './host-adapters.mjs';
-import { readBase } from './checkout.mjs';
+import { readBase, sensitive } from './checkout.mjs';
 import { developInWorktree } from './worktree.mjs';
 import { runChecks, validTest, dependencyWarnings } from './checks.mjs';
 import { openJobs } from './jobs.mjs';
 import { ownerKey } from './rmj.mjs';
+
+import { renderPage } from './visual.mjs';
+import { runTerminal } from './host-terminal.mjs';
 
 const run = promisify(execFile);
 const instance = import.meta.dirname;
@@ -35,12 +38,14 @@ function projectScope({project,settings}) {
 }
 
 // The model has no grant operation. Only the local CLI calls this function.
-export function grantPilot(db,owner,minutes,request) {
+export function grantPilot(db,owner,minutes,request,capability='pilot') {
   if (!owner || !Number.isInteger(minutes) || minutes<1 || minutes>30 || blocked(db) ||
       process.platform!=='linux' || process.getuid()===0) throw Error('Pilot unavailable');
+  if (!['pilot','terminal','preview'].includes(capability) || (capability!=='pilot' && !request)) throw Error('Project required');
+  const scope=request?(capability==='pilot'?'':capability+':')+projectScope(request):null;
   const now=Date.now(), duration=minutes*60000;
   db.prepare('INSERT OR REPLACE INTO host_pilot(owner,instance,boot,issued,expires,deadline,token,scope) VALUES(?,?,?,?,?,?,?,?)')
-    .run(owner,instance,boot(),now,now+duration,uptime()*1000+duration,randomUUID(),request?projectScope(request):null);
+    .run(owner,instance,boot(),now,now+duration,uptime()*1000+duration,randomUUID(),scope);
   log(db,owner,'pilot','granted');
 }
 
@@ -56,7 +61,12 @@ function lease(db,owner) {
   return grant;
 }
 
-const operations=['hostCheck','hostService','hostTests'];
+const capabilities={hostTerminal:'terminal',hostPreview:'preview'};
+const operations=['hostCheck','hostService','hostTests',...Object.keys(capabilities)];
+function permitted(scope,op) {
+  if (Object.hasOwn(capabilities,op)) return !!scope?.startsWith(capabilities[op]+':');
+  return op!=='hostTests'||/^[a-f0-9]{64}$/.test(scope);
+}
 const startTime=pid=>readFileSync('/proc/'+pid+'/stat','utf8').split(') ').at(-1).split(' ')[19];
 
 function active(db) {
@@ -73,7 +83,7 @@ export function hostStatus(db,owner,cfg,direct=true) {
   const grant=direct && (!cfg || pilotOwner(cfg)===owner)?lease(db,owner):null, current=active(db);
   return {profile:!direct||blocked(db)?'RESTRICTED':'TRUSTED',mode:grant?'pilot':'off',fullAccess:false,expires:grant?.expires,
     adapters:adapterStatus(cfg),running:current?.owner===owner?current.action:undefined,
-    operations:grant?operations.filter(op=>op!=='hostTests'||grant.scope):[],
+    operations:grant?operations.filter(op=>permitted(grant.scope,op)):[],
     recent:db.prepare('SELECT at,action,outcome FROM host_audit WHERE owner=? ORDER BY rowid DESC LIMIT 6').all(owner)};
 }
 
@@ -103,7 +113,8 @@ export async function pilotAction(db,owner,action,guard,signal,request) {
     log(db,owner,action,'denied');
     return {ran:false,reason:'pilot_off'};
   }
-  if (action==='hostTests' && (!grant.scope || grant.scope!==projectScope(request))) {
+  if (!permitted(grant.scope,action) || ((action==='hostTests'||capabilities[action]) &&
+      grant.scope.split(':').at(-1)!==projectScope(request))) {
     log(db,owner,action,'denied');
     return {ran:false,reason:'project_not_granted'};
   }
@@ -123,10 +134,10 @@ export async function pilotAction(db,owner,action,guard,signal,request) {
   try {
     check();
     log(db,owner,action,'started');
-    const runAction={hostCheck:probe,hostService:gatewayState,hostTests:projectTests}[action];
-    const result=await runAction(check,controller.signal,id,request);
+    const runAction={hostCheck:probe,hostService:gatewayState,hostTests:projectTests,hostTerminal:sessionRequest,hostPreview:sessionRequest}[action];
+    const result=await runAction(check,controller.signal,id,request,owner,token,action);
     check();
-    log(db,owner,action,result.passed===false?'test_failed':'ok');
+    log(db,owner,action,result.passed===false?'test_failed':action==='hostTerminal'&&result.exitCode!==0?'command_failed':'ok');
     return {ran:true,...result};
   } catch {
     log(db,owner,action,'interrupted_or_failed');
@@ -135,6 +146,84 @@ export async function pilotAction(db,owner,action,guard,signal,request) {
     clearInterval(watch);
     signal?.removeEventListener('abort',abort);
     db.prepare('DELETE FROM host_operation WHERE id=?').run(id);
+  }
+}
+
+// The gateway never evaluates shell text. A short-lived supervisor revalidates the
+// local grant independently, including while the gateway event loop is blocked.
+function sessionRequest(check,signal,id,{project,files,command,page},owner,token,action) {
+  check();
+  if (!Array.isArray(files) || !files.length || files.length>4) throw Error();
+  if (action==='hostPreview') {
+    if (typeof page!=='string'||!page.endsWith('.html')||!files.includes(page)) throw Error();
+  } else if (typeof command!=='string' || !command.trim() || Buffer.byteLength(command)>4096 || sensitive.test(command)) throw Error();
+  return new Promise((resolve,reject)=>{
+    const child=fork(join(instance,'host-access.mjs'),[],{cwd:'/',execArgv:[],stdio:['ignore','ignore','ignore','ipc'],
+      env:{HOME:homedir(),PATH:'/usr/bin:/bin'}});
+    let result, stopped=false, force;
+    const cancel=()=>{
+      if (stopped) return;
+      stopped=true;
+      if (child.connected) child.disconnect();
+      force=setTimeout(()=>child.kill('SIGKILL'),3000);
+    };
+    signal.addEventListener('abort',cancel,{once:true});
+    const timeout=setTimeout(cancel,20000);
+    child.once('message',value=>{ result=value; });
+    const finish=code=>{
+      clearTimeout(force);
+      clearTimeout(timeout);
+      signal.removeEventListener('abort',cancel);
+      if (code===0 && result && !stopped && !signal.aborted) resolve(result);
+      else reject(Error('Session interrupted'));
+    };
+    child.on('error',()=>child.pid?cancel():finish(null));
+    child.once('exit',finish);
+    try { child.send({id,owner,token,project,files,command,page,action},e=>{ if(e) cancel(); }); } catch { cancel(); }
+  });
+}
+
+async function sessionSupervisor({id,owner,token,project,files,command,page,action}) {
+  if (!Object.hasOwn(capabilities,action)) throw Error();
+  const db=openJobs(), controller=new AbortController();
+  const cancel=()=>controller.abort();
+  process.once('disconnect',cancel);
+  const check=()=>{
+    const grant=lease(db,owner);
+    if (!process.connected || controller.signal.aborted || !grant || grant.token!==token ||
+        !db.prepare('SELECT 1 FROM host_operation WHERE id=? AND owner=? AND action=?').get(id,owner,action)) throw Error();
+    const config=discoverProjects(JSON.parse(readFileSync(join(instance,'local.json'),'utf8')));
+    const settings=config.projects[project];
+    if (config.directLaunch!==true || !Object.hasOwn(config.projects,project) ||
+        grant.scope!==capabilities[action]+':'+projectScope({project,settings}) ||
+        pilotOwner(JSON.parse(readFileSync(join(homedir(),'.openclaw/openclaw.json'),'utf8')))!==owner) throw Error();
+    return settings.root;
+  };
+  const timer=setInterval(()=>{try{check();}catch{cancel();}},500);
+  let cwd;
+  try {
+    const base=readBase(check(),files);
+    cwd=mkdtempSync('/tmp/atlas-inputs-');
+    writeFileSync(join(cwd,'.git'),'');
+    for (const [file,source] of Object.entries(base.originals)) {
+      mkdirSync(dirname(join(cwd,file)),{recursive:true});
+      writeFileSync(join(cwd,file),source,{flag:'wx',mode:0o600});
+    }
+    check();
+    if (action==='hostPreview') {
+      const layouts=await renderPage(cwd,page,undefined,{signal:controller.signal});
+      check();
+      return {revision:base.revision,layouts};
+    }
+    const {exitCode,output,truncated}=await runTerminal(cwd,command,controller.signal);
+    check();
+    if (exitCode===null) throw Error();
+    const text=output.replace(/[\p{Cc}\p{Cf}]/gu,c=>c==='\n'||c==='\t'?c:'');
+    return {revision:base.revision,exitCode,truncated,untrustedOutput:sensitive.test(text)?'[redacted]':text};
+  } finally {
+    clearInterval(timer);
+    db.close();
+    if(cwd) rmSync(cwd,{recursive:true,force:true});
   }
 }
 
@@ -183,7 +272,8 @@ async function main() {
       console.log('TRUSTED · 0 projects · host off');
       return;
     }
-    if (extra.length || (project!==undefined && action!=='pilot') || !['status','off','pilot','test','doctor'].includes(action) || (action!=='pilot' && duration!==undefined))
+    const granting=['pilot','terminal','preview'].includes(action);
+    if (extra.length || (!granting && (duration!==undefined || !['status','off','test','doctor'].includes(action))))
       throw Error();
     if (action==='off') {
       // Local emergency stop must survive a changed owner list or unreadable configuration.
@@ -204,20 +294,25 @@ async function main() {
       if (!owner) throw Error();
       const db=openJobs();
       try {
-        if (action==='pilot') {
+        if (granting) {
           const config=discoverProjects(JSON.parse(readFileSync(join(instance,'local.json'),'utf8')));
           if (!/^([1-9]|[12][0-9]|30)$/.test(duration) || config.directLaunch!==true ||
               (project!==undefined && !Object.hasOwn(config.projects,project))) throw Error();
-          grantPilot(db,owner,Number(duration),project===undefined?undefined:{project,settings:config.projects[project]});
+          grantPilot(db,owner,Number(duration),project===undefined?undefined:{project,settings:config.projects[project]},action);
         }
         const direct=JSON.parse(readFileSync(join(instance,'local.json'),'utf8')).directLaunch===true;
         console.log(JSON.stringify(hostStatus(db,owner,cfg,direct)));
       } finally { db.close(); }
     }
   } catch {
-    console.error('Host pilot unavailable. Use the installed module with one Telegram owner: init /workspace | doctor | status | test | pilot MINUTES (1–30) [PROJECT] | off');
+    console.error('Host pilot unavailable. Use the installed module with one Telegram owner: init /workspace | doctor | status | test | pilot MINUTES (1–30) [PROJECT] | terminal MINUTES PROJECT | preview MINUTES PROJECT | off');
     process.exitCode=1;
   }
 }
 
-if (import.meta.main) void main();
+if (import.meta.main && process.send) process.once('message', async request=>{
+  let result;
+  try { result=await sessionSupervisor(request); } catch { result=null; }
+  if (process.connected) process.send(result,()=>{ if (process.connected) process.disconnect(); });
+});
+else if (import.meta.main) void main();

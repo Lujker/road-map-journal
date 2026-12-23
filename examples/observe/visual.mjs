@@ -12,7 +12,7 @@ const folder = () => join(homedir(), '.openclaw/media/atlas-screens');
 export const browser = () => join(homedir(), '.cache/ms-playwright/chromium_headless_shell-1243/chrome-headless-shell-linux64');
 
 // Static HTML only. Chrome's sandbox stays enabled inside a separate, offline mount namespace.
-export async function renderPage(cwd, page, chrome = browser()) {
+export async function renderPage(cwd, page, chrome = browser(), inspection) {
   if (!validPath(page) || !page.endsWith('.html') || realpathSync(join(cwd,page)) !== join(cwd,page) ||
       !lstatSync(join(cwd,'.git')).isFile()) throw Error('Invalid page');
   const require = createRequire(join(homedir(),'.local/share/openclaw-app/node_modules/openclaw/package.json'));
@@ -28,13 +28,26 @@ export async function renderPage(cwd, page, chrome = browser()) {
     args.push('--ro-bind',chrome,'/chrome','--ro-bind',cwd,'/work','--ro-bind',join(temp,'empty'),'/work/.git',
       '--chdir','/work','--','/chrome/chrome-headless-shell','--headless','--disable-gpu',
       '--disable-dev-shm-usage','--remote-debugging-pipe','--hide-scrollbars','--no-first-run');
+    inspection?.signal.throwIfAborted();
     const instance = await chromium.launch({executablePath:'/usr/bin/bwrap',args,env:{},timeout:10000,ignoreDefaultArgs:true});
+    const stop=()=>{ void instance.close().catch(()=>{}); };
+    inspection?.signal.addEventListener('abort',stop,{once:true});
     try {
+      inspection?.signal.throwIfAborted();
       const images = [];
       for (const [width,height] of sizes) {
         const tab = await instance.newPage({viewport:{width,height},javaScriptEnabled:false,offline:true});
         const url = 'file:///work/'+page;
         await tab.goto(url,{timeout:10000});
+        if (inspection) {
+          if (tab.url()!==url) throw Error();
+          const session=await tab.context().newCDPSession(tab);
+          const {cssContentSize}=await session.send('Page.getLayoutMetrics');
+          images.push({width,height,contentWidth:cssContentSize.width,contentHeight:cssContentSize.height,
+            horizontalOverflow:cssContentSize.width>width});
+          await tab.close();
+          continue;
+        }
         const png = await tab.screenshot({timeout:10000});
         if (tab.url() !== url || png.length > 5*1024*1024 || png.readUInt32BE(0) !== 0x89504e47 ||
             png.readUInt32BE(16) !== width || png.readUInt32BE(20) !== height) throw Error();
@@ -42,7 +55,10 @@ export async function renderPage(cwd, page, chrome = browser()) {
         await tab.close();
       }
       return images;
-    } finally { await instance.close(); }
+    } finally {
+      inspection?.signal.removeEventListener('abort',stop);
+      await instance.close();
+    }
   } finally { rmSync(temp,{recursive:true,force:true}); }
 }
 

@@ -19,3 +19,10 @@ test('deny takes precedence and an unspecified allow list requires runtime verif
   assert.equal(adapterStatus({tools:{allow:['exec'],deny:['exec']}}).exec.access,'denied');
   assert.equal(adapterStatus().exec.access,'requires-runtime-check');
 });
+
+test('browser and elevated execution respect explicit switches and group denials',()=>{
+  const status=adapterStatus({tools:{allow:['*'],deny:['group:runtime','group:ui'],elevated:{enabled:true}},browser:{enabled:true}});
+  assert.equal(status.elevated.access,'denied');
+  assert.equal(status.browser.access,'denied');
+  assert.equal(adapterStatus({browser:{enabled:false}}).browser.access,'disabled');
+});

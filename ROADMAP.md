@@ -12,9 +12,11 @@ New private installations start in TRUSTED with no enrolled projects.
 The owner requested Full Access on the personal installation once development
 and acceptance are complete. Keep the shared gateway policy and L4 unchanged.
 
-The 0.14 candidate adds one explicitly scoped offline project test, cancellation,
-stale operation detection and local adapter diagnostics. Interactive sessions,
-a separate permission controller and live channel acceptance remain open.
+Control 0.15 adds supervised single-command sessions and offline browser
+layout checks to the scoped project tests and adapter diagnostics. The
+supervisor runs outside the shell, with cancellation and resource limits.
+Persistent interactive sessions, independent OS credential boundaries,
+native Windows and MCP controls and live channel acceptance remain open.
 
 1. Verify channel and account isolation, local grants and emergency stop.
 2. Run a temporary Git exercise and a read-only service check.
