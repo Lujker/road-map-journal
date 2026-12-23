@@ -21,19 +21,19 @@ export async function planBatch(db, config, owner, project, guard, read=eligible
   const ids = await read(config, project);
   guard();
   if (!ids.length) return 'Нет принятых назначений с разрешением на автозапуск. Проверь паузу и назначения RMJ.';
-  if (ids.length > 10) return 'В очереди больше 10 назначений. Выбери одно или сократи очередь.';
   const {root,rmjProfile} = config.projects[project];
   const result = db.prepare(`INSERT INTO atlas_batches(project,owner,scope,ids,state,expires)
     VALUES(?,?,?,?,'ready',?) ON CONFLICT(project) DO UPDATE SET owner=excluded.owner,
     scope=excluded.scope,ids=excluded.ids,state='ready',expires=excluded.expires
     WHERE state IN ('done','cancelled','expired')`)
     .run(project,owner,JSON.stringify([config.workspace,root,rmjProfile]),JSON.stringify(ids),Date.now()+3600000);
-  return result.changes ? 'Принято назначений RMJ на ближайший час: '+ids.length+'. Запуск по одному.' :
+  return result.changes ? 'Принято назначений RMJ: '+ids.length+'. Запуск по одному с перерывами.' :
     'Очередь уже существует. Проверь состояние перед повтором.';
 }
 
 export async function advance(db, config, owner, guard, run=queueControl) {
   db.prepare("UPDATE atlas_batches SET state='expired' WHERE state='ready' AND expires<=?").run(Date.now());
+  if (db.prepare('SELECT 1 FROM atlas_break WHERE until_ms>?').get(Date.now())) return;
   const batch = db.prepare("SELECT * FROM atlas_batches WHERE owner=? AND state='ready' ORDER BY expires LIMIT 1").get(owner);
   if (!batch) return;
   const {project,scope,expires} = batch;
@@ -49,13 +49,19 @@ export async function advance(db, config, owner, guard, run=queueControl) {
     guard(project);
     if (Date.now()>=expires || !db.prepare("SELECT 1 FROM atlas_batches WHERE project=? AND state='starting' AND expires=?").get(project,expires)) throw Error();
   };
-  let ok = false;
+  const started=Date.now();
+  let wait=0, ok=false;
   try {
     const result = await run(config,'next',project,check,{assignmentId});
+    if (Number.isFinite(result?.wait) && result.wait>0) wait=result.wait;
     ok = / · r-[a-f0-9]+ · получен отчёт исполнителя$/.test(result);
   } finally {
-    db.prepare(`UPDATE atlas_batches SET state=?,ids=? WHERE project=? AND state='starting' AND expires=?`)
-      .run(ok ? (rest.length ? 'ready':'done') : 'verify',ok ? JSON.stringify(rest):batch.ids,project,expires);
+    const end=Date.now();
+    const delay=wait || (ok ? Math.max(300000,Math.min(1800000,(end-started)/2)) : 3600000);
+    db.prepare('INSERT OR REPLACE INTO atlas_break(id,until_ms) VALUES(1,?)').run(end+delay);
+    db.prepare(`UPDATE atlas_batches SET state=?,ids=?,expires=? WHERE project=? AND state='starting' AND expires=?`)
+      .run(wait ? 'ready' : ok ? (rest.length ? 'ready':'done') : 'verify',
+        ok ? JSON.stringify(rest):batch.ids,end+delay+3600000,project,expires);
   }
 }
 

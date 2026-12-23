@@ -642,7 +642,7 @@ Codex CLI with ChatGPT sign-in, the installed roadctl helper and GLM Agent
 1.21.1 with its Coding Plan login. Keep the code, config, credentials and
 job store outside the assistant's writable workspace.
 
-Copy `index.mjs`, `autonomy.mjs`, `queue-control.mjs`, `trusted-merge.mjs`, `select-agent.mjs`, `rmj.mjs`, `openclaw.plugin.json`, `jobs.mjs`, `units.mjs`, `limits.mjs`,
+Copy `index.mjs`, `projects.mjs`, `l4.mjs`, `l4-merge.mjs`, `autonomy.mjs`, `queue-control.mjs`, `trusted-merge.mjs`, `select-agent.mjs`, `rmj.mjs`, `openclaw.plugin.json`, `jobs.mjs`, `units.mjs`, `limits.mjs`,
 `worker.mjs`, `runner.mjs`, `glm.mjs`, `edits.mjs`, `review.mjs`, `checkout.mjs`,
 `worktree.mjs`, `checks.mjs`, `development.mjs`, `parallel.mjs`, `explore.mjs`,
 `dsh.mjs`, `deepseek.mjs`, `accounting.mjs`, `visual.mjs`, `events.mjs`,
@@ -702,22 +702,45 @@ Identical requests from the same owner are deduplicated for ten minutes and
 while active. The model interprets natural language. Different wording may
 produce different jobs. Check status before retrying.
 
+Optional `projectDirectory` discovers immediate owner-owned Git repositories
+for direct assignments. Explicit entries take precedence. Use
+`excludedProjects` to omit names from discovery. Only enable discovery for
+a trusted directory. New repositories there also become available for
+analysis, edits and isolated development. No RMJ mandate is inherited.
+
 Use `atlas_task` with `action: "policy"` for local capabilities. On a managed
 project, `overview` reads the assignment list and `next` attempts a single
-unambiguous accepted assignment. `batch` records up to ten already authorized
-IDs for one hour, on explicit request. Each scheduler tick can dispatch one
+unambiguous accepted assignment. `batch` snapshots authorized IDs on explicit
+request. A ready batch expires after an hour of inactivity beyond its break.
+After each success Atlas waits half the elapsed time, between five and thirty
+minutes. Unknown outcomes stop the batch for reconciliation. An L4 board
+with `budget: adaptive` also checks supervised assignment history on disk
+and backs off for an hour after failure, without daily or weekly counts. Each scheduler tick can dispatch one
 via RMJ, which checks authority again. A crash before dispatch leaves ready
 work in SQLite. A crash during dispatch leaves starting work for inspection.
 On verify or an uncertain start, reconcile RMJ runs before cancelling the
 batch and requesting a new one. A mandate or board queue alone does not
 create these assignments. The regular RMJ supervisor remains independent.
 
+The owner can inspect `/atlas mandate PROJECT`. Only an authenticated owner
+command `/atlas mandate PROJECT approve HASH` can confirm that exact L4
+version through the plugin. The assistant's `mandate` action is read-only.
+After delegation under the current mandate, accept the fixed assignment
+before starting it. Changing the mandate, assignment or plan invalidates the
+old L4 basis. For managed projects `integrate` takes a card ID and requires
+a configured `mainRoot`, current rule acceptance, a clean reviewed revision
+and a single commit directly above local main. Never use it to promote an
+existing branch with unrelated history. No command grants a project-wide
+mandate merely by adding the project to the catalog.
+
 For optional local development merges a project must have `allowEdits`,
 `allowDevelop`, `trustedMerge` true and an exact `trustedBranch` such as
 `atlas/demo`. Use only a dedicated agent checkout. This applies to new direct
 develop jobs after tests and independent review, within ten minutes of
-review. Protected main/master, manual previews, managed projects and visual
-reviews stay manual. The plugin never pushes. Remove the setting to disable.
+review. Master, manual previews and visual changes stay manual. For
+unmanaged projects only, the separate installation setting `reviewedMain`
+opts eligible local main checkouts into reviewed development merges. Leave
+it off unless explicitly authorized. Project restrictions take precedence. The plugin never pushes. Remove the setting to disable.
 
 The owner can also use native chat commands.
 

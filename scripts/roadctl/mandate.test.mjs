@@ -388,6 +388,9 @@ test('P5.33 a8: lint refuses the key that would open external systems and unknow
   assert.match(problems({ merge: 'trunk' }), /merge must be one of branch, main/);
   assert.match(problems({ merge: 'main' }), /merge: main needs level L4/);
   assert.equal(problems({ level: 'L4', merge: 'main' }), '');
+  assert.equal(problems({ level: 'L4', budget: 'adaptive' }), '');
+  assert.match(problems({ level: 'L3', budget: 'adaptive' }), /budget needs/);
+  assert.match(problems({ level: 'L4', budget: 'adaptive, cards_per_day=1' }), /budget needs/);
   assert.match(problems({ extra: 'surprise: 1\n' }), /unknown key surprise/);
   assert.match(problems({ budget: 'cards_per_day=2' }), /budget needs cards_per_day=N and runs_per_week=N/);
   assert.match(problems({ budget: 'cards_per_day=0, runs_per_week=3' }), /budget: cards_per_day=0 is not/);

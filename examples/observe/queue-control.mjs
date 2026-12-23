@@ -25,8 +25,10 @@ async function snapshot(config, project) {
         !/^a-[0-9a-f]{32}$/.test(item.id) || item.accepted?.as !== item.executor) return false;
     const [card] = item.cards_current;
     const scope = /\bscope=([^\s,]+)/.exec(card?.approval)?.[1].split('+') ?? [];
+    const mandate = card?.l4_admitted === true && /^sha256-v1:[a-f0-9]{64}$/.test(card.recorded_mandate)
+      && card.recorded_mandate === card.approval;
     return card?.id === item.cards[0] && ['ready', 'doing'].includes(card.status) &&
-      scope.includes('implementation') && scope.includes('auto') && !card.claim && card.delegation?.state === 'open';
+      (mandate || (scope.includes('implementation') && scope.includes('auto'))) && !card.claim && card.delegation?.state === 'open';
   });
   return { paused, items, candidates };
 }
@@ -64,8 +66,10 @@ export async function queueControl(config, action, project, guard, { assignmentI
   }
   if (paused) return 'RMJ на паузе. Запуска не было.';
   const selected = assignmentId === undefined ? candidates : candidates.filter(item => item.id === assignmentId);
-  if (!selected.length) return 'Нет подходящего принятого поручения RMJ с разрешениями implementation и auto. Запуска не было.';
+  if (!selected.length) return 'Нет подходящего принятого поручения RMJ с разрешением на автозапуск или действующим L4. Запуска не было.';
   if (selected.length > 1) return 'Несколько поручений RMJ. Уточни назначение. Запуска не было.';
+  const wait = selected[0].cards_current[0].l4_wait_ms;
+  if (wait>0) return assignmentId ? {wait} : 'Адаптивный перерыв RMJ. Осталось минут: '+Math.ceil(wait/60000);
   const db = openJobs();
   try { return await startAssignment(db, config, project, selected[0].id, guard); }
   finally { db.close(); }

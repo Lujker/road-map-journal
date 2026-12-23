@@ -31,6 +31,17 @@ esac
   const write = items => writeFileSync(join(root, 'items'), JSON.stringify(items));
   const guard = () => {};
   const run = (action, project, options) => queueControl(config, action, project, guard, options);
+  const approval = 'sha256-v1:'+'f'.repeat(64);
+  const managed = {...card,approval,recorded_mandate:approval,l4_admitted:true};
+  write([{...item,cards_current:[managed]}]);
+  assert.deepEqual(await eligibleIds(config,'demo'),[id]);
+  write([{...item,cards_current:[{...managed,l4_wait_ms:4000}]}]);
+  assert.deepEqual(await run('next','demo',{assignmentId:id}),{wait:4000});
+  assert.match(await run('next','demo'),/перерыв/);
+  for (const denied of [{l4_admitted:false},{recorded_mandate:'different'}]) {
+    write([{...item,cards_current:[{...managed,...denied}]}]);
+    assert.deepEqual(await eligibleIds(config,'demo'),[]);
+  }
   write([item, { ...item, id: 'a-' + 'b'.repeat(32) }]);
   assert.match(await run('next', 'demo'), /Несколько/);
   await assert.rejects(run('pause', 'demo'));

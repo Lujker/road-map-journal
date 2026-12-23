@@ -1,9 +1,11 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { boardIdentity } from './run-store.mjs';
+import { boardIdentity, readRuns } from './run-store.mjs';
+import { reviewBoardIdentity } from './review-settings.mjs';
 import { acquireLock, stateDir } from './state.mjs';
 import { assignmentApproval, assignmentRuns, nextCriterion, resumeAssignment, runAdvice } from './resume.mjs';
+import { readMandate, admission } from './mandate.mjs';
 import { serveLiveness } from './serve.mjs';
 
 const validInstruction = (value) => value === undefined || (value && text(value.text) && text(value.source));
@@ -34,13 +36,53 @@ export function assignmentForRun(board, card, agent, now) {
     return matches.length === 1 ? matches[0].id : null;
   } catch { return null; }
 }
+// Bind the assignment to the authority and work that the executor accepted.
+// A later mandate, project change or narrower per-card approval cannot inherit it.
+function l4Basis(board, card, item, api) {
+  if (!card?.header.by_mandate || card.header.approved || card.header.blocked || !card.header.goal) return null;
+  const m = readMandate(board, api);
+  if (m?.level !== 'L4' || !m.approved?.by || !admission(board, card, m, 'work', api).ok ||
+      !card.log.some(entry => entry.text === 'approved by mandate ' + m.hash)) return null;
+  const info = api.delegationInfo(card);
+  if (!info.delegate || info.errors.length) return null;
+  const { state, ...delegation } = info.delegate;
+  const { id, kind, size, goal, depends_on, env, role, needs } = card.header;
+  const { outcome, executor, completion, by, instruction, instructions } = item;
+  return crypto.createHash('sha256').update(JSON.stringify([path.basename(board.project), m.hash,
+    id, kind, size, goal, depends_on, env, role, needs, outcome, executor, completion, by, instruction, instructions,
+    card.sections.Goal, card.sections.Plan, card.sections.Delegation, card.sections.Acceptance, delegation])).digest('hex');
+}
+
+export function l4Admitted(board, card, item, api) {
+  return !!item?.accepted?.l4_basis && item.cards.length === 1 && item.cards[0] === card?.header.id &&
+    item.accepted.l4_basis === l4Basis(board, card, item, api);
+}
+
+// Delay from the latest supervised assignment on this board, including across gateway restarts.
+export function adaptiveWait(board, env, now, runs = readRuns(env)) {
+  const identity = boardIdentity(reviewBoardIdentity(board.dir, env));
+  let until = now;
+  for (const run of runs.values()) {
+    if (run.kind !== 'task' || run.source !== 'supervisor' || run.board_id !== identity || run.project !== path.basename(board.project)) continue;
+    if (run.outcome === 'started') return 60000;
+    const finished = Date.parse(run.finished);
+    if (!Number.isFinite(finished)) continue;
+    // Half the work time, bounded between 5 and 30 minutes. Errors get one hour.
+    const pause = run.outcome === 'ok' ? Math.min(1800000, Math.max(300000, (run.duration_s ?? 0) * 500)) : 3600000;
+    until = Math.max(until, finished + pause);
+  }
+  return until - now;
+}
+
 function status(board, item, api, env) {
   const { runs, unresolved } = assignmentRuns(board, item, env);
   const cards = item.cards.map((id) => {
     const card = board.cards.find((c) => c.header.id === id);
     if (!card) return { id, missing: true };
     const { claim, delegate } = api.delegationInfo(card);
-    return { id, title: card.header.title, status: card.header.status, file: card.file, claim, delegation: delegate, criteria: card.criteria, handoff: card.sections.Handoff?.trim() ?? '', approval: assignmentApproval(board, card, api), recorded_mandate: card.header.by_mandate ?? null, evidence: card.sections.Evidence?.trim() ?? '', journal: card.log, reports: card.log.filter((entry) => /\bREPORT:/.test(entry.text)) };
+    const admitted = l4Admitted(board, card, item, api);
+    const wait = admitted && readMandate(board, api)?.budget.adaptive ? adaptiveWait(board, env, api.nowMs(env)) : 0;
+    return { id, title: card.header.title, status: card.header.status, file: card.file, claim, delegation: delegate, criteria: card.criteria, handoff: card.sections.Handoff?.trim() ?? '', approval: assignmentApproval(board, card, api), l4_admitted: admitted, l4_wait_ms: wait, recorded_mandate: card.header.by_mandate ?? null, evidence: card.sections.Evidence?.trim() ?? '', journal: card.log, reports: card.log.filter((entry) => /\bREPORT:/.test(entry.text)) };
   });
   let takeover = null;
   try { takeover = JSON.parse(fs.readFileSync(path.join(board.dir, 'takeover.json'), 'utf8')); } catch (e) { if (e.code !== 'ENOENT') takeover = { state: 'unreadable' }; }
@@ -131,6 +173,8 @@ async function command(ctx) {
     if (!item || flags.as !== item.executor) throw new Error('assignment not found or executor differs');
     if (!item.accepted) {
       item.accepted = { as: flags.as, at: new Date(api.nowMs(env)).toISOString() };
+      const basis = item.cards.length === 1 && l4Basis(current, current.cards.find(c => c.header.id === item.cards[0]), item, api);
+      if (basis) item.accepted.l4_basis = basis;
       const file = fileOf(current, item.id), tmp = `${file}.${process.pid}.tmp`;
       try { fs.writeFileSync(tmp, `${JSON.stringify(item)}\n`, { flag: 'wx', mode: 0o600 }); fs.renameSync(tmp, file); } finally { fs.rmSync(tmp, { force: true }); }
     }

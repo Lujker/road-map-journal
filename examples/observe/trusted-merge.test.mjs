@@ -8,20 +8,20 @@ import { draft, getJob, openJobs } from './jobs.mjs';
 import { work } from './worker.mjs';
 import { trustedMerge } from './trusted-merge.mjs';
 
-test('trusted merge consumes one authorized independent review on its exact agent branch', {
+for (const target of ['agent','main']) test('trusted merge consumes one authorized independent review on '+target, {
   skip: process.platform !== 'linux' || !existsSync('/usr/bin/bwrap'),
 }, async t => {
   const root = mkdtempSync(join(tmpdir(), 'atlas-merge-'));
   const db = openJobs(join(root, '.jobs'));
   t.after(() => { db.close(); rmSync(root, { recursive:true, force:true }); });
   const git = (...args) => execFileSync('/usr/bin/git', ['-c','user.name=Test','-c','user.email=test@example.invalid',...args], {cwd:root}).toString().trim();
-  git('init','-q','-b','agent');
+  git('init','-q','-b',target);
   writeFileSync(join(root,'note.md'), 'before\n');
   writeFileSync(join(root,'note.test.mjs'), "import {readFileSync} from 'node:fs'; if(readFileSync('note.md','utf8').trim()!=='after') throw Error();");
   git('add','note.md','note.test.mjs');
   git('commit','-qm','initial');
   const initial = git('rev-parse','HEAD');
-  const project = {root, allowEdits:true, allowDevelop:true, trustedBranch:'agent'};
+  const project = {root, allowEdits:true, allowDevelop:true, trustedBranch:target};
   const cfg = {projects:{demo:project}, directLaunch:true};
   const {ref} = draft(db,cfg,'owner',{project:'demo',mode:'develop',agent:'terra',task:'update',files:['note.md'],tests:['note.test.mjs']});
   const {id} = getJob(db,'owner',ref);
@@ -41,7 +41,16 @@ test('trusted merge consumes one authorized independent review on its exact agen
   delete project.rmjProfile;
   project.trustedBranch = 'other';
   assert.equal(await merge(), null);
-  project.trustedBranch = 'agent';
+  project.trustedBranch = target;
+  if (target==='main') {
+    assert.equal(await merge(),null);
+    cfg.reviewedMain=true;
+    assert.equal(await merge(),null);
+    project.reviewedMain=true;
+    assert.match(await merge(),/Локальный коммит/);
+    assert.equal(getJob(db,'owner',ref).state,'merged');
+    return;
+  }
   git('switch','-q','-c','main');
   assert.match(await merge(), /заблокировано/);
   const review = getJob(db, 'owner', ref);

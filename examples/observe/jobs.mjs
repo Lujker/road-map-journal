@@ -34,6 +34,7 @@ export function openJobs(dir = join(homedir(), '.local/state/rmj-atlas')) {
     CREATE TABLE IF NOT EXISTS direct_jobs(id TEXT PRIMARY KEY, merge_allowed INTEGER DEFAULT 0, fingerprint TEXT);
     CREATE TRIGGER IF NOT EXISTS remove_direct AFTER DELETE ON jobs BEGIN DELETE FROM direct_jobs WHERE id=old.id; END;
     CREATE TABLE IF NOT EXISTS atlas_stop(id INTEGER PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS atlas_break(id INTEGER PRIMARY KEY, until_ms INTEGER);
     CREATE TABLE IF NOT EXISTS atlas_batches(project TEXT PRIMARY KEY, owner TEXT, scope TEXT, ids TEXT, state TEXT, expires INTEGER);
     DROP INDEX IF EXISTS one_active;
     CREATE UNIQUE INDEX IF NOT EXISTS one_transfer ON jobs(parent) WHERE state <> 'draft';`);

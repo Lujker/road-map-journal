@@ -11,6 +11,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { FAKES_SKIP, installFakes, readCalls } from '../testkit/fakes.mjs';
 import { wallClock } from '../testkit/time.mjs';
 import { doctorJsonProblems } from '../testkit/doctor-schema.mjs';
+import { boardIdentity } from './run-store.mjs';
 import { validateConductor } from './launch.mjs';
 import { encodeExecutionContract, executionApprovalHash } from './portfolio.mjs';
 
@@ -138,17 +139,83 @@ test('run-now supports a model-free script routine without a provider probe', FA
   assert.equal(readCalls(r.log, 'claude').length, 0);
 }));
 
-function sharedCard(r, criteria = 'all') {
+function sharedCard(r, criteria = 'all', mandate = false) {
   assert.equal(spawnSync('git', ['init', '-q'], { cwd: r.ws }).status, 0);
   fs.writeFileSync(r.env.ROADCTL_REGISTRY, JSON.stringify({ version: 1, agents: { [ME]: { host: 'claude-code', roles: ['worker'] }, 'owner@local': { host: 'claude-code', roles: ['orchestrator'] } } }));
   const cardFile = path.join(r.board, 'cards', fs.readdirSync(path.join(r.board, 'cards')).find((x) => x.startsWith('W-1')));
   fs.writeFileSync(cardFile, fs.readFileSync(cardFile, 'utf8').replace('status: done', 'status: doing').replace('scope=implementation,', 'scope=implementation+auto,'));
+  if (mandate) {
+    const cfg = path.join(r.board, 'config.json');
+    fs.writeFileSync(cfg, JSON.stringify({ ...JSON.parse(fs.readFileSync(cfg)), requires: '0.8.0' }));
+    fs.writeFileSync(path.join(r.board, 'mandate.md'), `---
+mandate: 1
+level: L4
+kinds: fix
+max_size: S
+merge: main
+budget: adaptive
+---
+## Goals
+- G1 (priority 1): fixture
+`);
+    const { hash } = json(r.ok(['mandate', 'show', '--json', '--board', r.board]));
+    r.ok(['mandate', 'approve', '--hash', hash, '--by', 'Owner', '--board', r.board]);
+    fs.writeFileSync(cardFile, fs.readFileSync(cardFile, 'utf8').replace(/^approved:.*$/m,
+      'kind: fix\nsize: S\ngoal: G1').replace('## Acceptance', '## Plan\nEnvironment: test\nChecks: unit\nAllowed changes: fixture\nStop conditions: red\n\n## Acceptance'));
+  }
   r.ok(['delegate', CARD, '--criteria', criteria, '--to', ME, '--by', 'owner@local', '--board', r.board]);
   for (const args of [['config', 'user.name', 'Test'], ['config', 'user.email', 'test@invalid'], ['add', '.'], ['commit', '-qm', 'fixture']]) assert.equal(spawnSync('git', args, { cwd: r.ws }).status, 0);
   const remote = path.join(r.dir, 'remote.git');
   for (const args of [['init', '--bare', '-q', remote], ['remote', 'add', 'origin', remote], ['push', '-qu', 'origin', 'HEAD']]) assert.equal(spawnSync('git', args, { cwd: r.ws }).status, 0);
   return { cardFile, remote };
 }
+
+test('assignment start uses only the accepted live L4 delegation', FAKES_SKIP, withRig(r => {
+  const { cardFile } = sharedCard(r, 'a1', true);
+  const marker = path.join(r.dir, 'worker-input');
+  const stub = path.join(r.dir, 'worker.cjs');
+  fs.writeFileSync(stub, `const fs = require('fs');fs.writeFileSync(${JSON.stringify(marker)}, fs.readFileSync(0));
+    console.log(JSON.stringify({status:'reported',did:'fixture',evidence:[{id:'a1',text:'verified'}]}));`);
+  r.writeConductor({ version: 1, templates: { ['assignment:' + ME]: { argv: [process.execPath, stub] } },
+    profiles: { worker: { ...PROFILES.strong, assignmentReport: 'json' } } });
+  const input = path.join(r.dir, 'assignment.json');
+  fs.writeFileSync(input, JSON.stringify({ outcome: 'Export', executor: ME, completion: 'CSV', cards: [CARD] }));
+  const cli = (...args) => r.roadctl(['assignment', ...args, '--board', r.board]);
+  const { id } = json(cli('save', input, '--by', 'Owner'));
+  const start = () => r.roadctl(['assignment','start',id,'--profile','worker','--json','--board',r.board], { ROADCTL_UNATTENDED:'1' });
+  assert.equal(json(cli('accept',id,'--as',ME)).cards_current[0].l4_admitted, true);
+  const allowed = () => json(cli('list'))[0].cards_current[0].l4_admitted;
+  const file = path.join(r.board,'mandate.md');
+  for (const [target, change] of [[file, s=>s.replace('level: L4','level: L3')], [cardFile, s=>s.replace('Checks: unit','Checks: other')]]) {
+    const original = fs.readFileSync(target, 'utf8');
+    fs.writeFileSync(target, change(original));
+    assert.equal(allowed(),false);
+    fs.writeFileSync(target,original);
+  }
+  r.ok(['save','--board',r.board]);
+  const plan = fs.readFileSync(cardFile, 'utf8');
+  fs.writeFileSync(cardFile, plan.replace('Checks: unit', 'Checks: changed'));
+  r.ok(['save','--board',r.board]);
+  assert.match(start().stdout, /no longer approved/);
+  assert.equal(fs.existsSync(marker), false);
+  fs.writeFileSync(cardFile, plan);
+  r.ok(['save','--board',r.board]);
+  const ledger = path.join(r.state, 'runs.jsonl');
+  fs.mkdirSync(r.state, { recursive: true });
+  for (const [outcome, duration_s, wait] of [['ok', 1200, 600000], ['ok', 7200, 1800000], ['failed', 10, 3600000]]) {
+    const run = { run_id:'r-previous', kind:'task', id:'previous', board_id:boardIdentity(r.board), project:'my-app', source:'supervisor' };
+    fs.writeFileSync(ledger, [ { ...run, event:'begin', started:T }, { run_id:run.run_id, event:'end', outcome, duration_s, finished:T } ].map(x=>JSON.stringify(x)).join('\n')+'\n');
+    assert.equal(json(cli('list'))[0].cards_current[0].l4_wait_ms, wait);
+    assert.match(start().stdout, new RegExp('adaptive break: ' + wait));
+    assert.equal(fs.existsSync(marker), false);
+  }
+  fs.unlinkSync(ledger);
+  const result = start();
+  assert.equal(result.status,0,result.stderr+result.stdout);
+  assert.match(fs.readFileSync(marker,'utf8'), /L4 assignment: local implementation only/);
+  assert.equal(json(cli('list'))[0].cards_current[0].l4_wait_ms,300000);
+  assert.notEqual(start().status,0);
+}));
 
 test('assignment start checks ownership, takeover and one supervised start', FAKES_SKIP, withRig(r => {
   sharedCard(r, 'a1');

@@ -33,6 +33,10 @@ test('snapshot survives restart, consumes once and stops on unknown outcome',asy
   await Promise.all([step(),step()]);
   assert.deepEqual(calls,['one']);
   await step();
+  assert.deepEqual(calls,['one']);
+  assert.ok(db.prepare('SELECT until_ms FROM atlas_break').get().until_ms>Date.now()+290000);
+  db.exec('DELETE FROM atlas_break');
+  await step();
   await step();
   assert.deepEqual(calls,['one','two']);
   assert.equal(db.prepare('SELECT state FROM atlas_batches').get().state,'verify');
@@ -62,4 +66,16 @@ test('identical overlapping natural requests only dispatch once',async t=>{
   assert.equal(a.ref,b.ref);
   assert.equal(starts,1);
   assert.equal(db.prepare('SELECT agent FROM jobs').get().agent,'glm');
+});
+
+test('adaptive delay retains the full accepted queue without a task count cap',async t=>{
+  const db=openJobs(store(t));
+  t.after(()=>db.close());
+  const ids=Array.from({length:15},(_,i)=>String(i));
+  await planBatch(db,config,'a','demo',guard,async()=>ids);
+  await advance(db,config,'a',guard,async()=>({wait:60000}));
+  const row=db.prepare('SELECT state,ids FROM atlas_batches').get();
+  assert.equal(row.state,'ready');
+  assert.deepEqual(JSON.parse(row.ids),ids);
+  assert.ok(db.prepare('SELECT until_ms FROM atlas_break').get().until_ms>Date.now()+59000);
 });

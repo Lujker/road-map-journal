@@ -158,7 +158,8 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url) && /^[a-f0-9]{32}$/.test(process.argv[2])) {
-  const { projects } = JSON.parse(readFileSync(join(here, 'local.json'), 'utf8'));
+  const { discoverProjects } = await import('./projects.mjs');
+  const { projects } = discoverProjects(JSON.parse(readFileSync(join(here, 'local.json'), 'utf8')));
   const db = openJobs();
   try { await work(db, process.argv[2], projects); } finally { db.close(); }
 }

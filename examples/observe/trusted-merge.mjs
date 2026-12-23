@@ -10,7 +10,8 @@ export async function trustedMerge(db, config, owner, ref, guard) {
   if (project.trustedMerge !== true || Object.hasOwn(project, 'rmjProfile') ||
       !edit?.tests?.length || !edit.verdict || !edit.tree || edit.hash || edit.page || edit.screens ||
       !['terra','glm'].includes(job.agent) || !['terra','glm'].includes(edit.reviewer) ||
-      edit.reviewer === job.agent || !edit.branch || /^(main|master)$/i.test(edit.branch) ||
+      edit.reviewer === job.agent || !edit.branch || (/^main$/i.test(edit.branch) && !(edit.branch==='main' && config.reviewedMain===true && project.reviewedMain===true)) ||
+      /^master$/i.test(edit.branch) ||
       project.trustedBranch !== edit.branch) return null;
   const age = Date.now() - job.updated;
   if (age < 0 || age >= Math.min(600000, uptime() * 1000)) return null;

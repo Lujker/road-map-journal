@@ -1,0 +1,50 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { mergeReviewed } from './l4-merge.mjs';
+
+test('L4 accepts only one reviewed child on clean main without hooks', t => {
+  const root = mkdtempSync(join(tmpdir(), 'atlas-l4-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('/usr/bin/git', args, { cwd: root, stdio: 'pipe', encoding: 'utf8',
+    env: { PATH:'/usr/bin:/bin', GIT_CONFIG_GLOBAL:'/dev/null', GIT_CONFIG_NOSYSTEM:'1' } }).trim();
+  git('init', '-q', '-b', 'main');
+  git('config', 'user.name', 'Test');
+  git('config', 'user.email', 'test@example.invalid');
+  const file = join(root, 'note');
+  const commit = text => {
+    writeFileSync(file, text);
+    git('add', 'note');
+    git('commit', '-qm', text);
+    return git('rev-parse', 'HEAD');
+  };
+  const base = commit('base');
+  git('switch', '-qc', 'work');
+  const revision = commit('reviewed');
+  const extra = commit('extra');
+  const merge = (guard = () => {}) => mergeReviewed({ root, revision, guard });
+  git('switch', '--detach', base);
+  assert.throws(() => merge());
+  git('switch', '-qc', 'other');
+  assert.throws(() => merge());
+  git('switch', 'main');
+  assert.throws(() => mergeReviewed({ root, revision }));
+  assert.throws(() => mergeReviewed({ root, revision: extra, guard() {} }));
+  assert.throws(() => merge(() => false));
+  assert.throws(() => merge(async () => true));
+  assert.throws(() => merge(() => { throw Error('revoked'); }), /revoked/);
+  writeFileSync(file, 'dirty');
+  assert.throws(() => merge(), /Dirty/);
+  git('restore', 'note');
+  assert.throws(() => merge(() => { writeFileSync(join(root, 'unexpected'), 'untracked'); }), /Dirty/);
+  rmSync(join(root, 'unexpected'));
+  assert.equal(git('rev-parse', 'main'), base);
+  writeFileSync(join(root, '.git/hooks/post-merge'), '#!/bin/sh\ntouch .git/fired\n', { mode: 0o700 });
+  assert.equal(merge(), revision);
+  assert.equal(git('rev-parse', 'HEAD'), revision);
+  assert.equal(existsSync(join(root, '.git/fired')), false);
+  assert.throws(() => merge());
+});

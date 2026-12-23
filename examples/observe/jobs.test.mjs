@@ -91,7 +91,7 @@ test('stale active record reconciles without restart, handoff requires a fresh o
 
 test('isolated worker uses only approved inputs and reports quota exhaustion', { skip: process.platform !== 'linux' || !existsSync('/usr/bin/bwrap') }, async t => {
   const { db, root, cfg, prepare, run, confirm } = fixture(t);
-  for (const f of ['runner','jobs','select-agent','units','limits','worker','review','edits','checkout','worktree','checks','parallel','deepseek','dsh','development','accounting','events']) copyFileSync(new URL('./' + f + '.mjs', import.meta.url), join(root, f + '.mjs'));
+  for (const f of ['runner','jobs','projects','select-agent','units','limits','worker','review','edits','checkout','worktree','checks','parallel','deepseek','dsh','development','accounting','events']) copyFileSync(new URL('./' + f + '.mjs', import.meta.url), join(root, f + '.mjs'));
   writeFileSync(join(root,'local.json'), JSON.stringify(cfg));
   mkdirSync(join(root,'.local/bin'), { recursive: true });
   mkdirSync(join(root,'.codex'));

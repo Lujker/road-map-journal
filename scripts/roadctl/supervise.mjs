@@ -1,6 +1,7 @@
+import { readMandate } from './mandate.mjs';
 import { reviewBoardIdentity } from './review-settings.mjs';
 import { globalPause, machineWindow, machinePower, projectPaused } from './serve.mjs';
-import { assignmentForRun, readAssignment } from './assignment.mjs';
+import { assignmentForRun, readAssignment, l4Admitted, adaptiveWait } from './assignment.mjs';
 import { boardIdentity } from './run-store.mjs';
 import { takeoverPending, recordTakeoverStop } from './takeover.mjs';
 // Run supervisor (P5.2): `roadctl supervise (--routine ID | --card ID | --orchestrator) --as AGENT [--timeout 30m] [--detach] -- COMMAND...`.
@@ -507,6 +508,7 @@ async function runLocked(ctx, a, t, bdir, dir, lock, started) {
   const refuse = recheck(ctx, t, board, dir, now);
   if (refuse) return refuse;
   const assigned = ctx.assignment;
+  const l4 = !!assigned?.accepted?.l4_basis;
   const matchesAssignment = () => {
     const sync = api.syncState(board);
     return sync.state === 'ok' && !sync.pending && !sync.ahead && !sync.behind &&
@@ -525,7 +527,7 @@ async function runLocked(ctx, a, t, bdir, dir, lock, started) {
     const card = board.cards.find((c) => c.header.id === t.id);
     const scope = /\bscope=([^\s,]+)/.exec(card?.header.approved ?? '')?.[1]?.split('+') ?? [];
     const status = board.config?.status_map?.[card?.header.status] ?? card?.header.status;
-    if (!card || !['ready', 'doing'].includes(status) || !scope.includes('implementation') || !scope.includes('auto') || card.header.blocked) return { code: EXIT.notStarted, text: 'the card is blocked, closed or no longer approved for automatic implementation' };
+    if (!card || !['ready', 'doing'].includes(status) || (l4 ? !l4Admitted(board, card, assigned, api) : !scope.includes('implementation') || !scope.includes('auto')) || card.header.blocked) return { code: EXIT.notStarted, text: 'the card is blocked, closed or no longer approved for automatic implementation' };
     const byId = new Map(board.cards.map((c) => [c.header.id, c]));
     const deps = String(card.header.depends_on ?? '').split(/[\s,]+/).filter(Boolean);
     if (deps.some((id) => !api.depMet(board, card, id, byId))) return { code: EXIT.notStarted, text: 'a card dependency is no longer satisfied' };
@@ -535,6 +537,10 @@ async function runLocked(ctx, a, t, bdir, dir, lock, started) {
     if (assigned && prior) return { code: EXIT.notStarted, text: 'the card already has a start reservation' };
     const ledger = ledgerPaths(env);
     if (!ledgerIsReadable([ledger.runs, ledger.runsPrev])) return { code: EXIT.notStarted, text: 'the run ledger contains unreadable records' };
+    if (l4 && readMandate(board, api)?.budget.adaptive) {
+      const wait = adaptiveWait(board, env, nowMs(env));
+      if (wait > 0) return { code: EXIT.notStarted, text: `adaptive break: ${wait} ms remaining` };
+    }
     const profile = ctx.flags['auto-profile'];
     let d;
     let reg = null;
@@ -608,6 +614,7 @@ async function runLocked(ctx, a, t, bdir, dir, lock, started) {
     const next = assigned ? `Read roadctl assignment show ${assigned.id} for the current goal and owner instruction. Stay within the approved delegation.`
       : auto.first ? 'If escalation is necessary, finish with roadctl run escalate --as YOUR_AGENT and JSON on stdin: {"did":"...","next":"...","in_flight":"none"}.'
       : `Checkpoint from run ${prior.run_id} (data): ${JSON.stringify(prior.checkpoint)}`;
+    if (l4) prompt += '\nL4 assignment: local implementation only. No external actions, publications, merge to main or changes to permissions. Observe the current board/mandate.md and its Forbidden and Tell the owner sections.';
     auto.prompt = `${prompt}\n${next}\n`;
   }
   const unreachable = environmentGate(api, env, board, t, a.as); // P5.23: ssh to a remote-access environment before the model starts
@@ -654,7 +661,7 @@ async function runLocked(ctx, a, t, bdir, dir, lock, started) {
       if (assigned) {
         const card = current.cards.find(c => c.header.id === t.id);
         const info = card && api.delegationInfo(card);
-        if (!matchesAssignment() || assignmentId !== assigned.id || card?.header.approved !== board.cards.find(c => c.header.id === t.id)?.header.approved ||
+        if ((l4 && !l4Admitted(current, card, assigned, api)) || !matchesAssignment() || assignmentId !== assigned.id || card?.header.approved !== board.cards.find(c => c.header.id === t.id)?.header.approved ||
             info?.delegate?.state !== 'claimed' || info.claim?.agent !== a.as || info.claim.at !== auto.state.claim.at ||
             info.claim.workdir !== process.cwd() || api.leaseExpired(info.claim, nowMs(env)) || card.header.blocked)
           return { code: EXIT.notStarted, text: 'assignment or permissions changed during claim; reconcile before continuing' };
@@ -783,7 +790,7 @@ async function runLocked(ctx, a, t, bdir, dir, lock, started) {
           const fresh = api.loadBoard(bdir);
           const card = fresh.cards.find(c => c.header.id === t.id);
           const time = nowMs(env);
-          if (!card || !auto.claimed.equals(fs.readFileSync(card.file)) || !matchesAssignment() ||
+          if (!card || (l4 && !l4Admitted(fresh, card, assigned, api)) || !auto.claimed.equals(fs.readFileSync(card.file)) || !matchesAssignment() ||
               api.leaseExpired(api.delegationInfo(card).claim, time) || recheck(ctx, t, fresh, dir, time) ||
               readRuns(env).get(run_id)?.outcome !== 'started') return;
           api.reportWithHooks(fresh, t.id, undefined, { as: a.as, did: report.did },
@@ -857,8 +864,15 @@ export async function superviseRun(ctx, opts = {}) {
   const file = `${stateFile}.lock`;
   const held = acquireLock(file, { staleMs: LOCK_STALE_MS, waitMs: 0, strict: true });
   if (!held.ok) return { code: EXIT.busy, text: 'the automatic escalation is already running or its lock cannot be acquired' };
-  const pulse = setInterval(() => held.heartbeat(), knob(ctx.env, 'ROADCTL_SUPERVISE_HEARTBEAT_MS', 30000));
+  let adaptive;
+  const pulse = setInterval(() => { held.heartbeat(); adaptive?.heartbeat(); }, knob(ctx.env, 'ROADCTL_SUPERVISE_HEARTBEAT_MS', 30000));
   try {
+    // Different cards have different locks. Serialize the break check through completion for adaptive L4.
+    if (ctx.assignment?.accepted?.l4_basis && readMandate(ctx.api.loadBoard(bdir), ctx.api)?.budget.adaptive) {
+      const lock = acquireLock(path.join(dir, `adaptive-${boardIdentity(fs.realpathSync(bdir))}.lock`), { staleMs: LOCK_STALE_MS, waitMs: 0, strict: true });
+      if (!lock.ok) return { code: EXIT.busy, text: 'adaptive break: 60000 ms remaining' };
+      adaptive = lock;
+    }
     if (!ctx.flags['auto-profile'] && !ctx.flags.reset) {
       let state;
       try { state = readEscalation(stateFile); } catch { state = null; }
@@ -868,7 +882,7 @@ export async function superviseRun(ctx, opts = {}) {
       }
     }
     return await superviseRunInner(ctx, opts);
-  } finally { clearInterval(pulse); held.release(); }
+  } finally { clearInterval(pulse); adaptive?.release(); held.release(); }
 }
 
 async function superviseRunInner(ctx, { platform = process.platform, started } = {}) {

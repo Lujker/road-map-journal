@@ -8,7 +8,7 @@
 //   kinds: fix, docs, tests           fix feature docs tests refactor research
 //   max_size: M                       S M L (the card's `size`)
 //   merge: branch                     branch | main (main needs L4)
-//   budget: cards_per_day=2, runs_per_week=10
+//   budget: cards_per_day=2, runs_per_week=10     or adaptive at L4 (supervised assignment breaks)
 //   plan_max_cards: 5                 optional (0.11.0, P5.34): the most cards one plan may propose; `roadctl plan check` reads it
 //   approved: Owner, 2026-11-16       written by `roadctl mandate approve`, with approved_hash
 //   ---
@@ -78,13 +78,13 @@ export function readMandate(board, api) {
   if (gated && header.max_size === undefined) problems.push('max_size is required at L3 and L4');
   if (header.merge !== undefined && !MERGES.includes(header.merge)) problems.push(`merge must be one of ${MERGES.join(', ')}`);
   if (header.merge === 'main' && level !== 'L4') problems.push('merge: main needs level L4');
-  const budget = {};
-  for (const part of (header.budget ?? '').split(',').map((x) => x.trim()).filter(Boolean)) {
+  const budget = level === 'L4' && header.budget === 'adaptive' ? { adaptive: true } : {};
+  for (const part of budget.adaptive ? [] : (header.budget ?? '').split(',').map((x) => x.trim()).filter(Boolean)) {
     const b = part.match(/^(cards_per_day|runs_per_week)=(\d+)$/);
     if (!b || Number(b[2]) < 1) problems.push(`budget: ${clean(part, 30)} is not cards_per_day=N or runs_per_week=N (N at least 1)`);
     else budget[b[1]] = Number(b[2]);
   }
-  if (gated && !(budget.cards_per_day && budget.runs_per_week)) problems.push('budget needs cards_per_day=N and runs_per_week=N at L3 and L4');
+  if (gated && !budget.adaptive && !(budget.cards_per_day && budget.runs_per_week)) problems.push('budget needs cards_per_day=N and runs_per_week=N at L3 and L4, or adaptive at L4');
   if (header.plan_max_cards !== undefined && !/^[1-9]\d{0,3}$/.test(header.plan_max_cards)) problems.push('plan_max_cards must be a whole number of at least 1 (the card limit of one plan, P5.34)');
   const goals = [];
   for (const line of (sections.Goals ?? '').split('\n')) {
@@ -260,7 +260,7 @@ export default {
       hidden: true, // the overview is at its 70-line cap; `roadctl help mandate`, `roadctl help autonomy` and docs/roadctl.md name it
       effect: 'write',
       summary: 'the project mandate: show it, check it, approve it (owner only)',
-      purpose: 'One file, board/mandate.md, holds the limits inside which an agent takes ready cards without approve, auto and the queue: level (L1 routines, L2 cards approved one by one, L3 mandate in the agent\'s branch, L4 also merge to main), kinds, max_size, merge, budget, Goals, Forbidden, Tell the owner. show and check read: level, limits, hash, approved / changed after approval / not approved, what tick would START now and why each other ready card is not admitted (check exits 1 when the mandate changed after approval or is malformed). approve is the owner\'s command: it records approved and approved_hash (the content hash of the whole file, Goals included; an edit takes the approval away) and refuses in an unattended run (ROADCTL_UNATTENDED or ROADCTL_RUN_ID), without --by, and when --hash is not the hash of the file now. Nothing is autonomous until the owner approved the mandate; the limits are an agreement checked at START, delegate and lint, not a sandbox.',
+      purpose: 'One file, board/mandate.md, holds the limits inside which an agent takes ready cards without approve, auto and the queue: level (L1 routines, L2 cards approved one by one, L3 mandate in the agent\'s branch, L4 also merge to main), kinds, max_size, merge, budget (counts, or adaptive at L4 for breaks between supervised assignments), Goals, Forbidden, Tell the owner. show and check read: level, limits, hash, approved / changed after approval / not approved, what tick would START now and why each other ready card is not admitted (check exits 1 when the mandate changed after approval or is malformed). approve is the owner\'s command: it records approved and approved_hash (the content hash of the whole file, Goals included; an edit takes the approval away) and refuses in an unattended run (ROADCTL_UNATTENDED or ROADCTL_RUN_ID), without --by, and when --hash is not the hash of the file now. Nothing is autonomous until the owner approved the mandate; the limits are an agreement checked at START, delegate and lint, not a sandbox.',
       usage: ['roadctl mandate [show|check] [--json]', 'roadctl mandate approve --by NAME [--hash H]'],
       flags: [['--json', 'show, check: machine-readable output'], ['--by NAME', 'approve: the owner who approves'], ['--hash H', 'approve: the hash you were shown; a different hash refuses']],
       examples: ['roadctl mandate show', 'roadctl mandate check --json', 'roadctl mandate approve --by Owner --hash sha256-v1:...'],
