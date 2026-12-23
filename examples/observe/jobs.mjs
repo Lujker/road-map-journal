@@ -1,3 +1,4 @@
+import { dependencyWarnings } from './checks.mjs';
 import { selectAgent } from './select-agent.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomBytes } from 'node:crypto';
@@ -97,13 +98,14 @@ export async function preflight(db,config,args,guard,budget=quota) {
   const {project,agent,task,files,edit,revision,truncated,reviewer} = inspect(config,selected);
   const enough = await check(agent) && (!reviewer || await check(reviewer));
   const reason = enough ? capacityReason(db,{project,task,files:JSON.stringify(files),edit},config.projects) : 'quota';
-  return {ready:!reason,reason,canQueue:reason==='busy' && !edit,agent,model:models[agent],reviewer,revision,truncated};
+  const warnings = args.tests ? dependencyWarnings(config.projects[project].root,revision,args.tests) : [];
+  return {ready:!reason,reason,warnings,canQueue:reason==='busy' && !edit,agent,model:models[agent],reviewer,revision,truncated};
 }
 
 export function draft(db, config, owner, args, parent = null) {
   const {project,agent,task,files,mode,create,tests,page,sources,reviewer,revision,branch,truncated,edit} = inspect(config,args,parent);
   const now = Date.now();
-  db.prepare("DELETE FROM jobs WHERE (state='draft' AND created<?) OR (state NOT IN ('starting','running') AND updated<?)")
+  db.prepare("DELETE FROM jobs WHERE (state='draft' AND created<?) OR (state NOT IN ('starting','running','review','applying','verify') AND updated<?)")
     .run(now - ttl, now - 7 * 86400000);
   if (db.prepare("SELECT count(*) AS n FROM jobs WHERE state='draft' AND owner=?").get(owner).n >= 10) throw Error();
   const id = random(16);
@@ -380,6 +382,28 @@ export async function resumeQueued(db,config,owner,guard,manage=unit,budget=quot
   const state = reserveOrQueue(db,job,null,Date.now(),lifetime(),config.projects);
   if (state==='starting') await manage('start',job.id,()=>guard(job.project));
   else if (state!=='queued') block('Истёк срок или пересекаются файлы.');
+}
+
+// Recover only the channel owner's task and its lineage. Never include a nonce, raw model output or filesystem root.
+export function recoverJob(db,config,owner,{project,ref}) {
+  const job = getJob(db,owner,ref);
+  if (!job || job.project!==project || !Object.hasOwn(config.projects,project)) throw Error();
+  const edit = job.edit && JSON.parse(job.edit);
+  if (edit && config.projects[project].root!==edit.root) throw Error();
+  const parent = db.prepare('SELECT ref FROM jobs WHERE id=? AND owner=? AND project=?').get(job.parent,owner,project);
+  const successor = db.prepare("SELECT ref,state FROM jobs WHERE parent=? AND owner=? AND project=? AND state<>'draft'").get(job.id,owner,project);
+  const calls = db.prepare('SELECT role,model,result,duration FROM calls WHERE job=? AND owner=? ORDER BY id DESC LIMIT 10').all(job.id,owner);
+  const available = !!(edit?.candidate || edit?.answer || edit?.resume);
+  const recheck = available && !successor && !job.parent && edit.tests?.length>0 &&
+    ['failed','blocked','limit','interrupted'].includes(job.state) && !job.result.startsWith('Ревью отклонило') &&
+    ['terra','glm'].includes(job.agent) && !!db.prepare('SELECT 1 FROM direct_jobs WHERE id=?').get(job.id);
+  return {ref,project,task:job.task,state:job.state,agent:job.agent,revision:job.revision,mode:modeOf(edit),
+    files:JSON.parse(job.files),create:edit?.create,context:edit?.context,tests:edit?.tests,reviewer:edit?.reviewer,
+    parent:parent?.ref,successor,calls,available,recheck,commit:edit?.commit,reviewErrors:edit?.reviewErrors,
+    warnings:edit?.tests ? dependencyWarnings(edit.root,job.revision,edit.tests) : [],
+    next:successor ? 'inspect_successor' : job.state==='review' ? 'owner_review' :
+      ['starting','running','queued','applying','verify','interrupted'].includes(job.state) ? 'verify_status' :
+      available ? 'inspect_candidate' : 'status'};
 }
 
 // Recheck the stored proposal against precisely the original inputs. No caller-supplied patch or model.

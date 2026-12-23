@@ -1,13 +1,34 @@
 import { spawn } from 'node:child_process';
 import { closeSync, existsSync, lstatSync, mkdtempSync, openSync, realpathSync, rmSync } from 'node:fs';
 import { isAbsolute as absolute, join } from 'node:path';
-import { validPath } from './checkout.mjs';
+import { gitFor, validPath } from './checkout.mjs';
 
 const error = () => Error('Checks failed');
 const timeout = 60000;
 
 export const validTest = file => validPath(file) && !file.startsWith('-') &&
   (/\.test\.(?:mjs|js|cjs)$/.test(file) || /(?:^|\/)test_[\w.-]*\.py$/.test(file) || /_test\.py$/.test(file));
+
+// These are hints about the sandbox, not evidence that a test will fail.
+export function dependencyWarnings(root, revision, tests) {
+  if (!absolute(root) || !/^[a-f0-9]{40,64}$/.test(revision) ||
+      !Array.isArray(tests) || tests.length > 4 || !tests.every(validTest)) throw error();
+  const git = gitFor(root), warnings = new Set();
+  for (const file of tests) {
+    let source;
+    try { source = git('cat-file','blob',revision+':'+file).toString('utf8'); }
+    catch { continue; }
+    if (file.endsWith('.py')) {
+      if (/^\s*(?:from\s+telethon(?:\.|\s)|import\s+telethon(?:\.|\s|$))/m.test(source))
+        warnings.add('python-telethon-unavailable');
+      if (/^\s*(?:from\s+pytest(?:\.|\s)|import\s+pytest(?:\.|\s|$))|\btmp_path\b/m.test(source))
+        warnings.add('python-pytest-unavailable');
+    } else if (/['"]\.\.\/road-map-journal-p7\.2['"]/.test(source)) {
+      warnings.add('external-rmj-checkout-unavailable');
+    }
+  }
+  return [...warnings];
+}
 
 // Running a Python file directly can exit successfully without collecting any tests.
 const unittest = `

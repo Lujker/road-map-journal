@@ -17,7 +17,7 @@ export function capacityReason(db, job, projects) {
     return !a || !b || a === b;
   };
   const pending = db.prepare("SELECT * FROM jobs WHERE state IN ('review','applying','verify')").all();
-  if (pending.some(other => sameProject(other) && conflict(job, other))) return 'conflict';
+  if (pending.some(other => (job.edit || other.state!=='review') && sameProject(other) && conflict(job, other))) return 'conflict';
   const develop = job.edit && Array.isArray(JSON.parse(job.edit).tests);
   let busy = active.length >= 2;
   for (const other of active) {

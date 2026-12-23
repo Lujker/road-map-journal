@@ -1,4 +1,5 @@
 // Stage a replacement in a private directory outside the loaded plugin. Never edit OpenClaw or start a worker.
+import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { constants, copyFileSync, existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -86,7 +87,9 @@ function stage([source, project, profile, action, ...rest]) {
       copyFileSync(join(import.meta.dirname, '../examples/observe', name), join(candidate, name), constants.COPYFILE_EXCL);
     writeFileSync(join(candidate, 'local.json'), JSON.stringify(config, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
     const { id, version } = JSON.parse(readFileSync(join(candidate, 'openclaw.plugin.json')));
-    const manifest = { name: id, version, private: true, type: 'module', openclaw: { extensions: ['./index.mjs'] } };
+    const atlasSources = Object.fromEntries(bundle.filter(f=>f.endsWith('.mjs')).map(f=>
+      [f,createHash('sha256').update(readFileSync(join(candidate,f))).digest('hex')]));
+    const manifest = { name: id, version, atlasSources, private: true, type: 'module', openclaw: { extensions: ['./index.mjs'] } };
     try {
       const git = (...args) => execFileSync('git',args,{cwd:import.meta.dirname,encoding:'utf8',stdio:['ignore','pipe','ignore']}).trim();
       if (!git('status','--porcelain','--','../examples/observe')) manifest.atlasRevision=git('rev-parse','HEAD');

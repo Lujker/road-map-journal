@@ -29,6 +29,12 @@ test('pinned ACP session runs offline without tools, notices, reasoning or crede
         assert.equal(String(url), 'https://api.z.ai/api/coding/paas/v4/chat/completions');
         assert.equal(opts.model, 'glm-5.3-flash');
         assert.ok(!('tools' in opts) && !('tool_choice' in opts));
+        if (scenario === 'review') {
+          assert.equal(opts.messages.length,2);
+          assert.equal(opts.messages[0].role,'system');
+          assert.match(opts.messages[0].content,/ONLY one JSON/);
+          assert.deepEqual(opts.messages[1],{role:'user',content:'Check this text'});
+        }
         if (scenario === 'limit') return Response.json({error:{message:'sensitive'}}, {status:429, headers:{'x-should-retry':'false'}});
         const model = scenario === 'mismatch' ? 'wrong' : opts.model;
         const tool = scenario === 'tool';
@@ -40,17 +46,17 @@ test('pinned ACP session runs offline without tools, notices, reasoning or crede
         return new Response(frames.map(choice => 'data: '+JSON.stringify({model,choices:[choice]})+'\\n\\n').join('')+'data: [DONE]\\n\\n',
           {headers:{'content-type':'text/event-stream'}});
       };
-      for (const [name, expected] of [['normal','completed'], ['limit','limit'], ['tool','failed'], ['mismatch','failed'], ['wrong','failed']]) {
+      for (const [name, expected] of [['normal','completed'], ['review','completed'], ['limit','limit'], ['tool','failed'], ['mismatch','failed'], ['wrong','failed']]) {
         scenario = name;
         if (name === 'wrong') process.env.ACP_GLM_MODEL = 'glm-5.4';
         const progress = [];
-        const r = await runGlm({cwd:'/work', prompt:'Check this text', onProgress:t=>progress.push(t)});
+        const r = await runGlm({cwd:'/work', prompt:'Check this text', review:name==='review', onProgress:t=>progress.push(t)});
         assert.equal(r.state, expected, name);
-        assert.equal(r.text, name === 'normal' ? 'part two' : '');
+        assert.equal(r.text, expected === 'completed' ? 'part two' : '');
         assert.doesNotMatch(JSON.stringify(progress), /sensitive|private|web_search/);
         if (name === 'normal') assert.equal(progress.at(-1), r.text);
       }
-      assert.equal(calls, 4);
+      assert.equal(calls, 5);
     `,
   });
   assert.equal(check.status, 0, check.stderr || check.error?.message);

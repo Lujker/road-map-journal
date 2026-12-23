@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { registerWake, startAssignment, wake } from './rmj.mjs';
 import plugin, { ownerKey } from './index.mjs';
-import { savedWork, command, draft, launch, preflight, resumeQueued, getJob, openJobs, status } from './jobs.mjs';
+import { recoverJob, savedWork, command, draft, launch, preflight, resumeQueued, getJob, openJobs, status } from './jobs.mjs';
 
 const task = { project: 'test', agent: 'terra', task: 'Check changes' };
 function fixture(t) {
@@ -636,9 +636,27 @@ test('owner access and saved proposal recheck stay scoped and single-use', {skip
   const run=(action,owner='owner')=>savedWork(db,cfg,owner,{action,project:'test',ref:initial.ref},guard,manage,budget);
   await assert.rejects(run('candidate','other'));
   assert.match((await run('candidate')).diff,/\+after/);
-  assert.equal((await run('recheck')).state,'review');
+  const restore=owner=>recoverJob(db,cfg,owner,{project:'test',ref:initial.ref});
+  assert.throws(()=>restore('other'));
+  assert.equal(restore('owner').recheck,true);
+  assert.deepEqual(restore('owner').reviewErrors,['REVIEW_FORMAT','REVIEW_FORMAT']);
+  const child=await run('recheck');
+  assert.equal(child.state,'review');
+  assert.equal(restore('owner').successor.ref,child.ref);
+  assert.equal(restore('owner').recheck,false);
+  assert.equal(recoverJob(db,cfg,'owner',{project:'test',ref:child.ref}).parent,initial.ref);
   assert.ok((await run('recheck')).duplicate);
   assert.deepEqual(seen,['terra','glm','glm','glm']);
   git('commit','--allow-empty','-qm','changed');
   await assert.rejects(run('recheck'));
+});
+
+test('draft cleanup keeps pending decisions and uncertain writes', t=>{
+  const {db,prepare}=fixture(t);
+  for (const state of ['review','applying','verify','completed']) {
+    const ref=prepare();
+    db.prepare('UPDATE jobs SET state=?,updated=0 WHERE ref=?').run(state,ref);
+  }
+  prepare();
+  assert.deepEqual(db.prepare('SELECT state FROM jobs WHERE updated=0 ORDER BY state').all().map(row=>row.state),['applying','review','verify']);
 });

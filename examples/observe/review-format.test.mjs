@@ -8,3 +8,11 @@ test('review accepts only complete JSON including fenced JSON', () => {
     assert.throws(() => verdict(text));
 });
 test('duplicate verdict keys cannot override rejection',()=>assert.throws(()=>verdict('{"approve":false,"approve":true,"reason":"ok"}')));
+
+test('invalid review diagnostics never include the response', () => {
+  for (const [input,code] of [['','REVIEW_EMPTY'],['x'.repeat(2401),'REVIEW_TOO_LONG'],
+    ['{"approve":true','REVIEW_INCOMPLETE'],['secret text','REVIEW_FORMAT'],
+    ['{"approve":true,"reason":""}','REVIEW_SCHEMA']]) {
+    assert.throws(() => verdict(input), error => error.code === code && error.message === code);
+  }
+});

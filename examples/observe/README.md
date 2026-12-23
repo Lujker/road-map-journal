@@ -709,6 +709,16 @@ a trusted directory. New repositories there also become available for
 analysis, edits and isolated development. No RMJ mandate is inherited.
 
 Use `/atlas policy` or `atlas_task` with `action: "policy"` for local capabilities.
+Use `controller` to list the installed plugin modules, then specify `module`
+and `offset` to read pages checked against the staged SHA-256 manifest.
+Only shipped JavaScript modules that pass the sensitive-content filter are
+readable. This grants no repository writes or assignment approvals.
+Use `recover` with project and ref to restore the task, files, tests, calls,
+review error codes and successor after changing chat sessions. Check the
+successor before retrying. Pending reviews and unresolved writes survive
+routine job cleanup. Preflight and recovery include advisory warnings for
+known dependency mismatches, without executing project code.
+
 Use `preflight` with the launch fields to check subscription availability, scope,
 revision, excerpts and capacity without creating a job. Direct analysis can use two
 slots. A third analysis waits for up to ten minutes from submission. Cancel with
@@ -845,7 +855,7 @@ the first request. For extra context, list up to eight other tracked files in
 against that list. Each returns up to 6,000 characters, also visible to the
 reviewer. The developer may submit one corrected proposal after a failed test.
 The controller names the failed test and withholds its output. The total limit
-is four developer requests and one independent review. Tests can read the entire committed checkout and run
+is four developer requests and one independent review, plus at most one retry of a malformed direct review. Tests can read the entire committed checkout and run
 in a separate Bubblewrap sandbox without network, provider login, Git metadata
 or access to the owner's home. Use trusted projects. Test output stays out of
 the chat and model prompts. Missing dependencies, failed checks, an unavailable
@@ -866,7 +876,9 @@ inspect the checkout before doing anything else. An uncertain application is
 never replayed automatically. A hard kill or power loss can leave a temporary
 worktree registered. Inspect `git worktree list` before cleaning up.
 
-Analysis and edit jobs run exclusively. Up to two develop jobs may run when
+Two analyses can share capacity. Analysis reads committed files even when
+a proposal for those files is awaiting review. Applying and uncertain writes
+still reserve overlapping files. Edit jobs run exclusively. Up to two develop jobs may run when
 neither writes an input or target of the other. Pending reviews reserve their
 targets. If a sibling commit advances the branch, use `/atlas refresh ID` to
 preview a new test and review run for the same edits. It requires unchanged

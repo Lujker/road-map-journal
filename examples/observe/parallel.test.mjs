@@ -36,6 +36,10 @@ test('reservation is atomic, bounded, and respects writes, reads and pending rev
   assert.equal(start(analysis), false);
   db.exec("UPDATE jobs SET state='review' WHERE id='4'");
   assert.equal(start(writer), false);
+  const readOnly = add('8','alias',['four.js'],null);
+  assert.equal(capacityReason(db,readOnly,projects),null);
+  db.exec("UPDATE jobs SET state='applying' WHERE id='4'");
+  assert.equal(capacityReason(db,readOnly,projects),'conflict');
   assert.equal(start(c), true);
   db.exec("UPDATE jobs SET state='completed' WHERE id='3'");
   assert.equal(start(analysis), true);

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { runChecks, validTest } from './checks.mjs';
+import { dependencyWarnings, runChecks, validTest } from './checks.mjs';
 
 const fail = /^Error: Checks failed$/u;
 const capable = spawnSync('/usr/bin/bwrap', ['--unshare-all', '--die-with-parent', '--dev', '/dev', '--proc', '/proc',
@@ -108,4 +108,15 @@ test('missing dependency reports only a fixed classification', {skip:skip || !py
   const dir=worktree(t,{'test_import.py':'import missing_private_identifier\n'});
   await assert.rejects(runChecks(dir,['test_import.py']), error=>
     error.reason==='dependency' && !JSON.stringify(error).includes('missing_private_identifier'));
+});
+
+test('dependency warnings inspect committed tests and use fixed codes', t => {
+  const dir=worktree(t,{'test_import.py':'from telethon.tl.types import User\ndef test_one(tmp_path): pass\n',
+    'run.test.mjs':"const path = '../road-map-journal-p7.2';",
+    'plain.test.mjs':"import test from 'node:test';"});
+  const repo=dirname(dir)+'/repo';
+  const revision=execFileSync('git',['rev-parse','HEAD'],{cwd:repo,encoding:'utf8'}).trim();
+  assert.deepEqual(dependencyWarnings(repo,revision,['test_import.py','run.test.mjs','plain.test.mjs']),
+    ['python-telethon-unavailable','python-pytest-unavailable','external-rmj-checkout-unavailable']);
+  assert.deepEqual(dependencyWarnings(repo,revision,['plain.test.mjs']),[]);
 });

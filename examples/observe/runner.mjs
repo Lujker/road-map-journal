@@ -42,5 +42,5 @@ const onProgress = text => {
 };
 const result = process.argv[2] === 'terra' ? await terra(prompt)
   : process.argv[2] !== 'glm' ? await (await import('./dsh.mjs')).runDsh(process.argv[2], prompt)
-  : await (await import('./glm.mjs')).runGlm({ cwd: '/work', prompt, onProgress });
+  : await (await import('./glm.mjs')).runGlm({ cwd: '/work', prompt, onProgress, review:process.argv[3]==='review' });
 send(result.text, result.state, result.usage);
