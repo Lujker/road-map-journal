@@ -1,0 +1,10 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { verdict } from './worker.mjs';
+
+test('review accepts only complete JSON including fenced JSON', () => {
+  assert.deepEqual(verdict('```json\n{"approve":true,"reason":"tests checked"}\n```'), {approve:true,reason:'tests checked'});
+  for (const text of ['{"approve":true}', '{"approve":true,"reason":"ok"} trailing', '{"approve":true,"reason":"ok","extra":1}'])
+    assert.throws(() => verdict(text));
+});
+test('duplicate verdict keys cannot override rejection',()=>assert.throws(()=>verdict('{"approve":false,"approve":true,"reason":"ok"}')));

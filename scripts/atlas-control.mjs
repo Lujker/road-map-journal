@@ -1,4 +1,5 @@
 // Stage a replacement in a private directory outside the loaded plugin. Never edit OpenClaw or start a worker.
+import { execFileSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { constants, copyFileSync, existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -10,7 +11,7 @@ import { fingerprint } from './roadctl/fingerprint.mjs';
 import { executable } from '../examples/observe/host.mjs';
 import { profileCommand, readConductor } from './roadctl/launch.mjs';
 
-const modules = 'index analysis-context analysis-session proposal rmj jobs projects autonomy l4 l4-merge queue-control trusted-merge select-agent units limits worker runner glm edits review checkout worktree checks development parallel explore dsh deepseek accounting visual events notify profile journal journal-gate';
+const modules = 'index board-read analysis-context analysis-session proposal rmj jobs projects autonomy l4 l4-merge queue-control trusted-merge select-agent units limits worker runner glm edits review checkout worktree checks development parallel explore dsh deepseek accounting visual events notify profile journal journal-gate';
 const bundle = ['openclaw.plugin.json', ...modules.split(' ').map(name => name + '.mjs')];
 
 // Resolve executables exactly as the restricted launcher would. Never execute a template or probe.
@@ -86,6 +87,10 @@ function stage([source, project, profile, action, ...rest]) {
     writeFileSync(join(candidate, 'local.json'), JSON.stringify(config, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
     const { id, version } = JSON.parse(readFileSync(join(candidate, 'openclaw.plugin.json')));
     const manifest = { name: id, version, private: true, type: 'module', openclaw: { extensions: ['./index.mjs'] } };
+    try {
+      const git = (...args) => execFileSync('git',args,{cwd:import.meta.dirname,encoding:'utf8',stdio:['ignore','pipe','ignore']}).trim();
+      if (!git('status','--porcelain','--','../examples/observe')) manifest.atlasRevision=git('rev-parse','HEAD');
+    } catch { /* A standalone bundle may have no Git checkout. */ }
     writeFileSync(join(candidate, 'package.json'), JSON.stringify(manifest) + '\n', { flag: 'wx', mode: 0o600 });
     const plugin = createRequire(import.meta.url)(join(candidate, 'index.mjs'));
     if (plugin.default.id !== 'atlas-control') throw Error('Invalid staged plugin');

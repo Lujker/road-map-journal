@@ -27,6 +27,9 @@ export function usageSchema(db) {
     CREATE TRIGGER IF NOT EXISTS run_start AFTER UPDATE OF state ON jobs WHEN new.state='starting' AND old.state='draft' BEGIN
       INSERT INTO runs(job,started) VALUES(new.id,new.updated);
     END;
+    CREATE TRIGGER IF NOT EXISTS queued_run_start AFTER UPDATE OF state ON jobs WHEN new.state='starting' AND old.state='queued' BEGIN
+      INSERT INTO runs(job,started) VALUES(new.id,new.updated);
+    END;
     CREATE TRIGGER IF NOT EXISTS run_end AFTER UPDATE OF state ON jobs
       WHEN old.state IN ('starting','running') AND new.state NOT IN ('starting','running') BEGIN
       UPDATE runs SET finished=new.updated,outcome=new.state WHERE job=new.id AND finished IS NULL;

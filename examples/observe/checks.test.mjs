@@ -103,3 +103,9 @@ test('reports failures and timeouts as one fixed error', { skip: skip || !python
   await assert.rejects(runChecks(wt, ['empty_test.py']), fail);
   await assert.rejects(runChecks(wt, ['hang.test.mjs'], 1500), fail);
 });
+
+test('missing dependency reports only a fixed classification', {skip:skip || !python}, async t=>{
+  const dir=worktree(t,{'test_import.py':'import missing_private_identifier\n'});
+  await assert.rejects(runChecks(dir,['test_import.py']), error=>
+    error.reason==='dependency' && !JSON.stringify(error).includes('missing_private_identifier'));
+});

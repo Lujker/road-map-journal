@@ -8,7 +8,8 @@ import { context } from './analysis-context.mjs';
 export { context };
 import { unit } from './units.mjs';
 import { observeLimits } from './limits.mjs';
-import { sensitive, validPath, unchangedInputs } from './checkout.mjs';
+import { parseEdits } from './edits.mjs';
+import { renderDiff, sensitive, validPath, unchangedInputs } from './checkout.mjs';
 import { editBase, reviewCommand } from './review.mjs';
 import { deepseekModels } from './dsh.mjs';
 import { deepseekKey } from './deepseek.mjs';
@@ -36,6 +37,7 @@ export function openJobs(dir = join(homedir(), '.local/state/rmj-atlas')) {
     CREATE TABLE IF NOT EXISTS direct_jobs(id TEXT PRIMARY KEY, merge_allowed INTEGER DEFAULT 0, fingerprint TEXT);
     CREATE TRIGGER IF NOT EXISTS remove_direct AFTER DELETE ON jobs BEGIN DELETE FROM direct_jobs WHERE id=old.id; END;
     CREATE TABLE IF NOT EXISTS launch_failures(owner TEXT, code TEXT, at INTEGER);
+    CREATE TABLE IF NOT EXISTS owner_access(owner TEXT,project TEXT,root TEXT,mode TEXT,PRIMARY KEY(owner,project));
     CREATE TABLE IF NOT EXISTS atlas_stop(id INTEGER PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS atlas_break(id INTEGER PRIMARY KEY, until_ms INTEGER);
     CREATE TABLE IF NOT EXISTS atlas_batches(project TEXT PRIMARY KEY, owner TEXT, scope TEXT, ids TEXT, state TEXT, expires INTEGER);
@@ -144,6 +146,10 @@ export async function launch(db, config, owner, args, guard, manage, budget) {
       .run(getJob(db,owner,ref).id,Number(merge),fingerprint,scopeOf(config,project));
     db.exec('COMMIT');
   } catch (error) { db.exec('ROLLBACK'); throw error; }
+  return startDirect(db,config,owner,ref,guard,manage,budget);
+}
+
+async function startDirect(db,config,owner,ref,guard,manage,budget) {
   const nonce = random(6);
   db.prepare("UPDATE jobs SET nonce=? WHERE owner=? AND ref=? AND state='draft'").run(nonce, owner, ref);
   let message;
@@ -374,4 +380,45 @@ export async function resumeQueued(db,config,owner,guard,manage=unit,budget=quot
   const state = reserveOrQueue(db,job,null,Date.now(),lifetime(),config.projects);
   if (state==='starting') await manage('start',job.id,()=>guard(job.project));
   else if (state!=='queued') block('Истёк срок или пересекаются файлы.');
+}
+
+// Recheck the stored proposal against precisely the original inputs. No caller-supplied patch or model.
+export async function savedWork(db,config,owner,{project,ref,action,offset=0},guard,manage=unit,budget=quota) {
+  guard();
+  const job = getJob(db,owner,ref);
+  const settings = config.projects[project];
+  if (!job || job.project!==project || !config.directLaunch || !settings || !job.edit ||
+      !['failed','blocked','interrupted','limit','review'].includes(job.state) ||
+      !Number.isSafeInteger(offset) || offset<0) throw Error();
+  const edit = JSON.parse(job.edit), files = JSON.parse(job.files);
+  const answer = edit.candidate ?? edit.answer ?? edit.resume;
+  if (!answer) return {available:false,reason:'no_saved_patch'};
+  const base = editBase(settings,files,edit.create,{...edit,revision:job.revision});
+  const {changes} = parseEdits(answer,base.originals);
+  if (action==='candidate') {
+    const diff = renderDiff(base.originals,changes);
+    if (sensitive.test(diff)) throw Error();
+    return {ref,state:job.state,revision:job.revision,diff:diff.slice(offset,offset+5000),
+      nextOffset:offset+5000<diff.length ? offset+5000 : null};
+  }
+  if (action!=='recheck' || job.result.startsWith('Ревью отклонило') || job.parent || job.state==='review' || !edit.tests?.length ||
+      !['terra','glm'].includes(job.agent) || edit.reviewer!==other(job.agent) ||
+      !db.prepare('SELECT 1 FROM direct_jobs WHERE id=?').get(job.id)) throw Error();
+  if (!['absent','ended'].includes((await manage('status',job.id)).state)) throw Error();
+  guard();
+  let next;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const prior = db.prepare('SELECT ref,state FROM jobs WHERE parent=?').get(job.id);
+    if (prior) { db.exec('COMMIT'); return {...prior,duplicate:true}; }
+    next = draft(db,config,owner,{project,task:job.task,agent:job.agent,mode:'develop',files,
+      create:edit.create,tests:edit.tests,context:edit.context,page:edit.page},job);
+    const child = getJob(db,owner,next.ref);
+    const data = JSON.parse(child.edit);
+    delete data.resume;
+    db.prepare('UPDATE jobs SET edit=? WHERE id=?').run(JSON.stringify({...data,recheck:answer,candidate:answer}),child.id);
+    db.prepare('INSERT INTO direct_jobs(id,merge_allowed,scope) VALUES(?,0,?)').run(child.id,scopeOf(config,settings));
+    db.exec('COMMIT');
+  } catch (e) { db.exec('ROLLBACK'); throw e; }
+  return startDirect(db,config,owner,next.ref,guard,manage,budget);
 }

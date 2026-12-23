@@ -39,16 +39,28 @@ const argv = (cwd, dotgit, file) => {
 
 const run = (args, ms) => new Promise((resolve, reject) => {
   const node = !args.at(-1).endsWith('.py');
-  const child = spawn('/usr/bin/bwrap', args, { env: {}, stdio: ['ignore', node ? 'pipe' : 'ignore', 'ignore'] });
+  const child = spawn('/usr/bin/bwrap', args, { env: {}, stdio: ['ignore', node ? 'pipe' : 'ignore', 'pipe'] });
   // Retain only the TAP footer in memory. An all-skipped run is inconclusive.
   let tail = '';
   child.stdout?.on('data', chunk => { tail = (tail + chunk).slice(-4096); });
-  const timer = setTimeout(() => child.kill('SIGKILL'), ms);
+  let stderr = '';
+  child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-4096); });
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, ms);
   child.once('error', () => { clearTimeout(timer); reject(error()); });
   child.once('close', code => {
     clearTimeout(timer);
     if (code === 0 && (!node || /^# pass [1-9]\d*$/m.test(tail))) resolve();
-    else reject(error());
+    else {
+      // Only fixed classifications leave the sandbox. Never expose test output to the model.
+      const output = tail + stderr;
+      const reason = timedOut ? 'timeout' : code === null ? 'interrupted'
+        : /ModuleNotFoundError|ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND/.test(output) ? 'dependency'
+        : (/Ran 0 tests/.test(output) || (code===0 && /^# pass 0$/m.test(output))) ? 'empty'
+        : /SyntaxError/.test(output) ? 'syntax'
+        : /AssertionError|ERR_ASSERTION/.test(output) ? 'assertion' : 'failed';
+      reject(Object.assign(error(), {reason}));
+    }
   });
 });
 

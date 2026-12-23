@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { registerWake, startAssignment, wake } from './rmj.mjs';
 import plugin, { ownerKey } from './index.mjs';
-import { command, draft, launch, preflight, resumeQueued, getJob, openJobs, status } from './jobs.mjs';
+import { savedWork, command, draft, launch, preflight, resumeQueued, getJob, openJobs, status } from './jobs.mjs';
 
 const task = { project: 'test', agent: 'terra', task: 'Check changes' };
 function fixture(t) {
@@ -576,6 +576,7 @@ test('preflight is read-only and direct analyses wait once, with live revalidati
   await Promise.all([resume(),resume()]);
   assert.equal(starts.length,3);
   assert.equal(state(c),'starting');
+  assert.equal(db.prepare('SELECT count(*) n FROM runs WHERE job=?').get(getJob(db,'owner',c.ref).id).n,1);
   const e=await submit('e'), f=await submit('f'), g=await submit('g');
   db.exec("UPDATE jobs SET state='completed' WHERE state='starting'");
   await resume(false);
@@ -607,4 +608,37 @@ test('queued analysis survives reopen but a changed HEAD or revoked grant preven
   const {revoke}=await import('./autonomy.mjs');
   revoke(reopened);
   assert.deepEqual(db.prepare("SELECT state FROM jobs WHERE task IN ('three','four') ORDER BY rowid").all().map(row=>row.state),['blocked','stopped']);
+});
+
+test('owner access and saved proposal recheck stay scoped and single-use', {skip:skipChecks}, async t=>{
+  const {db,cfg,request,git}=development(t);
+  const {work}=await import('./worker.mjs');
+  const {ownerConfig,setAccess}=await import('./autonomy.mjs');
+  cfg.directLaunch=true;
+  setAccess(db,cfg,'owner','test','full');
+  assert.equal(ownerConfig(db,cfg,'owner').projects.test.trustedBranch,'main');
+  assert.equal(ownerConfig(db,cfg,'other').projects.test.trustedBranch,undefined);
+  setAccess(db,cfg,'owner','test','manual');
+  assert.equal(ownerConfig(db,cfg,'owner').projects.test.trustedMerge,false);
+  const seen=[], guard=()=>{}, budget=async()=>true;
+  const manage=async(action,id)=>{
+    if(action==='start') await work(db,id,cfg.projects,async agent=>{
+      seen.push(agent);
+      const text=agent==='terra' ? JSON.stringify({summary:'ok',edits:[{file:'note.md',before:'before',after:'after'}]})
+        : seen.length<4 ? 'invalid' : '{"approve":true,"reason":"checked"}';
+      return {state:'completed',text};
+    },budget);
+    return {state:'ended'};
+  };
+  const initial=await launch(db,cfg,'owner',{...request,create:[]},guard,manage,budget);
+  assert.equal(initial.state,'failed');
+  assert.deepEqual(seen,['terra','glm','glm']);
+  const run=(action,owner='owner')=>savedWork(db,cfg,owner,{action,project:'test',ref:initial.ref},guard,manage,budget);
+  await assert.rejects(run('candidate','other'));
+  assert.match((await run('candidate')).diff,/\+after/);
+  assert.equal((await run('recheck')).state,'review');
+  assert.ok((await run('recheck')).duplicate);
+  assert.deepEqual(seen,['terra','glm','glm','glm']);
+  git('commit','--allow-empty','-qm','changed');
+  await assert.rejects(run('recheck'));
 });

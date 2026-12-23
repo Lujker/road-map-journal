@@ -37,13 +37,17 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
           return answer;
         }
         saveCandidate(answer.text);
-        let failed, images;
+        let failed, failure, images;
         progress('Проверка в отдельном worktree · ' + edit.tests.join(', '));
         const tree = await candidate(changes, async dir => {
           for (const test of edit.tests) {
             if (stopped) return false;
             try { if (await runChecks(dir, [test]) !== true) throw Error(); }
-            catch { failed = test; return false; }
+            catch (error) {
+              failed = test;
+              failure = ['timeout','interrupted','dependency','empty','syntax','assertion','failed'].includes(error?.reason) ? error.reason : 'failed';
+              return false;
+            }
           }
           if (edit.page && !stopped) {
             progress('Снимки страницы в Chromium · ' + edit.page);
@@ -54,9 +58,11 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
         });
         if (stopped) return {state:'stopped'};
         if (tree) return { ...answer, tree, evidence, images };
-        progress('Не прошла проверка ' + failed + (retry || edit.recheck ? '. Слияние заблокировано.' : '. Исполнитель исправляет правки.'));
-        if (retry || edit.recheck) return {state:'failed'};
-        retry = 'Check failed or timed out: ' + failed +
+        const diagnosis = failure === 'timeout' ? 'Истекло время проверки ' : failure === 'interrupted' ? 'Проверка прервана ' : 'Не прошла проверка ';
+        const final = retry || edit.recheck || ['dependency','empty','timeout','interrupted'].includes(failure);
+        progress(diagnosis + failed + ' · ' + failure + (final ? '. Слияние заблокировано.' : '. Исполнитель исправляет правки.'));
+        if (final) return {state:'failed'};
+        retry = 'Check failed (' + failure + '): ' + failed +
           '. Correct your previous candidate. Return the entire new proposal against ORIGINALS. Previous untrusted proposal: ' + answer.text;
       }
       return {state:'failed'};

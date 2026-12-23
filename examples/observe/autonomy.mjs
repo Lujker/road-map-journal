@@ -11,6 +11,7 @@ export function revoke(db) {
   db.exec(`BEGIN IMMEDIATE;
     INSERT OR IGNORE INTO atlas_stop VALUES(1);
     UPDATE direct_jobs SET merge_allowed=0;
+    DELETE FROM owner_access WHERE mode='full';
     UPDATE jobs SET state='stopped' WHERE state='queued';
     UPDATE atlas_batches SET state='cancelled' WHERE state IN ('ready','starting','verify');
     COMMIT;`);
@@ -67,8 +68,8 @@ export async function advance(db, config, owner, guard, run=queueControl) {
 }
 
 export async function maintain(load, current, signal, dir) {
-  const config = load();
-  if (!config.directLaunch) return;
+  const initial = load();
+  if (!initial.directLaunch) return;
   const db = openJobs(dir);
   try {
     if (stopped(db)) return;
@@ -78,19 +79,53 @@ export async function maintain(load, current, signal, dir) {
       const identify = () => ownerKey(current(),match[1],match[2]);
       const owner = identify();
       if (!owner) continue;
+      const config = ownerConfig(db,initial,owner);
       const guard = project => {
-        const live = load();
+        const live = ownerConfig(db,load(),owner);
         if (signal.aborted || stopped(db) || identify()!==owner || live.directLaunch!==true ||
             live.workspace!==config.workspace || JSON.stringify(live.projects[project])!==JSON.stringify(config.projects[project])) throw Error();
       };
       for (const job of db.prepare(`SELECT j.* FROM direct_jobs d JOIN jobs j USING(id)
           WHERE j.owner=? AND (j.state IN ('starting','running') OR
           (j.state='review' AND d.merge_allowed=1 AND j.updated>?))`).all(owner,Date.now()-600000)) {
-        if (job.state==='review') await trustedMerge(db,config,owner,job.ref,guard);
+        if (job.state==='review') {
+          const scoped = config.reviewedProjects.has(job.project) ? {...config,reviewedMain:true} : config;
+          await trustedMerge(db,scoped,owner,job.ref,guard);
+        }
         else await status(db,job);
       }
       await resumeQueued(db,config,owner,guard);
       await advance(db,config,owner,guard);
     }
   } finally { db.close(); }
+}
+
+// A channel owner may opt into reviewed local main merges only for an existing development project.
+export function setAccess(db,config,owner,project,mode) {
+  const p = config.projects[project];
+  if (!Object.hasOwn(config.projects,project) || !config.directLaunch || !['full','manual'].includes(mode)) throw Error();
+  if (mode==='full' && (stopped(db) || !p.allowDevelop || !p.allowEdits || 'rmjProfile' in p ||
+      'trustedMerge' in p || 'trustedBranch' in p || 'reviewedMain' in p)) throw Error();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare('INSERT OR REPLACE INTO owner_access(owner,project,root,mode) VALUES(?,?,?,?)').run(owner,project,p.root,mode);
+    db.prepare('UPDATE direct_jobs SET merge_allowed=0 WHERE id IN (SELECT id FROM jobs WHERE owner=? AND project=?)').run(owner,project);
+    db.exec('COMMIT');
+  } catch (e) { db.exec('ROLLBACK'); throw e; }
+}
+
+export function ownerConfig(db,config,owner) {
+  const projects = {...config.projects};
+  const reviewedProjects = new Set();
+  for (const {project,root,mode} of db.prepare('SELECT * FROM owner_access WHERE owner=?').all(owner)) {
+    const p = projects[project];
+    if (!p || p.root!==root || 'rmjProfile' in p) continue;
+    if (mode==='manual') projects[project] = {...p,trustedMerge:false};
+    else if (mode==='full' && p.allowDevelop===true && p.allowEdits===true &&
+        !('trustedMerge' in p || 'trustedBranch' in p || 'reviewedMain' in p)) {
+      projects[project] = {...p,trustedMerge:true,trustedBranch:'main',reviewedMain:true};
+      reviewedProjects.add(project);
+    }
+  }
+  return {...config,projects,reviewedProjects};
 }

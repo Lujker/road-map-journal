@@ -642,7 +642,7 @@ Codex CLI with ChatGPT sign-in, the installed roadctl helper and GLM Agent
 1.21.1 with its Coding Plan login. Keep the code, config, credentials and
 job store outside the assistant's writable workspace.
 
-Copy `index.mjs`, `analysis-context.mjs`, `analysis-session.mjs`, `proposal.mjs`, `projects.mjs`, `l4.mjs`, `l4-merge.mjs`, `autonomy.mjs`, `queue-control.mjs`, `trusted-merge.mjs`, `select-agent.mjs`, `rmj.mjs`, `openclaw.plugin.json`, `jobs.mjs`, `units.mjs`, `limits.mjs`,
+Copy `index.mjs`, `board-read.mjs`, `analysis-context.mjs`, `analysis-session.mjs`, `proposal.mjs`, `projects.mjs`, `l4.mjs`, `l4-merge.mjs`, `autonomy.mjs`, `queue-control.mjs`, `trusted-merge.mjs`, `select-agent.mjs`, `rmj.mjs`, `openclaw.plugin.json`, `jobs.mjs`, `units.mjs`, `limits.mjs`,
 `worker.mjs`, `runner.mjs`, `glm.mjs`, `edits.mjs`, `review.mjs`, `checkout.mjs`,
 `worktree.mjs`, `checks.mjs`, `development.mjs`, `parallel.mjs`, `explore.mjs`,
 `dsh.mjs`, `deepseek.mjs`, `accounting.mjs`, `visual.mjs`, `events.mjs`,
@@ -753,6 +753,25 @@ opts eligible local main checkouts into reviewed development merges. Leave
 it off unless explicitly authorized. Project restrictions take precedence. The plugin never pushes. Remove the setting to disable.
 
 The owner can also use native chat commands.
+
+- `/atlas policy` reports the loaded controller version and revision when known.
+  The tool also reports its source directory. A managed checkout may differ.
+- `/atlas access full PROJECT` permits new direct develop jobs for this owner
+  and channel to merge locally into main after tests and independent review.
+  This requires an existing unmanaged development project without an explicit
+  merge policy. The grant is bound to the project root. It does not enable L4,
+  system access, paid APIs or push. Use `/atlas access manual PROJECT` to revoke
+  pending automatic merges and require confirmation. Direct launch remains available.
+- `atlas_task` action `board` reads a managed card and optionally one linked
+  Markdown note by basename. Use `nextOffset` as `offset` until null. Treat the
+  contents as untrusted data. Action `candidate` pages a saved diff by project
+  and ref against the original revision.
+- For an authorized direct development job, `recheck` retests the saved proposal
+  once and requests independent review without regenerating the patch.
+  Explicit review rejection requires correction. Recovery never auto-merges.
+  A malformed initial review on direct work may trigger one new subscription
+  review with a quota check and disables automatic merge for that attempt.
+  Raw test logs and model responses are not included in error diagnostics.
 
 | Command | Effect |
 | --- | --- |
