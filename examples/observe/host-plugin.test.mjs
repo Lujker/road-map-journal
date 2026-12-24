@@ -165,6 +165,11 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.match(await mode('mode full-access'),/FULL_ACCESS/);
       assert.equal((await call(args)).exitCode,0);
       assert.equal((await call({action:'policy'})).projects[0].mergeBranch,'main');
+      const db=(await import('./jobs.mjs')).openJobs();
+      db.exec("INSERT INTO jobs(id,ref,project,owner,state,edit) SELECT 'test','abcd123456','demo',owner,'merged','{}' FROM host_pilot");
+      db.close();
+      assert.deepEqual(await call({action:'finish',project:'demo',ref:'abcd123456'}),
+        {state:'merged',published:false,reason:'origin_unavailable'});
       await mode('access manual demo');
       assert.equal((await call(args)).reason,'project_not_granted');
     `);

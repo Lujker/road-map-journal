@@ -202,18 +202,18 @@ export async function subscriptionStatus(agent,observe=observeLimits) {
   return {agent,model,ready,reason:ready?undefined:'quota_reserve',measuredAt:q.measuredAt,windows:q.windows};
 }
 
-export async function status(db, job, manage = unit) {
+export async function status(db, job, manage = unit, fullAccess=false) {
   let state = job.state;
   if (state === 'draft' && Date.now() - job.created >= Math.min(ttl, uptime() * 1000)) state = 'expired';
   if (pending.includes(state)) {
     const actual = (await manage('status', job.id)).state;
     const current = getJob(db, job.owner, job.ref);
-    if (!pending.includes(current.state)) return status(db, current, manage);
+    if (!pending.includes(current.state)) return status(db, current, manage, fullAccess);
     if (['running','paused'].includes(actual)) state = actual;
     else if (['absent','ended'].includes(actual) && Date.now() - current.updated > 30000) {
       db.prepare("UPDATE jobs SET state='interrupted',updated=? WHERE id=? AND state=? AND updated=?")
         .run(Date.now(), job.id, current.state, current.updated);
-      return status(db, getJob(db, job.owner, job.ref), manage);
+      return status(db, getJob(db, job.owner, job.ref), manage, fullAccess);
     } else state = 'unknown';
     job = current;
   }
@@ -221,8 +221,8 @@ export async function status(db, job, manage = unit) {
   return { ref: job.ref, project: job.project, model: models[job.agent], state, mode: modeOf(edit),
     ...(edit?.tests ? { reviewer: models[edit.reviewer], tests: edit.tests, commit: edit.commit } : {}),
     ...(state === 'queued' ? {expiresAt:new Date(job.created+ttl).toISOString()} : {}),
-    ...(state === 'review' && edit?.screens ? { screen: '/atlas screen ' + job.ref } : {}),
-    ...(state === 'review' ? { preview: '/atlas diff ' + job.ref } : {}),
+    ...(!fullAccess && state === 'review' && edit?.screens ? { screen: '/atlas screen ' + job.ref } : {}),
+    ...(!fullAccess && state === 'review' ? { preview: '/atlas diff ' + job.ref } : {}),
     updatedAt: new Date(job.updated).toISOString(), result: job.result };
 }
 
@@ -236,6 +236,7 @@ export async function command(db, config, owner, args, guard, manage = unit, bud
     const rows = db.prepare("SELECT * FROM jobs WHERE owner=? ORDER BY created DESC LIMIT 10").all(owner);
     const lines = [];
     for (const row of rows) lines.push([row.ref, row.project, row.agent, (await status(db, row, manage)).state].join(' · '));
+    if (config.fullAccess) return lines.join('\n') || 'Нет заданий.';
     return [...lines, '/atlas show ID · status ID · pause ID · resume ID · stop ID · handoff ID terra|glm|dsh|dsh-pro · diff ID · discard ID', '/atlas brief ID · usage [ID] · screen ID · events · profile'].join('\n');
   }
   if (!target && ['events','ack','watch'].includes(action)) {
@@ -272,7 +273,7 @@ export async function command(db, config, owner, args, guard, manage = unit, bud
   const files = JSON.parse(job.files);
   const edit = job.edit && JSON.parse(job.edit);
   if (action === 'brief') {
-    const current = await status(db, job, manage);
+    const current = await status(db, job, manage, config.fullAccess);
     const latest = getJob(db,owner,ref);
     const successor = db.prepare("SELECT ref FROM jobs WHERE parent=? AND owner=? AND state<>'draft'").get(id,owner);
     const info = latest.edit && JSON.parse(latest.edit);
@@ -281,9 +282,9 @@ export async function command(db, config, owner, args, guard, manage = unit, bud
       info?.tests && 'Worktree · временный на время разработки, повторное применение только после проверки',
       info && 'Цели · ' + [...files, ...info.create].join(', '),
       info?.tests && 'Критерии · ' + info.tests.join(', ') + ' · независимое ревью ' + models[info.reviewer],
-      info?.tests && 'Риск · после изменения основы нужны повторные проверки. Слияние решает владелец.',
+      info?.tests && ('Риск · после изменения основы нужны повторные проверки.' + (config.fullAccess?'':' Слияние решает владелец.')),
       (info?.candidate || info?.resume) && 'Промежуточные правки сохранены для передачи, запись не разрешена.',
-      info?.page && 'Визуальная проверка владельцем · ' + info.page,
+      !config.fullAccess && info?.page && 'Визуальная проверка владельцем · ' + info.page,
       info?.commit && 'Локальный коммит · ' + info.commit,
       current.result && 'Результат · ' + JSON.stringify(current.result.slice(-750)),
       successor ? 'Передано · /atlas brief ' + successor.ref : current.preview || (terminal.includes(current.state) ? 'Следующий шаг · /atlas handoff ' + ref + ' ' + other(agent) :
@@ -325,7 +326,7 @@ export async function command(db, config, owner, args, guard, manage = unit, bud
       db.prepare("UPDATE jobs SET nonce=? WHERE id=? AND state='draft'").run(nonce, id);
       return [ref + ' · ' + project + ' · ' + models[agent],
         ...(paid ? ['DSH · Платный API DeepSeek, оплата за токены. Подтверждение разрешает расходы только по этому заданию.'] : []),
-        ...(edit?.tests ? ['Разработка в отдельном worktree до 30 мин. Локальный коммит только после просмотра и /atlas merge.',
+        ...(edit?.tests ? [config.fullAccess?'Разработка в отдельном worktree с тестами и ревью.':'Разработка в отдельном worktree до 30 мин. Локальный коммит только после просмотра и /atlas merge.',
           (edit.recheck ? 'Повторная проверка прежних правок на новой версии. Только тесты и ревью ' : 'Обе модели получат задание, файлы и тесты. Ревью изменений выполнит ') + models[edit.reviewer] + '.',
           ...(edit.recheck ? [] : ['До 4 обращений исполнителя (поиск, чтение, правка и одно исправление), до 2 прогонов тестов и одно ревью.']),
           ...(edit.page ? ['Снимки HTML без JavaScript · ' + edit.page + ' · 1280×800 и 390×844'] : []),
@@ -365,7 +366,7 @@ export async function command(db, config, owner, args, guard, manage = unit, bud
     return [ref, models[agent], label, '/atlas status ' + ref].join(' · ');
   }
   if (action === 'status') {
-    const s = await status(db, job, manage);
+    const s = await status(db, job, manage, config.fullAccess);
     return [ref, s.model, s.reviewer && 'Ревью · ' + s.reviewer, s.state, s.updatedAt, s.result.slice(-2600), s.commit, s.screen, s.preview].filter(Boolean).join('\n');
   }
   if (action==='stop' && job.state==='queued') {

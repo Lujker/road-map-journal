@@ -65,7 +65,9 @@ export async function publish(db,config,owner,{project,ref},guard) {
   if (!job) return {published:false,reason:'merged_job_required'};
   const head=JSON.parse(job.edit).commit, branch='refs/heads/'+p.trustedBranch;
   const git=gitFor(p.root);
-  const remote=git('remote','get-url','--push','--all','origin').toString().trim();
+  let remote;
+  try { remote=git('remote','get-url','--push','--all','origin').toString().trim(); }
+  catch { return {published:false,reason:'origin_unavailable'}; }
   const match=/^(?:git@github\.com:|https:\/\/github\.com\/)([\w-]+)\/([\w.-]+)$/.exec(remote);
   if (!match || match[1]!==config.pushOwner || !config.pushOwner) return {published:false,reason:'origin_not_authorized'};
   // Run outside the repository so local URL rewrites and remote helpers cannot redirect the push.

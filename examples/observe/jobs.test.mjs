@@ -149,6 +149,10 @@ test('reviewing a change does not write, and only its owner can apply the curren
   const job = getJob(db, 'owner', ref);
   const view = await status(db, job);
   assert.equal(view.preview, '/atlas diff ' + ref);
+  assert.equal((await status(db,job,undefined,true)).preview,undefined);
+  cfg.fullAccess=true;
+  for (const action of ['list','brief '+ref,'status '+ref]) assert.doesNotMatch(await run(action),/diff|Слияние решает владелец/);
+  cfg.fullAccess=false;
   const old = lastCommand(await run('diff ' + ref));
   const diff = await run('diff ' + ref);
   assert.match(diff, /-before\n\+after/);

@@ -1042,7 +1042,9 @@ limit. Cancellation and owner stop remain active. Output beyond the 32 KiB
 preview is available in full in a private temporary outputFile. Remove the
 log after reading. OpenClaw and model context limits still apply.
 Use TRUSTED to disable it. The separate hostTerminal remains an offline snapshot.
-For an approved develop candidate, merge with project and ref reruns tests and
+In FULL_ACCESS use finish with project and ref for an assigned development task.
+It merges a reviewed candidate or recognizes an existing merge, then attempts
+verified publication and reports publication separately. For local-only work, merge with project and ref reruns tests and
 checks the reviewed tree without paging through a diff. Telegram command hints
 use inline code to support copying without running them.
 
