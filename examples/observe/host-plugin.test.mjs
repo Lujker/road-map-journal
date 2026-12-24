@@ -228,7 +228,11 @@ test('new private installation defaults to TRUSTED, respects live identity and l
         'git push -q origin main','test "$(git rev-parse HEAD)" = "$(git ls-remote origin refs/heads/main | cut -f1)"'
       ].join('; ')};
       assert.equal((await call(gitFlow)).exitCode,0);
-      hooks.agent_end({},turn);
+      ask('other').requireApproval.onResolution('allow-once');
+      const ended=await other.execute('end',{action:'end'});
+      assert.equal(JSON.parse(ended.content[0].text).closed,true);
+      assert.equal((await other.execute('denied',shell)).isError,true);
+      hooks.run_stopped({runIds:[turn.runId]});
       assert.equal((await api.execute('denied',shell)).isError,true);
       const change={action:'setMode',target:'full-access'};
       assert.equal((await api.execute('check',change)).isError,true);

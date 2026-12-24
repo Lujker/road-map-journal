@@ -110,11 +110,11 @@ export function registerConsent(api,openJobs,identify,isFull,blocked) {
       }};
     });
   },{matcher:['atlas_task']});
-  api.on?.('agent_end',(_event,ctx)=>{
-    if (!ctx.sessionKey || !ctx.runId) return;
+  api.on?.('run_stopped',({runIds})=>{
+    if (!runIds?.length) return;
     withDb(db=>{
       prepare(db);
-      db.prepare("UPDATE assignments SET state='closed' WHERE state IN ('active','pending') AND json_valid(owner) AND json_extract(owner,'$[1]')=? AND json_extract(owner,'$[2]')=?").run(ctx.sessionKey,ctx.runId);
+      db.prepare("UPDATE assignments SET state='closed' WHERE state IN ('active','pending') AND json_valid(owner) AND json_extract(owner,'$[2]') IN (SELECT value FROM json_each(?))").run(JSON.stringify(runIds));
     });
   });
   return (key,call,target)=>switches.delete(JSON.stringify([key,call,target]));

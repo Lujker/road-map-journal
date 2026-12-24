@@ -1191,7 +1191,7 @@ TRUSTED uses the OpenClaw plugin approval prompt once. An accepted run can use
 the real account shell, RMJ task edits, journalLog, launch, wait and finish.
 This grants user-level shell access for the run, not a filesystem sandbox or
 a machine-enforced interpretation of the task text. An owner, session or run
-change does not inherit consent. Denial ends the request. Agent end, revocation
+change does not inherit consent. Denial ends the request. The agent calls end before its final report. Run stop, revocation
 and emergency stop close the grant. Stale records expire after one day.
 After a restart inspect persisted jobs and remote state before resuming.
 A new run needs fresh permission in TRUSTED. Never repeat an uncertain push.
