@@ -3,8 +3,58 @@ import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { beginProgress, discoverProgress, trackLaunch, linkLaunch, endProgress, detachRuns, checklist } from './assignment.mjs';
+import { beginProgress, discoverProgress, trackLaunch, linkLaunch, linkLocalPlan, endProgress, detachRuns, checklist } from './assignment.mjs';
 import { request, decide, approved, revokeAll, revokeOwner, finishGoal, registerConsent, goalSchema, goalHelp } from './assignment.mjs';
+
+test('local plans survive restart, remain owner scoped and gate finish', () => {
+  const dir=mkdtempSync('/tmp/atlas-local-progress-'), path=join(dir,'db');
+  let db;
+  try {
+    db=new DatabaseSync(path);
+    db.exec(`CREATE TABLE jobs(id TEXT PRIMARY KEY, ref TEXT, project TEXT, owner TEXT, state TEXT);
+      CREATE TABLE local_plans(id TEXT PRIMARY KEY, owner TEXT NOT NULL);
+      CREATE TABLE local_steps(plan TEXT, position INTEGER, work TEXT UNIQUE, PRIMARY KEY(plan,position));
+      CREATE TABLE local_work(id TEXT PRIMARY KEY, owner TEXT NOT NULL, phase TEXT);
+      CREATE TABLE local_leases(owner TEXT PRIMARY KEY, state TEXT, expires INTEGER);`);
+    const key=JSON.stringify(['owner','s','run']);
+    const grant=request(db,key,'goal'); decide(db,key,grant.id,true);
+    const id=beginProgress(db,'owner',key,'goal');
+    db.exec("INSERT INTO local_plans VALUES('plan','owner'),('foreign','other'); INSERT INTO local_work VALUES('work','owner','ready'); INSERT INTO local_steps VALUES('plan',1,'work');");
+    linkLocalPlan(db,'other',key,'plan');
+    linkLocalPlan(db,'owner',key,'foreign');
+    linkLocalPlan(db,'owner','missing','plan');
+    assert.deepEqual(discoverProgress(db,'owner')[0].plans,[]);
+    db.exec('BEGIN');
+    linkLocalPlan(db,'owner',key,'plan');
+    linkLocalPlan(db,'owner',key,'plan');
+    db.exec('COMMIT');
+    assert.equal(db.prepare('SELECT count(*) AS n FROM assignment_local_plans').get().n,1);
+    db.prepare("INSERT INTO local_leases VALUES('owner','active',?)").run(Date.now()+60000);
+    db.close();
+    db=new DatabaseSync(path);
+    assert.deepEqual(discoverProgress(db,'owner')[0].plans,[{id:'plan',unfinished:1}]);
+    assert.deepEqual(discoverProgress(db,'other'),[]);
+    assert.deepEqual(finishGoal(db,'owner',key),{closed:false,next:'wait',plan:'plan'});
+    assert.equal(approved(db,key),true);
+    db.exec("UPDATE local_leases SET state='paused' WHERE owner='owner'");
+    assert.deepEqual(finishGoal(db,'owner',key),{closed:false,next:'blocked'});
+    assert.equal(approved(db,key),false);
+    assert.equal(discoverProgress(db,'owner')[0].attached,false);
+    const fresh=JSON.stringify(['owner','s','fresh']);
+    const next=request(db,fresh,'goal'); decide(db,fresh,next.id,true);
+    beginProgress(db,'owner',fresh,'goal',id);
+    db.exec("UPDATE local_leases SET state='active',expires=0 WHERE owner='owner'");
+    assert.deepEqual(finishGoal(db,'owner',fresh),{closed:false,next:'blocked'});
+    const last=JSON.stringify(['owner','s','last']);
+    const finalGrant=request(db,last,'goal'); decide(db,last,finalGrant.id,true);
+    beginProgress(db,'owner',last,'goal',id);
+    db.exec("UPDATE local_work SET phase='done' WHERE id='work'");
+    assert.deepEqual(discoverProgress(db,'owner')[0].plans,[{id:'plan',unfinished:0}]);
+    checklist(db,'owner',last,{criteria:['one'],item:1,outcome:'done',evidence:'verified'});
+    assert.deepEqual(finishGoal(db,'owner',last),{closed:true,next:'ready'});
+    assert.deepEqual(discoverProgress(db,'owner'),[]);
+  } finally { if (db) db.close(); rmSync(dir,{recursive:true,force:true}); }
+});
 
 test('checklist schema, help and validation cover bounds and normalized duplicates', () => {
   assert.deepEqual(Object.keys(goalSchema),['criteria','item','outcome','evidence']);

@@ -183,6 +183,7 @@ function prepareProgress(db) {
   CREATE TABLE IF NOT EXISTS assignment_jobs (
     assignment TEXT NOT NULL, job TEXT NOT NULL, ref TEXT NOT NULL, project TEXT NOT NULL, PRIMARY KEY(assignment,job)
   );
+  CREATE TABLE IF NOT EXISTS assignment_local_plans (assignment TEXT NOT NULL, plan TEXT NOT NULL, PRIMARY KEY(assignment,plan));
   CREATE TABLE IF NOT EXISTS assignment_launches (assignment TEXT NOT NULL, fingerprint TEXT NOT NULL, ref TEXT, project TEXT, PRIMARY KEY(assignment,fingerprint));
   CREATE TABLE IF NOT EXISTS assignment_checklist (
     assignment TEXT NOT NULL, item INTEGER NOT NULL, title TEXT NOT NULL,
@@ -242,6 +243,14 @@ export function checklist(db, owner, key, args={}) {
   });
 }
 
+export function linkLocalPlan(db, owner, key, planId) {
+  prepareProgress(db);
+  if (!key) return;
+  db.prepare(`INSERT OR IGNORE INTO assignment_local_plans(assignment,plan)
+    SELECT a.id,p.id FROM assignment_progress a JOIN local_plans p ON p.id=? AND p.owner=a.owner
+    WHERE a.owner=? AND a.binding=? AND a.state='open'`).run(planId,owner,key);
+}
+
 export function discoverProgress(db, owner) {
   prepareProgress(db);
   return db.prepare("SELECT id,goal, binding IS NOT NULL AS attached FROM assignment_progress WHERE owner=? AND state='open' ORDER BY created DESC").all(owner).map(item=>({
@@ -250,6 +259,12 @@ export function discoverProgress(db, owner) {
     jobs:db.prepare(`SELECT assignment_jobs.ref,assignment_jobs.project,COALESCE(jobs.state,'unavailable') AS state FROM assignment_jobs LEFT JOIN jobs ON jobs.id=assignment_jobs.job AND jobs.owner=?
       WHERE assignment_jobs.assignment=? ORDER BY assignment_jobs.rowid`).all(owner,item.id).map(job=>({...job,
       next:job.state==='unavailable'?'inspect':(['starting','running','queued','applying','verify','revising'].includes(job.state)?'wait':'recover')})),
+    plans:db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='local_plans'").get()
+      ? db.prepare(`SELECT p.id,COUNT(CASE WHEN s.position IS NOT NULL AND (w.id IS NULL OR w.phase IS NULL OR w.phase<>'done') THEN 1 END) AS unfinished
+          FROM assignment_local_plans a JOIN local_plans p ON p.id=a.plan AND p.owner=?
+          LEFT JOIN local_steps s ON s.plan=p.id LEFT JOIN local_work w ON w.id=s.work AND w.owner=p.owner
+          WHERE a.assignment=? GROUP BY p.id ORDER BY a.rowid`).all(owner,item.id).map(plan=>({...plan}))
+      : [],
     uncertain:db.prepare('SELECT count(*) AS n FROM assignment_launches WHERE assignment=? AND ref IS NULL').get(item.id).n,
     next:'inspect',resume:'begin'
   }));
@@ -283,6 +298,15 @@ export function finishGoal(db, owner, key, ref) {
     if (ref && target && target.binding===null && checklistItems(db,target.id).length) return {closed:false,next:'inspect'};
     if (!ref && bound) {
       const progress=discoverProgress(db,owner).find(item=>item.id===bound.id);
+      const plan=progress.plans.find(p=>p.unfinished>0);
+      if (plan) {
+        const lease=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='local_leases'").get()
+          && db.prepare('SELECT state,expires FROM local_leases WHERE owner=?').get(owner);
+        if (lease && lease.state==='active' && lease.expires>Date.now()) return {closed:false,next:'wait',plan:plan.id};
+        db.prepare("UPDATE assignment_progress SET binding=NULL WHERE id=? AND owner=? AND binding=? AND state='open'").run(bound.id,owner,key);
+        db.prepare("UPDATE assignments SET state='closed' WHERE owner=? AND state IN ('pending','active')").run(key);
+        return {closed:false,next:'blocked'};
+      }
       if (progress.uncertain || progress.jobs.some(job=>job.state==='unavailable' || !['starting','running','queued','applying','verify','revising','done','failed','cancelled','blocked','merged','completed','review','discarded','stopped','superseded','limit','expired'].includes(job.state))) return {closed:false,next:'inspect'};
       if (progress.jobs.some(job=>job.next==='wait')) return {closed:false,next:'wait'};
       if (!progress.items.length) return {closed:false,next:'plan'};
