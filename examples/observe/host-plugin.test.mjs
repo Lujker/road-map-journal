@@ -174,6 +174,11 @@ test('new private installation defaults to TRUSTED, respects live identity and l
     captured(capture('second'),`
       const policy=await call({action:'policy'});
       assert.equal(policy.host.profile,'FULL_ACCESS');
+      assert.ok(policy.host.operations.includes('hostExec'));
+      const shell={action:'hostExec',command:'test "$(id -u)" != 0 && grep -q "^NoNewPrivs:.*1" /proc/self/status && printf hello > proof && cat proof'};
+      const proof=await call(shell);
+      assert.equal(proof.exitCode,0);
+      assert.equal(readFileSync('proof','utf8'),'hello');
       assert.equal(policy.host.projectCount,1);
       assert.deepEqual(policy.projects.map(p=>p.mergeBranch),[null,'feature']);
       assert.equal(policy.projects[1].develop,true);
@@ -185,6 +190,7 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.equal((await api.execute('check',args)).isError,true);
       assert.equal((await call({action:'hostStatus'})).profile,'RESTRICTED');
       assert.match(await mode('mode trusted'),/TRUSTED/);
+      assert.equal((await api.execute('denied',shell)).isError,true);
       assert.equal((await call({action:'policy'})).projects[1].mergeBranch,null);
       assert.equal((await call({action:'policy'})).projects[1].develop,false);
       assert.match(await mode('mode full'),/FULL_ACCESS/);
@@ -197,6 +203,7 @@ test('new private installation defaults to TRUSTED, respects live identity and l
     writeFileSync(join(cwd,'local.json'),original);
     const projects=JSON.parse(cli('projects'));
     assert.equal(projects.profile,'ATLAS_FULL');
+    node('--input-type=module','-e',session+"assert.equal((await api.execute('denied',{action:'hostExec',command:'exit 0'})).isError,true);");
     assert.equal(projects.projectCount,1);
     assert.deepEqual(projects.operations,['hostCheck','hostService','hostSystem','hostTests','hostTerminal','hostPreview']);
     assert.equal(JSON.parse(cli('status')).mode,'projects');

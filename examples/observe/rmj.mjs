@@ -145,6 +145,21 @@ export function ownerKey(cfg, channel, sender) {
 
 const taskReply = (text, actions) => ({ text, actions });
 
+export function copyHints(reply, channel) {
+  if (channel !== 'telegram' || typeof reply?.text !== 'string') return reply;
+  let fenced = false;
+  const text = reply.text.split('\n').map(line => {
+    if (/^\s*```/.test(line)) { fenced = !fenced; return line; }
+    if (fenced) return line;
+    if (/^node host-access\.mjs /.test(line)) return '`'+line+'`';
+    // Keep punctuation and explanatory text out of the copied command.
+    const commands=/(^|[\s(])\/(?:atlas\b(?: (?:mode(?: (?:status|trusted|restricted|full-access|full))?|host (?:projects|off|status)|profile export|rmj (?:pause|resume)|autonomy (?:off|on)|access (?:full|trusted|manual) [\w.-]+|handoff [\w-]+ [\w-]+|(?:run|more|merge|apply|journal|record|refresh|discard|show|brief|status|stop|pause|resume|diff|screen|usage|ack|watch) [\w-]+|[a-z]+))?|tasks\b(?: (?:да [\w-]+|отмена|расписание(?: \d+)?|\d+|график [\w-]+|(?:изменить|добавить|регулярно) .+))?)(?![\w-])/gu;
+    return line.split(/(`[^`]*`)/).map((part,i)=>i%2?part:part.replace(commands,
+      (match,prefix)=>prefix+'`'+match.slice(prefix.length)+'`')).join('');
+  }).join('\n');
+  return { ...reply, text };
+}
+
 const taskHelp = [
   '/tasks добавить Текст поручения',
   '/tasks изменить НОМЕР Новый текст',
@@ -405,11 +420,11 @@ export function registerTasks(api) {
       try {
         const key = JSON.stringify([channel, owner, ctx.accountId, ctx.messageThreadId, telegram ? undefined : ctx.sessionKey]);
         const { text, actions } = await dialog(ctx.args ?? '', key, guard);
-        if (!telegram || !actions) return { text };
+        if (!telegram || !actions) return copyHints({ text }, channel);
         const buttons = actions.map(([text, command]) => ({ text, callback_data: '/tasks' + (command ? ' ' + command : '') }));
-        return { text, channelData: { telegram: { buttons: [buttons] } } };
+        return copyHints({ text, channelData: { telegram: { buttons: [buttons] } } }, channel);
       } catch {
-        return { text: 'Не удалось проверить доступ или состояние списка. Перед повтором проверьте /tasks.' };
+        return copyHints({ text: 'Не удалось проверить доступ или состояние списка. Перед повтором проверьте /tasks.' }, channel);
       }
     },
   });

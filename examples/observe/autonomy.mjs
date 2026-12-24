@@ -168,5 +168,5 @@ export function ownerConfig(db,config,owner) {
       reviewedProjects.add(project);
     }
   }
-  return {...config,projects,reviewedProjects};
+  return {...config,projects,reviewedProjects,fullAccess:global};
 }

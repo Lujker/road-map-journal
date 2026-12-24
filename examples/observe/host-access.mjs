@@ -170,7 +170,7 @@ export function globalAccess(db,owner) {
 }
 
 const capabilities={hostTerminal:'terminal',hostPreview:'preview'};
-const operations=['hostCheck','hostService','hostSystem','hostTests',...Object.keys(capabilities)];
+const operations=['hostExec','hostCheck','hostService','hostSystem','hostTests',...Object.keys(capabilities)];
 export const systemActions=[...fileActions,...serviceActions];
 function systemPolicy(owner,cfg,config) {
   const channel=['telegram','vk'].find(name=>cfg && pilotOwner(cfg,name)===owner);
@@ -182,7 +182,8 @@ function systemPolicy(owner,cfg,config) {
   return {services,roots,folders,actions:systemActions.filter(a=>fileActions.includes(a)?folders.length>0:services.length>0)};
 }
 
-function permitted({scope,projects},op) {
+function permitted({scope,projects,global},op) {
+  if (op==='hostExec') return global===true;
   if (projects) return true;
   if (op==='hostSystem') return false;
   if (Object.hasOwn(capabilities,op)) return !!scope?.startsWith(capabilities[op]+':');
@@ -210,13 +211,20 @@ export function hostStatus(db,owner,cfg,direct=true,config) {
   const grant=direct && (!cfg || configuredOwner(cfg,owner))?lease(db,owner):null, current=active(db);
   const policy=grant?.projects?systemPolicy(owner,cfg,config):{actions:[]};
   return {profile:!direct||blocked(db)||restricted(db,owner)?'RESTRICTED':grant?.global?'FULL_ACCESS':grant?.projects?'ATLAS_FULL':'TRUSTED',
-    mode:grant?.projects?'projects':grant?'pilot':'off',fullAccess:!!grant?.global,unrestrictedHost:false,expires:grant?.expires??undefined,
+    mode:grant?.projects?'projects':grant?'pilot':'off',fullAccess:!!grant?.global,unrestrictedHost:!!grant?.global,expires:grant?.expires??undefined,
     projectCount:grant?.projects?.length,systemPrivileges:false,
     projectsPrepared:direct && !blocked(db) && !!db.prepare('SELECT 1 FROM host_pilot WHERE owner=? AND instance=? AND boot=?').get(owner,instance,pendingGrant),
     adapters:adapterStatus(cfg),running:current?.owner===owner?current.action:undefined,
     operations:grant?operations.filter(op=>permitted(grant,op)).concat(policy.actions):[],
     system:policy.actions.length?{services:policy.services,exchange:policy.folders}:undefined,
     recent:db.prepare('SELECT at,action,outcome FROM host_audit WHERE owner=? ORDER BY rowid DESC LIMIT 6').all(owner)};
+}
+
+async function hostExec(check,signal,id,{settings,command}) {
+  check();
+  const result=await runTerminal(settings?.root??homedir(),command,signal,true);
+  check();
+  return {...result,output:sensitive.test(result.output)?'[sensitive output hidden]':result.output};
 }
 
 async function projectTests(check,signal,id,{settings,tests}) {
@@ -268,12 +276,12 @@ export async function pilotAction(db,owner,action,guard,signal,request) {
   try {
     check();
     log(db,owner,action,'started');
-    const runAction={hostCheck:probe,hostService:gatewayState,hostSystem:systemInfo,hostTests:projectTests,hostTerminal:sessionRequest,hostPreview:sessionRequest}[action];
+    const runAction={hostExec,hostCheck:probe,hostService:gatewayState,hostSystem:systemInfo,hostTests:projectTests,hostTerminal:sessionRequest,hostPreview:sessionRequest}[action];
     const result=fileActions.includes(action)?await exchange(action,request,policy.roots,controller.signal)
       :native?await serviceAction(action,request.target,controller.signal,policy.services)
       :await runAction(check,controller.signal,id,request,owner,token,action);
     check();
-    log(db,owner,action,result.passed===false?'test_failed':action==='hostTerminal'&&result.exitCode!==0?'command_failed':'ok');
+    log(db,owner,action,result.passed===false?'test_failed':['hostTerminal','hostExec'].includes(action)&&result.exitCode!==0?'command_failed':'ok');
     return action==='services'?{ran:true,services:result}:{ran:true,...result};
   } catch {
     log(db,owner,action,'interrupted_or_failed');

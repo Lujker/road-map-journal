@@ -1033,6 +1033,16 @@ to restore the previous installation. A failed readiness probe restores the
 old files. Recovery and explicit rollback pause automatic deployment until
 local reconciliation. Rollback does not revert Git, data or schema changes.
 
+FULL_ACCESS gives the verified direct owner a real user shell via `atlas_task hostExec`.
+Supply command and optionally project. The default working directory is home.
+This is account-wide access to files, programs and networking. Project exclusions
+do not sandbox the shell. The command starts with no_new_privs and a minimal
+environment. The scope lasts up to five minutes and returns 32 KiB of output.
+Use TRUSTED to disable it. The separate hostTerminal remains an offline snapshot.
+For an approved develop candidate, merge with project and ref reruns tests and
+checks the reviewed tree without paging through a diff. Telegram command hints
+use inline code to support copying without running them.
+
 FULL_ACCESS also exposes atlas_task push with project and merged job ref for
 owner-requested publication. Set pushOwner in local.json to the authorized
 GitHub owner. The existing origin branch must already exist and every

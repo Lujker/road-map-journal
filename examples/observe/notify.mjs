@@ -1,3 +1,4 @@
+import { copyHints } from './rmj.mjs';
 import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -33,7 +34,7 @@ export async function notify(current, ownerKey, signal, deliver=send, dir=join(h
         ? 'Атлас · '+events[0].state+' · /atlas status '+events[0].ref
         : ['Атлас · события:', ...events.map(e => e.state+' · /atlas status '+e.ref)].join('\n');
       try {
-        await deliver(channel,target,message,signal);
+        await deliver(channel,target,copyHints({text:message},channel).text,signal);
       } catch { /* Leave the notice in /atlas events. Never retry ambiguous delivery. */ }
     }
   } finally { db.close(); }

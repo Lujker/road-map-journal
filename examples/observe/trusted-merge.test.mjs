@@ -47,7 +47,13 @@ for (const target of ['agent','main']) test('trusted merge consumes one authoriz
     cfg.reviewedMain=true;
     assert.equal(await merge(),null);
     project.reviewedMain=true;
-    assert.match(await merge(),/Локальный коммит/);
+    db.exec("UPDATE direct_jobs SET merge_allowed=0; UPDATE jobs SET nonce='viewed', updated=1");
+    const resume=()=>trustedMerge(db,cfg,'owner',ref,()=>{},true);
+    assert.equal(await resume(),null);
+    cfg.fullAccess=true;
+    cfg.reviewedProjects=new Set(['demo']);
+    assert.match(await resume(),/Локальный коммит/);
+    assert.equal(db.prepare('SELECT merge_allowed FROM direct_jobs').get().merge_allowed,1);
     assert.equal(getJob(db,'owner',ref).state,'merged');
     return;
   }

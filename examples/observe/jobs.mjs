@@ -480,7 +480,7 @@ export async function savedWork(db,config,owner,{project,ref,action,offset=0,fee
       db.prepare('INSERT INTO revisions VALUES(?,?,?)').run(child.id,job.id,feedback);
       // A replacement of a manual proposal never inherits a later permission upgrade.
       const permitted=db.prepare('SELECT merge_allowed FROM direct_jobs WHERE id=?').get(job.id).merge_allowed;
-      const merge=permitted && settings.trustedMerge===true && settings.trustedBranch===next.branch;
+      const merge=(permitted || (config.fullAccess===true && edit.reviewErrors?.length>0)) && settings.trustedMerge===true && settings.trustedBranch===next.branch;
       db.prepare('UPDATE direct_jobs SET merge_allowed=0 WHERE id=?').run(job.id);
       db.prepare('INSERT INTO direct_jobs(id,merge_allowed,scope) VALUES(?,?,?)').run(child.id,Number(merge),scopeOf(config,settings));
       db.exec('COMMIT');

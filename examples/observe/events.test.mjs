@@ -117,7 +117,7 @@ test('notifications require explicit consent, keep inbox on delivery failure and
   add(owner,'ref1','limit',Date.now()+1);
   await tick();
   await tick();
-  assert.deepEqual(notices,[['telegram','7','Атлас · limit · /atlas status ref1']]);
+  assert.deepEqual(notices,[['telegram','7','Атлас · limit · `/atlas status ref1`']]);
   assert.equal(listEvents(d,owner).length,2);
   add(owner,'ref2','blocked',Date.now()+2);
   cfg.channels.telegram.allowFrom = [];
@@ -153,7 +153,7 @@ test('digest claims only current unread subscribed owner events and does not rep
   await at('2026-12-19T04:59:59Z');
   assert.equal(notices.length,0);
   await at('2026-12-19T05:00:00Z');
-  assert.deepEqual(notices,['Атлас · события:\nblocked · /atlas status first\nfailed · /atlas status second']);
+  assert.deepEqual(notices,['Атлас · события:\nblocked · `/atlas status first`\nfailed · `/atlas status second`']);
   reopen();
   await tick(() => assert.fail('idle tick must skip permission lookup and write claim'));
   assert.equal(notices.length,1);
