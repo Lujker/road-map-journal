@@ -169,18 +169,24 @@ test('new private installation defaults to TRUSTED, respects live identity and l
     `);
     const original=readFileSync(join(cwd,'local.json'));
     const updated=JSON.parse(original);
-    updated.projects.next={...updated.projects.demo,root:join(cwd,'next')};
+    updated.projects.next={root:join(cwd,'next'),fullAccessSource:true,sourceBranch:'feature'};
     writeFileSync(join(cwd,'local.json'),JSON.stringify(updated));
     captured(capture('second'),`
       const policy=await call({action:'policy'});
       assert.equal(policy.host.profile,'FULL_ACCESS');
       assert.equal(policy.host.projectCount,1);
-      assert.deepEqual(policy.projects.map(p=>p.mergeBranch),[null,'main']);
+      assert.deepEqual(policy.projects.map(p=>p.mergeBranch),[null,'feature']);
+      assert.equal(policy.projects[1].develop,true);
+      await mode('access manual next');
+      assert.equal((await call({action:'policy'})).projects[1].develop,false);
+      await mode('access full next');
+      assert.equal((await call({action:'policy'})).projects[1].develop,true);
       assert.match(await mode('mode restricted'),/RESTRICTED/);
       assert.equal((await api.execute('check',args)).isError,true);
       assert.equal((await call({action:'hostStatus'})).profile,'RESTRICTED');
       assert.match(await mode('mode trusted'),/TRUSTED/);
       assert.equal((await call({action:'policy'})).projects[1].mergeBranch,null);
+      assert.equal((await call({action:'policy'})).projects[1].develop,false);
       assert.match(await mode('mode full'),/FULL_ACCESS/);
       await mode('access full demo');
       assert.equal((await call({action:'hostStatus'})).projectCount,2);

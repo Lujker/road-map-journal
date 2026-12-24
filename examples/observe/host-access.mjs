@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { statfsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 import { homedir, uptime, loadavg, availableParallelism, release } from 'node:os';
-import { discoverProjects } from './projects.mjs';
+import { discoverProjects, sourceProject } from './projects.mjs';
 import { adapterDoctor, adapterStatus } from './host-adapters.mjs';
 import { readBase, sensitive } from './checkout.mjs';
 import { developInWorktree } from './worktree.mjs';
@@ -97,8 +97,9 @@ export function useTrusted(db,owner,restrict=false) {
 }
 
 const globalScope=config=>'owner-v1:'+JSON.stringify([config.workspace,config.projectDirectory??null]);
-function eligibleProjects(config) {
-  return Object.entries(config.projects).filter(([,p])=>p?.allowDevelop===true && p.allowEdits===true && !('rmjProfile' in p));
+function eligibleProjects(config,full=false) {
+  const entries=Object.entries(config.projects);
+  return (full?entries.map(([name,p])=>[name,sourceProject(p)]):entries).filter(([,p])=>p?.allowDevelop===true && p.allowEdits===true && !('rmjProfile' in p));
 }
 
 function grantProjects(db,owner,config,pending,global=false) {
@@ -150,7 +151,7 @@ function lease(db,owner) {
         if (!configuredOwner(cfg,owner) || cfg.tools?.elevated?.enabled!==false ||
             config.directLaunch!==true || globalScope(config)!==grant.scope) return null;
         const manual=new Set(db.prepare("SELECT project FROM owner_access WHERE owner=? AND mode='manual'").all(owner).map(r=>r.project));
-        const projects=eligibleProjects(discoverProjects(config)).filter(([name])=>!manual.has(name))
+        const projects=eligibleProjects(discoverProjects(config),true).filter(([name])=>!manual.has(name))
           .map(([project,settings])=>projectScope({project,settings}));
         return {...grant,global:true,projects};
       } catch { return null; }
@@ -328,7 +329,7 @@ async function sessionSupervisor({id,owner,token,project,files,command,page,acti
     if (!process.connected || controller.signal.aborted || !grant || grant.token!==token ||
         !db.prepare('SELECT 1 FROM host_operation WHERE id=? AND owner=? AND action=?').get(id,owner,action)) throw Error();
     const config=discoverProjects(JSON.parse(readFileSync(join(instance,'local.json'),'utf8')));
-    const settings=config.projects[project];
+    const settings=grant.global?sourceProject(config.projects[project]):config.projects[project];
     if (config.directLaunch!==true || !Object.hasOwn(config.projects,project) ||
         !projectAllowed(grant,action,{project,settings}) ||
         !configuredOwner(JSON.parse(readFileSync(join(homedir(),'.openclaw/openclaw.json'),'utf8')),owner)) throw Error();

@@ -189,7 +189,13 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
 
 if (process.argv[1] === fileURLToPath(import.meta.url) && /^[a-f0-9]{32}$/.test(process.argv[2])) {
   const { discoverProjects } = await import('./projects.mjs');
-  const { projects } = discoverProjects(JSON.parse(readFileSync(join(here, 'local.json'), 'utf8')));
+  const { localPath } = await import('./host-access.mjs');
+  const { ownerConfig } = await import('./autonomy.mjs');
+  const config=discoverProjects(JSON.parse(readFileSync(localPath,'utf8')));
   const db = openJobs();
-  try { await work(db, process.argv[2], projects); } finally { db.close(); }
+  try {
+    const id=process.argv[2];
+    const job=db.prepare('SELECT owner FROM jobs WHERE id=?').get(id);
+    if (job) await work(db,id,ownerConfig(db,config,job.owner).projects);
+  } finally { db.close(); }
 }

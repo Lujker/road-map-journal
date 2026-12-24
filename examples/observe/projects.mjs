@@ -7,6 +7,12 @@ const ownedDirectory = path => {
   return stat.isDirectory() && stat.uid === process.getuid();
 };
 
+// A source checkout may be writable only for a live FULL_ACCESS owner.
+export function sourceProject(p) {
+  if (p?.fullAccessSource!==true || 'rmjProfile' in p || p.allowEdits===false || p.allowDevelop===false) return p;
+  return {...p,allowEdits:true,allowDevelop:true};
+}
+
 export function discoverProjects(config) {
   const dir = config.projectDirectory;
   const excluded = config.excludedProjects ?? [];

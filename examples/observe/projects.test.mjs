@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { discoverProjects } from './projects.mjs';
+import { discoverProjects, sourceProject } from './projects.mjs';
 
 test('discovery only grants local edit and development to new immediate repositories', t => {
   const dir = mkdtempSync(join(tmpdir(), 'atlas-discover-'));
@@ -34,4 +34,11 @@ test('missing, unconfigured and relative directories leave explicit settings alo
     const config = { projects: {}, projectDirectory };
     assert.equal(discoverProjects(config), config);
   }
+});
+
+test('source development preserves explicit denials and managed assignments',()=>{
+  const source={fullAccessSource:true,root:'/src'};
+  assert.equal(sourceProject(source).allowDevelop,true);
+  for (const p of [{...source,allowEdits:false},{...source,allowDevelop:false},{...source,rmjProfile:'worker'}, {root:'/src'}])
+    assert.equal(sourceProject(p),p);
 });

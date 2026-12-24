@@ -1,3 +1,4 @@
+import { sourceProject } from './projects.mjs';
 import { globalAccess, restricted, useTrusted } from './host-access.mjs';
 import { eligibleIds, queueControl } from './queue-control.mjs';
 import { trustedMerge } from './trusted-merge.mjs';
@@ -131,7 +132,7 @@ export function setAccess(db,config,owner,project,mode) {
       return count;
     } catch (e) { db.exec('ROLLBACK'); throw e; }
   }
-  const p = config.projects[project];
+  const p = globalAccess(db,owner)?sourceProject(config.projects[project]):config.projects[project];
   if (!Object.hasOwn(config.projects,project) || !config.directLaunch || !['full','manual'].includes(mode)) throw Error();
   if (mode==='full' && (stopped(db) || !p.allowDevelop || !p.allowEdits || 'rmjProfile' in p ||
       'trustedMerge' in p || 'trustedBranch' in p || 'reviewedMain' in p)) throw Error();
@@ -152,15 +153,18 @@ export function ownerConfig(db,config,owner) {
   if (restricted(db,owner)) return {...config,projects,reviewedProjects,directLaunch:false};
   const global=globalAccess(db,owner);
   const entries=new Map(overrides.map(row=>[row.project,row]));
-  for (const [project,p] of Object.entries(projects)) {
+  for (const project of Object.keys(projects)) {
     const entry=entries.get(project);
+    if (global && entry?.mode!=='manual') projects[project]=sourceProject(projects[project]);
+    const p=projects[project];
     const mode=global ? (entry?.mode==='manual'?'manual':'full') :
       (entry?.root===p?.root?entry?.mode:null);
     if (!p || 'rmjProfile' in p) continue;
     if (mode==='manual') projects[project] = {...p,trustedMerge:false};
     else if (mode==='full' && p.allowDevelop===true && p.allowEdits===true &&
         !('trustedMerge' in p || 'trustedBranch' in p || 'reviewedMain' in p)) {
-      projects[project] = {...p,trustedMerge:true,trustedBranch:'main',reviewedMain:true};
+      const branch=global && p.fullAccessSource===true ? (p.sourceBranch??'main') : 'main';
+      projects[project] = {...p,trustedMerge:true,trustedBranch:branch,reviewedMain:branch==='main'};
       reviewedProjects.add(project);
     }
   }

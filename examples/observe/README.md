@@ -1009,6 +1009,17 @@ No profile enables sudo, push, paid API fallback or background L4.
 A gateway capture uses the configured installation only after verifying the
 installed and captured modules against the installation manifest.
 
+To let a FULL_ACCESS owner improve the controller itself, add a separate
+Git checkout under `projects` in the private configuration. For example,
+`"atlas-control": {"root":"/srv/src/controller","fullAccessSource":true,"sourceBranch":"feature"}`.
+Use the repository root, never the installed plugin directory. The optional
+sourceBranch pins reviewed local merges to that branch (default main).
+A manual exception or downgrade removes the extra permissions. Explicit
+false flags and managed RMJ assignments still take precedence. For direct
+RMJ development use a separate source checkout alongside its managed worktree.
+Use policy to check the branch, then preflight and launch in develop mode.
+The installed version stays in service until a separate update.
+
 For a fixed snapshot instead, enroll each personal channel independently
 with `node host-access.mjs prepare-projects telegram` or
 `node host-access.mjs prepare-projects vk` in the installed plugin directory.
