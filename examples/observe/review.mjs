@@ -5,6 +5,13 @@ import { cleanText, parseEdits } from './edits.mjs';
 import { validTest } from './checks.mjs';
 import { mergeWorktree } from './worktree.mjs';
 
+export function validateEditInputs(originals, tests) {
+  for (const group of [originals, tests]) {
+    const input = Object.values(group ?? {}).join('\n');
+    if (input.length > 40000 || !cleanText(input)) throw Error();
+  }
+}
+
 export function editBase(project, files, create, expected, tests = expected?.tests, sources = expected?.context ?? []) {
   const paths = [...files, ...create];
   if (project?.allowEdits !== true || Object.hasOwn(project, 'rmjProfile') || (expected && project.root !== expected.root) ||
@@ -21,8 +28,7 @@ export function editBase(project, files, create, expected, tests = expected?.tes
     const readonly = tests.filter(f => !paths.includes(f));
     base.tests = readBase(project.root, readonly, [], base).originals;
   }
-  const input = Object.values({ ...base.originals, ...base.tests }).join('\n');
-  if (input.length > 40000 || !cleanText(input)) throw Error();
+  validateEditInputs(base.originals, base.tests);
   return base;
 }
 
