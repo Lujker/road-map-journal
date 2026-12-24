@@ -182,3 +182,80 @@ test('a completed initiative is reported immediately if the next task cannot sta
   assert.equal(messages.length,1);
   assert.deepEqual(starts,['start']);
 });
+
+function planFixture(t) {
+  const f=fixture(t);
+  const {db,action,config,git}=f;
+  for (const name of ['two','three']) writeFileSync(join(config.workspace,name+'.md'),name);
+  git('add','two.md','three.md');
+  git('-c','user.name=Test','-c','user.email=test@example.org','commit','-qm','more');
+  action('localResume');
+  const steps=['one','two','three'].map((name,i)=>({task:'Improve '+name,acceptance:'Correct '+name,
+    files:[name+'.md'],tests:['one.test.mjs'],after:i===1?[1]:[]}));
+  const plan=(stepsIn=steps)=>localControl(db,config,'owner',{action:'persistentPlan',task:'Pilot',project:'demo',steps:stepsIn});
+  const proof=conn=>conn.exec(`UPDATE jobs SET state='review',edit=json_set(edit,'$.verdict','ok','$.answer','diff','$.tree','checked') WHERE state='starting'`);
+  return {...f,steps,plan,proof};
+}
+test('persistent plan survives reopen, blocks only descendants, delivers exactly one final report',async t=>{
+  const {db,plan,proof,tick,config,messages,starts}=planFixture(t);
+  const {id}=plan();
+  assert.equal(plan().queued,false);
+  await tick({probe:async()=>({ready:false,reason:'conflict'})});
+  assert.equal(messages.length,0);
+  const other=openJobs(join(config.workspace,'state'));
+  try {
+    const status=owner=>localControl(other,config,owner,{action:'localStatus',ref:id}).plans;
+    assert.deepEqual(status('stranger'),[]);
+    const next=()=>localTick(other,config,'owner',()=>{},async m=>messages.push(m),{
+      memory:2**31,probe:async()=>({ready:true,revision:status('owner')[0].revision}),
+      manage:async op=>{starts.push(op);return {state:'running'};},budget:async()=>true});
+    await next();
+    assert.equal(messages.length,0);
+    assert.deepEqual(starts,['start']);
+    assert.match(other.prepare('SELECT task FROM jobs').get().task,/three/);
+    proof(other);
+    await next();await next();
+    assert.equal(status('owner')[0].state,'blocked');
+    assert.deepEqual(status('owner')[0].steps.map(s=>s.state),['blocked','blocked','reviewed']);
+    assert.equal(messages.length,1);
+    assert.match(messages[0],/Нужна сверка/);
+    assert.equal(db.prepare('SELECT count(*) n FROM jobs').get().n,1);
+  } finally { other.close(); }
+});
+test('persistent plan follows checked gates, respects pause and never calls empty edits an implementation',async t=>{
+  const {db,plan,steps,proof,tick,action,starts,messages,git}=planFixture(t);
+  assert.throws(()=>plan([{...steps[0],after:[1]}]));
+  assert.throws(()=>plan([steps[0],steps[0]]));
+  assert.equal(action('localStatus').plans.length,0);
+  plan();
+  const opts={probe:async()=>({ready:true,revision:git('rev-parse','HEAD')})};
+  await tick(opts);proof(db);action('localPause');await tick(opts);
+  assert.equal(starts.length,1);
+  action('localResume');await tick(opts);proof(db);await tick(opts);
+  assert.equal(starts.length,3); assert.equal(messages.length,0);
+  db.exec("UPDATE jobs SET state='completed' WHERE state='starting'");
+  await tick(opts);
+  assert.equal(action('localStatus').plans[0].state,'blocked');
+  assert.equal(messages.length,1);
+});
+test('persistent all verified, no early notices or automatic acceptance',async t=>{
+  const {db,plan,steps,proof,tick,action,messages,git}=planFixture(t);
+  plan(steps.slice(0,2));
+  const options={probe:async()=>({ready:true,revision:git('rev-parse','HEAD')})};
+  for(let i=0;i<2;i++){await tick(options);proof(db);assert.equal(messages.length,0);}
+  await tick(options);await tick(options);
+  assert.equal(action('localStatus').plans[0].state,'ready_for_review');
+  assert.equal(messages.length,1);
+  assert.equal(db.prepare("SELECT count(*) n FROM local_work WHERE delivery='sent'").get().n,2);
+  assert.equal(db.prepare('SELECT sum(merge_allowed) n FROM direct_jobs').get().n,0);
+});
+
+test('overlapping plans retain new work without repeating an existing step',t=>{
+  const {plan,steps,db,config}=planFixture(t);
+  localControl(db,config,'owner',{action:'persistentPlan',task:'Earlier',project:'demo',steps:[steps[0]]});
+  const {id}=plan([steps[0],steps[2]]);
+  const rows=db.prepare('SELECT phase,reason FROM local_steps JOIN local_work ON work=id WHERE plan=? ORDER BY position').all(id);
+  assert.deepEqual(rows.map(r=>r.phase),['done','ready']);
+  assert.match(rows[0].reason,/зарегистрирован/);
+  assert.equal(plan([steps[0],steps[2]]).queued,false);
+});

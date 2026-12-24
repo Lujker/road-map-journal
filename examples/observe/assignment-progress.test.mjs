@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { beginProgress, discoverProgress, trackLaunch, linkLaunch, endProgress, detachRuns } from './assignment.mjs';
-import { request, decide, approved, revokeAll } from './assignment.mjs';
+import { request, decide, approved, revokeAll, revokeOwner } from './assignment.mjs';
 
 test('progress survives restart and rebinds without transferring consent', () => {
   const dir=mkdtempSync('/tmp/atlas-progress-'), path=join(dir,'db');
@@ -51,4 +51,29 @@ test('progress survives restart and rebinds without transferring consent', () =>
     assert.throws(()=>beginProgress(db,'owner',old,'goal',id));
     db.close();
   } finally { rmSync(dir,{recursive:true,force:true}); }
+});
+
+test('revocation detaches only the owner and rolls back together inside transactions', () => {
+  const db=new DatabaseSync(':memory:');
+  const a=JSON.stringify(['a','s','a']), b=JSON.stringify(['b','s','b']);
+  const ca=request(db,a,'goal'), cb=request(db,b,'goal');
+  decide(db,a,ca.id,true); decide(db,b,cb.id,true);
+  beginProgress(db,'a',a,'goal'); beginProgress(db,'b',b,'goal');
+  db.exec('BEGIN');
+  revokeOwner(db,'a');
+  assert.equal(approved(db,a),false);
+  assert.equal(db.prepare("SELECT binding FROM assignment_progress WHERE owner='a'").get().binding,null);
+  assert.equal(db.prepare("SELECT binding FROM assignment_progress WHERE owner='b'").get().binding,b);
+  assert.equal(approved(db,b),true);
+  db.exec('ROLLBACK');
+  assert.equal(approved(db,a),true);
+  assert.equal(db.prepare("SELECT binding FROM assignment_progress WHERE owner='a'").get().binding,a);
+  db.exec("CREATE TRIGGER fail_revoke BEFORE UPDATE OF state ON assignments WHEN NEW.state='revoked' BEGIN SELECT RAISE(ABORT,'fail'); END");
+  for (const revoke of [()=>revokeOwner(db,'a'),()=>revokeAll(db)]) {
+    assert.throws(revoke);
+    assert.equal(approved(db,a),true);
+    assert.equal(db.prepare("SELECT binding FROM assignment_progress WHERE owner='a'").get().binding,a);
+    assert.equal(db.prepare("SELECT binding FROM assignment_progress WHERE owner='b'").get().binding,b);
+  }
+  db.close();
 });

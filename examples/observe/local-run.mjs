@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { freemem } from 'node:os';
 import { localState, resumeLocal, pauseLocal, acknowledgeLocal, recordReport } from './local-lease.mjs';
 import { launch, preflight } from './jobs.mjs';
@@ -11,6 +11,10 @@ export function localSchema(db) {
     id TEXT PRIMARY KEY, owner TEXT NOT NULL, scope TEXT NOT NULL, args TEXT NOT NULL,
     phase TEXT DEFAULT 'ready', job TEXT UNIQUE, next INTEGER DEFAULT 0, tries INTEGER DEFAULT 0,
     reason TEXT DEFAULT '', delivery TEXT, UNIQUE(owner,scope,args));
+    CREATE TABLE IF NOT EXISTS local_plans(id TEXT PRIMARY KEY,owner TEXT NOT NULL,goal TEXT NOT NULL,
+      project TEXT NOT NULL,revision TEXT NOT NULL,initiative INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS local_steps(plan TEXT,position INTEGER,work TEXT UNIQUE,prerequisites TEXT,
+      PRIMARY KEY(plan,position));
     CREATE TABLE IF NOT EXISTS local_stop_notice(owner TEXT,generation INTEGER,PRIMARY KEY(owner,generation));
     CREATE TRIGGER IF NOT EXISTS local_suppress AFTER INSERT ON events
       WHEN EXISTS(SELECT 1 FROM local_work WHERE job=new.job_id)
@@ -20,6 +24,98 @@ export function localSchema(db) {
 const scope = (config,p) => JSON.stringify([config.workspace,config.projects[p]]);
 // Fixed scope from the owner, not instructions from repository text.
 // A single goal selects at most three source/test pairs from one snapshot.
+// The durable identity belongs to the plan, never to the chat turn or its permissions.
+// Only local_work owns dispatch, retries and delivery. A prerequisite gates execution;
+// it does not apply the predecessor's patch to the checkout.
+function enqueuePlan(db,config,owner,project,goal,base,steps,initiative=false) {
+  const identity=JSON.stringify([owner,scope(config,project),project,base.revision,goal,steps,initiative]);
+  const id=createHash('sha256').update(identity).digest('hex').slice(0,24);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const fresh=db.prepare('INSERT OR IGNORE INTO local_plans(id,owner,goal,project,revision,initiative) VALUES(?,?,?,?,?,?)')
+      .run(id,owner,goal,project,base.revision,Number(initiative)).changes;
+    if (fresh) for (const [index,step] of steps.entries()) {
+      const row=randomUUID();
+      const {after=[],...spec}=step;
+      const insert=db.prepare('INSERT INTO local_work(id,owner,scope,args,phase) VALUES(?,?,?,?,?) ON CONFLICT(owner,scope,args) DO NOTHING')
+        .run(row,owner,scope(config,project),JSON.stringify(spec),after.length?'waiting':'ready');
+      if (!insert.changes) db.prepare("INSERT INTO local_work(id,owner,scope,args,phase,reason) VALUES(?,?,?,?,'done',?)")
+        .run(row,owner,scope(config,project),JSON.stringify({...spec,duplicateIn:id}),
+          'Шаг уже зарегистрирован. Сверить предыдущий результат.');
+      db.prepare('INSERT INTO local_steps(plan,position,work,prerequisites) VALUES(?,?,?,?)')
+        .run(id,index+1,row,JSON.stringify(after));
+    }
+    db.exec('COMMIT');
+    return {id,queued:!!fresh,localOnly:true};
+  } catch(e) { db.exec('ROLLBACK'); throw e; }
+}
+
+function persistentPlan(db,config,owner,{project,task,steps}) {
+  const settings=config.projects[project];
+  const clean=(v,max)=>typeof v==='string' && v.trim() && v.length<=max && !sensitive.test(v) && !/[\p{Cc}\p{Cf}]/u.test(v);
+  if (!settings || !config.reviewedProjects.has(project) || 'rmjProfile' in settings ||
+      !clean(task,240) || !Array.isArray(steps) || !steps.length || steps.length>12) throw Error('Invalid plan');
+  const base=readBase(settings.root,[]);
+  if (base.branch!==settings.trustedBranch) throw Error('Branch changed');
+  const paths=(v,check,min=1)=>Array.isArray(v) && v.length>=min && v.length<=4 && v.every(check);
+  const used=new Set();
+  const specs=steps.map(({task:step,acceptance,files,tests,after=[],create=[],context=[]},i)=>{
+    if (!clean(step,320) || !clean(acceptance,260) || !paths(files,validPath) || !paths(tests,validTest) ||
+        !paths(create,validPath,0) || !paths(context,validPath,0) || !Array.isArray(after) ||
+        after.length>i || !after.every(n=>Number.isInteger(n) && n>0 && n<=i)) throw Error('Invalid step');
+    for (const path of [...files,...create]) {
+      if (used.has(path)) throw Error('Overlapping steps');
+      used.add(path);
+    }
+    return {project,task:step.trim()+' · Критерий: '+acceptance.trim(),
+      files,tests,create,context,mode:'develop',agent:'auto',snapshot:base.revision,after};
+  });
+  return enqueuePlan(db,config,owner,project,task.trim(),base,specs);
+}
+
+function planRows(db,owner,id) {
+  return db.prepare(`SELECT w.*,s.position,s.prerequisites,j.ref,j.state,j.result,j.edit FROM local_steps s
+    JOIN local_work w ON w.id=s.work LEFT JOIN jobs j ON j.id=w.job AND j.owner=w.owner
+    WHERE s.plan=? AND w.owner=? ORDER BY s.position`).all(id,owner);
+}
+function outcome(row,initiative) {
+  if (row.phase!=='done') return row.phase;
+  if (row.state==='completed' && initiative) return 'inspected';
+  const edit=row.edit && JSON.parse(row.edit);
+  return row.state==='review' && edit?.tree && edit.verdict && edit.answer && !edit.reviewErrors?.length
+    ? 'reviewed' : 'blocked';
+}
+function progressOf(plan,rows) {
+  const steps=rows.map(r=>({position:r.position,ref:r.ref,state:outcome(r,plan.initiative),reason:r.reason}));
+  const state=rows.some(r=>r.phase!=='done')?'active':steps.some(s=>s.state==='blocked')?'blocked':'ready_for_review';
+  return {id:plan.id,project:plan.project,goal:plan.goal,revision:plan.revision,state,steps,localOnly:true,
+    delivery:rows[0]?.delivery??null};
+}
+function plans(db,owner,ref) {
+  const list=ref ? db.prepare('SELECT * FROM local_plans WHERE owner=? AND id=?').all(owner,ref)
+    : db.prepare('SELECT * FROM local_plans WHERE owner=? ORDER BY rowid DESC LIMIT 10').all(owner);
+  return list.map(p=>progressOf(p,planRows(db,owner,p.id)));
+}
+function advancePlans(db,owner) {
+  const pending=db.prepare(`SELECT DISTINCT p.* FROM local_plans p JOIN local_steps s ON p.id=s.plan
+    JOIN local_work w ON s.work=w.id WHERE p.owner=? AND w.delivery IS NULL ORDER BY p.rowid`).all(owner);
+  let final;
+  for (const plan of pending) {
+    const rows=planRows(db,owner,plan.id);
+    for (const row of rows) {
+      if (row.phase!=='waiting') continue;
+      const required=JSON.parse(row.prerequisites).map(n=>rows[n-1]);
+      if (required.some(r=>r.phase!=='done')) continue;
+      const blocked=required.some(r=>outcome(r,plan.initiative)==='blocked');
+      row.phase=blocked?'done':'ready';
+      row.reason=blocked?'Не выполнено условие предыдущего шага.':'';
+      db.prepare("UPDATE local_work SET phase=?,reason=? WHERE id=? AND phase='waiting'").run(row.phase,row.reason,row.id);
+    }
+    if (!final && rows.every(r=>r.phase==='done' && !r.delivery)) final={plan,rows};
+  }
+  return final;
+}
+
 function planGoal(db,config,owner,{project,task,files}) {
   const settings=config.projects[project];
   if (!task?.trim() || task.length>600 || sensitive.test(task) || !settings ||
@@ -38,25 +134,19 @@ function planGoal(db,config,owner,{project,task,files}) {
     selected.push({source,test,score:Number(recent.has(source)||recent.has(test))});
   }
   selected.sort((a,b)=>b.score-a.score);
-  const items=[];
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    for (const {source,test} of selected.slice(0,3)) {
-      const spec={project,task:task.trim()+' · '+source+
-        '. Найди и исправь только конкретный дефект в рамках цели. Не меняй интерфейс, права или правила доступа. Если доказательств нет — верни пустой edits. Кратко опиши вывод.',
-        files:[source],tests:[test],mode:'develop',agent:'auto',snapshot:base.revision};
-      if (db.prepare('INSERT OR IGNORE INTO local_work(id,owner,scope,args) VALUES(?,?,?,?)')
-          .run(randomUUID(),owner,scope(config,project),JSON.stringify(spec)).changes) items.push(source);
-    }
-    db.exec('COMMIT');
-  } catch(e) { db.exec('ROLLBACK'); throw e; }
-  return {localOnly:true,items,reason:items.length?null:selected.length?'already_planned':'no_matching_tests'};
+  const choice=selected.slice(0,3);
+  if (!choice.length) return {localOnly:true,items:[],reason:'no_matching_tests'};
+  const steps=choice.map(({source,test})=>({project,task:task.trim()+' · '+source+
+    '. Найди и исправь только конкретный дефект в рамках цели. Не меняй интерфейс, права или правила доступа. Если доказательств нет — верни пустой edits. Кратко опиши вывод.',
+    files:[source],tests:[test],mode:'develop',agent:'auto',snapshot:base.revision}));
+  const result=enqueuePlan(db,config,owner,project,task.trim(),base,steps,true);
+  return {...result,items:result.queued?choice.map(c=>c.source):[],reason:result.queued?null:'already_planned'};
 }
 
 export function localControl(db,config,owner,args) {
   localSchema(db);
   const s=localState(db,owner);
-  if (args.action==='localStatus') return {...s,
+  if (args.action==='localStatus') return {...s,plans:plans(db,owner,args.ref),
     notice:['reports','expired'].includes(s.reason) ? stopText(s) : undefined,items:db.prepare(
     'SELECT w.phase,w.reason,w.delivery,j.ref,j.state FROM local_work w LEFT JOIN jobs j ON w.job=j.id WHERE w.owner=? ORDER BY w.rowid DESC LIMIT 20').all(owner)};
   if (args.action==='localPause') return pauseLocal(db,owner);
@@ -67,6 +157,7 @@ export function localControl(db,config,owner,args) {
     return resumeLocal(db,owner);
   }
   if (args.action==='localAck') return acknowledgeLocal(db,owner);
+  if (args.action==='persistentPlan' && s.state==='active') return persistentPlan(db,config,owner,args);
   if (args.action==='localGoal' && s.state==='active') return planGoal(db,config,owner,args);
   const {project,task,files,tests,create,context}=args;
   const settings=config.projects[project];
@@ -96,6 +187,17 @@ function summary(row) {
   ].filter(Boolean).join('\n');
 }
 
+function planReport(plan,rows) {
+  const p=progressOf(plan,rows);
+  const header=p.state==='blocked'?'⚠️ Нужна сверка':'✅ Готово к проверке';
+  return [header+' · '+p.project+' · '+p.goal.slice(0,160),...rows.map((r,i)=>{
+    const step=p.steps[i];
+    const label={blocked:'⚠️',reviewed:'✅',inspected:'ℹ️'}[step.state];
+    const detail=r.reason || (r.result && !sensitive.test(r.result) ? r.result.replace(/\s+/g,' ').slice(0,120) : r.state);
+    return label+' '+step.position+'. '+JSON.parse(r.args).files[0].slice(0,100)+' · '+(step.ref??'—')+' · '+(detail||'Нужна сверка');
+  }), 'План '+p.id+' · Локально, без слияния и публикации.'].join('\n');
+}
+
 export async function localTick(db,config,owner,guard,deliver,options={}) {
   localSchema(db);
   const state=()=>localState(db,owner);
@@ -120,6 +222,9 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
   db.prepare("UPDATE local_work SET phase='done',reason='Обрыв до регистрации запуска. Требуется сверка.' WHERE owner=? AND phase='claim' AND next<=?").run(owner,Date.now());
   db.prepare(`UPDATE local_work SET phase='done' WHERE owner=? AND phase='bound'
     AND job IN (SELECT id FROM jobs WHERE state NOT IN ('draft','starting','running','queued','revising','applying'))`).run(owner);
+  db.prepare(`UPDATE local_work SET phase='done',reason='Потеряна регистрация запуска. Нужна сверка.'
+    WHERE owner=? AND phase='bound' AND next<=? AND NOT EXISTS
+    (SELECT 1 FROM jobs WHERE jobs.id=local_work.job AND jobs.state<>'draft')`).run(owner,Date.now());
   const sending=db.prepare("SELECT next FROM local_work WHERE owner=? AND delivery='sending'").get(owner);
   if (sending) {
     if (sending.next<=Date.now()) {
@@ -128,27 +233,29 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
     }
     return;
   }
-  const rows=db.prepare(`SELECT w.*,j.state,j.result,j.edit FROM local_work w LEFT JOIN jobs j ON w.job=j.id
-    WHERE w.owner=? AND phase='done' AND delivery IS NULL ORDER BY w.rowid LIMIT 4`).all(owner);
+  const final=advancePlans(db,owner);
+  const rows=final?.rows ?? db.prepare(`SELECT w.*,j.state,j.result,j.edit FROM local_work w LEFT JOIN jobs j ON w.job=j.id
+    WHERE w.owner=? AND phase='done' AND delivery IS NULL AND NOT EXISTS(SELECT 1 FROM local_steps WHERE work=w.id) ORDER BY w.rowid LIMIT 4`).all(owner);
   const canStart=s.expires-Date.now()>1800000 && options.allowWork!==false &&
     (options.memory??freemem())>=1024**3 &&
     !db.prepare("SELECT 1 FROM jobs WHERE state IN ('starting','running','queued','applying','revising')").get();
   const ready=db.prepare("SELECT 1 FROM local_work WHERE owner=? AND phase='ready' AND next<=?").get(owner,Date.now());
-  const canGroup=canStart && rows.length<4 && ready &&
+  const canGroup=!final && canStart && rows.length<4 && ready &&
     rows.every(row=>JSON.parse(row.args).snapshot && ['review','completed'].includes(row.state));
   if (rows.length && !canGroup && deliver) {
     const id=randomUUID();
     check(JSON.parse(rows[0].args).project);
-    const message=['🌙 Атлас · локальный отчёт',...rows.map(summary),'Без слияния и публикации.'].join('\n\n');
-    const changed=db.prepare("UPDATE local_work SET delivery='sending',next=? WHERE owner=? AND delivery IS NULL AND id IN (SELECT value FROM json_each(?))")
-      .run(Date.now()+120000,owner,JSON.stringify(rows.map(r=>r.id))).changes;
+    const message=final ? planReport(final.plan,rows) : ['🌙 Атлас · локальный отчёт',...rows.map(summary),'Без слияния и публикации.'].join('\n\n');
+    const batch=JSON.stringify(rows.map(r=>r.id));
+    const changed=db.prepare("WITH busy AS MATERIALIZED (SELECT 1 FROM local_work WHERE owner=? AND delivery='sending') UPDATE local_work SET delivery='sending',next=? WHERE owner=? AND delivery IS NULL AND id IN (SELECT value FROM json_each(?)) AND NOT EXISTS(SELECT 1 FROM busy)")
+      .run(owner,Date.now()+120000,owner,batch).changes;
     if (!changed) return;
     try {
       const receipt=await deliver(message);
       s=recordReport(db,owner,s.generation,typeof receipt==='string'?receipt:id);
-      db.prepare("UPDATE local_work SET delivery='sent' WHERE owner=? AND delivery='sending'").run(owner);
+      db.prepare("UPDATE local_work SET delivery='sent' WHERE owner=? AND delivery='sending' AND id IN (SELECT value FROM json_each(?))").run(owner,batch);
     } catch {
-      db.prepare("UPDATE local_work SET delivery='uncertain' WHERE owner=? AND delivery='sending'").run(owner);
+      db.prepare("UPDATE local_work SET delivery='uncertain' WHERE owner=? AND delivery='sending' AND id IN (SELECT value FROM json_each(?))").run(owner,batch);
       pauseLocal(db,owner);
       return;
     }

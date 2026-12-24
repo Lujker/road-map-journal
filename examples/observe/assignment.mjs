@@ -41,9 +41,17 @@ export function close(db, owner, id) {
 }
 
 export function revokeAll(db) {
-  prepare(db);
-  detachAll(db);
-  return db.prepare("UPDATE assignments SET state = 'revoked' WHERE state IN ('pending', 'active')").run().changes;
+  return atomic(db,()=>{
+    prepare(db);
+    detachAll(db);
+    return db.prepare("UPDATE assignments SET state = 'revoked' WHERE state IN ('pending', 'active')").run().changes;
+  });
+}
+
+function atomic(db,fn) {
+  db.exec('SAVEPOINT assignment_revoke');
+  try { const result=fn(); db.exec('RELEASE assignment_revoke'); return result; }
+  catch (error) { db.exec('ROLLBACK TO assignment_revoke; RELEASE assignment_revoke'); throw error; }
 }
 
 // A run capability is never a persistent change to the owner's access profile.
@@ -58,8 +66,12 @@ export function approved(db,key) {
 }
 
 export function revokeOwner(db,owner) {
-  prepare(db);
-  db.prepare("UPDATE assignments SET state='revoked' WHERE state IN ('pending','active') AND json_valid(owner) AND json_extract(owner,'$[0]')=?").run(owner);
+  atomic(db,()=>{
+    prepare(db);
+    prepareProgress(db);
+    db.prepare("UPDATE assignment_progress SET binding=NULL WHERE owner=? AND state='open'").run(owner);
+    db.prepare("UPDATE assignments SET state='revoked' WHERE state IN ('pending','active') AND json_valid(owner) AND json_extract(owner,'$[0]')=?").run(owner);
+  });
 }
 
 export function registerConsent(api,openJobs,identify,isFull,blocked) {
