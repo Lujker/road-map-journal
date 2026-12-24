@@ -414,10 +414,11 @@ test('P5.33 a9: an older copy (a version below requires) takes nothing from the 
   assert.equal(rc.boardRequires({ requires: '0.8.0' }), null);
   assert.equal(rc.boardRequires({}, '0.7.0'), null, 'a board that has not raised requires is not refused');
   // an older copy end to end: the board asks for more than this checkout is
-  const r = rig({ requires: '0.21.0' }); // newer than this copy
+  const future = (Number(rc.VERSION.split('.')[0]) + 1) + '.0.0';
+  const r = rig({ requires: future });
   r.write();
   const t = r.run(['tick', '--as', ME, '--no-pull']);
-  assert.match(t.stdout, /requires: my-app: board requires roadctl 0\.21\.0 or newer/);
+  assert.ok(t.stdout.includes(`requires: my-app: board requires roadctl ${future} or newer`), t.stdout);
   assert.doesNotMatch(t.stdout, /START/);
   // this copy on a board that did not raise requires: the mandate is inert and lint says why
   const old = rig({ requires: false });
