@@ -228,7 +228,7 @@ async function projectTests(check,signal,id,{settings,tests}) {
     check();
     const result={revision:base.revision,warnings};
     try {
-      await runChecks(cwd,tests,15000,signal);
+      await runChecks(cwd,tests,settings.testProfile==='rmj'?60000:15000,signal,settings.testProfile);
       return {...result,passed:true};
     } catch (e) {
       if (!e.reason) throw e;

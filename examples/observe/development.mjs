@@ -3,7 +3,7 @@ import { runChecks } from './checks.mjs';
 import { parseEdits } from './edits.mjs';
 
 // Each response is either one bounded controller request or a complete candidate.
-export async function develop(job, edit, base, prompt, ask, budget, progress, saveCandidate) {
+export async function develop(job, edit, base, prompt, ask, budget, progress, saveCandidate, testProfile) {
   const sources = base.context;
   const evidence = [];
   let stopped = false;
@@ -42,7 +42,7 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
         const tree = await candidate(changes, async dir => {
           for (const test of edit.tests) {
             if (stopped) return false;
-            try { if (await runChecks(dir, [test]) !== true) throw Error(); }
+            try { if (await runChecks(dir, [test], undefined, undefined, testProfile) !== true) throw Error(); }
             catch (error) {
               failed = test;
               detail = [Number.isSafeInteger(error?.line) && error.line > 0 ? 'line ' + error.line : '',

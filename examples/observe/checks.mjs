@@ -45,7 +45,7 @@ sys.exit(0 if result.wasSuccessful() and result.testsRun > len(result.skipped) e
 `;
 
 // Hide the linked checkout's Git metadata and expose only a read-only project snapshot.
-const argv = (cwd, dotgit, file) => {
+const argv = (cwd, dotgit, file, profile) => {
   const python = file.endsWith('.py');
   return ['--die-with-parent', '--new-session', '--unshare-all', '--clearenv',
     '--setenv', 'PATH', '/usr/bin:/bin', '--setenv', 'HOME', '/tmp', '--setenv', 'LANG', 'C.UTF-8',
@@ -54,6 +54,9 @@ const argv = (cwd, dotgit, file) => {
     '--ro-bind', realpathSync('/usr/lib'), '/usr/lib', '--ro-bind', realpathSync('/usr/lib64'), '/usr/lib64',
     '--ro-bind', python ? realpathSync('/usr/bin/python3') : realpathSync(process.execPath),
     python ? '/runtime/python3' : '/runtime/node',
+    // RMJ integration tests run local Git repositories and shell-backed transport fakes.
+    ...(profile==='rmj' && !python ? ['/usr/bin/git','/usr/bin/python3','/bin/sh']
+      .flatMap(path=>['--ro-bind',realpathSync(path),path]) : []),
     '--ro-bind', cwd, '/work', '--ro-bind', dotgit, '/work/.git', '--chdir', '/work', '--',
     python ? '/runtime/python3' : '/runtime/node', ...(python ? ['-I', '-B', '-c', unittest] : ['--test', '--test-reporter=tap', '--']), file];
 };
@@ -98,7 +101,7 @@ const run = (args, ms, signal) => new Promise((resolve, reject) => {
   });
 });
 
-export async function runChecks(cwd, tests, ms = timeout, signal) {
+export async function runChecks(cwd, tests, ms = timeout, signal, profile) {
   if (typeof cwd !== 'string' || !absolute(cwd) || realpathSync(cwd) !== cwd || !Array.isArray(tests) ||
       tests.length < 1 || tests.length > 4 || !tests.every(validTest) || new Set(tests).size !== tests.length ||
       !Number.isSafeInteger(ms) || ms <= 0) throw error();
@@ -107,7 +110,7 @@ export async function runChecks(cwd, tests, ms = timeout, signal) {
   const scratch = mkdtempSync('/tmp/atlas-checks-');
   closeSync(openSync(join(scratch, 'git'), 'wx'));
   try {
-    for (const file of tests) await run(argv(cwd, join(scratch, 'git'), file), ms, signal);
+    for (const file of tests) await run(argv(cwd, join(scratch, 'git'), file, profile), ms, signal);
   } finally { rmSync(scratch, { recursive: true, force: true }); }
   return true;
 }

@@ -116,7 +116,7 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
         .run(JSON.stringify(edit), Date.now(), id).changes) throw Error();
     };
     const prompt = [...developer, 'Previous partial answer: ' + job.checkpoint, text].join('\n');
-    const answer = edit?.tests ? await develop(job, edit, base, prompt, ask, budget, progress, saveCandidate)
+    const answer = edit?.tests ? await develop(job, edit, base, prompt, ask, budget, progress, saveCandidate, project.testProfile)
       : edit ? await ask(job.agent,prompt) : await analyze(job,project.root,files,prompt,ask,budget,progress);
     if (!edit || answer.state !== 'completed') {
       state = answer.state;

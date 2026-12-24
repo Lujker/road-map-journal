@@ -47,6 +47,14 @@ assert.equal(readFileSync('.git', 'utf8'), '');
 assert.ok(spawnSync('git', ['status']).error);
 `;
 
+test('RMJ tests get only the selected extra tools inside the same isolation', {skip:skip || !python}, async t=>{
+  const code=selfNode.replace("assert.equal(existsSync('/bin/sh'), false);",
+    "assert.equal(spawnSync('sh',['-c','git --version && python3 --version']).status,0);")
+    .replace("assert.ok(spawnSync('git', ['status']).error);","assert.equal(existsSync('/bin/bash'),false);");
+  const cwd=worktree(t,{'rmj.test.mjs':code});
+  await runChecks(cwd,['rmj.test.mjs'],10000,undefined,'rmj');
+});
+
 const selfPy = `
 import os
 assert os.getcwd() == '/work'

@@ -5,7 +5,8 @@ import { dirname, isAbsolute, join } from 'node:path';
 export const validPath = file => typeof file === 'string' && file.length <= 140 &&
   /^(?:[\w-][\w.-]*\/)*[\w-][\w.-]*\.(?:md|txt|[cm]?js|tsx?|jsx|py|rs|go|java|css|html|cpp|h|sql|sh|ps1|luau?|ya?ml|toml|json|csv)$/i.test(file) &&
   !/(?:credentials|secrets?|password|private[-_]key|(?:^|\/)(?:auth|tokens?|keyring)\.json$)/i.test(file);
-export const sensitive = /-----BEGIN .*PRIVATE KEY|\b(?:sk-|ghp_|github_pat_)\S{12,}|(?:password|api[_-]?key|token|client_secret)["']?\s*[:=]\s*["']?[\w/+.-]{16,}/i;
+// The previous scanner's regex literal contains the marker but is not a PEM header.
+export const sensitive = /-{5}BEGIN (?!\.\*PRIVATE KEY\|).*PRIVATE KEY|\b(?:sk-|ghp_|github_pat_)[a-z0-9_-]\S{11,}|(?:password|api[_-]?key|token|client_secret)["']?\s*[:=]\s*["']?[\w/+.-]{16,}/i;
 const text = data => {
   const value = new TextDecoder('utf-8', { fatal: true }).decode(data);
   if (value.includes('\0')) throw Error('Not a text file');

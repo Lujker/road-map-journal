@@ -4,7 +4,18 @@ import { execFileSync } from 'node:child_process';
 import { chmodSync, statSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { readBase, renderDiff, applyChanges, findPaths } from './checkout.mjs';
+import { sensitive, readBase, renderDiff, applyChanges, findPaths } from './checkout.mjs';
+
+test('scanner accepts its source and rejects real PEM headers even beside a regex', () => {
+  const marker = '-'.repeat(5) + 'BEGIN ';
+  const pattern = marker + '.*PRIVATE KEY|';
+  assert.equal(sensitive.test(pattern), false);
+  for (const prefix of ['sk-', 'ghp_', 'github_pat_'])
+    assert.equal(sensitive.test(prefix+'a'.repeat(12)),true);
+  assert.equal(sensitive.test(readFileSync(new URL('./checkout.mjs',import.meta.url),'utf8')), false);
+  for (const kind of ['', 'RSA ', 'EC ', 'OPENSSH ', 'ENCRYPTED '])
+    assert.equal(sensitive.test(pattern + marker + kind + 'PRIVATE KEY-----'), true);
+});
 
 function repo(t) {
   const root = mkdtempSync(join(tmpdir(), 'atlas-checkout-'));

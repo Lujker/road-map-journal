@@ -861,7 +861,12 @@ Select one to four explicit test paths. Node tests use `*.test.mjs`,
 Each file has a 60-second timeout. There is no dependency installation,
 pytest, shell command or project-specific virtual environment.
 Existing tests outside the edit targets are read-only input. Include a new
-test in both `create` and `tests`. The combined source limit is 40,000 characters.
+test in both `create` and `tests`. Editable originals and read-only tests each have a separate 40,000-character limit.
+For RMJ integration tests only, set `testProfile` to `rmj` in the local project entry.
+Node tests then get read-only Git, Python 3 and /bin/sh for temporary repositories
+and fake transports. Network isolation, hidden Git metadata and a read-only checkout
+still apply. The model cannot select this profile. Host checks use a 60-second
+timeout for this profile instead of the usual 15 seconds.
 Both models receive the task and selected files. The developer can
 also receive a handoff, and the other model receives the resulting diff.
 Review the file list and both models before authorizing a run.
