@@ -1023,7 +1023,20 @@ A manual exception or downgrade removes the extra permissions. Explicit
 false flags and managed RMJ assignments still take precedence. For direct
 RMJ development use a separate source checkout alongside its managed worktree.
 Use policy to check the branch, then preflight and launch in develop mode.
-The installed version stays in service until a separate update.
+The optional user service runs a pinned copy of scripts/atlas-update.mjs
+outside the gateway. It only promotes a continuous range of reviewed local
+atlas-control commits from the installed revision to the configured branch.
+It copies existing bundled modules and the plugin manifest from Git, keeps
+local settings and checks module hashes. New modules and updater changes
+require local packaging. Use /atlas update for status and /atlas rollback
+to restore the previous installation. A failed readiness probe restores the
+old files. Recovery and explicit rollback pause automatic deployment until
+local reconciliation. Rollback does not revert Git, data or schema changes.
+
+FULL_ACCESS also exposes atlas_task push with project and merged job ref for
+owner-requested publication. Set pushOwner in local.json to the authorized
+GitHub owner. The existing origin branch must already exist and every
+outgoing commit must match a reviewed merge. No force push or tag push.
 
 For a fixed snapshot instead, enroll each personal channel independently
 with `node host-access.mjs prepare-projects telegram` or

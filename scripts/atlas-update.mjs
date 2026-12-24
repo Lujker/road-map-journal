@@ -1,0 +1,161 @@
+// Standalone systemd user service. Keep recovery independent of the plugin being replaced.
+import {execFileSync} from 'node:child_process';
+import {createHash} from 'node:crypto';
+import {DatabaseSync} from 'node:sqlite';
+import {homedir} from 'node:os';
+import {join} from 'node:path';
+import {existsSync,readFileSync,writeFileSync,mkdtempSync,renameSync,rmSync,copyFileSync} from 'node:fs';
+import {setTimeout as delay} from 'node:timers/promises';
+
+const home=homedir(), live=join(home,'.local/share/openclaw-app/atlas-control-personal');
+const state=join(home,'.local/state/rmj-atlas'), status=join(state,'release.json'), request=join(state,'rollback.json');
+const unit='openclaw-gateway.service';
+const read=p=>JSON.parse(readFileSync(p,'utf8'));
+const pkg=dir=>read(join(dir,'package.json'));
+const sha=data=>createHash('sha256').update(data).digest('hex');
+const run=(bin,args,cwd='/')=>execFileSync(bin,args,{cwd,timeout:45000,stdio:['ignore','pipe','pipe'],maxBuffer:4<<20});
+const ctl=(...args)=>run('/usr/bin/systemctl',['--user',...args]).toString().trim();
+const git=(root,...args)=>run('/usr/bin/git',['--no-replace-objects','-c','core.hooksPath=/dev/null',...args],root);
+function save(record) {
+  writeFileSync(status+'.tmp',JSON.stringify(record)+'\n',{mode:0o600});
+  renameSync(status+'.tmp',status);
+}
+export function swap(a,b) {
+  run('/usr/bin/python3',['-I','-c',`import ctypes,sys,os
+libc=ctypes.CDLL(None,use_errno=True)
+if libc.renameat2(-100,os.fsencode(sys.argv[1]),-100,os.fsencode(sys.argv[2]),2): raise OSError(ctypes.get_errno())`,a,b]);
+}
+function verify(dir) {
+  const m=pkg(dir);
+  if (!m.atlasSources['index.mjs'] || !/^[a-f0-9]{40,64}$/.test(m.atlasRevision)) throw Error('Invalid release');
+  for(const [name,hash] of Object.entries(m.atlasSources))
+    if(!/^[a-z][a-z0-9-]*\.mjs$/.test(name) || sha(readFileSync(join(dir,name)))!==hash) throw Error('Module mismatch');
+  if(read(join(dir,'openclaw.plugin.json')).version!==m.version) throw Error('Manifest mismatch');
+  return m;
+}
+export function stage(dir,root,head,bootstrap=false) {
+  const m=verify(dir);
+  const target=mkdtempSync(dir+'.release-');
+  try {
+    if(bootstrap) m.atlasSources['release.mjs']='';
+    for(const name of [...Object.keys(m.atlasSources),'openclaw.plugin.json']) {
+      const data=git(root,'show',head+':examples/observe/'+name);
+      writeFileSync(join(target,name),data,{mode:0o600});
+      if(name.endsWith('.mjs')) {
+        if(sha(data)!==m.atlasSources[name]) run(process.execPath,['--check',join(target,name)]);
+        m.atlasSources[name]=sha(data);
+      } else {
+        const manifest=JSON.parse(data);
+        if(manifest.id!=='atlas-control') throw Error('Wrong plugin');
+        m.version=manifest.version;
+      }
+    }
+    m.atlasRevision=head;
+    writeFileSync(join(target,'package.json'),JSON.stringify(m)+'\n',{mode:0o600});
+    for(const name of ['local.json','assignment-report.schema.json'])
+      if(existsSync(join(dir,name))) copyFileSync(join(dir,name),join(target,name));
+    verify(target);
+    return target;
+  } catch(e) { rmSync(target,{recursive:true,force:true}); throw e; }
+}
+function idle(db) {
+  return !db.prepare(`SELECT 1 FROM jobs WHERE state IN ('starting','running','applying','verify','revising','queued')
+    OR (state='review' AND updated>?) UNION ALL SELECT 1 FROM host_operation
+    UNION ALL SELECT 1 FROM atlas_batches WHERE state IN ('ready','starting','verify') LIMIT 1`).get(Date.now()-600000);
+}
+async function ready(revision) {
+  const port=read(join(home,'.openclaw/openclaw.json')).gateway?.port??18789;
+  for(let i=0;i<45;i++) {
+    await delay(2000);
+    try {
+      const response=await fetch('http://127.0.0.1:'+port+'/readyz',{signal:AbortSignal.timeout(1500)});
+      if(!(await response.json()).ready) continue;
+      const pid=ctl('show',unit,'-p','MainPID','--value');
+      const logs=run('/usr/bin/journalctl',['--user','-u',unit,'_PID='+pid,'-o','cat','--no-pager','-n','500']).toString();
+      if(logs.includes('telegram FULL_ACCESS') && (logs.includes('revision='+revision) || (pkg(live).version==='0.21.0' && logs.includes('Atlas 0.21.0 telegram FULL_ACCESS'))) &&
+          logs.includes('polling ingress started')) return true;
+    } catch { /* Startup is still in progress. */ }
+  }
+  return false;
+}
+export async function activate(dir,target,record,write,restart,probe) {
+  const old=verify(dir).atlasRevision, next=verify(target).atlasRevision;
+  if(old===next) throw Error('Same release');
+  const pending={...record,status:'activating',current:old,candidate:next,slot:target};
+  write(pending);
+  try {
+    swap(dir,target);
+    restart();
+    if(!await probe(next)) throw Error('Readiness failed');
+    write({status:record.rollback?'rolled_back':'healthy',current:next,previous:old,slot:target});
+  } catch(e) {
+    if(pkg(dir).atlasRevision===next) swap(dir,target);
+    restart();
+    const ok=await probe(old);
+    write({status:ok?'recovered':'recovery_failed',current:old,failed:next,slot:target});
+    throw e;
+  }
+}
+async function main() {
+  if(process.getuid()===0) throw Error('User service only');
+  process.umask(0o077);
+  const s=existsSync(status)?read(status):{};
+  const start=()=>ctl('restart',unit);
+  if(s.status==='activating') {
+    if(pkg(live).atlasRevision===s.candidate && verify(s.slot).atlasRevision===s.current) swap(live,s.slot);
+    start();
+    save({status:await ready(s.current)?'recovered':'recovery_failed',current:s.current,failed:s.candidate});
+    return;
+  }
+  const bootstrap=process.argv[2]==='--bootstrap';
+  if(!bootstrap && s.status!=='healthy') return;
+  if(bootstrap && s.current) throw Error('Already initialized');
+  const local=read(join(live,'local.json')), root=local.projects['atlas-control'].root;
+  const current=pkg(live).atlasRevision, head=git(root,'rev-parse','HEAD').toString().trim();
+  const rollback=existsSync(request);
+  if(!rollback && (head===current || s.checked===head)) return;
+  if(!bootstrap && current!==s.current) throw Error('Unexpected installation');
+  const db=new DatabaseSync(join(state,'jobs.sqlite'),{readOnly:true});
+  if(!idle(db) || ctl('is-active',unit)!=='active') return;
+  if(!bootstrap) {
+    const sessions=new DatabaseSync(join(home,'.openclaw/agents/main/agent/openclaw-agent.sqlite'),{readOnly:true});
+    const last=sessions.prepare('SELECT max(updated_at) AS at FROM session_windows').get().at;
+    sessions.close();
+    if(Date.now()-last<90000) return;
+  }
+  const {pilotOwner,globalAccess}=await import(join(live,'host-access.mjs'));
+  const {ownerConfig}=await import(join(live,'autonomy.mjs'));
+  const owner=pilotOwner(read(join(home,'.openclaw/openclaw.json')),'telegram');
+  const allowed=async()=>{
+    if(!idle(db) || !owner || !globalAccess(db,owner)) return false;
+    const project=ownerConfig(db,local,owner).projects['atlas-control'];
+    if(!project.trustedMerge) return false;
+    if(rollback) return read(request).owner===owner && read(request).revision===current && s.previous===verify(s.slot).atlasRevision;
+    if(bootstrap) return true;
+    const {reviewedRange}=await import(join(live,'release.mjs'));
+    return reviewedRange(db,owner,'atlas-control',project,current,head);
+  };
+  if(!await allowed()) {
+    if(rollback) rmSync(request,{force:true});
+    console.log('Update deferred: owner, mode or reviewed history did not match');
+    return;
+  }
+  const target=rollback?s.slot:stage(live,root,head,bootstrap);
+  if(!rollback && !bootstrap && JSON.stringify(pkg(live).atlasSources)===JSON.stringify(pkg(target).atlasSources)
+    && pkg(live).version===pkg(target).version) {
+    rmSync(target,{recursive:true});
+    save({...s,checked:head});
+    return;
+  }
+  if(!await allowed()) { if(!rollback) rmSync(target,{recursive:true}); return; }
+  copyFileSync(join(live,'local.json'),join(target,'local.json'));
+  if(rollback) rmSync(request);
+  // Stop admission before the final busy check. The timer recovers an interrupted activation.
+  save({status:'activating',current,candidate:pkg(target).atlasRevision,slot:target});
+  ctl('stop',unit);
+  if(!await allowed()) { start(); save(s); return; }
+  await activate(live,target,{rollback},save,start,ready);
+  if(!rollback && s.slot?.startsWith(live+'.release-') && s.slot!==target && !s.slot.slice(live.length).includes('/'))
+    rmSync(s.slot,{recursive:true,force:true});
+}
+if(import.meta.main) main().catch(e=>{console.error('Atlas update failed:',e.message.split('\n')[0]);process.exitCode=1;});
