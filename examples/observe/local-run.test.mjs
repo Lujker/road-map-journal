@@ -250,6 +250,21 @@ test('persistent all verified, no early notices or automatic acceptance',async t
   assert.equal(db.prepare('SELECT sum(merge_allowed) n FROM direct_jobs').get().n,0);
 });
 
+test('persistent plan preflight ignores review from another revision',async t=>{
+  const {db,action,tick,config,starts}=fixture(t);
+  action('localResume');
+  localControl(db,config,'owner',{action:'persistentPlan',project:'demo',task:'Pilot',steps:[{
+    task:'Improve one',acceptance:'Correct one',files:['one.md'],tests:['one.test.mjs']
+  }]});
+  db.prepare("INSERT INTO jobs(id,owner,project,state,revision,files,edit) VALUES(?,?,?,'review',?,?,?)")
+    .run('old','owner','demo','a'.repeat(40),JSON.stringify(['other.md']),JSON.stringify({context:['one.md'],tests:[]}));
+  await tick({probe:undefined,budget:async()=>true});
+  assert.deepEqual(starts,['start']);
+  assert.equal(db.prepare("SELECT count(*) n FROM local_work w JOIN jobs j ON j.id=w.job WHERE j.id<>'old'").get().n,1);
+  assert.equal(db.prepare('SELECT local_only FROM direct_jobs').get().local_only,1);
+  assert.equal(db.prepare('SELECT merge_allowed FROM direct_jobs').get().merge_allowed,0);
+});
+
 test('overlapping plans retain new work without repeating an existing step',t=>{
   const {plan,steps,db,config}=planFixture(t);
   localControl(db,config,'owner',{action:'persistentPlan',task:'Earlier',project:'demo',steps:[steps[0]]});

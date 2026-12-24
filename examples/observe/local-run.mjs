@@ -281,7 +281,7 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
   if (scope(config,p)!==item.scope || !config.reviewedProjects.has(p)) return defer('Изменились условия проекта.');
   valid();
   let probe;
-  try { probe=await (options.probe??preflight)(db,config,args,valid); }
+  try { probe=await (options.probe??preflight)(db,config,args,valid,options.budget,snapshot); }
   catch { return defer('Не удалось проверить материалы проекта.'); }
   valid();
   if (!probe.ready) {
