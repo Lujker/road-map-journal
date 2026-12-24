@@ -123,6 +123,18 @@ export function registerConsent(api,openJobs,identify,isFull,blocked) {
       }};
     });
   },{matcher:['atlas_task']});
+  api.on?.('before_agent_finalize',(event,ctx)=>{
+    const r=ctx.requester;
+    const owner=identify(api.runtime.config.current(),r?.channel??ctx.channelId,r?.senderId);
+    const key=binding(owner,ctx);
+    if (!key || ctx.trigger!=='user' || ctx.abortSignal?.aborted || event.stopHookActive || ctx.stopHookActive) return;
+    return withDb(db=>{
+      if (blocked(db,owner) || !(isFull(db,owner) || approved(db,key))) return;
+      prepareProgress(db);
+      if (!db.prepare("SELECT 1 FROM assignment_progress WHERE owner=? AND binding=? AND state='open'").get(owner,key)) return;
+      return {action:'revise', instruction:'Продолжи поручение через checklist и end, не запуская дублирующие задачи.', retry:{maxAttempts:1}};
+    });
+  });
   api.on?.('run_stopped',({runIds})=>{
     if (!runIds?.length) return;
     withDb(db=>{
@@ -242,7 +254,7 @@ export function finishGoal(db, owner, key, ref) {
     if (ref && target && target.binding===null && checklistItems(db,target.id).length) return {closed:false,next:'inspect'};
     if (!ref && bound) {
       const progress=discoverProgress(db,owner).find(item=>item.id===bound.id);
-      if (progress.uncertain || progress.jobs.some(job=>job.state==='unavailable' || !['starting','running','queued','applying','verify','revising','done','failed','cancelled','blocked'].includes(job.state))) return {closed:false,next:'inspect'};
+      if (progress.uncertain || progress.jobs.some(job=>job.state==='unavailable' || !['starting','running','queued','applying','verify','revising','done','failed','cancelled','blocked','merged','completed','review','discarded','stopped','superseded','limit','expired'].includes(job.state))) return {closed:false,next:'inspect'};
       if (progress.jobs.some(job=>job.next==='wait')) return {closed:false,next:'wait'};
       if (!progress.items.length) return {closed:false,next:'plan'};
       const pending=progress.items.find(item=>item.outcome==='pending');
@@ -257,8 +269,8 @@ export function finishGoal(db, owner, key, ref) {
       db.prepare("UPDATE assignments SET state='closed' WHERE owner=? AND state IN ('pending','active')").run(key);
       return {closed:true,next:'ready'};
     }
-    const closed=ref ? endProgress(db,owner,key,ref) : false;
-    if (key) db.prepare("UPDATE assignments SET state='closed' WHERE owner=? AND state IN ('pending','active')").run(key);
+    if (ref) return {closed:endProgress(db,owner,key,ref),next:'ready'};
+    const closed=!!key && db.prepare("UPDATE assignments SET state='closed' WHERE owner=? AND state IN ('pending','active')").run(key).changes>0;
     return {closed,next:'ready'};
   });
 }

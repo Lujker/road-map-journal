@@ -4,7 +4,62 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { beginProgress, discoverProgress, trackLaunch, linkLaunch, endProgress, detachRuns, checklist } from './assignment.mjs';
-import { request, decide, approved, revokeAll, revokeOwner, finishGoal } from './assignment.mjs';
+import { request, decide, approved, revokeAll, revokeOwner, finishGoal, registerConsent } from './assignment.mjs';
+
+test('finalize revises only an authorized user run with bound progress', () => {
+  const dir=mkdtempSync('/tmp/atlas-finalize-'), path=join(dir,'db');
+  try {
+    const open=()=>new DatabaseSync(path);
+    const handlers={};
+    let full=false, denied=false;
+    registerConsent({on:(name,fn)=>{handlers[name]=fn},runtime:{config:{current:()=>({})}}},open,()=> 'owner',()=>full,()=>denied);
+    const ctx={sessionKey:'s',runId:'run',trigger:'user',requester:{senderIsOwner:true}};
+    const key=JSON.stringify(['owner','s','run']);
+    let db=open();
+    const grant=request(db,key,'goal'); decide(db,key,grant.id,true);
+    const id=beginProgress(db,'owner',key,'goal'); db.close();
+    const finalize=handlers.before_agent_finalize;
+    const result=finalize({},ctx);
+    assert.equal(result.action,'revise');
+    assert.equal(result.retry.maxAttempts,1);
+    assert.match(result.instruction,/checklist/);
+    assert.match(result.instruction,/end/);
+    for (const changed of [{runId:'other'},{sessionKey:'other'},{trigger:'cron'},{trigger:undefined},{abortSignal:{aborted:true}},{stopHookActive:true}]) assert.equal(finalize({}, {...ctx,...changed}),undefined);
+    assert.equal(finalize({stopHookActive:true},ctx),undefined);
+    denied=true; assert.equal(finalize({},ctx),undefined); denied=false;
+    db=open(); endProgress(db,'owner',key); db.close();
+    assert.equal(finalize({},ctx),undefined);
+    db=open(); beginProgress(db,'owner',key,'goal'); db.prepare("UPDATE assignments SET state='closed' WHERE id=?").run(grant.id); db.close();
+    assert.equal(finalize({},ctx),undefined);
+    full=true; assert.equal(finalize({},ctx).action,'revise');
+    assert.ok(id);
+  } finally { rmSync(dir,{recursive:true,force:true}); }
+});
+
+test('finishGoal recognizes terminal job states and scopes grant closure', () => {
+  for (const state of ['merged','completed','review','discarded','stopped','superseded','limit','expired']) {
+    const db=new DatabaseSync(':memory:');
+    db.exec('CREATE TABLE jobs(id TEXT PRIMARY KEY, ref TEXT, project TEXT, owner TEXT, state TEXT)');
+    const key=JSON.stringify(['owner','s',state]);
+    const grant=request(db,key,'goal'); decide(db,key,grant.id,true);
+    const id=beginProgress(db,'owner',key,'goal');
+    checklist(db,'owner',key,{criteria:['one'],item:1,outcome:'done',evidence:'verified'});
+    db.prepare('INSERT INTO jobs VALUES(?,?,?,?,?)').run('j','r','p','owner',state);
+    db.prepare('INSERT INTO assignment_jobs VALUES(?,?,?,?)').run(id,'j','r','p');
+    assert.deepEqual(finishGoal(db,'owner',key),{closed:true,next:'ready'});
+    db.close();
+  }
+  const db=new DatabaseSync(':memory:');
+  const key=JSON.stringify(['owner','s','run']);
+  const grant=request(db,key,'goal'); decide(db,key,grant.id,true);
+  const id=beginProgress(db,'owner',key,'goal');
+  detachRuns(db,['run']);
+  assert.deepEqual(finishGoal(db,'owner',key,id),{closed:true,next:'ready'});
+  assert.equal(approved(db,key),true);
+  assert.deepEqual(finishGoal(db,'owner',key),{closed:true,next:'ready'});
+  assert.deepEqual(finishGoal(db,'owner',key),{closed:false,next:'ready'});
+  db.close();
+});
 
 test('finishGoal guards progress and preserves consent until completion or blocking', () => {
   const db=new DatabaseSync(':memory:');
