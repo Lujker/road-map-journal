@@ -124,15 +124,34 @@ export function registerConsent(api,openJobs,identify,isFull,blocked) {
     });
   },{matcher:['atlas_task']});
   api.on?.('before_agent_finalize',(event,ctx)=>{
+    if ((ctx.trigger !== undefined && ctx.trigger !== 'user') || ctx.abortSignal?.aborted || event.stopHookActive || ctx.stopHookActive || !ctx.sessionKey || !ctx.runId) return;
+    const config=api.runtime.config.current();
     const r=ctx.requester;
-    const owner=identify(api.runtime.config.current(),r?.channel??ctx.channelId,r?.senderId);
-    const key=binding(owner,ctx);
-    if (!key || ctx.trigger!=='user' || ctx.abortSignal?.aborted || event.stopHookActive || ctx.stopHookActive) return;
+    const sender=r?.senderId;
     return withDb(db=>{
-      if (blocked(db,owner) || !(isFull(db,owner) || approved(db,key))) return;
       prepareProgress(db);
-      if (!db.prepare("SELECT 1 FROM assignment_progress WHERE owner=? AND binding=? AND state='open'").get(owner,key)) return;
-      return {action:'revise', instruction:'Продолжи поручение через checklist и end, не запуская дублирующие задачи.', retry:{maxAttempts:1}};
+      const candidates=new Set();
+      if (sender !== undefined && sender !== null && sender !== '') {
+        const owner=identify(config,r?.channel??ctx.channelId,sender);
+        if (owner) candidates.add(owner);
+      } else {
+        const allow=config?.commands?.ownerAllowFrom;
+        if (Array.isArray(allow)) for (const entry of allow) {
+          if (typeof entry !== 'string') continue;
+          const match=/^(telegram|vk):(.+)$/.exec(entry);
+          if (!match || (ctx.channelId && ctx.channelId !== match[1])) continue;
+          const owner=identify(config,match[1],match[2]);
+          if (owner) candidates.add(owner);
+        }
+      }
+      const matches=[...candidates].filter(owner=>{
+        const key=binding(owner,ctx);
+        return key && db.prepare("SELECT 1 FROM assignment_progress WHERE owner=? AND binding=? AND state='open'").get(owner,key);
+      });
+      if (matches.length!==1) return;
+      const owner=matches[0], key=binding(owner,ctx);
+      if (blocked(db,owner) || !(isFull(db,owner) || approved(db,key))) return;
+      return {action:'revise',reason:'Поручение ещё открыто.',retry:{instruction:'Продолжи поручение через checklist и end, не запуская дублирующие задачи.',idempotencyKey:'atlas-goal',maxAttempts:1}};
     });
   });
   api.on?.('run_stopped',({runIds})=>{

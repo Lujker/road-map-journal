@@ -6,33 +6,42 @@ import { join } from 'node:path';
 import { beginProgress, discoverProgress, trackLaunch, linkLaunch, endProgress, detachRuns, checklist } from './assignment.mjs';
 import { request, decide, approved, revokeAll, revokeOwner, finishGoal, registerConsent } from './assignment.mjs';
 
-test('finalize revises only an authorized user run with bound progress', () => {
+test('finalize revises only an authorized run with exactly bound progress', () => {
   const dir=mkdtempSync('/tmp/atlas-finalize-'), path=join(dir,'db');
   try {
-    const open=()=>new DatabaseSync(path);
-    const handlers={};
-    let full=false, denied=false;
-    registerConsent({on:(name,fn)=>{handlers[name]=fn},runtime:{config:{current:()=>({})}}},open,()=> 'owner',()=>full,()=>denied);
-    const ctx={sessionKey:'s',runId:'run',trigger:'user',requester:{senderIsOwner:true}};
-    const key=JSON.stringify(['owner','s','run']);
+    const open=()=>new DatabaseSync(path), handlers={};
+    let full=false, denied=false, allow=['telegram:7','vk:7'];
+    const config=()=>({commands:{ownerAllowFrom:allow}});
+    const identify=(cfg,channel,sender)=>cfg.commands.ownerAllowFrom.includes(`${channel}:${sender}`)?`${channel}:${sender}`:null;
+    registerConsent({on:(name,fn)=>{handlers[name]=fn},runtime:{config:{current:config}}},open,identify,()=>full,()=>denied);
+    const ctx={sessionKey:'s',runId:'run'};
+    const owner='telegram:7', key=JSON.stringify([owner,'s','run']);
     let db=open();
     const grant=request(db,key,'goal'); decide(db,key,grant.id,true);
-    const id=beginProgress(db,'owner',key,'goal'); db.close();
-    const finalize=handlers.before_agent_finalize;
-    const result=finalize({},ctx);
+    beginProgress(db,owner,key,'goal'); db.close();
+    const finalize=handlers.before_agent_finalize, result=finalize({},ctx);
     assert.equal(result.action,'revise');
+    assert.ok(result.reason);
+    assert.equal(result.retry.idempotencyKey,'atlas-goal');
     assert.equal(result.retry.maxAttempts,1);
-    assert.match(result.instruction,/checklist/);
-    assert.match(result.instruction,/end/);
-    for (const changed of [{runId:'other'},{sessionKey:'other'},{trigger:'cron'},{trigger:undefined},{abortSignal:{aborted:true}},{stopHookActive:true}]) assert.equal(finalize({}, {...ctx,...changed}),undefined);
+    assert.match(result.retry.instruction,/checklist/);
+    assert.match(result.retry.instruction,/end/);
+    assert.equal(finalize({}, {...ctx,channelId:'telegram'}).action,'revise');
+    assert.equal(finalize({}, {...ctx,trigger:'user'}).action,'revise');
+    assert.equal(finalize({}, {...ctx,requester:{channel:'telegram',senderId:'7'}}).action,'revise');
+    assert.equal(finalize({}, {...ctx,requester:{channel:'telegram',senderId:'8'}}),undefined);
+    for (const changed of [{runId:'other'},{sessionKey:'other'},{channelId:'vk'},{trigger:'cron'},{abortSignal:{aborted:true}},{stopHookActive:true}]) assert.equal(finalize({}, {...ctx,...changed}),undefined);
     assert.equal(finalize({stopHookActive:true},ctx),undefined);
+    allow=[]; assert.equal(finalize({},ctx),undefined); allow=['telegram:7','vk:7'];
     denied=true; assert.equal(finalize({},ctx),undefined); denied=false;
-    db=open(); endProgress(db,'owner',key); db.close();
+    db=open(); const otherKey=JSON.stringify(['vk:7','s','run']); beginProgress(db,'vk:7',otherKey,'other'); db.close();
     assert.equal(finalize({},ctx),undefined);
-    db=open(); beginProgress(db,'owner',key,'goal'); db.prepare("UPDATE assignments SET state='closed' WHERE id=?").run(grant.id); db.close();
+    assert.equal(finalize({}, {...ctx,channelId:'telegram'}).action,'revise');
+    db=open(); endProgress(db,'vk:7',otherKey); endProgress(db,owner,key); db.close();
+    assert.equal(finalize({},ctx),undefined);
+    db=open(); beginProgress(db,owner,key,'goal'); db.prepare("UPDATE assignments SET state='closed' WHERE id=?").run(grant.id); db.close();
     assert.equal(finalize({},ctx),undefined);
     full=true; assert.equal(finalize({},ctx).action,'revise');
-    assert.ok(id);
   } finally { rmSync(dir,{recursive:true,force:true}); }
 });
 
