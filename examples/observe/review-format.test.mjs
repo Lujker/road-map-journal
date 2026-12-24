@@ -16,3 +16,7 @@ test('invalid review diagnostics never include the response', () => {
     assert.throws(() => verdict(input), error => error.code === code && error.message === code);
   }
 });
+test('verdict accepts a 400-character reason and rejects 401', () => {
+  assert.deepEqual(verdict('{"approve":true,"reason":"' + 'a'.repeat(400) + '"}'), {approve:true,reason:'a'.repeat(400)});
+  assert.throws(() => verdict('{"approve":true,"reason":"' + 'a'.repeat(401) + '"}'), error => error.code === 'REVIEW_SCHEMA');
+});
