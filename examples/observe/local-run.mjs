@@ -220,6 +220,18 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
   if (!config.fullAccess) { s=pauseLocal(db,owner); return stop(); }
   // Existing work is reconciled, never dispatched twice after a lost response.
   db.prepare("UPDATE local_work SET phase='done',reason='Обрыв до регистрации запуска. Требуется сверка.' WHERE owner=? AND phase='claim' AND next<=?").run(owner,Date.now());
+  db.prepare(`UPDATE local_work SET phase='ready',job=NULL,tries=tries+1,
+    next=?+CASE (SELECT reason FROM local_refusals WHERE job=local_work.job) WHEN 'quota' THEN 3600000 ELSE 60000 END,
+    reason=CASE (SELECT reason FROM local_refusals WHERE job=local_work.job)
+      WHEN 'quota' THEN 'Резерв подписки не подтверждён. Повторить проверку лимитов позже.'
+      ELSE 'Есть пересечение с готовыми правками. Повторить позже.' END
+    WHERE owner=? AND phase='bound' AND tries<2
+      AND EXISTS(SELECT 1 FROM local_steps s JOIN local_plans p ON p.id=s.plan
+        WHERE s.work=local_work.id AND p.owner=local_work.owner)
+      AND EXISTS(SELECT 1 FROM jobs j JOIN direct_jobs d ON d.id=j.id
+        JOIN local_refusals r ON r.job=j.id
+        WHERE j.id=local_work.job AND j.owner=local_work.owner AND j.state='blocked'
+          AND d.local_only=1 AND r.reason IN ('quota','conflict'))`).run(Date.now(),owner);
   db.prepare(`UPDATE local_work SET phase='done' WHERE owner=? AND phase='bound'
     AND job IN (SELECT id FROM jobs WHERE state NOT IN ('draft','starting','running','queued','revising','applying'))`).run(owner);
   db.prepare(`UPDATE local_work SET phase='done',reason='Потеряна регистрация запуска. Нужна сверка.'
@@ -291,7 +303,7 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
   }
   if (snapshot && probe.revision!==snapshot) return defer('Ветка изменилась. Нужен свежий план.');
   if (probe.warnings?.length) return defer('Нужна сверка зависимостей тестов.');
-  if (!db.prepare("UPDATE local_work SET phase='claim',next=? WHERE id=? AND phase='ready'").run(Date.now()+120000,item.id).changes) return;
+  if (!db.prepare("UPDATE local_work SET phase='claim',next=?,reason='' WHERE id=? AND phase='ready'").run(Date.now()+120000,item.id).changes) return;
   try {
     await launch(db,config,owner,args,valid,options.manage,options.budget,undefined,item.id,snapshot);
   } finally {

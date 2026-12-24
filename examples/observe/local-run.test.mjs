@@ -196,6 +196,34 @@ function planFixture(t) {
   const proof=conn=>conn.exec(`UPDATE jobs SET state='review',edit=json_set(edit,'$.verdict','ok','$.answer','diff','$.tree','checked') WHERE state='starting'`);
   return {...f,steps,plan,proof};
 }
+test('persistent plan retries a reservation conflict and reports once',async t=>{
+  const {db,plan,steps,proof,tick,git,starts,messages}=planFixture(t);
+  plan([steps[0]]);
+  db.prepare("INSERT INTO jobs(id,owner,project,state,files,edit) VALUES(?,?,?,'review',?,?)")
+    .run('conflict','owner','demo',JSON.stringify(['one.md']),JSON.stringify({tests:[],context:[],create:[]}));
+  const options={probe:async()=>({ready:true,revision:git('rev-parse','HEAD')})};
+  await tick(options);
+  assert.deepEqual(starts,[]);
+  const blocked=db.prepare("SELECT w.job,j.state,r.reason FROM local_work w JOIN jobs j ON j.id=w.job JOIN local_refusals r ON r.job=j.id").get();
+  assert.equal(blocked.state,'blocked');
+  assert.equal(blocked.reason,'conflict');
+  await tick(options);
+  const waiting=db.prepare('SELECT phase,job,tries,next,reason FROM local_work').get();
+  assert.equal(waiting.phase,'ready');
+  assert.equal(waiting.job,null);
+  assert.equal(waiting.tries,1);
+  assert.ok(waiting.next>Date.now());
+  assert.match(waiting.reason,/пересечение/);
+  assert.equal(messages.length,0);
+  db.exec("UPDATE jobs SET state='completed' WHERE id='conflict'; UPDATE local_work SET next=0");
+  await tick(options);
+  assert.deepEqual(starts,['start']);
+  assert.equal(db.prepare('SELECT reason FROM local_work').get().reason,'');
+  proof(db);
+  await tick(options); await tick(options);
+  assert.deepEqual(starts,['start']);
+  assert.equal(messages.length,1);
+});
 test('persistent plan survives reopen, blocks only descendants, delivers exactly one final report',async t=>{
   const {db,plan,proof,tick,config,messages,starts}=planFixture(t);
   const {id}=plan();
