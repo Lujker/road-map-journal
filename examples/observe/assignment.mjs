@@ -302,7 +302,16 @@ export function finishGoal(db, owner, key, ref) {
       if (plan) {
         const lease=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='local_leases'").get()
           && db.prepare('SELECT state,expires FROM local_leases WHERE owner=?').get(owner);
-        if (lease && lease.state==='active' && lease.expires>Date.now()) return {closed:false,next:'wait',plan:plan.id};
+        const remaining=lease?.expires-Date.now();
+        if (lease?.state==='active' && remaining>0) {
+          if (remaining>1800000) return {closed:false,next:'wait',plan:plan.id};
+          const running=db.prepare(`SELECT p.id FROM assignment_local_plans a
+            JOIN local_plans p ON p.id=a.plan AND p.owner=?
+            JOIN local_steps s ON s.plan=p.id
+            JOIN local_work w ON w.id=s.work AND w.owner=p.owner
+            WHERE a.assignment=? AND w.phase IN ('claim','bound') ORDER BY a.rowid LIMIT 1`).get(owner,bound.id);
+          if (running) return {closed:false,next:'wait',plan:running.id};
+        }
         db.prepare("UPDATE assignment_progress SET binding=NULL WHERE id=? AND owner=? AND binding=? AND state='open'").run(bound.id,owner,key);
         db.prepare("UPDATE assignments SET state='closed' WHERE owner=? AND state IN ('pending','active')").run(key);
         return {closed:false,next:'blocked'};
