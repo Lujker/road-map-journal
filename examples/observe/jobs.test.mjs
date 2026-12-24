@@ -1,12 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, mkdirSync, mkdtempSync, writeFileSync, rmSync, copyFileSync } from 'node:fs';
+import { existsSync, readFileSync, mkdirSync, mkdtempSync, writeFileSync, rmSync, copyFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { registerWake, startAssignment, wake } from './rmj.mjs';
 import plugin, { ownerKey } from './index.mjs';
 import { recoverJob, savedWork, command, draft, launch, preflight, resumeQueued, getJob, openJobs, status } from './jobs.mjs';
+import { beginProgress, discoverProgress, trackLaunch } from './assignment.mjs';
 
 const task = { project: 'test', agent: 'terra', task: 'Check changes' };
 function fixture(t) {
@@ -91,7 +92,7 @@ test('stale active record reconciles without restart, handoff requires a fresh o
 
 test('isolated worker uses only approved inputs and reports quota exhaustion', { skip: process.platform !== 'linux' || !existsSync('/usr/bin/bwrap') }, async t => {
   const { db, root, cfg, prepare, run, confirm } = fixture(t);
-  for (const f of ['analysis-context','analysis-session','explore','runner','jobs','projects','select-agent','units','limits','worker','review','edits','checkout','worktree','checks','parallel','deepseek','dsh','development','accounting','events']) copyFileSync(new URL('./' + f + '.mjs', import.meta.url), join(root, f + '.mjs'));
+  for (const f of readdirSync(import.meta.dirname).filter(f=>f.endsWith('.mjs') && !f.endsWith('.test.mjs'))) copyFileSync(new URL('./' + f, import.meta.url), join(root, f));
   writeFileSync(join(root,'local.json'), JSON.stringify(cfg));
   mkdirSync(join(root,'.local/bin'), { recursive: true });
   mkdirSync(join(root,'.codex'));
@@ -553,6 +554,43 @@ test('owner launch starts only fresh subscription work and retains quota and liv
   assert.doesNotMatch(JSON.stringify(result), /atlas (run|show)/);
 });
 
+test('assignment retries a quota refusal once, retaining history and other replay markers', async t => {
+  const {db,cfg} = fixture(t);
+  cfg.directLaunch = true;
+  const key='session', otherKey='other-session', guard=()=>{}, starts=[];
+  const id=beginProgress(db,'owner',key,'goal');
+  const other=beginProgress(db,'other',otherKey,'goal');
+  const manage=async (action,job) => { if (action==='start') starts.push(job); return {state:'running'}; };
+  const submit=async (args,budget) => {
+    const progress=trackLaunch(db,'owner',key,args);
+    return progress.replay ? {replayed:true} : launch(db,cfg,'owner',args,guard,manage,budget,progress);
+  };
+  beginProgress(db,'owner','parallel','second');
+  const denied=await submit(task,async()=>{
+    const parallel=trackLaunch(db,'owner','parallel',task);
+    const duplicate=await launch(db,cfg,'owner',task,guard,manage,async()=>true,parallel);
+    assert.equal(duplicate.state,'draft');
+    assert.equal(trackLaunch(db,'owner','parallel',task).replay,true);
+    const marker=db.prepare('SELECT fingerprint,ref,project FROM assignment_launches WHERE assignment=?').get(id);
+    db.prepare('INSERT INTO assignment_launches VALUES(?,?,?,?)').run(other,marker.fingerprint,marker.ref,marker.project);
+    return false;
+  });
+  assert.equal(denied.state,'blocked');
+  assert.equal(trackLaunch(db,'owner',key,task).replay,false);
+  assert.equal(trackLaunch(db,'owner','parallel',task).replay,false);
+  assert.equal(db.prepare('SELECT count(*) n FROM assignment_launches WHERE assignment=? AND ref=?').get(other,denied.ref).n,1);
+  const granted=await submit(task,async()=>true);
+  assert.equal(granted.state,'starting');
+  assert.notEqual(granted.ref,denied.ref);
+  assert.equal((await submit(task,async()=>true)).replayed,true);
+  assert.equal(starts.length,1);
+  assert.deepEqual(discoverProgress(db,'owner').find(item=>item.id===id).jobs.map(job=>[job.ref,job.state]),[[denied.ref,'blocked'],[granted.ref,'starting']]);
+
+  const ambiguous={...task,task:'ambiguous'};
+  await assert.rejects(submit(ambiguous,async()=>{ throw Error('unknown'); }),/unknown/);
+  assert.equal(trackLaunch(db,'owner',key,ambiguous).replay,true);
+});
+
 test('preflight is read-only and direct analyses wait once, with live revalidation and cancellation', async t => {
   const {db,cfg,run} = fixture(t);
   cfg.directLaunch = true;
@@ -586,15 +624,37 @@ test('preflight is read-only and direct analyses wait once, with live revalidati
   assert.equal(db.prepare('SELECT count(*) n FROM runs WHERE job=?').get(getJob(db,'owner',c.ref).id).n,1);
   const e=await submit('e'), f=await submit('f'), g=await submit('g');
   db.exec("UPDATE jobs SET state='completed' WHERE state='starting'");
+  const original = getJob(db,'owner',e.ref);
   await resume(false);
-  assert.equal(state(e),'blocked');
+  assert.equal(state(e),'queued');
+  assert.equal(getJob(db,'owner',e.ref).created,original.created);
+  let authorized = true;
+  await assert.rejects(resumeQueued(db,cfg,'owner',() => { if (!authorized) throw Error('revoked'); },manage,
+    async () => { authorized = false; return true; }), /revoked/);
+  assert.equal(state(e),'queued');
+  assert.equal(starts.length,3);
+  await Promise.all([resume(),resume()]);
+  assert.equal(state(e),'starting');
   db.prepare('UPDATE jobs SET created=0 WHERE ref=?').run(f.ref);
   await resume();
   assert.equal(state(f),'blocked');
   cfg.projects.test.root+='/elsewhere';
   await resume();
   assert.equal(state(g),'blocked');
-  assert.equal(starts.length,3);
+  assert.equal(starts.length,4);
+});
+
+test('queued work skips an agent without quota', async t => {
+  const {db,cfg} = fixture(t);
+  cfg.directLaunch=true;
+  const starts=[], guard=()=>{}, manage=async (action,id)=>{ if (action==='start') starts.push(id); return {state:'running'}; };
+  const submit=(name,agent)=>launch(db,cfg,'owner',{...task,task:name,agent},guard,manage,async()=>true);
+  await submit('a','terra'); await submit('b','terra');
+  const first=await submit('c','terra'), second=await submit('d','glm');
+  db.exec("UPDATE jobs SET state='completed' WHERE state='starting'");
+  await resumeQueued(db,cfg,'owner',guard,manage,async agent=>agent==='glm');
+  assert.equal(getJob(db,'owner',first.ref).state,'queued');
+  assert.equal(getJob(db,'owner',second.ref).state,'starting');
 });
 
 test('queued analysis survives reopen but a changed HEAD or revoked grant prevents dispatch', async t => {

@@ -24,6 +24,7 @@ export async function recommend(registry, need, observations) {
     const provider = a.provider ?? ({ codex: 'codex', 'claude-code': 'claude' })[a.host];
     const kind = registry.providers?.[provider]?.kind ?? (['codex', 'claude'].includes(provider) ? 'subscription' : null);
     if (!['api', 'subscription'].includes(kind)) return { verdict: 'unknown', message: 'provider cost type unknown' };
+    if (kind === 'api' && !need.agent) return { verdict: 'unknown', message: 'metered worker requires explicit choice' };
     if (kind === 'subscription' ? o.cost !== 'subscription' : !(typeof o.cost === 'number' && Number.isFinite(o.cost) && o.cost >= 0))
       return { verdict: 'unknown', message: 'cost unknown' };
     if (kind === 'api' && need.maxCost !== undefined && o.cost > need.maxCost)

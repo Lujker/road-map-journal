@@ -1,3 +1,4 @@
+import { linkLaunch } from './assignment.mjs';
 import { dependencyWarnings } from './checks.mjs';
 import { selectAgent } from './select-agent.mjs';
 import { DatabaseSync } from 'node:sqlite';
@@ -140,7 +141,7 @@ export function draft(db, config, owner, args, parent = null) {
 }
 
 // Only launch work created by this invocation. Existing drafts still require their own confirmation.
-export async function launch(db, config, owner, args, guard, manage, budget) {
+export async function launch(db, config, owner, args, guard, manage, budget, progress) {
   guard();
   if (config.directLaunch !== true || args.ref !== undefined || !['terra', 'glm', 'auto'].includes(args.agent))
     throw Error();
@@ -158,11 +159,13 @@ export async function launch(db, config, owner, args, guard, manage, budget) {
       AND (state IN ('queued','starting','running','review','applying','verify') OR (created>? AND state<>'blocked'))
       ORDER BY created DESC LIMIT 1`).get(owner,fingerprint,Date.now()-ttl);
     if (prior) {
+      if (!linkLaunch(db,progress,prior.ref)) { db.exec('COMMIT'); return {replayed:true,next:'discoverAssignments'}; }
       db.exec('COMMIT');
       return {...prior, message:'Задание уже зарегистрировано. Повторного запуска нет.'};
     }
     const job = draft(db, config, owner, args);
     ref = job.ref;
+    if (!linkLaunch(db,progress,ref)) { db.exec('ROLLBACK'); return {replayed:true,next:'discoverAssignments'}; }
     const merge = !config.assignmentKey && args.mode==='develop' && project.trustedMerge===true && project.trustedBranch===job.branch;
     db.prepare('INSERT INTO direct_jobs(id,merge_allowed,fingerprint,scope) VALUES(?,?,?,?)')
       .run(getJob(db,owner,ref).id,Number(merge),fingerprint,scopeOf(config,project));
@@ -345,8 +348,17 @@ export async function command(db, config, owner, args, guard, manage = unit, bud
       await status(db, active, manage);
     if ((!edit?.recheck && !await budget(agent)) || (edit?.tests && !await budget(edit.reviewer))) {
       guard();
-      if (!db.prepare("UPDATE jobs SET state='blocked',nonce=NULL,result='Нет подтверждённого резерва подписки или доступа к модели.',updated=? WHERE id=? AND nonce=? AND state='draft'")
-        .run(Date.now(), id, key).changes) throw Error();
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        if (!db.prepare("UPDATE jobs SET state='blocked',nonce=NULL,result='Нет подтверждённого резерва подписки или доступа к модели.',updated=? WHERE id=? AND owner=? AND ref=? AND nonce=? AND state='draft'")
+          .run(Date.now(), id, owner, ref, key).changes) throw Error();
+        // Another assignment can attach to this draft while the quota probe awaits.
+        if (direct && db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='assignment_launches'").get())
+          db.prepare(`DELETE FROM assignment_launches WHERE ref=? AND assignment IN (
+            SELECT a.id FROM assignment_progress a JOIN assignment_jobs j ON j.assignment=a.id
+            WHERE a.owner=? AND j.job=? AND j.ref=?)`).run(ref,owner,id,ref);
+        db.exec('COMMIT');
+      } catch (error) { db.exec('ROLLBACK'); throw error; }
       if (paid) return 'DSH или подписка для ревью недоступны. Запуска не было.';
       return 'Нет свежего остатка выше резерва 30%. Запуска не было. ' + (edit?.tests
         ? 'Для разработки нужны обе подписки.' : '/atlas handoff ' + ref + ' ' + other(agent));
@@ -390,9 +402,9 @@ export async function command(db, config, owner, args, guard, manage = unit, bud
 // A queued item is still the owner's original request. Never refresh its expiry or retry an uncertain start.
 export async function resumeQueued(db,config,owner,guard,manage=unit,budget=quota) {
   if (!config.directLaunch) return;
-  const job = db.prepare(`SELECT j.*,d.scope FROM jobs j JOIN direct_jobs d USING(id)
-    WHERE owner=? AND state='queued' ORDER BY created,j.rowid LIMIT 1`).get(owner);
-  if (!job) return;
+  const jobs = db.prepare(`SELECT j.*,d.scope FROM jobs j JOIN direct_jobs d USING(id)
+    WHERE owner=? AND state='queued' ORDER BY created,j.rowid`).all(owner);
+  for (const job of jobs) {
   const block = result => db.prepare("UPDATE jobs SET state='blocked',result=?,updated=? WHERE id=? AND state='queued'")
     .run(result,Date.now(),job.id);
   const settings = config.projects[job.project];
@@ -404,13 +416,16 @@ export async function resumeQueued(db,config,owner,guard,manage=unit,budget=quot
   const reason = capacityReason(db,job,config.projects);
   if (reason==='busy') return;
   if (reason==='conflict') return block('Пересечение с другой задачей.');
-  if (!await budget(job.agent)) return block('Нет подтверждённого резерва подписки.');
+  const available = await budget(job.agent);
   guard(job.project);
+  if (available !== true) continue;
   try { context(settings.root,JSON.parse(job.files),job.revision,job.task); }
   catch { return block('Изменилась ревизия или недоступны файлы.'); }
   const state = reserveOrQueue(db,job,null,Date.now(),lifetime(),config.projects);
   if (state==='starting') await manage('start',job.id,()=>guard(job.project));
   else if (state!=='queued') block('Истёк срок или пересекаются файлы.');
+  return;
+  }
 }
 
 // Recover only the channel owner's task and its lineage. Never include a nonce, raw model output or filesystem root.

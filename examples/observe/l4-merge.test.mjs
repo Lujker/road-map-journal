@@ -46,5 +46,5 @@ test('L4 accepts only one reviewed child on clean main without hooks', t => {
   assert.equal(merge(), revision);
   assert.equal(git('rev-parse', 'HEAD'), revision);
   assert.equal(existsSync(join(root, '.git/fired')), false);
-  assert.throws(() => merge());
+  assert.equal(merge(), revision);
 });

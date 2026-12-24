@@ -16,7 +16,7 @@ export function mergeReviewed({ root, revision, guard }) {
     env: { PATH: '/usr/bin:/bin', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
       GIT_TERMINAL_PROMPT: '0', GIT_NO_LAZY_FETCH: '1' } }).trimEnd();
   if (git('cat-file', '-t', revision) !== 'commit' ||
-      git('cat-file', 'commit', revision).split('\n\n', 1)[0].match(/^parent .*$/gm)?.join() !== 'parent ' + base.revision)
+      (base.revision !== revision && git('cat-file', 'commit', revision).split('\n\n', 1)[0].match(/^parent .*$/gm)?.join() !== 'parent ' + base.revision))
     throw Error('Expected a single commit directly above main');
   if (/^(filter\.|branch\.main\.mergeoptions$)/im.test(git('config', '--name-only', '--list')))
     throw Error('Unsupported checkout or merge configuration');
@@ -31,6 +31,7 @@ export function mergeReviewed({ root, revision, guard }) {
   }
   clean();
   readBase(root, [], [], base);
+  if (base.revision === revision) return revision;
   git('merge', '--ff-only', '--no-edit', '--no-squash', '--no-autostash', '--no-overwrite-ignore', revision);
   readBase(root, [], [], { branch: 'main', revision });
   clean();

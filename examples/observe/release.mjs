@@ -54,6 +54,39 @@ export async function pushCommit(root,remote,head,branch,options,check) {
       {...options,cwd:temp,env:{...options.env,GIT_ALTERNATE_OBJECT_DIRECTORIES:objects}});
   } finally { rmSync(temp,{recursive:true,force:true}); }
 }
+
+// Persist the claim before sending: an interrupted attempt may have reached origin.
+export async function publishReviewed(db,owner,name,p,remote,head,branch,options,check) {
+  const git=gitFor(p.root);
+  let parent;
+  try {
+    const parts=git('rev-list','--parents','-n','1',head).toString().trim().split(' ');
+    if (parts.length!==2 || parts[0]!==head) throw Error();
+    parent=parts[1];
+    if (!reviewedRange(db,owner,name,p,parent,head)) throw Error();
+  } catch { return {published:false,reason:'unreviewed_history_or_diverged'}; }
+  const tip=async()=> (await run('/usr/bin/git',['ls-remote','--heads',remote,branch],options)).stdout.split('\t')[0];
+  let base;
+  try { base=await tip(); } catch { return {published:false,reason:'origin_unavailable'}; }
+  check();
+  if (base===head) return {published:true,commit:head,alreadyPublished:true};
+  db.exec(`CREATE TABLE IF NOT EXISTS publish_attempts (
+    owner TEXT NOT NULL, project TEXT NOT NULL, remote TEXT NOT NULL, branch TEXT NOT NULL, head TEXT NOT NULL,
+    PRIMARY KEY(remote,branch,head))`);
+  if (db.prepare('SELECT 1 FROM publish_attempts WHERE remote=? AND branch=? AND head=?')
+    .get(remote,branch,head)) return {published:false,reason:'push_outcome_unknown',commit:head};
+  try {
+    if (!base || !reviewedRange(db,owner,name,p,base,head)) throw Error();
+  } catch { return {published:false,reason:'unreviewed_history_or_diverged'}; }
+  check();
+  if (!db.prepare('INSERT OR IGNORE INTO publish_attempts VALUES(?,?,?,?,?)').run(owner,name,remote,branch,head).changes)
+    return {published:false,reason:'push_outcome_unknown',commit:head};
+  try { await pushCommit(p.root,remote,head,branch,options,check); } catch { /* Reconcile even if push reported failure. */ }
+  try {
+    if (await tip()===head) return {published:true,commit:head};
+  } catch { /* Outcome remains unknown. */ }
+  return {published:false,reason:'push_outcome_unknown',commit:head};
+}
 export async function publish(db,config,owner,{project,ref},guard) {
   const p=config.projects[project];
   const check=()=>{
@@ -73,16 +106,5 @@ export async function publish(db,config,owner,{project,ref},guard) {
   // Run outside the repository so local URL rewrites and remote helpers cannot redirect the push.
   const options={cwd:'/',timeout:30000,env:{HOME:homedir(),PATH:'/usr/bin:/bin',GIT_CONFIG_NOSYSTEM:'1',
     GIT_CONFIG_GLOBAL:'/dev/null',GIT_TERMINAL_PROMPT:'0',GIT_SSH_COMMAND:'ssh -o BatchMode=yes -o StrictHostKeyChecking=yes'}};
-  const tip=async()=> (await run('/usr/bin/git',['ls-remote','--heads',remote,branch],options)).stdout.split('\t')[0];
-  let base;
-  try { base=await tip(); } catch { return {published:false,reason:'origin_unavailable'}; }
-  check();
-  if (base===head) return {published:true,commit:head,alreadyPublished:true};
-  if (!base || !reviewedRange(db,owner,project,p,base,head)) return {published:false,reason:'unreviewed_history_or_diverged'};
-  check();
-  try {
-    await pushCommit(p.root,remote,head,branch,options,check);
-  } catch { return {published:false,reason:'push_failed_check_remote'}; }
-  try { return {published:await tip()===head,commit:head}; }
-  catch { return {published:false,reason:'verify_remote',commit:head}; }
+  return publishReviewed(db,owner,project,p,remote,head,branch,options,check);
 }

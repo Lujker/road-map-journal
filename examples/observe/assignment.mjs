@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, createHash } from 'node:crypto';
 
 const TTL_MS = 15 * 60 * 1000;
 
@@ -42,6 +42,7 @@ export function close(db, owner, id) {
 
 export function revokeAll(db) {
   prepare(db);
+  detachAll(db);
   return db.prepare("UPDATE assignments SET state = 'revoked' WHERE state IN ('pending', 'active')").run().changes;
 }
 
@@ -114,8 +115,84 @@ export function registerConsent(api,openJobs,identify,isFull,blocked) {
     if (!runIds?.length) return;
     withDb(db=>{
       prepare(db);
+      detachRuns(db,runIds);
       db.prepare("UPDATE assignments SET state='closed' WHERE state IN ('active','pending') AND json_valid(owner) AND json_extract(owner,'$[2]') IN (SELECT value FROM json_each(?))").run(JSON.stringify(runIds));
     });
   });
   return (key,call,target)=>switches.delete(JSON.stringify([key,call,target]));
+}
+
+
+function prepareProgress(db) {
+  db.exec(`CREATE TABLE IF NOT EXISTS assignment_progress (
+    id TEXT PRIMARY KEY, owner TEXT NOT NULL, goal TEXT NOT NULL, binding TEXT UNIQUE,
+    state TEXT NOT NULL, created INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS assignment_jobs (
+    assignment TEXT NOT NULL, job TEXT NOT NULL, ref TEXT NOT NULL, project TEXT NOT NULL, PRIMARY KEY(assignment,job)
+  );
+  CREATE TABLE IF NOT EXISTS assignment_launches (assignment TEXT NOT NULL, fingerprint TEXT NOT NULL, ref TEXT, project TEXT, PRIMARY KEY(assignment,fingerprint));`);
+}
+
+export function beginProgress(db, owner, key, goal, id) {
+  if (!key) throw Error();
+  prepareProgress(db);
+  const existing=db.prepare("SELECT id,goal FROM assignment_progress WHERE binding=? AND owner=? AND state='open'").get(key,owner);
+  if (existing) {
+    if ((id && id!==existing.id) || goal!==existing.goal) throw Error();
+    return existing.id;
+  }
+  if (id) {
+    const result=db.prepare("UPDATE assignment_progress SET binding=? WHERE id=? AND owner=? AND state='open' AND goal=? RETURNING id").get(key,id,owner,goal);
+    if (!result) throw Error();
+    return result.id;
+  }
+  id=randomBytes(8).toString('hex');
+  db.prepare("INSERT INTO assignment_progress VALUES(?,?,?,?,'open',?)").run(id,owner,goal,key,Date.now());
+  return id;
+}
+
+export function discoverProgress(db, owner) {
+  prepareProgress(db);
+  return db.prepare("SELECT id,goal, binding IS NOT NULL AS attached FROM assignment_progress WHERE owner=? AND state='open' ORDER BY created DESC").all(owner).map(item=>({
+    id:item.id,goal:item.goal,attached:!!item.attached,
+    jobs:db.prepare(`SELECT assignment_jobs.ref,assignment_jobs.project,COALESCE(jobs.state,'unavailable') AS state FROM assignment_jobs LEFT JOIN jobs ON jobs.id=assignment_jobs.job AND jobs.owner=?
+      WHERE assignment_jobs.assignment=? ORDER BY assignment_jobs.rowid`).all(owner,item.id).map(job=>({...job,
+      next:job.state==='unavailable'?'inspect':(['starting','running','queued','applying','verify','revising'].includes(job.state)?'wait':'recover')})),
+    uncertain:db.prepare('SELECT count(*) AS n FROM assignment_launches WHERE assignment=? AND ref IS NULL').get(item.id).n,
+    next:'inspect',resume:'begin'
+  }));
+}
+
+export function trackLaunch(db, owner, key, args) {
+  prepareProgress(db);
+  const item=db.prepare("SELECT id FROM assignment_progress WHERE owner=? AND binding=? AND state='open'").get(owner,key);
+  if (!item) return null;
+  const fingerprint=createHash('sha256').update(JSON.stringify([args.project,args.agent,args.task,args.mode ?? 'analysis',args.files ?? [],args.create ?? [],args.tests,args.context ?? [],args.page])).digest('hex');
+  return {id:item.id,fingerprint,owner,key,replay:!!db.prepare("SELECT 1 FROM assignment_launches WHERE assignment=? AND fingerprint=?").get(item.id,fingerprint)};
+}
+
+export function linkLaunch(db, progress, ref) {
+  if (!progress) return true;
+  const {id,fingerprint,owner,key}=progress;
+  if (!db.prepare("SELECT 1 FROM assignment_progress WHERE id=? AND owner=? AND binding=? AND state='open'").get(id,owner,key)) throw Error('assignment detached');
+  if (!db.prepare('INSERT OR IGNORE INTO assignment_launches(assignment,fingerprint,ref,project) SELECT ?,?,ref,project FROM jobs WHERE owner=? AND ref=?').run(id,fingerprint,owner,ref).changes) return false;
+  db.prepare('INSERT OR IGNORE INTO assignment_jobs SELECT ?,id,ref,project FROM jobs WHERE owner=? AND ref=?').run(id,owner,ref);
+  return true;
+}
+
+export function endProgress(db, owner, key, id) {
+  prepareProgress(db);
+  if (id) return db.prepare("UPDATE assignment_progress SET state='closed',binding=NULL WHERE owner=? AND id=? AND binding IS NULL AND state='open'").run(owner,id).changes>0;
+  return db.prepare("UPDATE assignment_progress SET state='closed',binding=NULL WHERE owner=? AND binding=? AND state='open'").run(owner,key).changes>0;
+}
+
+export function detachRuns(db, runIds) {
+  prepareProgress(db);
+  db.prepare("UPDATE assignment_progress SET binding=NULL WHERE state='open' AND json_valid(binding) AND json_extract(binding,'$[2]') IN (SELECT value FROM json_each(?))").run(JSON.stringify(runIds));
+}
+
+export function detachAll(db) {
+  prepareProgress(db);
+  db.prepare("UPDATE assignment_progress SET binding=NULL WHERE state='open'").run();
 }
