@@ -73,7 +73,8 @@ test('new private installation defaults to TRUSTED, respects live identity and l
     const session=`
       import assert from 'node:assert/strict';
       import plugin from './index.mjs';
-      import {readFileSync} from 'node:fs';
+      import {readFileSync,unlinkSync,rmdirSync} from 'node:fs';
+      import {dirname} from 'node:path';
       import {execFileSync} from 'node:child_process';
       const config=JSON.parse(readFileSync('.openclaw/openclaw.json'));
       let tool,cmd;
@@ -171,6 +172,7 @@ test('new private installation defaults to TRUSTED, respects live identity and l
     const updated=JSON.parse(original);
     updated.projects.next={root:join(cwd,'next'),fullAccessSource:true,sourceBranch:'feature'};
     writeFileSync(join(cwd,'local.json'),JSON.stringify(updated));
+    writeFileSync(join(cwd,'.bash_profile'),'export ATLAS_PROFILE_TEST=yes');
     captured(capture('second'),`
       const policy=await call({action:'policy'});
       assert.equal(policy.host.profile,'FULL_ACCESS');
@@ -179,6 +181,11 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       const proof=await call(shell);
       assert.equal(proof.exitCode,0);
       assert.equal(readFileSync('proof','utf8'),'hello');
+      const large=await call({action:'hostExec',command:' '.repeat(5000)+'test "$ATLAS_PROFILE_TEST" = yes && printf "%040000d" 1'});
+      assert.equal(large.exitCode,0);
+      assert.equal(readFileSync(large.outputFile,'utf8'),'1'.padStart(40000,'0'));
+      unlinkSync(large.outputFile);
+      rmdirSync(dirname(large.outputFile));
       assert.equal(policy.host.projectCount,1);
       assert.deepEqual(policy.projects.map(p=>p.mergeBranch),[null,'feature']);
       assert.equal(policy.projects[1].develop,true);

@@ -1036,8 +1036,11 @@ local reconciliation. Rollback does not revert Git, data or schema changes.
 FULL_ACCESS gives the verified direct owner a real user shell via `atlas_task hostExec`.
 Supply command and optionally project. The default working directory is home.
 This is account-wide access to files, programs and networking. Project exclusions
-do not sandbox the shell. The command starts with no_new_privs and a minimal
-environment. The scope lasts up to five minutes and returns 32 KiB of output.
+do not sandbox the shell. The command starts with no_new_privs and a Bash login
+profile on a clean environment. Atlas imposes no host command length or time
+limit. Cancellation and owner stop remain active. Output beyond the 32 KiB
+preview is available in full in a private temporary outputFile. Remove the
+log after reading. OpenClaw and model context limits still apply.
 Use TRUSTED to disable it. The separate hostTerminal remains an offline snapshot.
 For an approved develop candidate, merge with project and ref reruns tests and
 checks the reviewed tree without paging through a diff. Telegram command hints
