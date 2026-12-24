@@ -196,6 +196,27 @@ function planFixture(t) {
   const proof=conn=>conn.exec(`UPDATE jobs SET state='review',edit=json_set(edit,'$.verdict','ok','$.answer','diff','$.tree','checked') WHERE state='starting'`);
   return {...f,steps,plan,proof};
 }
+test('stale ready probe cannot claim a step deferred by another tick',async t=>{
+  const {db,plan,steps,tick,action,starts,git}=planFixture(t);
+  plan([steps[0]]);
+  let release,entered;
+  const probing=new Promise(resolve=>{entered=resolve;});
+  const delayed=new Promise(resolve=>{release=resolve;});
+  const old=tick({probe:async()=>{entered();await delayed;return {ready:true,revision:git('rev-parse','HEAD')};}});
+  await probing;
+  await tick({probe:async()=>({ready:false,reason:'quota'})});
+  const deferred=db.prepare('SELECT phase,tries,next,reason FROM local_work').get();
+  assert.equal(deferred.phase,'ready');
+  assert.equal(deferred.tries,1);
+  assert.ok(deferred.next>Date.now());
+  release();
+  await old;
+  assert.deepEqual(starts,[]);
+  assert.deepEqual(db.prepare('SELECT phase,tries,next,reason FROM local_work').get(),deferred);
+  const step=action('localStatus').plans[0].steps[0];
+  assert.equal(step.retryAt,deferred.next);
+  assert.equal(step.retries,1);
+});
 test('persistent plan retries a reservation conflict and reports once',async t=>{
   const {db,plan,steps,proof,tick,git,starts,messages}=planFixture(t);
   plan([steps[0]]);

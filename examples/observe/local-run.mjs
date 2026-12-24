@@ -86,7 +86,8 @@ function outcome(row,initiative) {
     ? 'reviewed' : 'blocked';
 }
 function progressOf(plan,rows) {
-  const steps=rows.map(r=>({position:r.position,ref:r.ref,state:outcome(r,plan.initiative),reason:r.reason}));
+  const steps=rows.map(r=>({position:r.position,ref:r.ref,state:outcome(r,plan.initiative),reason:r.reason,
+    ...(r.phase==='ready' && r.tries>0 ? {retryAt:r.next,retries:r.tries} : {})}));
   const state=rows.some(r=>r.phase!=='done')?'active':steps.some(s=>s.state==='blocked')?'blocked':'ready_for_review';
   return {id:plan.id,project:plan.project,goal:plan.goal,revision:plan.revision,state,steps,localOnly:true,
     delivery:rows[0]?.delivery??null};
@@ -220,6 +221,8 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
   if (!config.fullAccess) { s=pauseLocal(db,owner); return stop(); }
   // Existing work is reconciled, never dispatched twice after a lost response.
   db.prepare("UPDATE local_work SET phase='done',reason='Обрыв до регистрации запуска. Требуется сверка.' WHERE owner=? AND phase='claim' AND next<=?").run(owner,Date.now());
+  db.exec('SAVEPOINT local_reconcile');
+  try {
   db.prepare(`UPDATE local_work SET phase='ready',job=NULL,tries=tries+1,
     next=?+CASE (SELECT reason FROM local_refusals WHERE job=local_work.job) WHEN 'quota' THEN 3600000 ELSE 60000 END,
     reason=CASE (SELECT reason FROM local_refusals WHERE job=local_work.job)
@@ -234,6 +237,12 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
           AND d.local_only=1 AND r.reason IN ('quota','conflict'))`).run(Date.now(),owner);
   db.prepare(`UPDATE local_work SET phase='done' WHERE owner=? AND phase='bound'
     AND job IN (SELECT id FROM jobs WHERE state NOT IN ('draft','starting','running','queued','revising','applying'))`).run(owner);
+  db.exec('RELEASE SAVEPOINT local_reconcile');
+  } catch (e) {
+    db.exec('ROLLBACK TO SAVEPOINT local_reconcile');
+    db.exec('RELEASE SAVEPOINT local_reconcile');
+    throw e;
+  }
   db.prepare(`UPDATE local_work SET phase='done',reason='Потеряна регистрация запуска. Нужна сверка.'
     WHERE owner=? AND phase='bound' AND next<=? AND NOT EXISTS
     (SELECT 1 FROM jobs WHERE jobs.id=local_work.job AND jobs.state<>'draft')`).run(owner,Date.now());
@@ -287,8 +296,8 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
   };
   const defer=(reason,retry=false)=>{
     const wait=retry && item.tries<2;
-    db.prepare("UPDATE local_work SET phase=?,tries=tries+1,next=?,reason=? WHERE id=? AND phase='ready'")
-      .run(wait?'ready':'done',Date.now()+3600000,reason,item.id);
+    db.prepare("UPDATE local_work SET phase=?,tries=tries+1,next=?,reason=? WHERE id=? AND phase='ready' AND tries=? AND next=?")
+      .run(wait?'ready':'done',Date.now()+3600000,reason,item.id,item.tries,item.next);
   };
   if (scope(config,p)!==item.scope || !config.reviewedProjects.has(p)) return defer('Изменились условия проекта.');
   valid();
@@ -303,7 +312,7 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
   }
   if (snapshot && probe.revision!==snapshot) return defer('Ветка изменилась. Нужен свежий план.');
   if (probe.warnings?.length) return defer('Нужна сверка зависимостей тестов.');
-  if (!db.prepare("UPDATE local_work SET phase='claim',next=?,reason='' WHERE id=? AND phase='ready'").run(Date.now()+120000,item.id).changes) return;
+  if (!db.prepare("UPDATE local_work SET phase='claim',next=?,reason='' WHERE id=? AND phase='ready' AND tries=? AND next=?").run(Date.now()+120000,item.id,item.tries,item.next).changes) return;
   try {
     await launch(db,config,owner,args,valid,options.manage,options.budget,undefined,item.id,snapshot);
   } finally {
