@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 
@@ -26,7 +27,7 @@ async function inspect(id) {
   } catch { return { state: 'unknown' }; }
 }
 
-export async function unit(action, id, guard = () => {}) {
+export async function unit(action, id, guard = () => {}, lowImpact = false) {
   if (typeof id !== 'string' || !/^[0-9a-f]{32}$/.test(id) ||
       !['start', 'status', 'pause', 'resume', 'stop'].includes(action)) return { state: 'unknown' };
   const name = `rmj-atlas-${id}.service`;
@@ -36,10 +37,17 @@ export async function unit(action, id, guard = () => {}) {
   if (action === 'start') {
     if (before.state !== 'absent') return before;
     try {
+      let limits = [];
+      if (lowImpact) {
+        const cpu = readFileSync('/proc/self/status', 'utf8').match(/^Cpus_allowed_list:\s*(\d+)/m)?.[1];
+        if (cpu === undefined) return { state: 'unknown' };
+        limits = [`--property=CPUAffinity=${cpu}`, '--property=Nice=15',
+          '--property=IOSchedulingClass=idle', '--property=MemoryHigh=1G'];
+      }
       await call('/usr/bin/systemd-run', ['--user', '--collect', `--unit=${name}`, `--description=rmj-atlas-${id}`,
         '--property=Type=exec', '--property=UMask=0077', '--property=StandardOutput=null', '--property=StandardError=null',
         '--property=RuntimeMaxSec=1795', '--property=TimeoutStopSec=10', '--property=Restart=no',
-        '--property=TasksMax=256', '--property=MemoryMax=2G', '--', process.execPath, worker, id]);
+        '--property=TasksMax=256', '--property=MemoryMax=2G', ...limits, '--', process.execPath, worker, id]);
     } catch { return { state: 'unknown' }; }
     return inspect(id);
   }
