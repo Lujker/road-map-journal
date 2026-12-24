@@ -8,6 +8,7 @@ import { openJobs } from './jobs.mjs';
 import { localControl, localTick } from './local-run.mjs';
 import { recordReport, localState } from './local-lease.mjs';
 import { revoke } from './autonomy.mjs';
+import { request, decide, beginProgress, checklist, finishGoal, discoverProgress } from './assignment.mjs';
 
 function fixture(t) {
   const root=mkdtempSync(join(tmpdir(),'atlas-local-'));
@@ -192,10 +193,32 @@ function planFixture(t) {
   action('localResume');
   const steps=['one','two','three'].map((name,i)=>({task:'Improve '+name,acceptance:'Correct '+name,
     files:[name+'.md'],tests:['one.test.mjs'],after:i===1?[1]:[]}));
-  const plan=(stepsIn=steps)=>localControl(db,config,'owner',{action:'persistentPlan',task:'Pilot',project:'demo',steps:stepsIn});
+  const plan=(stepsIn=steps,key)=>localControl(db,config,'owner',{action:'persistentPlan',task:'Pilot',project:'demo',steps:stepsIn},key);
   const proof=conn=>conn.exec(`UPDATE jobs SET state='review',edit=json_set(edit,'$.verdict','ok','$.answer','diff','$.tree','checked') WHERE state='starting'`);
   return {...f,steps,plan,proof};
 }
+test('two local plans remain linked to the goal after reopen',t=>{
+  const {db,plan,steps,config}=planFixture(t);
+  const key=JSON.stringify(['owner','session','run']);
+  const grant=request(db,key,'goal'); decide(db,key,grant.id,true);
+  beginProgress(db,'owner',key,'goal');
+  checklist(db,'owner',key,{criteria:['one'],item:1,outcome:'done',evidence:'verified'});
+  const first=plan([steps[0]]);
+  assert.equal(plan([steps[0]],key).queued,false);
+  const second=plan([steps[2]],key);
+  db.prepare("UPDATE local_work SET phase='done' WHERE id IN (SELECT work FROM local_steps WHERE plan=?)").run(first.id);
+  assert.deepEqual(finishGoal(db,'owner',key),{closed:false,next:'wait',plan:second.id});
+  const other=openJobs(join(config.workspace,'state'));
+  try {
+    assert.equal(other.prepare('SELECT count(*) n FROM assignment_local_plans').get().n,2);
+    assert.deepEqual(discoverProgress(other,'owner')[0].plans.map(p=>p.id).sort(),[first.id,second.id].sort());
+    assert.equal(plan([steps[2]],key).queued,false);
+    assert.equal(other.prepare('SELECT count(*) n FROM assignment_local_plans').get().n,2);
+    assert.deepEqual(finishGoal(other,'owner',key),{closed:false,next:'wait',plan:second.id});
+    other.prepare("UPDATE local_work SET phase='done' WHERE id IN (SELECT work FROM local_steps WHERE plan=?)").run(second.id);
+    assert.deepEqual(finishGoal(other,'owner',key),{closed:true,next:'ready'});
+  } finally { other.close(); }
+});
 test('stale ready probe cannot claim a step deferred by another tick',async t=>{
   const {db,plan,steps,tick,action,starts,git}=planFixture(t);
   plan([steps[0]]);

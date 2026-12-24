@@ -5,6 +5,7 @@ import { launch, preflight } from './jobs.mjs';
 import { validTest } from './checks.mjs';
 import { sensitive, validPath, gitFor, readBase } from './checkout.mjs';
 import { unit } from './units.mjs';
+import { linkLocalPlan } from './assignment.mjs';
 
 export function localSchema(db) {
   db.exec(`CREATE TABLE IF NOT EXISTS local_work(
@@ -27,7 +28,7 @@ const scope = (config,p) => JSON.stringify([config.workspace,config.projects[p]]
 // The durable identity belongs to the plan, never to the chat turn or its permissions.
 // Only local_work owns dispatch, retries and delivery. A prerequisite gates execution;
 // it does not apply the predecessor's patch to the checkout.
-function enqueuePlan(db,config,owner,project,goal,base,steps,initiative=false) {
+function enqueuePlan(db,config,owner,project,goal,base,steps,initiative=false,key) {
   const identity=JSON.stringify([owner,scope(config,project),project,base.revision,goal,steps,initiative]);
   const id=createHash('sha256').update(identity).digest('hex').slice(0,24);
   db.exec('BEGIN IMMEDIATE');
@@ -45,12 +46,13 @@ function enqueuePlan(db,config,owner,project,goal,base,steps,initiative=false) {
       db.prepare('INSERT INTO local_steps(plan,position,work,prerequisites) VALUES(?,?,?,?)')
         .run(id,index+1,row,JSON.stringify(after));
     }
+    if (key) linkLocalPlan(db,owner,key,id);
     db.exec('COMMIT');
     return {id,queued:!!fresh,localOnly:true};
   } catch(e) { db.exec('ROLLBACK'); throw e; }
 }
 
-function persistentPlan(db,config,owner,{project,task,steps}) {
+function persistentPlan(db,config,owner,{project,task,steps},key) {
   const settings=config.projects[project];
   const clean=(v,max)=>typeof v==='string' && v.trim() && v.length<=max && !sensitive.test(v) && !/[\p{Cc}\p{Cf}]/u.test(v);
   if (!settings || !config.reviewedProjects.has(project) || 'rmjProfile' in settings ||
@@ -70,7 +72,7 @@ function persistentPlan(db,config,owner,{project,task,steps}) {
     return {project,task:step.trim()+' · Критерий: '+acceptance.trim(),
       files,tests,create,context,mode:'develop',agent:'auto',snapshot:base.revision,after};
   });
-  return enqueuePlan(db,config,owner,project,task.trim(),base,specs);
+  return enqueuePlan(db,config,owner,project,task.trim(),base,specs,false,key);
 }
 
 function planRows(db,owner,id) {
@@ -126,7 +128,7 @@ function advancePlans(db,owner) {
   return final;
 }
 
-function planGoal(db,config,owner,{project,task,files}) {
+function planGoal(db,config,owner,{project,task,files},key) {
   const settings=config.projects[project];
   if (!task?.trim() || task.length>600 || sensitive.test(task) || !settings ||
       !config.reviewedProjects.has(project) || 'rmjProfile' in settings) throw Error();
@@ -149,11 +151,11 @@ function planGoal(db,config,owner,{project,task,files}) {
   const steps=choice.map(({source,test})=>({project,task:task.trim()+' · '+source+
     '. Найди и исправь только конкретный дефект в рамках цели. Не меняй интерфейс, права или правила доступа. Если доказательств нет — верни пустой edits. Кратко опиши вывод.',
     files:[source],tests:[test],mode:'develop',agent:'auto',snapshot:base.revision}));
-  const result=enqueuePlan(db,config,owner,project,task.trim(),base,steps,true);
+  const result=enqueuePlan(db,config,owner,project,task.trim(),base,steps,true,key);
   return {...result,items:result.queued?choice.map(c=>c.source):[],reason:result.queued?null:'already_planned'};
 }
 
-export function localControl(db,config,owner,args) {
+export function localControl(db,config,owner,args,key) {
   localSchema(db);
   const s=localState(db,owner);
   if (args.action==='localStatus') return {...s,plans:plans(db,owner,args.ref),
@@ -167,8 +169,8 @@ export function localControl(db,config,owner,args) {
     return resumeLocal(db,owner);
   }
   if (args.action==='localAck') return acknowledgeLocal(db,owner);
-  if (args.action==='persistentPlan' && s.state==='active') return persistentPlan(db,config,owner,args);
-  if (args.action==='localGoal' && s.state==='active') return planGoal(db,config,owner,args);
+  if (args.action==='persistentPlan' && s.state==='active') return persistentPlan(db,config,owner,args,key);
+  if (args.action==='localGoal' && s.state==='active') return planGoal(db,config,owner,args,key);
   const {project,task,files,tests,create,context}=args;
   const settings=config.projects[project];
   if (args.action!=='localPlan' || s.state!=='active' || !settings || !config.reviewedProjects.has(project) ||
