@@ -38,6 +38,7 @@ export function openJobs(dir = join(homedir(), '.local/state/rmj-atlas')) {
     result TEXT DEFAULT '', checkpoint TEXT DEFAULT '', edit TEXT);
     CREATE TABLE IF NOT EXISTS direct_jobs(id TEXT PRIMARY KEY, merge_allowed INTEGER DEFAULT 0, fingerprint TEXT);
     CREATE TRIGGER IF NOT EXISTS remove_direct AFTER DELETE ON jobs BEGIN DELETE FROM direct_jobs WHERE id=old.id; END;
+    CREATE TABLE IF NOT EXISTS local_refusals(job TEXT PRIMARY KEY, reason TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS launch_failures(owner TEXT, code TEXT, at INTEGER);
     CREATE TABLE IF NOT EXISTS restricted_owners(owner TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS owner_access(owner TEXT,project TEXT,root TEXT,mode TEXT,PRIMARY KEY(owner,project));
@@ -356,6 +357,7 @@ export async function command(db, config, owner, args, guard, manage = unit, bud
       try {
         if (!db.prepare("UPDATE jobs SET state='blocked',nonce=NULL,result='Нет подтверждённого резерва подписки или доступа к модели.',updated=? WHERE id=? AND owner=? AND ref=? AND nonce=? AND state='draft'")
           .run(Date.now(), id, owner, ref, key).changes) throw Error();
+        if (direct) db.prepare("INSERT INTO local_refusals(job,reason) SELECT id,'quota' FROM direct_jobs WHERE id=? AND local_only=1").run(id);
         // Another assignment can attach to this draft while the quota probe awaits.
         if (direct && db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='assignment_launches'").get())
           db.prepare(`DELETE FROM assignment_launches WHERE ref=? AND assignment IN (
@@ -373,6 +375,17 @@ export async function command(db, config, owner, args, guard, manage = unit, bud
     const now = Date.now();
     const claim = direct ? reserveOrQueue : reserve;
     const outcome = claim(db, job, key, now, Math.min(ttl, uptime()*1000), config.projects);
+    if (outcome === 'conflict' && direct) {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const changed = db.prepare(`UPDATE jobs SET state='blocked',nonce=NULL,result='Пересечение с другой задачей.',updated=?
+          WHERE id=? AND owner=? AND ref=? AND nonce=? AND state='draft'
+          AND EXISTS (SELECT 1 FROM direct_jobs WHERE direct_jobs.id=jobs.id AND local_only=1)`)
+          .run(Date.now(),id,owner,ref,key).changes;
+        if (changed) db.prepare("INSERT INTO local_refusals(job,reason) VALUES(?,'conflict')").run(id);
+        db.exec('COMMIT');
+      } catch (error) { db.exec('ROLLBACK'); throw error; }
+    }
     if (outcome === 'queued') return ref + ' · В очереди до ' + new Date(job.created+ttl).toISOString();
     if (outcome !== true && outcome !== 'starting')
       return 'Запуск отклонён. Проверь срок, лимит двух задач и пересечения с активными или ожидающими проверки файлами.';
