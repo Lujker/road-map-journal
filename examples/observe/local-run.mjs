@@ -85,9 +85,18 @@ function outcome(row,initiative) {
   return row.state==='review' && edit?.tree && edit.verdict && edit.answer && !edit.reviewErrors?.length
     ? 'reviewed' : 'blocked';
 }
+const blockedReasons=new Map([
+  ['failed','Задание завершилось с ошибкой. Необходимо сверить статус этапа.'],
+  ['completed','Задание завершилось без патча.'],
+  ['review','Нет валидного ревью.']
+]);
 function progressOf(plan,rows) {
-  const steps=rows.map(r=>({position:r.position,ref:r.ref,state:outcome(r,plan.initiative),reason:r.reason,
-    ...(r.phase==='ready' && r.tries>0 ? {retryAt:r.next,retries:r.tries} : {})}));
+  const steps=rows.map(r=>{
+    const state=outcome(r,plan.initiative);
+    const reason=r.reason || (state==='blocked' ? blockedReasons.get(r.state) ?? 'Необходимо сверить состояние задания.' : r.reason);
+    return {position:r.position,ref:r.ref,state,reason,
+      ...(r.phase==='ready' && r.tries>0 ? {retryAt:r.next,retries:r.tries} : {})};
+  });
   const state=rows.some(r=>r.phase!=='done')?'active':steps.some(s=>s.state==='blocked')?'blocked':'ready_for_review';
   return {id:plan.id,project:plan.project,goal:plan.goal,revision:plan.revision,state,steps,localOnly:true,
     delivery:rows[0]?.delivery??null};

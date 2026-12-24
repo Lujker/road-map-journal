@@ -287,6 +287,36 @@ test('persistent plan follows checked gates, respects pause and never calls empt
   assert.equal(action('localStatus').plans[0].state,'blocked');
   assert.equal(messages.length,1);
 });
+test('blocked steps have fixed reasons and independent work continues',async t=>{
+  const {db,plan,proof,tick,action,git,starts}=planFixture(t);
+  plan();
+  const opts={probe:async()=>({ready:true,revision:git('rev-parse','HEAD')})};
+  await tick(opts);
+  db.exec("UPDATE jobs SET state='failed',result='SECRET_RESULT',edit=json_set(edit,'$.answer','SECRET_ANSWER') WHERE state='starting'");
+  await tick(opts);
+  assert.equal(starts.length,2);
+  let status=action('localStatus').plans[0];
+  assert.equal(status.steps[0].state,'blocked');
+  assert.equal(status.steps[0].reason,'Задание завершилось с ошибкой. Необходимо сверить статус этапа.');
+  assert.equal(status.steps[1].reason,'Не выполнено условие предыдущего шага.');
+  assert.doesNotMatch(JSON.stringify(status),/SECRET_RESULT|SECRET_ANSWER/);
+  proof(db);
+  await tick(opts);
+  status=action('localStatus').plans[0];
+  assert.equal(status.steps[2].state,'reviewed');
+  const job=db.prepare('SELECT job FROM local_work ORDER BY rowid LIMIT 1').get().job;
+  const update=db.prepare('UPDATE jobs SET state=? WHERE id=?');
+  for (const [state,reason] of [['completed','Задание завершилось без патча.'],
+    ['review','Нет валидного ревью.'],['blocked','Необходимо сверить состояние задания.']]) {
+    update.run(state,job);
+    const step=action('localStatus').plans[0].steps[0];
+    assert.equal(step.state,'blocked');
+    assert.equal(step.reason,reason);
+    assert.doesNotMatch(JSON.stringify(step),/SECRET_RESULT|SECRET_ANSWER/);
+  }
+  db.prepare("UPDATE local_work SET reason='Явная причина' WHERE job=?").run(job);
+  assert.equal(action('localStatus').plans[0].steps[0].reason,'Явная причина');
+});
 test('persistent all verified, no early notices or automatic acceptance',async t=>{
   const {db,plan,steps,proof,tick,action,messages,git}=planFixture(t);
   plan(steps.slice(0,2));
