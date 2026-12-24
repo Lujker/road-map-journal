@@ -231,6 +231,38 @@ export function linkLaunch(db, progress, ref) {
   return true;
 }
 
+export function finishGoal(db, owner, key, ref) {
+  return atomic(db,()=>{
+    prepare(db);
+    prepareProgress(db);
+    const bound=key && db.prepare("SELECT id FROM assignment_progress WHERE owner=? AND binding=? AND state='open'").get(owner,key);
+    const target=ref
+      ? db.prepare("SELECT id,binding FROM assignment_progress WHERE owner=? AND id=? AND state='open'").get(owner,ref)
+      : bound;
+    if (ref && target && target.binding===null && checklistItems(db,target.id).length) return {closed:false,next:'inspect'};
+    if (!ref && bound) {
+      const progress=discoverProgress(db,owner).find(item=>item.id===bound.id);
+      if (progress.uncertain || progress.jobs.some(job=>job.state==='unavailable' || !['starting','running','queued','applying','verify','revising','done','failed','cancelled','blocked'].includes(job.state))) return {closed:false,next:'inspect'};
+      if (progress.jobs.some(job=>job.next==='wait')) return {closed:false,next:'wait'};
+      if (!progress.items.length) return {closed:false,next:'plan'};
+      const pending=progress.items.find(item=>item.outcome==='pending');
+      if (pending) return {closed:false,next:'continue',item:pending};
+      if (progress.items.some(item=>item.outcome==='blocked')) {
+        db.prepare("UPDATE assignment_progress SET binding=NULL WHERE id=? AND owner=? AND binding=? AND state='open'").run(bound.id,owner,key);
+        db.prepare("UPDATE assignments SET state='closed' WHERE owner=? AND state IN ('pending','active')").run(key);
+        return {closed:false,next:'blocked'};
+      }
+      if (!progress.items.every(item=>item.outcome==='done')) return {closed:false,next:'inspect'};
+      endProgress(db,owner,key);
+      db.prepare("UPDATE assignments SET state='closed' WHERE owner=? AND state IN ('pending','active')").run(key);
+      return {closed:true,next:'ready'};
+    }
+    const closed=ref ? endProgress(db,owner,key,ref) : false;
+    if (key) db.prepare("UPDATE assignments SET state='closed' WHERE owner=? AND state IN ('pending','active')").run(key);
+    return {closed,next:'ready'};
+  });
+}
+
 export function endProgress(db, owner, key, id) {
   prepareProgress(db);
   if (id) return db.prepare("UPDATE assignment_progress SET state='closed',binding=NULL WHERE owner=? AND id=? AND binding IS NULL AND state='open'").run(owner,id).changes>0;
