@@ -129,6 +129,23 @@ test('dependency warnings inspect committed tests and use fixed codes', t => {
   assert.deepEqual(dependencyWarnings(repo,revision,['plain.test.mjs']),[]);
 });
 
+test('deepStrictEqual object statuses are bounded and do not leak other values', {skip}, async t=>{
+  const source = (actual, expected) => `import assert from 'node:assert/strict';
+import test from 'node:test';
+test('private-secret', () => assert.deepStrictEqual({status: ${JSON.stringify(actual)}}, {status: ${JSON.stringify(expected)}}));
+`;
+  const dir = worktree(t, {
+    'object.test.mjs': source('unknown', 'failed'),
+    'private.test.mjs': source('private-value', 'failed'),
+  });
+  await assert.rejects(runChecks(dir, ['object.test.mjs']), e =>
+    e.reason === 'assertion' && e.actual === 'unknown' && e.expected === 'failed' &&
+    !JSON.stringify(e).includes('private-secret'));
+  await assert.rejects(runChecks(dir, ['private.test.mjs']), e =>
+    e.reason === 'assertion' && !('actual' in e) && !('expected' in e) &&
+    !JSON.stringify(e).includes('private-value') && !JSON.stringify(e).includes('private-secret'));
+});
+
 test('failure diagnostics expose bounded test line and allowlisted statuses only', {skip}, async t=>{
   const dir=worktree(t,{'case.test.mjs':"import assert from 'node:assert/strict';\nimport test from 'node:test';\ntest('private-secret',()=>assert.equal('unknown','failed'));\n"});
   await assert.rejects(runChecks(dir,['case.test.mjs']), e=>

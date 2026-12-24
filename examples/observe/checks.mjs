@@ -95,8 +95,32 @@ const run = (args, ms, signal) => new Promise((resolve, reject) => {
       const location = new RegExp('(?:/work/|file:///work/)' + escaped + ':(\\d{1,7}):\\d{1,7}(?:[)\\s]|$)', 'm').exec(output);
       const actual = /^\s*actual: ['"]?(failed|unknown|done|completed|success)['"]?\s*$/m.exec(output);
       const expected = /^\s*expected: ['"]?(failed|unknown|done|completed|success)['"]?\s*$/m.exec(output);
+      // Accept object statuses only from one complete Node assertion diagnostic.
+      let objectStatuses;
+      if (reason === 'assertion' && !(actual && expected)) {
+        const blocks = [...tail.matchAll(/^([ \t]+)---\s*\r?\n([\s\S]*?)^\1\.\.\.\s*$/gm)];
+        if (blocks.length === 1) {
+          const [, indent, body] = blocks[0];
+          const lines = body.split(/\r?\n/);
+          const field = name => {
+            const headers = lines.map((line, i) => line === indent + name + ':' ? i : -1).filter(i => i >= 0);
+            if (headers.length !== 1) return;
+            const i = headers[0];
+            const match = new RegExp('^' + indent + '  status: [\'\"](failed|unknown|done|completed|success)[\'\"]$').exec(lines[i + 1] || '');
+            if (!match || (lines[i + 2] && !lines[i + 2].startsWith(indent))) return;
+            // No additional object properties, including nested or duplicate statuses.
+            if (lines[i + 2]?.startsWith(indent + '  ')) return;
+            return match[1];
+          };
+          const operators = lines.filter(line => line === indent + "operator: 'deepStrictEqual'");
+          const codes = lines.filter(line => line === indent + "code: 'ERR_ASSERTION'");
+          const a = field('actual'), e = field('expected');
+          if (operators.length === 1 && codes.length === 1 && a && e && a !== e)
+            objectStatuses = {actual:a, expected:e};
+        }
+      }
       reject(Object.assign(error(), {reason, ...(location && {line:Number(location[1])}),
-        ...(actual && expected && {actual:actual[1], expected:expected[1]})}));
+        ...(actual && expected ? {actual:actual[1], expected:expected[1]} : objectStatuses)}));
     }
   });
 });
