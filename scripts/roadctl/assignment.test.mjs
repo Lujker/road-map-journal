@@ -32,6 +32,10 @@ test('assignment timestamps must be parseable strings', (t) => {
     }
     object[key] = valid;
   }
+  item.accepted.at = '2026-11-30';
+  write();
+  assert.throws(() => readAssignment(board, id), /invalid assignment/);
+  assert.equal(assignmentForRun(board, 'A', 'worker', Date.parse('2026-11-30T12:00:00Z')), null);
 });
 test('fixed assignment is durable, idempotent and distinguishes acceptance from observed execution', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'assignment-')), board = path.join(dir, 'project', 'board');
@@ -67,6 +71,10 @@ test('fixed assignment is durable, idempotent and distinguishes acceptance from 
   assert.notEqual(run('assignment', 'instruct', id, '--by', 'Other', '--source', 'chat:3', '--note', 'Change').status, 0);
   assert.equal(json('assignment', 'save', input, '--by', 'Owner').id, id);
   assert.equal(run('assignment', 'accept', id, '--as', 'other').status, 2);
+  env.ROADCTL_NOW = '2026-12-01T08:00:00Z';
+  assert.notEqual(run('assignment', 'accept', id, '--as', 'worker@home').status, 0);
+  assert.equal(json('assignment', 'show', id).state, 'saved');
+  env.ROADCTL_NOW = '2026-12-02T08:00:00Z';
   assert.equal(json('assignment', 'accept', id, '--as', 'worker@home').state, 'accepted');
   const begun = beginRun(env, { boardId: boardIdentity(board), kind: 'task', project: 'project', id: 'A', agent: 'worker@home', model: 'model', source: 'supervisor', now: Date.parse('2026-12-02T08:01:00Z'), version: 'test' });
   assert.equal(json('assignment', 'show', id).state, 'accepted', 'ledger reservation alone is not a start');

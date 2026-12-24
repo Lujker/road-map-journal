@@ -24,7 +24,7 @@ const fileOf = (board, id) => {
 export function readAssignment(board, id) {
   try {
     const item = JSON.parse(fs.readFileSync(fileOf(board, id), 'utf8'));
-    if (item.version !== 1 || item.id !== id || (item.stage !== undefined && !stageId(item.stage)) || !text(item.outcome) || !text(item.executor) || !text(item.completion) || !text(item.by) || !validInstruction(item.instruction) || (item.instructions !== undefined && (!Array.isArray(item.instructions) || item.instructions.some((v) => !validInstruction(v) || v.by !== item.by || !timestamp(v.at)))) || !timestamp(item.created) || !Array.isArray(item.cards) || !item.cards.length || item.cards.some((c) => !text(c)) || new Set(item.cards).size !== item.cards.length || !(item.accepted === null || (item.accepted?.as === item.executor && timestamp(item.accepted.at)))) throw new Error('invalid assignment');
+    if (item.version !== 1 || item.id !== id || (item.stage !== undefined && !stageId(item.stage)) || !text(item.outcome) || !text(item.executor) || !text(item.completion) || !text(item.by) || !validInstruction(item.instruction) || (item.instructions !== undefined && (!Array.isArray(item.instructions) || item.instructions.some((v) => !validInstruction(v) || v.by !== item.by || !timestamp(v.at)))) || !timestamp(item.created) || !Array.isArray(item.cards) || !item.cards.length || item.cards.some((c) => !text(c)) || new Set(item.cards).size !== item.cards.length || !(item.accepted === null || (item.accepted?.as === item.executor && timestamp(item.accepted.at) && Date.parse(item.accepted.at) >= Date.parse(item.created)))) throw new Error('invalid assignment');
     return item;
   } catch (e) { if (e.code === 'ENOENT') return null; throw e; }
 }
@@ -117,6 +117,7 @@ function command({ args, flags, api, env, out }) {
     if (!item || flags.as !== item.executor) throw new Error('assignment not found or executor differs');
     if (!item.accepted) {
       item.accepted = { as: flags.as, at: new Date(api.nowMs(env)).toISOString() };
+      if (Date.parse(item.accepted.at) < Date.parse(item.created)) throw new Error('acceptance cannot precede assignment creation');
       const file = fileOf(current, item.id), tmp = `${file}.${process.pid}.tmp`;
       try { fs.writeFileSync(tmp, `${JSON.stringify(item)}\n`, { flag: 'wx', mode: 0o600 }); fs.renameSync(tmp, file); } finally { fs.rmSync(tmp, { force: true }); }
     }
