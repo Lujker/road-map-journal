@@ -1,3 +1,4 @@
+import {approved,revokeOwner} from './assignment.mjs';
 import { execFile, fork } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash, randomUUID } from 'node:crypto';
@@ -68,6 +69,7 @@ function projectScope({project,settings}) {
 // writes an owner-v1 scope, which snapshot-only readers reject.
 const projectGrant='atlas-projects-v1', pendingGrant='atlas-pending-v1';
 export function activateProjects(db,owner,config,cfg) {
+  revokeOwner(db,owner);
   if (config.directLaunch!==true || !configuredOwner(cfg,owner) || cfg.tools?.elevated?.enabled!==false ||
       process.platform!=='linux' || process.getuid()===0 || process.geteuid()===0) throw Error();
   if (lease(db,owner)?.projects) return;
@@ -85,6 +87,7 @@ function cancelPendingMerges(db,owner) {
   db.prepare('UPDATE direct_jobs SET merge_allowed=0 WHERE id IN (SELECT id FROM jobs WHERE owner=?)').run(owner);
 }
 export function useTrusted(db,owner,restrict=false) {
+  revokeOwner(db,owner);
   cancelPendingMerges(db,owner);
   db.prepare("DELETE FROM owner_access WHERE owner=? AND mode='full'").run(owner);
   if (restrict) db.prepare('INSERT OR IGNORE INTO restricted_owners VALUES(?)').run(owner);
@@ -134,16 +137,18 @@ export function grantPilot(db,owner,minutes,request,capability='pilot') {
 }
 
 export function revokePilot(db,owner) {
+  revokeOwner(db,owner);
   if (globalAccess(db,owner)) cancelPendingMerges(db,owner);
   db.prepare('DELETE FROM host_pilot WHERE owner=?').run(owner);
   log(db,owner,'pilot','revoked');
 }
 
-function lease(db,owner) {
+function lease(db,owner,key) {
   const grant=db.prepare('SELECT * FROM host_pilot WHERE owner=? AND instance=?').get(owner,instance);
   if (!grant || blocked(db) || restricted(db,owner) || process.platform!=='linux' || process.getuid()===0 || process.geteuid()===0 ||
       Date.now()<grant.issued) return null;
-  if (grant.boot===projectGrant) {
+  const temporary=key && grant.boot===pendingGrant && grant.scope?.startsWith('owner-v1:') && approved(db,key);
+  if (grant.boot===projectGrant || temporary) {
     if (grant.scope?.startsWith('owner-v1:')) {
       try {
         const config=JSON.parse(readFileSync(localPath,'utf8'));
@@ -165,8 +170,8 @@ function lease(db,owner) {
   return grant;
 }
 
-export function globalAccess(db,owner) {
-  return lease(db,owner)?.global===true;
+export function globalAccess(db,owner,key) {
+  return lease(db,owner,key)?.global===true;
 }
 
 const capabilities={hostTerminal:'terminal',hostPreview:'preview'};
@@ -249,7 +254,8 @@ export async function pilotAction(db,owner,action,guard,signal,request) {
   const native=systemActions.includes(action);
   if (!native && !operations.includes(action)) throw Error('Unknown operation');
   guard();
-  const grant=lease(db,owner), token=grant?.token;
+  const key=action==='hostExec'?request?.assignmentKey:undefined;
+  const grant=lease(db,owner,key), token=grant?.token;
   if (!token) {
     log(db,owner,action,'denied');
     return {ran:false,reason:'pilot_off'};
@@ -263,7 +269,7 @@ export async function pilotAction(db,owner,action,guard,signal,request) {
   const abort=()=>controller.abort();
   const check=()=>{
     guard();
-    const current=lease(db,owner);
+    const current=lease(db,owner,key);
     if (signal?.aborted || controller.signal.aborted || current?.token!==token || (!native && !projectAllowed(current,action,request))) throw Error('Pilot revoked');
   };
   active(db);

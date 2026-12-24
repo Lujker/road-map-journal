@@ -38,6 +38,7 @@ export function stage(dir,root,head,bootstrap=false) {
   const target=mkdtempSync(dir+'.release-');
   try {
     if(bootstrap) m.atlasSources['release.mjs']='';
+    if(!m.atlasSources['assignment.mjs'] && git(root,'ls-tree','--name-only',head,'examples/observe/assignment.mjs').length) m.atlasSources['assignment.mjs']='';
     for(const name of [...Object.keys(m.atlasSources),'openclaw.plugin.json']) {
       const data=git(root,'show',head+':examples/observe/'+name);
       writeFileSync(join(target,name),data,{mode:0o600});

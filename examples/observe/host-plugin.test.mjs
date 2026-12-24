@@ -78,8 +78,9 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       import {execFileSync} from 'node:child_process';
       const config=JSON.parse(readFileSync('.openclaw/openclaw.json'));
       let tool,cmd;
-      plugin.register({registerTool(f,n){if(n.name==='atlas_task')tool=f},registerCommand(c){if(c.name==='atlas')cmd=c},runtime:{config:{current:()=>config}}});
-      const api=tool.create({config,messageChannel:'telegram',requesterSenderId:'7',senderIsOwner:true,assertInvocationCurrent(){}});
+      const hooks={}, turn={sessionKey:'telegram:private',runId:'owner-run'};
+      plugin.register({on(name,fn){hooks[name]=fn},registerTool(f,n){if(n.name==='atlas_task')tool=f},registerCommand(c){if(c.name==='atlas')cmd=c},runtime:{config:{current:()=>config}}});
+      const api=tool.create({...turn,config,messageChannel:'telegram',requesterSenderId:'7',senderIsOwner:true,assertInvocationCurrent(){}});
       const args={action:'hostTerminal',project:'demo',files:['demo.test.mjs'],command:'node --version; wc -l demo.test.mjs; test ! -e /home && test ! -e /run/user && test ! -e /mnt/c'};
       const call=async a=>JSON.parse((await api.execute('check',a)).content[0].text);
     `;
@@ -168,6 +169,7 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       const db=(await import('./jobs.mjs')).openJobs();
       db.exec("INSERT INTO jobs(id,ref,project,owner,state,edit) SELECT 'test','abcd123456','demo',owner,'merged','{}' FROM host_pilot");
       db.close();
+      assert.equal((await call({action:'wait',ref:'abcd123456'})).state,'merged');
       assert.deepEqual(await call({action:'finish',project:'demo',ref:'abcd123456'}),
         {state:'merged',published:false,reason:'origin_unavailable'});
       await mode('access manual demo');
@@ -203,6 +205,38 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.equal((await call({action:'hostStatus'})).profile,'RESTRICTED');
       assert.match(await mode('mode trusted'),/TRUSTED/);
       assert.equal((await api.execute('denied',shell)).isError,true);
+      const begin={action:'begin',task:'Check demo and push verified changes'};
+      const ask=(runId=turn.runId)=>hooks.before_tool_call({toolName:'atlas_task',params:begin},{...turn,runId,trigger:'user',requester:{senderId:'7',senderIsOwner:true,channel:'telegram'}});
+      const denied=ask('declined').requireApproval;
+      denied.onResolution('deny');
+      denied.onResolution('allow-once');
+      assert.equal(ask('declined').block,true);
+      assert.equal((await api.execute('denied',shell)).isError,true);
+      const proposal=ask().requireApproval;
+      proposal.onResolution('allow-once');
+      assert.equal((await call(begin)).mode,'TRUSTED');
+      assert.equal(ask(),undefined);
+      assert.equal((await call(shell)).exitCode,0);
+      assert.equal((await call(shell)).exitCode,0);
+      const other=tool.create({...turn,runId:'other',config,messageChannel:'telegram',requesterSenderId:'7',senderIsOwner:true,assertInvocationCurrent(){}});
+      assert.equal((await other.execute('denied',shell)).isError,true);
+      const gitFlow={action:'hostExec',command:[
+        'set -eu','git init -q --bare remote.git','git init -q -b main checkout','cd checkout',
+        'git config user.name test','git config user.email test@example.org','git remote add origin ../remote.git',
+        'git commit -qm base --allow-empty','git switch -qc feature','echo ok > result','grep -qx ok result',
+        'git add result','git commit -qm implementation','git switch -q main','git merge -q --ff-only feature',
+        'git push -q origin main','test "$(git rev-parse HEAD)" = "$(git ls-remote origin refs/heads/main | cut -f1)"'
+      ].join('; ')};
+      assert.equal((await call(gitFlow)).exitCode,0);
+      hooks.agent_end({},turn);
+      assert.equal((await api.execute('denied',shell)).isError,true);
+      const change={action:'setMode',target:'full-access'};
+      assert.equal((await api.execute('check',change)).isError,true);
+      const prompt=hooks.before_tool_call({toolName:'atlas_task',toolCallId:'check',params:change},{...turn,trigger:'user',requester:{senderId:'7',senderIsOwner:true,channel:'telegram'}});
+      prompt.requireApproval.onResolution('allow-once');
+      assert.equal((await call(change)).mode,'FULL_ACCESS');
+      assert.equal((await api.execute('check',change)).isError,true);
+      await mode('mode trusted');
       assert.equal((await call({action:'policy'})).projects[1].mergeBranch,null);
       assert.equal((await call({action:'policy'})).projects[1].develop,false);
       assert.match(await mode('mode full'),/FULL_ACCESS/);

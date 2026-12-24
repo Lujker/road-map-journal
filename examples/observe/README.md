@@ -1182,3 +1182,20 @@ rest of the repository. The command cannot modify the checkout. The supervisor
 has the gateway's OS identity, so it cannot protect against a compromised
 gateway. The terminal and offline renderer are separate from native OpenClaw
 exec, Windows GUI control and connected MCP accounts. Full Access stays off.
+
+### Conversational assignments (0.25)
+
+For a prepared owner installation, call atlas_task begin with a short task
+including the repository and publication intent. FULL_ACCESS proceeds directly.
+TRUSTED uses the OpenClaw plugin approval prompt once. An accepted run can use
+the real account shell, RMJ task edits, journalLog, launch, wait and finish.
+This grants user-level shell access for the run, not a filesystem sandbox or
+a machine-enforced interpretation of the task text. An owner, session or run
+change does not inherit consent. Denial ends the request. Agent end, revocation
+and emergency stop close the grant. Stale records expire after one day.
+After a restart inspect persisted jobs and remote state before resuming.
+A new run needs fresh permission in TRUSTED. Never repeat an uncertain push.
+
+Only use setMode when explicitly requested. Persistent changes use a separate
+native confirmation. Channel permissions, MCP provider scopes and configured
+accounts remain independent. Headless workers do not inherit chat capabilities.

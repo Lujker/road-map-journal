@@ -163,7 +163,7 @@ export async function launch(db, config, owner, args, guard, manage, budget) {
     }
     const job = draft(db, config, owner, args);
     ref = job.ref;
-    const merge = args.mode==='develop' && project.trustedMerge===true && project.trustedBranch===job.branch;
+    const merge = !config.assignmentKey && args.mode==='develop' && project.trustedMerge===true && project.trustedBranch===job.branch;
     db.prepare('INSERT INTO direct_jobs(id,merge_allowed,fingerprint,scope) VALUES(?,?,?,?)')
       .run(getJob(db,owner,ref).id,Number(merge),fingerprint,scopeOf(config,project));
     db.exec('COMMIT');
@@ -481,7 +481,7 @@ export async function savedWork(db,config,owner,{project,ref,action,offset=0,fee
       db.prepare('INSERT INTO revisions VALUES(?,?,?)').run(child.id,job.id,feedback);
       // A replacement of a manual proposal never inherits a later permission upgrade.
       const permitted=db.prepare('SELECT merge_allowed FROM direct_jobs WHERE id=?').get(job.id).merge_allowed;
-      const merge=(permitted || (config.fullAccess===true && edit.reviewErrors?.length>0)) && settings.trustedMerge===true && settings.trustedBranch===next.branch;
+      const merge=!config.assignmentKey && (permitted || (config.fullAccess===true && edit.reviewErrors?.length>0)) && settings.trustedMerge===true && settings.trustedBranch===next.branch;
       db.prepare('UPDATE direct_jobs SET merge_allowed=0 WHERE id=?').run(job.id);
       db.prepare('INSERT INTO direct_jobs(id,merge_allowed,scope) VALUES(?,?,?)').run(child.id,Number(merge),scopeOf(config,settings));
       db.exec('COMMIT');

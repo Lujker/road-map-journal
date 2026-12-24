@@ -1,3 +1,4 @@
+import { revokeAll } from './assignment.mjs';
 import { sourceProject } from './projects.mjs';
 import { globalAccess, restricted, useTrusted } from './host-access.mjs';
 import { eligibleIds, queueControl } from './queue-control.mjs';
@@ -10,6 +11,7 @@ export function stopped(db) {
 }
 
 export function revoke(db) {
+  revokeAll(db);
   db.exec(`BEGIN IMMEDIATE;
     INSERT OR IGNORE INTO atlas_stop VALUES(1);
     INSERT INTO host_audit SELECT owner,CAST(unixepoch('subsec')*1000 AS INTEGER),'pilot','halted' FROM host_pilot;
@@ -146,12 +148,12 @@ export function setAccess(db,config,owner,project,mode) {
   } catch (e) { db.exec('ROLLBACK'); throw e; }
 }
 
-export function ownerConfig(db,config,owner) {
+export function ownerConfig(db,config,owner,assignmentKey) {
   const projects = {...config.projects};
   const reviewedProjects = new Set();
   const overrides=db.prepare('SELECT * FROM owner_access WHERE owner=?').all(owner);
   if (restricted(db,owner)) return {...config,projects,reviewedProjects,directLaunch:false};
-  const global=globalAccess(db,owner);
+  const global=globalAccess(db,owner,assignmentKey);
   const entries=new Map(overrides.map(row=>[row.project,row]));
   for (const project of Object.keys(projects)) {
     const entry=entries.get(project);
@@ -168,5 +170,5 @@ export function ownerConfig(db,config,owner) {
       reviewedProjects.add(project);
     }
   }
-  return {...config,projects,reviewedProjects,fullAccess:global};
+  return {...config,projects,reviewedProjects,assignmentKey,fullAccess:global};
 }

@@ -58,7 +58,7 @@ export async function publish(db,config,owner,{project,ref},guard) {
   const p=config.projects[project];
   const check=()=>{
     guard();
-    if (!globalAccess(db,owner) || !p?.trustedMerge || !/^[a-f0-9]{10}$/.test(ref)) throw Error();
+    if (!globalAccess(db,owner,config.assignmentKey) || !p?.trustedMerge || !/^[a-f0-9]{10}$/.test(ref)) throw Error();
   };
   check();
   const job=db.prepare("SELECT edit FROM jobs WHERE owner=? AND project=? AND ref=? AND state='merged'").get(owner,project,ref);
