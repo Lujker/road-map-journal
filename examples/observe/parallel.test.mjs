@@ -46,6 +46,74 @@ test('reservation is atomic, bounded, and respects writes, reads and pending rev
   assert.equal(start(b), false);
 });
 
+test('local develop revisions ignore only another review revision context', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'atlas-local-revision-'));
+  const db = openJobs(dir);
+  t.after(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
+  const projects = { a: { root: '/a' }, alias: { root: '/a' } };
+  const dev = (tests = [], context = [], create = []) => ({ tests, context, create });
+  const add = (id, state, files, edit, revision) => {
+    db.prepare('INSERT INTO jobs(id,ref,project,files,edit,state,nonce,created,revision) VALUES(?,?,?,?,?,?,?,?,?)')
+      .run(id, id, 'a', JSON.stringify(files), edit && JSON.stringify(edit), state, id, 100, revision);
+    return db.prepare('SELECT * FROM jobs WHERE id=?').get(id);
+  };
+  const job = add('child', 'draft', ['shared.js'], dev(), 'a'.repeat(40));
+  add('old-review', 'review', ['other.js'], dev([], ['shared.js']), 'b'.repeat(40));
+  const reason = (candidate = job, local = true) => capacityReason(db, candidate, projects, local);
+  const update = (column, value) => db.prepare(`UPDATE jobs SET ${column}=? WHERE id='old-review'`).run(value);
+  assert.equal(reason(), null);
+  assert.equal(reason(job, false), 'conflict');
+  assert.equal(reason(job, 1), 'conflict');
+  for (const revision of [null, '', 'z'.repeat(40), 'a'.repeat(40), 'a'.repeat(40).toUpperCase()]) {
+    update('revision', revision);
+    assert.equal(reason(), 'conflict');
+  }
+  update('revision', 'b'.repeat(40));
+  for (const revision of [null, 'bad', 'b'.repeat(40)]) {
+    assert.equal(reason({ ...job, revision }), 'conflict');
+  }
+  assert.equal(reason({ ...job, revision: 'a'.repeat(64) }), null);
+  update('project', 'alias');
+  assert.equal(reason(), 'conflict');
+  update('project', 'a');
+  assert.equal(reason({ ...job, edit: JSON.stringify({ context: [] }) }), 'conflict');
+  for (const edit of [dev(['shared.js'], ['shared.js']), dev([], ['shared.js'], ['shared.js'])]) {
+    update('edit', JSON.stringify(edit));
+    assert.equal(reason(), 'conflict');
+  }
+  update('edit', JSON.stringify(dev([], ['shared.js'])));
+  update('files', JSON.stringify(['shared.js']));
+  assert.equal(reason(), 'conflict');
+  update('files', JSON.stringify(['other.js']));
+  assert.equal(reason({ ...job, edit: JSON.stringify(dev([], ['other.js'])) }), 'conflict');
+  for (const state of ['starting', 'running', 'applying', 'verify']) {
+    update('state', state);
+    assert.equal(reason(), 'conflict');
+  }
+  update('state', 'review');
+  update('edit', null);
+  update('files', JSON.stringify(['shared.js']));
+  assert.equal(reason(), 'conflict');
+});
+
+test('reservation uses direct_jobs local_only for the review context exception', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'atlas-local-claim-'));
+  const db = openJobs(dir);
+  t.after(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
+  const projects = { a: { root: '/a' } };
+  const add = (id, state, files, edit, revision) => {
+    db.prepare('INSERT INTO jobs(id,ref,project,files,edit,state,nonce,created,revision) VALUES(?,?,?,?,?,?,?,?,?)')
+      .run(id, id, 'a', JSON.stringify(files), JSON.stringify(edit), state, id, 100, revision);
+    return db.prepare('SELECT * FROM jobs WHERE id=?').get(id);
+  };
+  add('review', 'review', ['other.js'], { tests: [], context: ['shared.js'], create: [] }, 'b'.repeat(40));
+  const normal = add('normal', 'draft', ['shared.js'], { tests: [], context: [], create: [] }, 'a'.repeat(40));
+  const local = add('local', 'draft', ['shared.js'], { tests: [], context: [], create: [] }, 'a'.repeat(40));
+  db.prepare('INSERT INTO direct_jobs(id,local_only) VALUES(?,1)').run(local.id);
+  assert.equal(reserve(db, normal, normal.id, 101, 100, projects), false);
+  assert.equal(reserve(db, local, local.id, 101, 100, projects), true);
+});
+
 test('openJobs migrates the old active index and retains transfer protection', t => {
   const dir = mkdtempSync(join(tmpdir(), 'atlas-migrate-'));
   let db = openJobs(dir);
