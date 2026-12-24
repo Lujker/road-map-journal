@@ -141,12 +141,18 @@ function planGoal(db,config,owner,{project,task,files},key) {
   const selected=[];
   for (const test of paths) {
     if (!validTest(test)) continue;
-    const source=test.replace(/\.test\.(mjs|js|cjs)$/,'.$1').replace(/(^|\/)test_([^/]+)\.py$/,'$1$2.py').replace(/_test\.py$/,'.py');
+    let source=test.replace(/\.test\.(mjs|js|cjs)$/,'.$1').replace(/(^|\/)test_([^/]+)\.py$/,'$1$2.py').replace(/_test\.py$/,'.py');
+    if (!paths.has(source) && Array.isArray(files) && files.length && /^(?:test|tests)\/[^/]+$/.test(test)) {
+      const basename=source.split('/').pop();
+      const matches=[...new Set(files)].filter(path=>paths.has(path) && validPath(path) && !validTest(path) && path.split('/').pop()===basename);
+      if (matches.length===1) source=matches[0];
+    }
     if (!paths.has(source) || source===test || validTest(source) || (files?.length && !files.includes(source))) continue;
     selected.push({source,test,score:Number(recent.has(source)||recent.has(test))});
   }
   selected.sort((a,b)=>b.score-a.score);
-  const choice=selected.slice(0,3);
+  const seen=new Set();
+  const choice=selected.filter(({source})=>!seen.has(source) && seen.add(source)).slice(0,3);
   if (!choice.length) return {localOnly:true,items:[],reason:'no_matching_tests'};
   const steps=choice.map(({source,test})=>({project,task:task.trim()+' · '+source+
     '. Найди и исправь только конкретный дефект в рамках цели. Не меняй интерфейс, права или правила доступа. Если доказательств нет — верни пустой edits. Кратко опиши вывод.',
