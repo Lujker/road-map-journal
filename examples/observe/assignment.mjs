@@ -2,6 +2,15 @@ import { randomBytes, createHash } from 'node:crypto';
 
 const TTL_MS = 15 * 60 * 1000;
 
+export const goalSchema = {
+  criteria: { type: 'array', minItems: 1, maxItems: 40, uniqueItems: true, items: { type: 'string', minLength: 1, maxLength: 300 } },
+  item: { type: 'integer', minimum: 1, maximum: 40 },
+  outcome: { type: 'string', enum: ['done', 'blocked', 'pending'] },
+  evidence: { type: 'string', maxLength: 600 }
+};
+
+export const goalHelp = 'After begin ALWAYS use checklist criteria for all owner requirements. Use checklist item, outcome and evidence to record progress; add missing scope to criteria. Call end and follow next: plan, continue, wait or inspect means continue in the same run without reporting. Mark blocked only if nothing actionable remains.';
+
 function prepare(db) {
   db.exec(`CREATE TABLE IF NOT EXISTS assignments (
     id TEXT PRIMARY KEY, owner TEXT NOT NULL, goal TEXT NOT NULL,
@@ -212,17 +221,18 @@ export function checklist(db, owner, key, args={}) {
     const id=progress.id;
     if (args.criteria!==undefined) {
       if (!Array.isArray(args.criteria) || args.criteria.length<1 || args.criteria.length>40 ||
-          args.criteria.some(title=>typeof title!=='string' || !title.trim() || title.length>300) ||
-          new Set(args.criteria).size!==args.criteria.length) throw new TypeError('invalid criteria');
+          args.criteria.some(title=>typeof title!=='string' || !title.trim() || Array.from(title).length>300)) throw new TypeError('invalid criteria');
+      const criteria=args.criteria.map(title=>title.trim());
+      if (new Set(criteria).size!==criteria.length) throw new TypeError('invalid criteria');
       const existing=checklistItems(db,id);
-      if (existing.length+args.criteria.length>40 || args.criteria.some(title=>existing.some(item=>item.title===title))) throw Error('duplicate or too many criteria');
+      if (existing.length+criteria.length>40 || criteria.some(title=>existing.some(item=>item.title.trim()===title))) throw Error('duplicate or too many criteria');
       const insert=db.prepare("INSERT INTO assignment_checklist VALUES(?,?,?,'pending',NULL)");
-      args.criteria.forEach((title,index)=>insert.run(id,existing.length+index+1,title));
+      criteria.forEach((title,index)=>insert.run(id,existing.length+index+1,title));
     }
     if (args.item!==undefined || args.outcome!==undefined || args.evidence!==undefined) {
-      if (!Number.isInteger(args.item) || args.item<1 || !['done','blocked','pending'].includes(args.outcome) ||
+      if (!Number.isInteger(args.item) || args.item<1 || args.item>40 || !['done','blocked','pending'].includes(args.outcome) ||
           (args.outcome!=='pending' && (typeof args.evidence!=='string' || !args.evidence.trim())) ||
-          (args.evidence!==undefined && typeof args.evidence!=='string')) throw new TypeError('invalid outcome');
+          (args.evidence!==undefined && (typeof args.evidence!=='string' || Array.from(args.evidence).length>600))) throw new TypeError('invalid outcome');
       const result=db.prepare('UPDATE assignment_checklist SET outcome=?, evidence=? WHERE assignment=? AND item=?').run(args.outcome,args.evidence ?? null,id,args.item);
       if (!result.changes) throw Error('item not found');
     }
