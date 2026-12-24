@@ -143,7 +143,11 @@ function prepareProgress(db) {
   CREATE TABLE IF NOT EXISTS assignment_jobs (
     assignment TEXT NOT NULL, job TEXT NOT NULL, ref TEXT NOT NULL, project TEXT NOT NULL, PRIMARY KEY(assignment,job)
   );
-  CREATE TABLE IF NOT EXISTS assignment_launches (assignment TEXT NOT NULL, fingerprint TEXT NOT NULL, ref TEXT, project TEXT, PRIMARY KEY(assignment,fingerprint));`);
+  CREATE TABLE IF NOT EXISTS assignment_launches (assignment TEXT NOT NULL, fingerprint TEXT NOT NULL, ref TEXT, project TEXT, PRIMARY KEY(assignment,fingerprint));
+  CREATE TABLE IF NOT EXISTS assignment_checklist (
+    assignment TEXT NOT NULL, item INTEGER NOT NULL, title TEXT NOT NULL,
+    outcome TEXT NOT NULL, evidence TEXT, PRIMARY KEY(assignment,item), UNIQUE(assignment,title)
+  );`);
 }
 
 export function beginProgress(db, owner, key, goal, id) {
@@ -164,10 +168,44 @@ export function beginProgress(db, owner, key, goal, id) {
   return id;
 }
 
+function checklistItems(db, id) {
+  return db.prepare('SELECT item,title,outcome,evidence FROM assignment_checklist WHERE assignment=? ORDER BY item').all(id).map(row=>({...row}));
+}
+
+export function checklist(db, owner, key, args={}) {
+  if (!args || typeof args!=='object' || Array.isArray(args)) throw new TypeError('invalid arguments');
+  return atomic(db,()=>{
+    prepareProgress(db);
+    const progress=key && db.prepare("SELECT id FROM assignment_progress WHERE owner=? AND binding=? AND state='open'").get(owner,key);
+    if (!progress) throw Error('assignment not found');
+    const id=progress.id;
+    if (args.criteria!==undefined) {
+      if (!Array.isArray(args.criteria) || args.criteria.length<1 || args.criteria.length>40 ||
+          args.criteria.some(title=>typeof title!=='string' || !title.trim() || title.length>300) ||
+          new Set(args.criteria).size!==args.criteria.length) throw new TypeError('invalid criteria');
+      const existing=checklistItems(db,id);
+      if (existing.length+args.criteria.length>40 || args.criteria.some(title=>existing.some(item=>item.title===title))) throw Error('duplicate or too many criteria');
+      const insert=db.prepare("INSERT INTO assignment_checklist VALUES(?,?,?,'pending',NULL)");
+      args.criteria.forEach((title,index)=>insert.run(id,existing.length+index+1,title));
+    }
+    if (args.item!==undefined || args.outcome!==undefined || args.evidence!==undefined) {
+      if (!Number.isInteger(args.item) || args.item<1 || !['done','blocked','pending'].includes(args.outcome) ||
+          (args.outcome!=='pending' && (typeof args.evidence!=='string' || !args.evidence.trim())) ||
+          (args.evidence!==undefined && typeof args.evidence!=='string')) throw new TypeError('invalid outcome');
+      const result=db.prepare('UPDATE assignment_checklist SET outcome=?, evidence=? WHERE assignment=? AND item=?').run(args.outcome,args.evidence ?? null,id,args.item);
+      if (!result.changes) throw Error('item not found');
+    }
+    const items=checklistItems(db,id);
+    const next=items.some(item=>item.outcome==='pending')?'continue':items.some(item=>item.outcome==='blocked')?'blocked':items.length?'ready':'plan';
+    return {items,next};
+  });
+}
+
 export function discoverProgress(db, owner) {
   prepareProgress(db);
   return db.prepare("SELECT id,goal, binding IS NOT NULL AS attached FROM assignment_progress WHERE owner=? AND state='open' ORDER BY created DESC").all(owner).map(item=>({
     id:item.id,goal:item.goal,attached:!!item.attached,
+    items:checklistItems(db,item.id),
     jobs:db.prepare(`SELECT assignment_jobs.ref,assignment_jobs.project,COALESCE(jobs.state,'unavailable') AS state FROM assignment_jobs LEFT JOIN jobs ON jobs.id=assignment_jobs.job AND jobs.owner=?
       WHERE assignment_jobs.assignment=? ORDER BY assignment_jobs.rowid`).all(owner,item.id).map(job=>({...job,
       next:job.state==='unavailable'?'inspect':(['starting','running','queued','applying','verify','revising'].includes(job.state)?'wait':'recover')})),

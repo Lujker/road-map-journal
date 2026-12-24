@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { beginProgress, discoverProgress, trackLaunch, linkLaunch, endProgress, detachRuns } from './assignment.mjs';
+import { beginProgress, discoverProgress, trackLaunch, linkLaunch, endProgress, detachRuns, checklist } from './assignment.mjs';
 import { request, decide, approved, revokeAll, revokeOwner } from './assignment.mjs';
 
 test('progress survives restart and rebinds without transferring consent', () => {
@@ -49,6 +49,40 @@ test('progress survives restart and rebinds without transferring consent', () =>
     assert.equal(endProgress(db,'owner',fresh),true);
     assert.deepEqual(discoverProgress(db,'owner'),[]);
     assert.throws(()=>beginProgress(db,'owner',old,'goal',id));
+    db.close();
+  } finally { rmSync(dir,{recursive:true,force:true}); }
+});
+
+test('checklist persists, appends, validates and remains owner scoped', () => {
+  const dir=mkdtempSync('/tmp/atlas-checklist-'), path=join(dir,'db');
+  try {
+    let db=new DatabaseSync(path);
+    db.exec('CREATE TABLE jobs(id TEXT PRIMARY KEY, ref TEXT, project TEXT, owner TEXT, state TEXT)');
+    const key=JSON.stringify(['owner','session','run']);
+    const id=beginProgress(db,'owner',key,'goal');
+    assert.deepEqual(checklist(db,'owner',key),{items:[],next:'plan'});
+    assert.equal(checklist(db,'owner',key,{criteria:['one','two']}).next,'continue');
+    assert.throws(()=>checklist(db,'other',key));
+    assert.throws(()=>checklist(db,'owner','foreign',{criteria:['bad']}));
+    assert.throws(()=>checklist(db,'owner',key,{criteria:['one']}));
+    assert.throws(()=>checklist(db,'owner',key,{criteria:['']}));
+    assert.throws(()=>checklist(db,'owner',key,{item:1,outcome:'done'}));
+    assert.throws(()=>checklist(db,'owner',key,{criteria:['three'],item:9,outcome:'pending'}));
+    assert.equal(checklist(db,'owner',key).items.length,2);
+    checklist(db,'owner',key,{item:1,outcome:'blocked',evidence:'waiting'});
+    assert.equal(checklist(db,'owner',key,{item:2,outcome:'done',evidence:'verified'}).next,'blocked');
+    db.close();
+    db=new DatabaseSync(path);
+    assert.equal(discoverProgress(db,'owner')[0].items[0].evidence,'waiting');
+    assert.equal(checklist(db,'owner',key,{item:1,outcome:'done',evidence:'resolved'}).next,'ready');
+    assert.equal(checklist(db,'owner',key,{criteria:['three']}).next,'continue');
+    detachRuns(db,['run']);
+    assert.throws(()=>checklist(db,'owner',key));
+    const fresh=JSON.stringify(['owner','session','fresh']);
+    beginProgress(db,'owner',fresh,'goal',id);
+    assert.equal(checklist(db,'owner',fresh).items.length,3);
+    assert.equal(endProgress(db,'owner',fresh),true);
+    assert.throws(()=>checklist(db,'owner',fresh));
     db.close();
   } finally { rmSync(dir,{recursive:true,force:true}); }
 });
