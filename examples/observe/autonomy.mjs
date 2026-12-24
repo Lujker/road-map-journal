@@ -1,3 +1,7 @@
+import { unit } from './units.mjs';
+import { localTick } from './local-run.mjs';
+import { send } from './notify.mjs';
+import { allows } from './rmj.mjs';
 import { revokeAll } from './assignment.mjs';
 import { sourceProject } from './projects.mjs';
 import { globalAccess, restricted, useTrusted } from './host-access.mjs';
@@ -12,6 +16,8 @@ export function stopped(db) {
 
 export function revoke(db) {
   revokeAll(db);
+  if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='local_leases'").get())
+    db.exec("UPDATE local_leases SET state='paused',reason='paused' WHERE state='active'");
   db.exec(`BEGIN IMMEDIATE;
     INSERT OR IGNORE INTO atlas_stop VALUES(1);
     INSERT INTO host_audit SELECT owner,CAST(unixepoch('subsec')*1000 AS INTEGER),'pilot','halted' FROM host_pilot;
@@ -73,12 +79,26 @@ export async function advance(db, config, owner, guard, run=queueControl) {
   }
 }
 
+export async function stopRevokedLocal(db,config,manage=unit) {
+  const jobs=db.prepare(`SELECT j.id,j.owner,j.project FROM jobs j JOIN direct_jobs d USING(id)
+    WHERE d.local_only=1 AND j.state IN ('starting','running')`).all();
+  for (const job of jobs) {
+    const lease=db.prepare('SELECT state,expires FROM local_leases WHERE owner=?').get(job.owner);
+    if (!config.directLaunch || stopped(db) || restricted(db,job.owner) || lease?.state!=='active' ||
+        Date.now()>=lease.expires || !globalAccess(db,job.owner) ||
+        !ownerConfig(db,config,job.owner).reviewedProjects.has(job.project)) {
+      const result=await manage('stop',job.id);
+      if (result.state==='ended') db.prepare("UPDATE jobs SET state='stopped',updated=? WHERE id=? AND state IN ('starting','running')").run(Date.now(),job.id);
+    }
+  }
+}
+
 export async function maintain(load, current, signal, dir) {
   const initial = load();
-  if (!initial.directLaunch) return;
   const db = openJobs(dir);
   try {
-    if (stopped(db)) return;
+    await stopRevokedLocal(db,initial);
+    if (!initial.directLaunch || stopped(db)) return;
     for (const entry of current().commands?.ownerAllowFrom ?? []) {
       const match = /^(telegram|vk):(\d+)$/.exec(entry);
       if (!match) continue;
@@ -93,7 +113,7 @@ export async function maintain(load, current, signal, dir) {
       };
       for (const job of db.prepare(`SELECT j.* FROM direct_jobs d JOIN jobs j USING(id)
           WHERE j.owner=? AND (j.state IN ('starting','running') OR
-          (j.state='review' AND d.merge_allowed=1 AND j.updated>?))`).all(owner,Date.now()-600000)) {
+          (j.state='review' AND d.merge_allowed=1 AND d.local_only=0 AND j.updated>?))`).all(owner,Date.now()-600000)) {
         if (job.state==='review') {
           const scoped = config.reviewedProjects.has(job.project) ? {...config,reviewedMain:true} : config;
           await trustedMerge(db,scoped,owner,job.ref,guard);
@@ -102,6 +122,17 @@ export async function maintain(load, current, signal, dir) {
       }
       await resumeQueued(db,config,owner,guard);
       await advance(db,config,owner,guard);
+      if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='local_leases'").get() &&
+          db.prepare("SELECT 1 FROM local_leases WHERE owner=?").get(owner)) {
+        const deliver=await allows(config,'notice') ? async text=>{
+          if (signal.aborted || stopped(db) || identify()!==owner || restricted(db,owner)) throw Error();
+          await send(match[1],match[2],text,signal);
+        } : null;
+        await localTick(db,config,owner,p=>{
+          guard(p);
+          if (!globalAccess(db,owner)) throw Error();
+        },deliver,{allowWork:await allows(config,'initiative')});
+      }
     }
   } finally { db.close(); }
 }

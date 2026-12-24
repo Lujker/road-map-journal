@@ -1,0 +1,145 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { execFileSync } from 'node:child_process';
+import { openJobs } from './jobs.mjs';
+import { localControl, localTick } from './local-run.mjs';
+import { recordReport, localState } from './local-lease.mjs';
+import { revoke } from './autonomy.mjs';
+
+function fixture(t) {
+  const root=mkdtempSync(join(tmpdir(),'atlas-local-'));
+  const db=openJobs(join(root,'state'));
+  t.after(()=>{db.close();rmSync(root,{recursive:true,force:true});});
+  const git=(...args)=>execFileSync('git',args,{cwd:root}).toString().trim();
+  git('init','-q','-b','main');
+  writeFileSync(join(root,'one.md'),'one');
+  writeFileSync(join(root,'one.test.mjs'),'import "node:test";');
+  git('add','one.md','one.test.mjs');
+  git('-c','user.name=Test','-c','user.email=test@example.org','commit','-qm','initial');
+  const config={workspace:root,directLaunch:true,fullAccess:true,reviewedProjects:new Set(['demo']),
+    projects:{demo:{root,allowDevelop:true,allowEdits:true,trustedMerge:true,trustedBranch:'main'}}};
+  const action=(action,task='Review one')=>localControl(db,config,'owner',{action,project:'demo',task,files:['one.md'],tests:['one.test.mjs']});
+  const messages=[],starts=[];
+  const opts={memory:2**31,probe:async()=>({ready:true}),budget:async()=>true,
+    manage:async (op,id,guard)=>{guard?.();starts.push(op);return {state:'running'};}};
+  const tick=(extra={},send=async text=>messages.push(text))=>localTick(db,config,'owner',()=>{},send,{...opts,...extra});
+  return {db,action,tick,messages,starts,config,git};
+}
+
+test('explicit local work stays non-mergeable by scheduler even with full access',async t=>{
+  const {db,action,tick,messages,starts,git}=fixture(t);
+  const base=git('rev-parse','HEAD');
+  assert.throws(()=>action('localPlan'));
+  action('localResume');
+  assert.ok(action('localPlan').queued);
+  assert.equal(action('localPlan').queued,false);
+  await tick({memory:100});
+  assert.deepEqual(starts,[]);
+  await tick();
+  assert.deepEqual(starts,['start']);
+  assert.equal(db.prepare('SELECT merge_allowed FROM direct_jobs').get().merge_allowed,0);
+  db.exec(`UPDATE jobs SET state='review',edit=json_set(edit,'$.verdict','ok','$.tree','abc'),result='Проверена обработка повтора'`);
+  await tick(); await tick();
+  assert.equal(messages.length,1);
+  assert.match(messages[0],/Проверено локально/);
+  assert.equal(db.prepare('SELECT announced FROM events').get().announced,1);
+  assert.equal(git('rev-parse','HEAD'),base);
+});
+test('tenth report stops before next job, one red notice, owner ack cannot resume',async t=>{
+  const {db,action,tick,messages,starts}=fixture(t);
+  const s=action('localResume');
+  for(let i=0;i<9;i++) recordReport(db,'owner',s.generation,String(i));
+  action('localPlan');action('localPlan','Next');
+  await tick({probe:async()=>({ready:false,reason:'conflict'})});
+  await tick();await tick();
+  assert.equal(messages.length,2);
+  assert.match(messages[1],/🔴.*ОСТАНОВЛЕНА/);
+  assert.equal(action('localAck').state,'paused');
+  assert.deepEqual(starts,[]);
+  action('localResume');await tick();
+  assert.deepEqual(starts,['start']);
+  revoke(db);
+  assert.equal(localState(db,'owner').state,'paused');
+});
+test('transient block yields to independent work, failed send is not replayed',async t=>{
+  const {db,action,tick,starts}=fixture(t);
+  action('localResume'); action('localPlan'); action('localPlan','Second');
+  await tick({probe:async()=>({ready:false,reason:'quota'})});
+  await tick();
+  assert.equal(db.prepare('SELECT task FROM jobs').get().task,'Second');
+  db.exec("UPDATE jobs SET state='failed'");
+  let attempts=0;
+  const send=async()=>{attempts++;throw Error();};
+  await tick({},send);await tick({},send);
+  assert.equal(attempts,1);
+  assert.equal(action('localStatus').count,0);
+  assert.equal(action('localStatus').state,'paused');
+  assert.deepEqual(starts,['start']);
+});
+test('expired lease stops the active unit and preserves a visible reason',async t=>{
+  const {db,action,tick,messages}=fixture(t);
+  action('localResume');action('localPlan');await tick();
+  db.exec("UPDATE local_leases SET expires=0");
+  let stopped=0;
+  await tick({manage:async op=>{assert.equal(op,'stop');stopped++;}});
+  assert.equal(stopped,1);
+  assert.match(messages[0],/7 суток/);
+  assert.match(action('localStatus').notice,/ОСТАНОВЛЕНА/);
+  assert.equal(action('localAck').state,'paused');
+});
+test('a lost report response never replays or leaves a stale lock',async t=>{
+  const {db,action,tick,messages}=fixture(t);
+  action('localResume');action('localPlan');
+  db.exec("UPDATE local_work SET delivery='sending',phase='done',next=0");
+  await tick();
+  const status=action('localStatus');
+  assert.equal(status.items[0].delivery,'uncertain');
+  assert.equal(status.state,'paused');
+  action('localResume');await tick();
+  assert.equal(messages.length,0);
+});
+test('an interrupted claim becomes a blocker and never starts again',async t=>{
+  const {db,action,tick,messages,starts}=fixture(t);
+  action('localResume');action('localPlan');
+  db.exec("UPDATE local_work SET phase='claim',next=0");
+  await tick();await tick();
+  assert.equal(messages.length,1);
+  assert.match(messages[0],/Обрыв/);
+  assert.deepEqual(starts,[]);
+});
+test('worker independently refuses revoked access even when scheduler is off',async t=>{
+  const {localWorkerAllowed}=await import('./worker.mjs');
+  const {db,action,config}=fixture(t);
+  const job={project:'demo',owner:'owner'};
+  const s=action('localResume');
+  assert.ok(localWorkerAllowed(db,job,config));
+  assert.ok(!localWorkerAllowed(db,job,config,s.expires-10,true));
+  assert.ok(!localWorkerAllowed(db,job,config,s.expires));
+  assert.ok(!localWorkerAllowed(db,job,{...config,fullAccess:false}));
+  assert.ok(!localWorkerAllowed(db,job,{...config,directLaunch:false}));
+  action('localPause');
+  assert.ok(!localWorkerAllowed(db,job,config));
+  action('localResume');
+  db.exec('INSERT INTO atlas_stop VALUES(1)');
+  assert.ok(!localWorkerAllowed(db,job,config));
+});
+test('external stop also covers frozen local units without touching ordinary work',async t=>{
+  const {stopRevokedLocal}=await import('./autonomy.mjs');
+  const {command}=await import('./jobs.mjs');
+  const {db,action,tick,config}=fixture(t);
+  action('localResume');action('localPlan');await tick();
+  const {id,ref}=db.prepare('SELECT id,ref FROM jobs').get();
+  db.exec("UPDATE jobs SET state='running';INSERT INTO jobs(id,owner,state) VALUES('other','owner','running');INSERT INTO direct_jobs(id) VALUES('other')");
+  for (const op of ['pause','resume'])
+    assert.match(await command(db,config,'owner',op+' '+ref,()=>{},()=>assert.fail()),/заморозку/);
+  revoke(db);
+  const calls=[];
+  await stopRevokedLocal(db,{...config,directLaunch:false},async (op,target)=>{
+    calls.push([op,target]);return {state:'ended'};
+  });
+  assert.deepEqual(calls,[['stop',id]]);
+  assert.equal(db.prepare("SELECT state FROM jobs WHERE id='other'").get().state,'running');
+});

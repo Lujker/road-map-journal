@@ -7,7 +7,7 @@ import { promisify } from 'node:util';
 import { claimNotice, hasNotice } from './events.mjs';
 import { openJobs, status } from './jobs.mjs';
 
-const send = (channel,target,message,signal) => promisify(execFile)(process.execPath, [
+export const send = (channel,target,message,signal) => promisify(execFile)(process.execPath, [
   realpathSync(join(homedir(),'.local/bin/openclaw')), 'message','send','--channel',channel,
   '--target',target,'--message',message,'--json'], {timeout:30000,signal,maxBuffer:65536});
 

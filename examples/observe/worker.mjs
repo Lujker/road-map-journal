@@ -187,6 +187,14 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
   }
 }
 
+// The scheduler itself may be disabled or unreachable after revocation.
+export function localWorkerAllowed(db,job,config,now=Date.now(),starting=false) {
+  const grant=db.prepare('SELECT state,expires FROM local_leases WHERE owner=?').get(job.owner);
+  return !!(config.fullAccess && config.directLaunch && config.reviewedProjects.has(job.project) &&
+    grant?.state==='active' && grant.expires>now+(starting?1795000:0) &&
+    !db.prepare('SELECT 1 FROM atlas_stop').get());
+}
+
 if (process.argv[1] === fileURLToPath(import.meta.url) && /^[a-f0-9]{32}$/.test(process.argv[2])) {
   const { discoverProjects } = await import('./projects.mjs');
   const { localPath } = await import('./host-access.mjs');
@@ -195,7 +203,24 @@ if (process.argv[1] === fileURLToPath(import.meta.url) && /^[a-f0-9]{32}$/.test(
   const db = openJobs();
   try {
     const id=process.argv[2];
-    const job=db.prepare('SELECT owner FROM jobs WHERE id=?').get(id);
-    if (job) await work(db,id,ownerConfig(db,config,job.owner).projects);
+    const job=db.prepare('SELECT owner,project FROM jobs WHERE id=?').get(id);
+    if (job) {
+      const live=ownerConfig(db,config,job.owner);
+      let watchdog;
+      if (db.prepare('SELECT local_only FROM direct_jobs WHERE id=?').get(id)?.local_only) {
+        const stop=()=>db.prepare("UPDATE jobs SET state='stopped',updated=? WHERE id=? AND state IN ('starting','running')").run(Date.now(),id);
+        if (!localWorkerAllowed(db,job,live,Date.now(),true)) stop();
+        else watchdog=setInterval(()=>{
+          try {
+            if (localWorkerAllowed(db,job,ownerConfig(db,config,job.owner))) return;
+            stop();
+          } catch { /* Fail closed even when access cannot be revalidated. */ }
+          // This CLI runs in its own systemd unit; leaving it also terminates its children.
+          process.exit(1);
+        },5000).unref();
+      }
+      try { await work(db,id,live.projects); }
+      finally { clearInterval(watchdog); }
+    }
   } finally { db.close(); }
 }

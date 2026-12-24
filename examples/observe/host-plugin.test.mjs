@@ -182,6 +182,12 @@ test('new private installation defaults to TRUSTED, respects live identity and l
     writeFileSync(join(cwd,'.bash_profile'),'export ATLAS_PROFILE_TEST=yes');
     captured(capture('second'),`
       const policy=await call({action:'policy'});
+      assert.equal((await call({action:'localStatus'})).state,'off');
+      assert.equal((await call({action:'localResume'})).state,'active');
+      assert.equal((await call({action:'localPause'})).state,'paused');
+      assert.equal((await call({action:'localAck'})).state,'paused');
+      assert.equal((await call({action:'localResume'})).state,'active');
+      assert.equal((await call({action:'localPause'})).state,'paused');
       assert.equal(policy.host.profile,'FULL_ACCESS');
       assert.ok(policy.host.operations.includes('hostExec'));
       const shell={action:'hostExec',command:'test "$(id -u)" != 0 && grep -q "^NoNewPrivs:.*1" /proc/self/status && printf hello > proof && cat proof'};

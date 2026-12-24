@@ -642,7 +642,7 @@ Codex CLI with ChatGPT sign-in, the installed roadctl helper and GLM Agent
 1.21.1 with its Coding Plan login. Keep the code, config, credentials and
 job store outside the assistant's writable workspace.
 
-Copy `index.mjs`, `host-access.mjs`, `host-files.mjs`, `host-services.mjs`, `host-terminal.mjs`, `host-adapters.mjs`, `board-read.mjs`, `analysis-context.mjs`, `analysis-session.mjs`, `proposal.mjs`, `projects.mjs`, `l4.mjs`, `l4-merge.mjs`, `autonomy.mjs`, `queue-control.mjs`, `trusted-merge.mjs`, `select-agent.mjs`, `rmj.mjs`, `openclaw.plugin.json`, `jobs.mjs`, `units.mjs`, `limits.mjs`,
+Copy `index.mjs`, `local-lease.mjs`, `local-run.mjs`, `host-access.mjs`, `host-files.mjs`, `host-services.mjs`, `host-terminal.mjs`, `host-adapters.mjs`, `board-read.mjs`, `analysis-context.mjs`, `analysis-session.mjs`, `proposal.mjs`, `projects.mjs`, `l4.mjs`, `l4-merge.mjs`, `autonomy.mjs`, `queue-control.mjs`, `trusted-merge.mjs`, `select-agent.mjs`, `rmj.mjs`, `openclaw.plugin.json`, `jobs.mjs`, `units.mjs`, `limits.mjs`,
 `worker.mjs`, `runner.mjs`, `glm.mjs`, `edits.mjs`, `review.mjs`, `checkout.mjs`,
 `worktree.mjs`, `checks.mjs`, `development.mjs`, `parallel.mjs`, `explore.mjs`,
 `dsh.mjs`, `deepseek.mjs`, `accounting.mjs`, `visual.mjs`, `events.mjs`,
@@ -1199,3 +1199,21 @@ A new run needs fresh permission in TRUSTED. Never repeat an uncertain push.
 Only use setMode when explicitly requested. Persistent changes use a separate
 native confirmation. Channel permissions, MCP provider scopes and configured
 accounts remain independent. Headless workers do not inherit chat capabilities.
+
+### Локальная автономность через личный диалог
+
+По умолчанию выключена. В действующем FULL_ACCESS бот по прямой просьбе владельца
+использует localResume и сам подбирает независимые localPlan в пределах цели
+(проект, задача, файлы и тесты). Не требует отдельного разрешения на каждую
+задачу. Это не L4, не разрешение на хостовые команды в фоне и не режим автослияния.
+Планировщик использует существующий цикл authorized-work, сохраняет кандидатов
+после проверок и независимого ревью. Merge и push — отдельное прямое поручение.
+
+При нехватке квоты или занятости — до двух отсрочек на час; неподтверждённый
+запуск не повторяется. Когда нечего делать, модель не вызывается. В отчёте —
+результаты и блокеры; независимые задачи продолжаются без ответа. localAck
+только для реального ответа владельца на отчёт, не для событий или чтения
+статуса. 10 отчётов без ответа либо 7 суток, что раньше, переводят очередь
+в паузу. После паузы нужен явный запрос на продолжение. localPause останавливает
+локальную очередь, localStatus показывает состояние и причину. Неопределённая
+доставка не повторяется автоматически. Предупреждение о паузе остаётся в статусе.

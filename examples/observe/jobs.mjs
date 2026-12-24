@@ -50,6 +50,7 @@ export function openJobs(dir = join(homedir(), '.local/state/rmj-atlas')) {
     DROP INDEX IF EXISTS one_active;
     CREATE UNIQUE INDEX IF NOT EXISTS one_transfer ON jobs(parent) WHERE state <> 'draft';`);
   if (!db.prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='edit'").get()) db.exec('ALTER TABLE jobs ADD COLUMN edit TEXT');
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('direct_jobs') WHERE name='local_only'").get()) db.exec('ALTER TABLE direct_jobs ADD COLUMN local_only INTEGER NOT NULL DEFAULT 0');
   if (!db.prepare("SELECT 1 FROM pragma_table_info('direct_jobs') WHERE name='scope'").get()) db.exec('ALTER TABLE direct_jobs ADD COLUMN scope TEXT');
   if (!db.prepare("SELECT 1 FROM pragma_table_info('host_pilot') WHERE name='scope'").get()) db.exec('ALTER TABLE host_pilot ADD COLUMN scope TEXT');
   db.exec(`CREATE TABLE IF NOT EXISTS revisions(child TEXT PRIMARY KEY, source TEXT, feedback TEXT);
@@ -141,7 +142,7 @@ export function draft(db, config, owner, args, parent = null) {
 }
 
 // Only launch work created by this invocation. Existing drafts still require their own confirmation.
-export async function launch(db, config, owner, args, guard, manage, budget, progress) {
+export async function launch(db, config, owner, args, guard, manage, budget, progress, localId) {
   guard();
   if (config.directLaunch !== true || args.ref !== undefined || !['terra', 'glm', 'auto'].includes(args.agent))
     throw Error();
@@ -166,9 +167,11 @@ export async function launch(db, config, owner, args, guard, manage, budget, pro
     const job = draft(db, config, owner, args);
     ref = job.ref;
     if (!linkLaunch(db,progress,ref)) { db.exec('ROLLBACK'); return {replayed:true,next:'discoverAssignments'}; }
-    const merge = !config.assignmentKey && args.mode==='develop' && project.trustedMerge===true && project.trustedBranch===job.branch;
-    db.prepare('INSERT INTO direct_jobs(id,merge_allowed,fingerprint,scope) VALUES(?,?,?,?)')
-      .run(getJob(db,owner,ref).id,Number(merge),fingerprint,scopeOf(config,project));
+    if (localId && !db.prepare("UPDATE local_work SET job=?,phase='bound' WHERE id=? AND owner=? AND phase='claim'")
+      .run(getJob(db,owner,ref).id,localId,owner).changes) throw Error();
+    const merge = !localId && !config.assignmentKey && args.mode==='develop' && project.trustedMerge===true && project.trustedBranch===job.branch;
+    db.prepare('INSERT INTO direct_jobs(id,merge_allowed,fingerprint,scope,local_only) VALUES(?,?,?,?,?)')
+      .run(getJob(db,owner,ref).id,Number(merge),fingerprint,scopeOf(config,project),Number(!!localId));
     db.exec('COMMIT');
   } catch (error) { db.exec('ROLLBACK'); throw error; }
   return startDirect(db,config,owner,ref,guard,manage,budget);
@@ -388,6 +391,9 @@ export async function command(db, config, owner, args, guard, manage = unit, bud
   }
   if (!pending.includes(job.state) || !['pause','resume','stop'].includes(action) ||
       (job.state === 'starting' && action !== 'stop')) throw Error();
+  // Local autonomy pauses by stopping at the queue boundary, never by freezing a DB writer.
+  if (action!=='stop' && db.prepare('SELECT local_only FROM direct_jobs WHERE id=?').get(id)?.local_only)
+    return 'Для локальной автономности используй остановку очереди, а не заморозку исполнителя.';
   if (action === 'resume' && ((!edit?.recheck && !await budget(agent)) || (edit?.tests && !await budget(edit.reviewer)))) return 'Возобновление отклонено по лимиту. Перед передачей останови задание через /atlas stop ' + ref;
   guard();
   const actual = (await manage(action, id, guard)).state;
@@ -403,7 +409,7 @@ export async function command(db, config, owner, args, guard, manage = unit, bud
 export async function resumeQueued(db,config,owner,guard,manage=unit,budget=quota) {
   if (!config.directLaunch) return;
   const jobs = db.prepare(`SELECT j.*,d.scope FROM jobs j JOIN direct_jobs d USING(id)
-    WHERE owner=? AND state='queued' ORDER BY created,j.rowid`).all(owner);
+    WHERE owner=? AND state='queued' AND d.local_only=0 ORDER BY created,j.rowid`).all(owner);
   for (const job of jobs) {
   const block = result => db.prepare("UPDATE jobs SET state='blocked',result=?,updated=? WHERE id=? AND state='queued'")
     .run(result,Date.now(),job.id);
@@ -495,10 +501,10 @@ export async function savedWork(db,config,owner,{project,ref,action,offset=0,fee
       db.prepare('UPDATE jobs SET parent=NULL,edit=? WHERE id=?').run(JSON.stringify(data),child.id);
       db.prepare('INSERT INTO revisions VALUES(?,?,?)').run(child.id,job.id,feedback);
       // A replacement of a manual proposal never inherits a later permission upgrade.
-      const permitted=db.prepare('SELECT merge_allowed FROM direct_jobs WHERE id=?').get(job.id).merge_allowed;
-      const merge=!config.assignmentKey && (permitted || (config.fullAccess===true && edit.reviewErrors?.length>0)) && settings.trustedMerge===true && settings.trustedBranch===next.branch;
+      const {merge_allowed:permitted,local_only}=db.prepare('SELECT merge_allowed,local_only FROM direct_jobs WHERE id=?').get(job.id);
+      const merge=!local_only && !config.assignmentKey && (permitted || (config.fullAccess===true && edit.reviewErrors?.length>0)) && settings.trustedMerge===true && settings.trustedBranch===next.branch;
       db.prepare('UPDATE direct_jobs SET merge_allowed=0 WHERE id=?').run(job.id);
-      db.prepare('INSERT INTO direct_jobs(id,merge_allowed,scope) VALUES(?,?,?)').run(child.id,Number(merge),scopeOf(config,settings));
+      db.prepare('INSERT INTO direct_jobs(id,merge_allowed,scope,local_only) VALUES(?,?,?,?)').run(child.id,Number(merge),scopeOf(config,settings),local_only);
       db.exec('COMMIT');
     } catch (e) { db.exec('ROLLBACK'); throw e; }
     return startDirect(db,config,owner,next.ref,guard,manage,budget);
@@ -519,7 +525,7 @@ export async function savedWork(db,config,owner,{project,ref,action,offset=0,fee
     const data = JSON.parse(child.edit);
     delete data.resume;
     db.prepare('UPDATE jobs SET edit=? WHERE id=?').run(JSON.stringify({...data,recheck:answer,candidate:answer}),child.id);
-    db.prepare('INSERT INTO direct_jobs(id,merge_allowed,scope) VALUES(?,0,?)').run(child.id,scopeOf(config,settings));
+    db.prepare('INSERT INTO direct_jobs(id,merge_allowed,scope,local_only) SELECT ?,0,?,local_only FROM direct_jobs WHERE id=?').run(child.id,scopeOf(config,settings),job.id);
     db.exec('COMMIT');
   } catch (e) { db.exec('ROLLBACK'); throw e; }
   return startDirect(db,config,owner,next.ref,guard,manage,budget);
