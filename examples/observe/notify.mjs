@@ -11,6 +11,18 @@ export const send = (channel,target,message,signal) => promisify(execFile)(proce
   realpathSync(join(homedir(),'.local/bin/openclaw')), 'message','send','--channel',channel,
   '--target',target,'--message',message,'--json'], {timeout:30000,signal,maxBuffer:65536});
 
+export function deliveryId(channel,target,{stdout}) {
+  const r=JSON.parse(stdout);
+  const p=r.payload;
+  const id=String(r.messageId??p?.messageId??'');
+  if (r.action!=='send' || r.channel!==channel || r.dryRun!==false || r.ok===false || r.error ||
+      p?.ok===false || p?.error || r.sentBeforeError || p?.deliveryStatus==='partial_failed' ||
+      (p?.chatId!=null && String(p.chatId)!==target) ||
+      (p?.messageId!=null && String(p.messageId)!==id) ||
+      (channel==='telegram' ? !/^[1-9]\d*$/.test(id) : !id)) throw Error('Delivery unconfirmed');
+  return channel+':'+id;
+}
+
 export async function notify(current, ownerKey, signal, deliver=send, dir=join(homedir(),'.local/state/rmj-atlas'), allowNotice=() => true) {
   if (signal.aborted || !existsSync(join(dir,'jobs.sqlite'))) return;
   const db = openJobs(dir);

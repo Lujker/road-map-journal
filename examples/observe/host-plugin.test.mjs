@@ -184,6 +184,15 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       const policy=await call({action:'policy'});
       assert.equal((await call({action:'localStatus'})).state,'off');
       assert.equal((await call({action:'localResume'})).state,'active');
+      const leaseDb=(await import('./jobs.mjs')).openJobs();
+      const {recordReport}=await import('./local-lease.mjs');
+      const {owner,generation}=leaseDb.prepare("SELECT owner,generation FROM local_leases WHERE state='active'").get();
+      recordReport(leaseDb,owner,generation,'telegram:42');
+      leaseDb.close();
+      const answer=()=>hooks.message_received({senderId:'7',from:'telegram:7',messageId:'43',replyToId:'42'},
+        {channelId:'telegram',conversationId:'7',accountId:'default'});
+      answer();answer();
+      assert.equal((await call({action:'localStatus'})).generation,generation+1);
       assert.equal((await call({action:'localPause'})).state,'paused');
       assert.equal((await call({action:'localAck'})).state,'paused');
       assert.equal((await call({action:'localResume'})).state,'active');

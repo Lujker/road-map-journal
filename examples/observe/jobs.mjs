@@ -142,7 +142,7 @@ export function draft(db, config, owner, args, parent = null) {
 }
 
 // Only launch work created by this invocation. Existing drafts still require their own confirmation.
-export async function launch(db, config, owner, args, guard, manage, budget, progress, localId) {
+export async function launch(db, config, owner, args, guard, manage, budget, progress, localId, expectedRevision) {
   guard();
   if (config.directLaunch !== true || args.ref !== undefined || !['terra', 'glm', 'auto'].includes(args.agent))
     throw Error();
@@ -165,6 +165,7 @@ export async function launch(db, config, owner, args, guard, manage, budget, pro
       return {...prior, message:'Задание уже зарегистрировано. Повторного запуска нет.'};
     }
     const job = draft(db, config, owner, args);
+    if (expectedRevision && job.revision!==expectedRevision) throw Error('Changed HEAD');
     ref = job.ref;
     if (!linkLaunch(db,progress,ref)) { db.exec('ROLLBACK'); return {replayed:true,next:'discoverAssignments'}; }
     if (localId && !db.prepare("UPDATE local_work SET job=?,phase='bound' WHERE id=? AND owner=? AND phase='claim'")

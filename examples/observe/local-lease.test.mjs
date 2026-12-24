@@ -42,3 +42,31 @@ test('unique reports, generations, acknowledgement and explicit pause', () => {
   assert.equal(acknowledgeLocal(db, 'a', 6).state, 'paused');
   db.close();
 });
+test('Telegram direct reply must match this owner, channel and lease; duplicate cannot renew',async()=>{
+  const {replyToReport}=await import('./local-lease.mjs');
+  const {deliveryId}=await import('./notify.mjs');
+  const db=new DatabaseSync(':memory:');
+  const receipt={action:'send',channel:'telegram',dryRun:false,messageId:'42',payload:{chatId:7,messageId:42}};
+  const parse=patch=>deliveryId('telegram','7',{stdout:JSON.stringify({...receipt,...patch})});
+  for (const bad of [{dryRun:true},{ok:false},{channel:'vk'},{payload:{chatId:8}},{messageId:'41'},{payload:{deliveryStatus:'partial_failed'}}])
+    assert.throws(()=>parse(bad));
+  const s=resumeLocal(db,'a');
+  recordReport(db,'a',s.generation,parse({}));
+  const ctx={channelId:'telegram',conversationId:'7',accountId:'default'};
+  const event={senderId:'7',from:'telegram:7',messageId:'43',replyToId:'42'};
+  const reply=(e={},c={})=>replyToReport(db,'a',{...event,...e},{...ctx,...c});
+  for (const e of [{senderId:'8'},{messageId:'40'},{replyToId:'41'},{from:'group:7'}]) assert.equal(reply(e),false);
+  assert.equal(reply({}, {accountId:'other'}),false);
+  assert.equal(reply({}, {conversationId:'-7'}),false);
+  assert.equal(replyToReport(db,'b',event,ctx),false);
+  assert.equal(reply(),true);
+  const fresh=localState(db,'a');
+  assert.equal(fresh.count,0);
+  recordReport(db,'a',fresh.generation,'telegram:44');
+  assert.equal(reply(),false);
+  assert.equal(localState(db,'a').count,1);
+  pauseLocal(db,'a');
+  assert.equal(reply({replyToId:'44',messageId:'45'}),false);
+  assert.equal(localState(db,'a').state,'paused');
+  db.close();
+});

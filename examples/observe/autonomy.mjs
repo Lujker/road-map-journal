@@ -1,6 +1,6 @@
 import { unit } from './units.mjs';
 import { localTick } from './local-run.mjs';
-import { send } from './notify.mjs';
+import { send, deliveryId } from './notify.mjs';
 import { allows } from './rmj.mjs';
 import { revokeAll } from './assignment.mjs';
 import { sourceProject } from './projects.mjs';
@@ -126,7 +126,7 @@ export async function maintain(load, current, signal, dir) {
           db.prepare("SELECT 1 FROM local_leases WHERE owner=?").get(owner)) {
         const deliver=await allows(config,'notice') ? async text=>{
           if (signal.aborted || stopped(db) || identify()!==owner || restricted(db,owner)) throw Error();
-          await send(match[1],match[2],text,signal);
+          return deliveryId(match[1],match[2],await send(match[1],match[2],text,signal));
         } : null;
         await localTick(db,config,owner,p=>{
           guard(p);

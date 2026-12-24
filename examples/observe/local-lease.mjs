@@ -20,7 +20,7 @@ function run(db, owner, now, action, generation, reportId) {
       row.state = 'paused';
       row.reason = 'expired';
     }
-    if (action === 'resume' || (action === 'ack' && row.state === 'active')) {
+    if (action === 'resume' || ((action === 'ack' || (action === 'reply' && row.generation===generation)) && row.state === 'active' && row.count>0)) {
       row = { state: 'active', reason: '', count: 0, expires: now + WEEK, generation: row.generation + 1 };
     } else if (action === 'pause' && row.state === 'active') {
       row.state = 'paused';
@@ -50,3 +50,19 @@ export const localState = (db, owner, now = Date.now()) => run(db, owner, now, '
 export const pauseLocal = (db, owner, now = Date.now()) => run(db, owner, now, 'pause');
 export const acknowledgeLocal = (db, owner, now = Date.now()) => run(db, owner, now, 'ack');
 export const recordReport = (db, owner, generation, reportId, now = Date.now()) => run(db, owner, now, 'report', generation, reportId);
+
+// Only direct, non-replayed replies to a report from this lease renew it.
+export function replyToReport(db,owner,event,ctx) {
+  const id=String(event.senderId??'').replace(/^telegram:/,'');
+  const sameChat=v=>String(v??'').replace(/^telegram:/,'')===id;
+  if (!owner || ctx.channelId!=='telegram' || (ctx.accountId??'default')!=='default' ||
+      !/^\d+$/.test(id) || !sameChat(event.from) || !sameChat(ctx.conversationId) ||
+      !/^[1-9]\d*$/.test(event.messageId) || !/^[1-9]\d*$/.test(event.replyToId) ||
+      BigInt(event.messageId)<=BigInt(event.replyToId) ||
+      !db.prepare("SELECT 1 FROM sqlite_master WHERE name='local_lease_reports'").get()) return false;
+  const s=localState(db,owner);
+  if (s.state!=='active' || !s.count ||
+      !db.prepare('SELECT 1 FROM local_lease_reports WHERE owner=? AND generation=? AND report_id=?')
+        .get(owner,s.generation,'telegram:'+event.replyToId)) return false;
+  return run(db,owner,Date.now(),'reply',s.generation).generation===s.generation+1;
+}

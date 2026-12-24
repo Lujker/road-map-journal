@@ -82,6 +82,7 @@ test('transient block yields to independent work, failed send is not replayed',a
 test('expired lease stops the active unit and preserves a visible reason',async t=>{
   const {db,action,tick,messages}=fixture(t);
   action('localResume');action('localPlan');await tick();
+  assert.equal(db.prepare("SELECT state FROM jobs").get()?.state,"starting");
   db.exec("UPDATE local_leases SET expires=0");
   let stopped=0;
   await tick({manage:async op=>{assert.equal(op,'stop');stopped++;}});
@@ -142,4 +143,42 @@ test('external stop also covers frozen local units without touching ordinary wor
   });
   assert.deepEqual(calls,[['stop',id]]);
   assert.equal(db.prepare("SELECT state FROM jobs WHERE id='other'").get().state,'running');
+});
+test('initiative selects only scoped tracked pairs, deduplicates and blocks a changed revision',async t=>{
+  const {db,action,tick,config,git,starts}=fixture(t);
+  const root=config.projects.demo.root;
+  writeFileSync(join(root,'one.mjs'),'export const n=1;');
+  git('add','one.mjs');
+  git('-c','user.name=Test','-c','user.email=test@example.org','commit','-qm','module');
+  const goal=files=>localControl(db,config,'owner',{action:'localGoal',project:'demo',task:'Проверь границы',files});
+  assert.throws(()=>goal());
+  action('localResume');
+  assert.equal(goal(['outside.mjs']).reason,'no_matching_tests');
+  assert.deepEqual(goal().items,['one.mjs']);
+  assert.equal(goal().reason,'already_planned');
+  await tick({probe:async()=>({ready:true,revision:'changed'})});
+  assert.deepEqual(starts,[]);
+  assert.match(action('localStatus').items[0].reason,/изменилась/);
+});
+test('quiet hours defer notices, not independent work, count only the delivered digest',async t=>{
+  const {action,tick,starts,db,messages}=fixture(t);
+  action('localResume');action('localPlan');action('localPlan','Next');
+  await tick({probe:async()=>({ready:false,reason:'conflict'})},null);
+  await tick({},null);
+  assert.deepEqual(starts,['start']);
+  assert.equal(action('localStatus').count,0);
+  db.exec("UPDATE jobs SET state='completed'");
+  await tick();
+  assert.equal(action('localStatus').count,1);
+  assert.equal(messages.length,1);
+  assert.match(messages[0],/пересечение/);
+});
+test('a completed initiative is reported immediately if the next task cannot start',async t=>{
+  const {db,action,tick,messages,starts}=fixture(t);
+  action('localResume');action('localPlan');action('localPlan','Next');
+  await tick();
+  db.exec("UPDATE jobs SET state='completed';UPDATE local_work SET args=json_set(args,'$.snapshot','rev') WHERE job IS NOT NULL");
+  await tick({memory:100});
+  assert.equal(messages.length,1);
+  assert.deepEqual(starts,['start']);
 });
