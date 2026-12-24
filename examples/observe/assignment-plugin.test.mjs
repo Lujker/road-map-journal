@@ -43,6 +43,44 @@ test('plugin discovers and reauthorizes progress after a lost run', () => {
       assert.equal((await call('new',resume)).isError,true);
       assert.equal((await call('new',{action:'end',ref:first.assignment})).closed,true);
       assert.deepEqual(await call('new',{action:'discoverAssignments'}),[]);
+
+      const runId='checklist';
+      ask(runId,begin).requireApproval.onResolution('allow-once');
+      const started=await call(runId,begin);
+      assert.equal(started.mode,'TRUSTED');
+      assert.deepEqual(await call(runId,{action:'end'}),{closed:false,next:'plan'});
+      await call(runId,{action:'checklist',criteria:['RC','LTSC','ZIP']});
+      await call(runId,{action:'checklist',item:1,outcome:'done',evidence:'RC проверен'});
+      await call(runId,{action:'checklist',item:2,outcome:'blocked',evidence:'Ожидается доступ к LTSC'});
+      const continuing=await call(runId,{action:'end'});
+      assert.equal(continuing.closed,false);
+      assert.equal(continuing.next,'continue');
+      assert.equal(continuing.item.item,3);
+      const revision=hooks.before_agent_finalize({},{sessionKey:'s',runId});
+      assert.equal(revision.action,'revise');
+      assert.ok(revision.retry.instruction);
+      await call(runId,{action:'checklist',item:3,outcome:'done',evidence:'ZIP проверен'});
+      const blocked=await call(runId,{action:'end'});
+      assert.equal(blocked.closed,false);
+      assert.equal(blocked.next,'blocked');
+      const detached=await call(runId,{action:'discoverAssignments'});
+      assert.equal(detached.length,1);
+      assert.equal(detached[0].id,started.assignment);
+      assert.equal(detached[0].attached,false);
+      assert.deepEqual(detached[0].items.map(item=>[item.title,item.evidence]),[
+        ['RC','RC проверен'],
+        ['LTSC','Ожидается доступ к LTSC'],
+        ['ZIP','ZIP проверен']
+      ]);
+      const resumed={...begin,ref:started.assignment};
+      assert.equal((await call(runId,resumed)).isError,true);
+      const nextRunId='after-blocker';
+      ask(nextRunId,resumed).requireApproval.onResolution('allow-once');
+      assert.equal((await call(nextRunId,resumed)).assignment,started.assignment);
+      await call(nextRunId,{action:'checklist',item:2,outcome:'done',evidence:'LTSC проверен'});
+      assert.deepEqual(await call(nextRunId,{action:'end'}),{closed:true,next:'ready'});
+      assert.equal(hooks.before_agent_finalize({},{sessionKey:'s',runId:'after-blocker'}),undefined);
+      assert.deepEqual(await call(nextRunId,{action:'discoverAssignments'}),[]);
     `],{cwd:dir,env:{HOME:dir,PATH:process.env.PATH},stdio:'pipe'});
   } finally { rmSync(dir,{recursive:true,force:true}); }
 });
