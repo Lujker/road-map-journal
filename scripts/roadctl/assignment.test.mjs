@@ -5,10 +5,34 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { assignmentForRun } from './assignment.mjs';
+import { assignmentForRun, readAssignment } from './assignment.mjs';
 import { appendLine, beginRun, boardIdentity, ledgerPaths } from './run-store.mjs';
 
 const cli = fileURLToPath(new URL('../roadctl.mjs', import.meta.url));
+test('assignment timestamps must be parseable strings', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'assignment-timestamps-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const board = { dir }, id = 'a-0123456789abcdef0123456789abcdef';
+  const folder = path.join(dir, 'assignments');
+  fs.mkdirSync(folder);
+  const file = path.join(folder, `${id}.json`);
+  const item = { version: 1, id, outcome: 'Result', executor: 'worker', completion: 'Done', by: 'Owner', cards: ['A'], created: '2026-12-01', accepted: { as: 'worker', at: '2026-12-02' }, instructions: [{ text: 'Continue', source: 'chat:1', by: 'Owner', at: '2026-12-01' }] };
+  const write = () => fs.writeFileSync(file, JSON.stringify(item));
+  const now = Date.parse('2026-12-03');
+  write();
+  assert.deepEqual(readAssignment(board, id), item);
+  assert.equal(assignmentForRun(board, 'A', 'worker', now), id);
+  for (const [object, key] of [[item, 'created'], [item.accepted, 'at'], [item.instructions[0], 'at']]) {
+    const valid = object[key];
+    for (const invalid of [0, null, false, {}, [], 'not a date']) {
+      object[key] = invalid;
+      write();
+      assert.throws(() => readAssignment(board, id), /invalid assignment/);
+      assert.equal(assignmentForRun(board, 'A', 'worker', now), null);
+    }
+    object[key] = valid;
+  }
+});
 test('fixed assignment is durable, idempotent and distinguishes acceptance from observed execution', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'assignment-')), board = path.join(dir, 'project', 'board');
   fs.mkdirSync(path.join(board, 'cards'), { recursive: true });
