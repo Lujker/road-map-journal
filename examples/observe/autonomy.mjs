@@ -1,3 +1,4 @@
+import { globalAccess, restricted, useTrusted } from './host-access.mjs';
 import { eligibleIds, queueControl } from './queue-control.mjs';
 import { trustedMerge } from './trusted-merge.mjs';
 import { ownerKey } from './rmj.mjs';
@@ -80,11 +81,11 @@ export async function maintain(load, current, signal, dir) {
       if (!match) continue;
       const identify = () => ownerKey(current(),match[1],match[2]);
       const owner = identify();
-      if (!owner) continue;
+      if (!owner || restricted(db,owner)) continue;
       const config = ownerConfig(db,initial,owner);
       const guard = project => {
         const live = ownerConfig(db,load(),owner);
-        if (signal.aborted || stopped(db) || identify()!==owner || live.directLaunch!==true ||
+        if (signal.aborted || stopped(db) || restricted(db,owner) || identify()!==owner || live.directLaunch!==true ||
             live.workspace!==config.workspace || JSON.stringify(live.projects[project])!==JSON.stringify(config.projects[project])) throw Error();
       };
       for (const job of db.prepare(`SELECT j.* FROM direct_jobs d JOIN jobs j USING(id)
@@ -106,8 +107,11 @@ export async function maintain(load, current, signal, dir) {
 export function setAccess(db,config,owner,project,mode) {
   if (project==='all') {
     if (!config.directLaunch || !['full','manual'].includes(mode) || (mode==='full' && stopped(db))) throw Error();
+    const global=globalAccess(db,owner);
+    if (global && mode==='full') return ownerConfig(db,config,owner).reviewedProjects.size;
     db.exec('BEGIN IMMEDIATE');
     try {
+      if (global) useTrusted(db,owner);
       let count=0;
       const existing = db.prepare('SELECT mode FROM owner_access WHERE owner=? AND project=? AND root=?');
       const put = db.prepare('INSERT OR REPLACE INTO owner_access(owner,project,root,mode) VALUES(?,?,?,?)');
@@ -133,7 +137,9 @@ export function setAccess(db,config,owner,project,mode) {
       'trustedMerge' in p || 'trustedBranch' in p || 'reviewedMain' in p)) throw Error();
   db.exec('BEGIN IMMEDIATE');
   try {
-    db.prepare('INSERT OR REPLACE INTO owner_access(owner,project,root,mode) VALUES(?,?,?,?)').run(owner,project,p.root,mode);
+    if (mode==='full' && globalAccess(db,owner))
+      db.prepare('DELETE FROM owner_access WHERE owner=? AND project=?').run(owner,project);
+    else db.prepare('INSERT OR REPLACE INTO owner_access(owner,project,root,mode) VALUES(?,?,?,?)').run(owner,project,p.root,mode);
     db.prepare('UPDATE direct_jobs SET merge_allowed=0 WHERE id IN (SELECT id FROM jobs WHERE owner=? AND project=?)').run(owner,project);
     db.exec('COMMIT');
   } catch (e) { db.exec('ROLLBACK'); throw e; }
@@ -142,9 +148,15 @@ export function setAccess(db,config,owner,project,mode) {
 export function ownerConfig(db,config,owner) {
   const projects = {...config.projects};
   const reviewedProjects = new Set();
-  for (const {project,root,mode} of db.prepare('SELECT * FROM owner_access WHERE owner=?').all(owner)) {
-    const p = projects[project];
-    if (!p || p.root!==root || 'rmjProfile' in p) continue;
+  const overrides=db.prepare('SELECT * FROM owner_access WHERE owner=?').all(owner);
+  if (restricted(db,owner)) return {...config,projects,reviewedProjects,directLaunch:false};
+  const global=globalAccess(db,owner);
+  const entries=new Map(overrides.map(row=>[row.project,row]));
+  for (const [project,p] of Object.entries(projects)) {
+    const entry=entries.get(project);
+    const mode=global ? (entry?.mode==='manual'?'manual':'full') :
+      (entry?.root===p?.root?entry?.mode:null);
+    if (!p || 'rmjProfile' in p) continue;
     if (mode==='manual') projects[project] = {...p,trustedMerge:false};
     else if (mode==='full' && p.allowDevelop===true && p.allowEdits===true &&
         !('trustedMerge' in p || 'trustedBranch' in p || 'reviewedMain' in p)) {

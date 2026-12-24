@@ -38,6 +38,7 @@ export function openJobs(dir = join(homedir(), '.local/state/rmj-atlas')) {
     CREATE TABLE IF NOT EXISTS direct_jobs(id TEXT PRIMARY KEY, merge_allowed INTEGER DEFAULT 0, fingerprint TEXT);
     CREATE TRIGGER IF NOT EXISTS remove_direct AFTER DELETE ON jobs BEGIN DELETE FROM direct_jobs WHERE id=old.id; END;
     CREATE TABLE IF NOT EXISTS launch_failures(owner TEXT, code TEXT, at INTEGER);
+    CREATE TABLE IF NOT EXISTS restricted_owners(owner TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS owner_access(owner TEXT,project TEXT,root TEXT,mode TEXT,PRIMARY KEY(owner,project));
     CREATE TABLE IF NOT EXISTS host_pilot(owner TEXT PRIMARY KEY,instance TEXT,boot TEXT,issued INTEGER,expires INTEGER,deadline REAL,token TEXT);
     CREATE TABLE IF NOT EXISTS host_operation(slot INTEGER PRIMARY KEY,owner TEXT,id TEXT,action TEXT,pid INTEGER,started TEXT,boot TEXT);

@@ -992,7 +992,24 @@ or microphone access.
 
 ### Persistent project access
 
-New installations start in TRUSTED. Enroll each personal channel independently
+New installations start in TRUSTED. To opt in to FULL_ACCESS, run
+`node host-access.mjs prepare-full telegram` in the installed plugin and then
+`/atlas mode full` in the owner DM. The local equivalent is
+`node host-access.mjs full-access telegram`. Use vk for a separate VK owner.
+The owner grant follows the configured workspace and discovery directory.
+Eligible future repositories inherit project tools and reviewed local main
+merges. Explicit project policies, exclusions and managed RMJ assignments
+remain in force. Enrollment replaces old per-project full rows and cancels
+pending merge permissions. Use `/atlas access manual PROJECT` to opt out
+of inherited tools and merges and `/atlas access full PROJECT` to restore them.
+`/atlas mode restricted` limits Atlas commands to status, policy, mode and
+emergency controls and pauses maintenance for this owner. It does not kill
+running processes. TRUSTED disables inherited tools and reviewed merge grants.
+No profile enables sudo, push, paid API fallback or background L4.
+A gateway capture uses the configured installation only after verifying the
+installed and captured modules against the installation manifest.
+
+For a fixed snapshot instead, enroll each personal channel independently
 with `node host-access.mjs prepare-projects telegram` or
 `node host-access.mjs prepare-projects vk` in the installed plugin directory.
 The default channel for the CLI is Telegram. Direct assignments must be enabled,
@@ -1000,7 +1017,7 @@ elevation disabled and exactly one owner allowlisted for that channel.
 The command handler requires live owner verification. Model tools cannot switch modes.
 
 - `/atlas mode` shows the current channel's profile and available switches.
-- `/atlas mode full` enables ATLAS_FULL for that channel's enrolled projects.
+- `/atlas mode full` activates the prepared profile (FULL_ACCESS or snapshot ATLAS_FULL).
   The previous `/atlas host projects` command still works.
 - `/atlas mode trusted` revokes the active project grant and preserves its
   enrollment for later reactivation. Repeating the current mode is harmless.
@@ -1019,7 +1036,7 @@ without a model call. Preflight identifies the unavailable worker or reviewer.
 The terminal drops capabilities and sets no_new_privs. The project profile
 does not enable global exec, sudo, arbitrary desktop control, metered API calls,
 publishing, unattended L4 or automatic merges. `host.fullAccess` describes
-unrestricted host access and remains false. The limits below still apply.
+the owner-wide project profile. `host.unrestrictedHost` remains false. The limits below still apply.
 
 ### User services and file exchange
 
@@ -1058,8 +1075,8 @@ These operations use mounted folders and do not control Windows GUI sessions.
 ### Local host access pilot
 
 The WSL pilot is disabled by default. The owner command
-`/atlas access trusted PROJECT` (legacy spelling `/atlas access full PROJECT`)
-controls reviewed project merges only. The pilot leaves L4, global
+`/atlas access trusted PROJECT` is a manual exception as of 0.19.0.
+Use `/atlas access full PROJECT` for reviewed merges. The pilot leaves L4, global
 OpenClaw tools, workspace boundaries and elevated execution unchanged.
 
 In the private installed plugin directory, `node host-access.mjs test` runs a

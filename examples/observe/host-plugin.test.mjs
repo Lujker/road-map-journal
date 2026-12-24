@@ -1,4 +1,5 @@
 import test from 'node:test';
+import {createHash} from 'node:crypto';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { readFileSync, copyFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -142,6 +143,52 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       await cmd.handler(command);
       assert.equal((await call({action:'hostStatus'})).mode,'off');
     `);
+    // Simulate the gateway copying a plugin into a different directory on every boot.
+    channels.plugins={load:{paths:[join(cwd,'index.mjs')]}};
+    writeFileSync(config,JSON.stringify(channels));
+    const files=readdirSync(cwd).filter(f=>f.endsWith('.mjs'));
+    const atlasSources=Object.fromEntries(files.map(f=>[f,createHash('sha256').update(readFileSync(join(cwd,f))).digest('hex')]));
+    writeFileSync(join(cwd,'package.json'),JSON.stringify({atlasSources}));
+    const capture=id=>{
+      const dir=join(cwd,'.openclaw/tmp/plugin-captures',id,'node_modules',cwd.split('/').at(-1));
+      mkdirSync(dir,{recursive:true});
+      for (const f of [...files,'local.json','openclaw.plugin.json']) copyFileSync(join(cwd,f),join(dir,f));
+      return dir;
+    };
+    const first=capture('first');
+    assert.equal(JSON.parse(cli('prepare-full')).profile,'TRUSTED');
+    const captured=(dir,code)=>node('--input-type=module','-e',session.replace('./index.mjs',dir+'/index.mjs')+`
+      const mode=async args=>(await cmd.handler({channel:'telegram',config,senderId:'7',isAuthorizedSender:true,assertOwnerCurrent(){},args})).text;
+    `+code);
+    captured(first,`
+      assert.match(await mode('mode full-access'),/FULL_ACCESS/);
+      assert.equal((await call(args)).exitCode,0);
+      assert.equal((await call({action:'policy'})).projects[0].mergeBranch,'main');
+      await mode('access manual demo');
+      assert.equal((await call(args)).reason,'project_not_granted');
+    `);
+    const original=readFileSync(join(cwd,'local.json'));
+    const updated=JSON.parse(original);
+    updated.projects.next={...updated.projects.demo,root:join(cwd,'next')};
+    writeFileSync(join(cwd,'local.json'),JSON.stringify(updated));
+    captured(capture('second'),`
+      const policy=await call({action:'policy'});
+      assert.equal(policy.host.profile,'FULL_ACCESS');
+      assert.equal(policy.host.projectCount,1);
+      assert.deepEqual(policy.projects.map(p=>p.mergeBranch),[null,'main']);
+      assert.match(await mode('mode restricted'),/RESTRICTED/);
+      assert.equal((await api.execute('check',args)).isError,true);
+      assert.equal((await call({action:'hostStatus'})).profile,'RESTRICTED');
+      assert.match(await mode('mode trusted'),/TRUSTED/);
+      assert.equal((await call({action:'policy'})).projects[1].mergeBranch,null);
+      assert.match(await mode('mode full'),/FULL_ACCESS/);
+      await mode('access full demo');
+      assert.equal((await call({action:'hostStatus'})).projectCount,2);
+    `);
+    assert.equal(JSON.parse(cli('status','vk')).profile,'TRUSTED');
+    writeFileSync(join(first,'index.mjs'),readFileSync(join(first,'index.mjs'),'utf8')+'\n');
+    captured(first,"assert.match(await mode('mode'),/TRUSTED/);");
+    writeFileSync(join(cwd,'local.json'),original);
     const projects=JSON.parse(cli('projects'));
     assert.equal(projects.profile,'ATLAS_FULL');
     assert.equal(projects.projectCount,1);
