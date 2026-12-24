@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import test from 'node:test';
-import { admitPortfolio, approvedExecution, encodeExecutionContract, executionApprovalHash, executionDecision, selectCard, selectProject, validatePortfolioEdges } from './portfolio.mjs';
+import { admitPortfolio, approvedExecution, encodeExecutionContract, executionApprovalHash, executionDecision, boardCardSelection, selectCard, selectProject, validatePortfolioEdges } from './portfolio.mjs';
 import { beginRun } from './run-store.mjs';
 import { fileURLToPath } from 'node:url';
 import { approvalHash } from './approval-hash.mjs';
@@ -168,4 +168,22 @@ test('P5.56 a4: concurrent start processes share the writer decision under ledge
   const results = await Promise.all([run('A'), run('B')]);
   assert.deepEqual(results.map((x) => x.status).sort(), ['begun', 'unavailable']);
   assert.match(results.find((x) => x.status === 'unavailable').reason, /writer.*1\/1/);
+});
+
+test('milestone selection preserves prevalidated eligibility and completed dependencies', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'portfolio-eligible-'));
+  try {
+    fs.mkdirSync(path.join(dir, 'milestones'));
+    fs.writeFileSync(path.join(dir, 'milestones', 'M.md'), '---\ncards: A, B, C\n---\n');
+    const board = { dir, config: {}, cards: [
+      { header: { id: 'A', status: 'done' } },
+      { header: { id: 'B', status: 'ready', depends_on: 'A' } },
+      { header: { id: 'C', status: 'ready', risk: '9' } },
+    ] };
+    assert.equal(boardCardSelection(board, ['B']).selected.id, 'B');
+    assert.equal(boardCardSelection(board, []).selected, null);
+    assert.equal(boardCardSelection(board).selected.id, 'C');
+    board.cards[0].header.status = 'doing';
+    assert.deepEqual(boardCardSelection(board).candidates.map(c => c.id), ['C']);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

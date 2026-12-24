@@ -23,9 +23,10 @@ export function selectProject(rows, { now = Date.now(), history = {} } = {}) {
 }
 
 /** Current milestone only, then downstream-unblocking/risk and stable id. */
-export function selectCard(cards, milestoneCards) {
+// START supplies IDs already checked by core, including project-specific dependency rules.
+export function selectCard(cards, milestoneCards, eligibleIds = null) {
   const current = new Set(milestoneCards ?? []), done = new Set(cards.filter((c) => c.status === 'done').map((c) => c.id));
-  const rows = cards.filter((c) => c.status === 'ready' && current.has(c.id) && (c.depends_on ?? []).every((d) => done.has(d)))
+  const rows = cards.filter((c) => c.status === 'ready' && current.has(c.id) && (eligibleIds ? eligibleIds.has(c.id) : (c.depends_on ?? []).every((d) => done.has(d))))
     .sort((a, b) => Number(b.unblocks ?? 0) - Number(a.unblocks ?? 0) || Number(b.risk ?? 0) - Number(a.risk ?? 0) || a.id.localeCompare(b.id, 'en'));
   return { selected: rows[0] ?? null, candidates: rows };
 }
@@ -100,7 +101,7 @@ export function boardLint({ board }) {
 export function boardCardSelection(board, eligibleIds = null) {
   const eligible = eligibleIds ? new Set(eligibleIds) : null;
   const dir = path.join(board.dir, 'milestones');
-  if (!fs.existsSync(dir)) return selectCard(board.cards.map((c) => ({ id: c.header.id, status: board.config.status_map?.[c.header.status] ?? c.header.status, depends_on: String(c.header.depends_on ?? '').split(',').map((x) => x.trim()).filter(Boolean), risk: Number(c.header.risk ?? 0), unblocks: board.cards.filter((x) => String(x.header.depends_on ?? '').split(',').map((v) => v.trim()).includes(c.header.id)).length })), board.cards.map((c) => c.header.id));
+  if (!fs.existsSync(dir)) return selectCard(board.cards.map((c) => ({ id: c.header.id, status: board.config.status_map?.[c.header.status] ?? c.header.status, depends_on: String(c.header.depends_on ?? '').split(',').map((x) => x.trim()).filter(Boolean), risk: Number(c.header.risk ?? 0), unblocks: board.cards.filter((x) => String(x.header.depends_on ?? '').split(',').map((v) => v.trim()).includes(c.header.id)).length })), board.cards.map((c) => c.header.id), eligible);
   const current = fs.readdirSync(dir).filter((x) => x.endsWith('.md')).sort().map((name) => {
     const text = fs.readFileSync(path.join(dir, name), 'utf8');
     const header = text.split('---')[1] ?? '';
@@ -108,8 +109,8 @@ export function boardCardSelection(board, eligibleIds = null) {
     return { done: value('milestone_done') === 'true', cards: String(value('cards') ?? '').split(',').map((x) => x.trim()).filter(Boolean) };
   }).find((x) => !x.done);
   if (!current) return { selected: null, candidates: [] };
-  const cards = board.cards.filter((c) => !eligible || eligible.has(c.header.id)).map((c) => ({ id: c.header.id, status: board.config.status_map?.[c.header.status] ?? c.header.status, depends_on: String(c.header.depends_on ?? '').split(',').map((x) => x.trim()).filter(Boolean), risk: Number(c.header.risk ?? 0), unblocks: board.cards.filter((x) => String(x.header.depends_on ?? '').split(',').map((v) => v.trim()).includes(c.header.id)).length }));
-  return selectCard(cards, current.cards);
+  const cards = board.cards.map((c) => ({ id: c.header.id, status: board.config.status_map?.[c.header.status] ?? c.header.status, depends_on: String(c.header.depends_on ?? '').split(',').map((x) => x.trim()).filter(Boolean), risk: Number(c.header.risk ?? 0), unblocks: board.cards.filter((x) => String(x.header.depends_on ?? '').split(',').map((v) => v.trim()).includes(c.header.id)).length }));
+  return selectCard(cards, current.cards, eligible);
 }
 
 export function portfolioSelection(api, env = process.env, agent = null, currentBoard = null) {
