@@ -7,8 +7,8 @@ import { execFileSync } from 'node:child_process';
 import { openJobs } from './jobs.mjs';
 import { localControl, localTick } from './local-run.mjs';
 import { recordReport, localState } from './local-lease.mjs';
-import { revoke } from './autonomy.mjs';
-import { request, decide, beginProgress, checklist, finishGoal, discoverProgress } from './assignment.mjs';
+import { revoke, resumeGoals } from './autonomy.mjs';
+import { request, decide, registerConsent, beginProgress, checklist, finishGoal, discoverProgress } from './assignment.mjs';
 
 function fixture(t) {
   const root=mkdtempSync(join(tmpdir(),'atlas-local-'));
@@ -212,7 +212,7 @@ test('two local plans remain linked to the goal after reopen',t=>{
   const key=JSON.stringify(['owner','session','run']);
   const grant=request(db,key,'goal'); decide(db,key,grant.id,true);
   beginProgress(db,'owner',key,'goal');
-  checklist(db,'owner',key,{criteria:['one'],item:1,outcome:'done',evidence:'verified'});
+  checklist(db,'owner',key,{criteria:['one'],item:1,outcome:'done',evidence:'one.md reviewed at HEAD'});
   const first=plan([steps[0]]);
   assert.equal(plan([steps[0]],key).queued,false);
   const second=plan([steps[2]],key);
@@ -394,4 +394,129 @@ test('overlapping plans retain new work without repeating an existing step',t=>{
   assert.deepEqual(rows.map(r=>r.phase),['done','ready']);
   assert.match(rows[0].reason,/зарегистрирован/);
   assert.equal(plan([steps[0],steps[2]]).queued,false);
+});
+
+function dialog(t) {
+  const f=planFixture(t);
+  const {db,plan,steps,config,git,tick,proof}=f;
+  const ctx={sessionKey:'s',runId:'owner-run'}, owner='owner', key=JSON.stringify([owner,ctx.sessionKey,ctx.runId]);
+  let settle;
+  const hooks={}, open=()=>openJobs(join(config.workspace,'state'));
+  registerConsent({on:(n,fn)=>hooks[n]=fn,agent:{events:{registerAgentEventSubscription:sub=>{settle=sub.handle}}},
+    runtime:{config:{current:()=>({commands:{ownerAllowFrom:['telegram:7']}})}}},open,()=>owner,()=>true,()=>false);
+  const id=beginProgress(db,owner,key,'Improve one and two locally',undefined,true);
+  checklist(db,owner,key,{criteria:['one','two']});
+  const p=plan(steps.slice(0,2),key);
+  const advance=async()=>{
+    await tick({probe:async()=>({ready:true,revision:git('rev-parse','HEAD')})});
+    proof(db);
+  };
+  const recover=(ask,send=async text=>{f.messages.push(text);return 'telegram:7'})=>
+    resumeGoals(db,owner,()=>{},send,new AbortController().signal,{ask,budget:async()=>true});
+  const ack=()=>({state:'completed',text:JSON.stringify({approve:true,reason:'Обновлены one.md и two.md, обе проверки прошли.'})});
+  return {...f,ctx,id,key,hooks,advance,recover,ack,settle:e=>settle({...ctx,data:{executionSettled:true},...e}),p};
+}
+
+test('two early finals, process loss after wait and duplicate wake produce one verified answer',async t=>{
+  const {db,key,ctx,hooks,advance,recover,ack,starts,messages,p}=dialog(t);
+  for (const stopHookActive of [false,true]) assert.equal(hooks.before_agent_finalize({stopHookActive},ctx).action,'revise');
+  assert.equal(hooks.reply_payload_sending({kind:'final'},ctx).cancel,true);
+  assert.equal(hooks.reply_payload_sending({kind:'final'},{...ctx,runId:'other'}),undefined);
+  await advance();
+  assert.equal(finishGoal(db,'owner',key).next,'wait');
+  db.exec("UPDATE assignment_runs SET gateway='previous'");
+  await recover(assert.fail);
+  await advance(); await advance();
+  assert.equal(messages.length,0);
+  let checks=0;
+  const review=async (_,prompt)=>{assert.match(prompt,/two.md|Improve two/); checks++; return ack()};
+  await Promise.all([recover(review),recover(review)]);
+  await recover(assert.fail);
+  assert.equal(checks,1);
+  assert.deepEqual(starts,['start','start']);
+  assert.equal(messages.length,1);
+  assert.equal(db.prepare('SELECT receipt FROM assignment_runs').get().receipt,'telegram:7');
+  assert.equal(discoverProgress(db,'owner').length,0);
+  assert.equal(db.prepare('SELECT count(*) n FROM local_steps WHERE plan=?').get(p.id).n,2);
+});
+test('settlement is scoped, a pause defers checking, ambiguous delivery is never replayed',async t=>{
+  const {db,advance,recover,ack,settle,action}=dialog(t);
+  await advance();await advance();await advance();
+  settle({runId:'stranger'});settle({data:{executionSettled:false}});
+  await recover(assert.fail);
+  settle();action('localPause');await recover(assert.fail);action('localResume');
+  let deliveries=0;
+  await recover(ack,async()=>{deliveries++;throw Error('response lost')});
+  await recover(assert.fail);
+  assert.equal(deliveries,1);
+  assert.equal(db.prepare('SELECT state FROM assignment_runs').get().state,'uncertain');
+});
+test('a stop during review, reset or revoke prevents an answer or new work',async t=>{
+  for (const stop of ['stop','reset','revoke']) {
+    const {db,advance,recover,ack,settle,hooks,ctx,messages,starts}=dialog(t);
+    await advance();
+    if (stop==='reset') {
+      hooks.session_end({sessionKey:ctx.sessionKey,reason:'reset'});
+      await advance();await advance();
+      assert.equal(starts.length,1);
+    } else {
+      await advance();await advance();settle();
+      await recover(()=>{
+        if (stop==='stop') hooks.run_stopped({runIds:[ctx.runId]});
+        else revoke(db);
+        return ack();
+      });
+    }
+    await recover(assert.fail);
+    assert.equal(messages.length,0);
+    assert.equal(discoverProgress(db,'owner')[0].attached,false);
+  }
+});
+test('a session-bound review asks once, then the exact reply resumes the same goal',async t=>{
+  const {db,id,advance,settle,ctx,hooks,messages}=dialog(t);
+  await advance();await advance();await advance();
+  const through={sessionId:'s1',entryId:'e1'};
+  hooks.agent_end({},{...ctx,completedTurn:through});
+  settle();
+  const subagent={async runForkedTurn(options){
+    assert.deepEqual(options.through,through);
+    assert.deepEqual(options.tools,[]);
+    const text=JSON.stringify({approve:false,reason:'В каком из двух репозиториев нужен итог?'});
+    return {status:'settled',value:await options.onSettled({ok:true,text})};
+  }};
+  const deliver=async text=>{messages.push(text);return 'telegram:8'};
+  await resumeGoals(db,'owner',()=>{},deliver,new AbortController().signal,{budget:async()=>true,subagent});
+  assert.equal(messages.length,1);
+  assert.match(messages[0],/репозиториев/);
+  const a=discoverProgress(db,'owner')[0];
+  assert.equal(a.attached,false);
+  assert.equal(beginProgress(db,'owner',JSON.stringify(['owner','s','next']),a.goal,undefined,true),id);
+  assert.equal(discoverProgress(db,'owner').length,1);
+});
+test('recovery cannot ask for continue or certify an uncertain launch',async t=>{
+  const {db,advance,settle,recover,ack,messages,id}=dialog(t);
+  await advance();await advance();await advance();settle();
+  await recover(()=>({state:'completed',text:JSON.stringify({approve:false,reason:'Продолжить?'})}));
+  db.exec('UPDATE assignment_runs SET due=0');
+  db.prepare("INSERT INTO assignment_launches VALUES(?,'unknown',NULL,NULL)").run(id);
+  await recover(ack);
+  assert.equal(messages.length,0);
+  assert.equal(discoverProgress(db,'owner')[0].uncertain,1);
+});
+test('a direct goal cannot request continue, and its final receipt stays tied to the run',t=>{
+  const {db,config}=fixture(t), owner='owner', ctx={sessionKey:'s',runId:'direct',channelId:'telegram'};
+  const key=JSON.stringify([owner,ctx.sessionKey,ctx.runId]), hooks={};
+  registerConsent({on:(n,fn)=>hooks[n]=fn},()=>openJobs(join(config.workspace,'state')));
+  beginProgress(db,owner,key,'two files',undefined,true);
+  checklist(db,owner,key,{criteria:['one'],item:1,outcome:'blocked',evidence:'Пробовал: один файл; Нужен владелец: продолжить?'});
+  assert.equal(finishGoal(db,owner,key).next,'continue');
+  checklist(db,owner,key,{item:1,outcome:'done',evidence:'one.txt saved'});
+  const review=finishGoal(db,owner,key);
+  assert.match(review.item.title,/two files/);
+  checklist(db,owner,key,{item:review.item.item,outcome:'done',evidence:'one.txt and two.txt checked'});
+  assert.equal(finishGoal(db,owner,key).closed,true);
+  assert.equal(hooks.reply_payload_sending({kind:'final'},ctx),undefined);
+  hooks.message_sent({success:true,messageId:1},{...ctx,runId:'unrelated'});
+  hooks.message_sent({success:true,messageId:2},ctx);
+  assert.equal(db.prepare('SELECT receipt FROM assignment_runs').get().receipt,'telegram:2');
 });

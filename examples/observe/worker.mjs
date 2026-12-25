@@ -46,10 +46,10 @@ export function sandbox(agent, home = homedir()) {
   return args;
 }
 
-async function invoke(agent, prompt, progress, review=false) {
+export async function invoke(agent, prompt, progress, review=false, signal) {
   const key = Object.hasOwn(deepseekModels, agent) && deepseekKey();
   const child = spawn('/usr/bin/bwrap', [...sandbox(agent), '--', '/runtime/node', '/runtime/runner.mjs', agent, ...(review ? ['review'] : [])],
-    { env: {}, stdio: ['pipe', 'pipe', 'ignore', key ? 'pipe' : 'ignore'] });
+    { signal, env: {}, stdio: ['pipe', 'pipe', 'ignore', key ? 'pipe' : 'ignore'] });
   if (key) {
     child.stdio[3].on('error', () => {});
     child.stdio[3].end(JSON.stringify({version:1, refs:{DEEPSEEK_API_KEY:key}}));
@@ -210,6 +210,7 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
 
 // The scheduler itself may be disabled or unreachable after revocation.
 export function localWorkerAllowed(db,job,config,now=Date.now(),starting=false) {
+  if (job.id && db.prepare("SELECT 1 FROM local_work WHERE job=? AND phase='done'").get(job.id)) return false;
   const grant=db.prepare('SELECT state,expires FROM local_leases WHERE owner=?').get(job.owner);
   return !!(config.fullAccess && config.directLaunch && config.reviewedProjects.has(job.project) &&
     grant?.state==='active' && grant.expires>now+(starting?1795000:0) &&
@@ -224,7 +225,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url) && /^[a-f0-9]{32}$/.test(
   const db = openJobs();
   try {
     const id=process.argv[2];
-    const job=db.prepare('SELECT owner,project FROM jobs WHERE id=?').get(id);
+    const job=db.prepare('SELECT id,owner,project FROM jobs WHERE id=?').get(id);
     if (job) {
       const live=ownerConfig(db,config,job.owner);
       let watchdog;

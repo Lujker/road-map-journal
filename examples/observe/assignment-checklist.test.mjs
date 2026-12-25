@@ -27,6 +27,8 @@ test('checklist schema, help and validation cover bounds and normalized duplicat
     assert.throws(()=>checklist(db,'owner','key',{item:42,outcome:'pending'}));
     assert.throws(()=>checklist(db,'owner','key',{item:41,outcome:'pending'}),/item not found/);
     assert.throws(()=>checklist(db,'owner','key',{item:1,outcome:'other'}));
+    for (const evidence of ['проверено','готово','verified']) assert.throws(()=>checklist(db,'owner','key',{item:1,outcome:'done',evidence}));
+    assert.equal(checklist(db,'owner','key',{item:1,outcome:'done',evidence:'abc1234'}).items[0].evidence,'abc1234');
     assert.throws(()=>checklist(db,'owner','key',{item:1,outcome:'done',evidence:'e'.repeat(601)}));
     assert.equal(checklist(db,'owner','key',{item:1,outcome:'done',evidence:'e'.repeat(600)}).items[0].evidence.length,600);
   } finally { db.close(); }
@@ -39,7 +41,7 @@ test('linked plans prioritize ordinary work, reset review and validate every blo
     beginProgress(db,'owner','key','goal');
     db.exec("INSERT INTO local_plans VALUES('plan','owner')");
     linkLocalPlan(db,'owner','key','plan');
-    checklist(db,'owner','key',{criteria:['one'],item:1,outcome:'done',evidence:'verified'});
+    checklist(db,'owner','key',{criteria:['one'],item:1,outcome:'done',evidence:'commit abc1234'});
     const review=finishGoal(db,'owner','key').item.item;
     return {db,review};
   };
@@ -74,12 +76,12 @@ test('linked plans prioritize ordinary work, reset review and validate every blo
   {
     const {db,review}=setup();
     try {
-      checklist(db,'owner','key',{item:review,outcome:'done',evidence:'reviewed'});
+      checklist(db,'owner','key',{item:review,outcome:'done',evidence:'goal matches commit abc1234'});
       checklist(db,'owner','key',{criteria:['two']});
       let result=finishGoal(db,'owner','key');
       assert.equal(result.item.title,'two');
       assert.equal(checklist(db,'owner','key').items.find(item=>item.item===review).outcome,'pending');
-      checklist(db,'owner','key',{item:result.item.item,outcome:'done',evidence:'verified'});
+      checklist(db,'owner','key',{item:result.item.item,outcome:'done',evidence:'commit abc1234'});
       checklist(db,'owner','key',{item:review,outcome:'done',evidence:'reviewed again'});
       checklist(db,'owner','key',{item:1,outcome:'done',evidence:'new evidence'});
       result=finishGoal(db,'owner','key');
@@ -103,7 +105,7 @@ test('finish creates a unique review for long collisions and supports 40 criteri
     const criteria=[collision,collision1,...Array.from({length:38},(_,i)=>'criterion '+i)];
     checklist(db,'owner','key',{criteria});
     assert.throws(()=>checklist(db,'owner','key',{criteria:['extra']}));
-    for (let item=1;item<=40;item++) checklist(db,'owner','key',{item,outcome:'done',evidence:'verified'});
+    for (let item=1;item<=40;item++) checklist(db,'owner','key',{item,outcome:'done',evidence:'commit abc1234'});
     const result=finishGoal(db,'owner','key');
     assert.equal(result.next,'continue');
     assert.equal(result.item.item,41);
@@ -111,7 +113,7 @@ test('finish creates a unique review for long collisions and supports 40 criteri
     assert.equal(Array.from(result.item.title).length,300);
     assert.deepEqual(finishGoal(db,'owner','key'),result);
     assert.throws(()=>checklist(db,'owner','key',{criteria:['extra']}));
-    checklist(db,'owner','key',{item:41,outcome:'done',evidence:'verified'});
+    checklist(db,'owner','key',{item:41,outcome:'done',evidence:'commit abc1234'});
     assert.deepEqual(finishGoal(db,'owner','key'),{closed:true,next:'ready'});
   } finally { db.close(); }
 });

@@ -107,7 +107,7 @@ function progressOf(plan,rows) {
   return {id:plan.id,project:plan.project,goal:plan.goal,revision:plan.revision,state,steps,localOnly:true,
     delivery:rows[0]?.delivery??null};
 }
-function plans(db,owner,ref) {
+export function plans(db,owner,ref) {
   const list=ref ? db.prepare('SELECT * FROM local_plans WHERE owner=? AND id=?').all(owner,ref)
     : db.prepare('SELECT * FROM local_plans WHERE owner=? ORDER BY rowid DESC LIMIT 10').all(owner);
   return list.map(p=>progressOf(p,planRows(db,owner,p.id)));

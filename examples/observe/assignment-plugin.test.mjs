@@ -41,8 +41,7 @@ test('plugin discovers and reauthorizes progress after a lost run', () => {
       hooks.run_stopped({runIds:['new']});
       assert.equal((await call('new',{action:'discoverAssignments'}))[0].attached,false);
       assert.equal((await call('new',resume)).isError,true);
-      assert.equal((await call('new',{action:'end',ref:first.assignment})).closed,true);
-      assert.deepEqual(await call('new',{action:'discoverAssignments'}),[]);
+      assert.equal((await call('new',{action:'end',ref:first.assignment})).next,'inspect');
 
       const runId='checklist';
       ask(runId,begin).requireApproval.onResolution('allow-once');
@@ -51,7 +50,7 @@ test('plugin discovers and reauthorizes progress after a lost run', () => {
       assert.deepEqual(await call(runId,{action:'end'}),{closed:false,next:'plan'});
       await call(runId,{action:'checklist',criteria:['RC','LTSC','ZIP']});
       await call(runId,{action:'checklist',item:1,outcome:'done',evidence:'RC проверен'});
-      await call(runId,{action:'checklist',item:2,outcome:'blocked',evidence:'Ожидается доступ к LTSC'});
+      await call(runId,{action:'checklist',item:2,outcome:'blocked',evidence:'Пробовал: получить доступ к LTSC; Нужен владелец: кто предоставит доступ?'});
       const continuing=await call(runId,{action:'end'});
       assert.equal(continuing.closed,false);
       assert.equal(continuing.next,'continue');
@@ -63,13 +62,13 @@ test('plugin discovers and reauthorizes progress after a lost run', () => {
       const blocked=await call(runId,{action:'end'});
       assert.equal(blocked.closed,false);
       assert.equal(blocked.next,'blocked');
-      const detached=await call(runId,{action:'discoverAssignments'});
+      const detached=(await call(runId,{action:'discoverAssignments'})).filter(item=>item.id===started.assignment);
       assert.equal(detached.length,1);
       assert.equal(detached[0].id,started.assignment);
       assert.equal(detached[0].attached,false);
       assert.deepEqual(detached[0].items.map(item=>[item.title,item.evidence]),[
         ['RC','RC проверен'],
-        ['LTSC','Ожидается доступ к LTSC'],
+        ['LTSC','Пробовал: получить доступ к LTSC; Нужен владелец: кто предоставит доступ?'],
         ['ZIP','ZIP проверен']
       ]);
       const resumed={...begin,ref:started.assignment};
@@ -78,9 +77,12 @@ test('plugin discovers and reauthorizes progress after a lost run', () => {
       ask(nextRunId,resumed).requireApproval.onResolution('allow-once');
       assert.equal((await call(nextRunId,resumed)).assignment,started.assignment);
       await call(nextRunId,{action:'checklist',item:2,outcome:'done',evidence:'LTSC проверен'});
+      const review=await call(nextRunId,{action:'end'});
+      assert.equal(review.next,'continue');
+      await call(nextRunId,{action:'checklist',item:review.item.item,outcome:'done',evidence:'RC, LTSC и ZIP проверены по результатам'});
       assert.deepEqual(await call(nextRunId,{action:'end'}),{closed:true,next:'ready'});
       assert.equal(hooks.before_agent_finalize({},{sessionKey:'s',runId:'after-blocker'}),undefined);
-      assert.deepEqual(await call(nextRunId,{action:'discoverAssignments'}),[]);
+      assert.equal((await call(nextRunId,{action:'discoverAssignments'})).length,1);
     `],{cwd:dir,env:{HOME:dir,PATH:process.env.PATH},stdio:'pipe'});
   } finally { rmSync(dir,{recursive:true,force:true}); }
 });

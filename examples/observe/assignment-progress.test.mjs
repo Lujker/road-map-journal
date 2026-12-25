@@ -60,7 +60,7 @@ test('local plans survive restart, remain owner scoped and gate finish', () => {
     beginProgress(db,'owner',last,'goal',id);
     db.exec("UPDATE local_work SET phase='done' WHERE id='work'");
     assert.deepEqual(discoverProgress(db,'owner')[0].plans,[{id:'plan',unfinished:0}]);
-    checklist(db,'owner',last,{criteria:['one'],item:1,outcome:'done',evidence:'verified'});
+    checklist(db,'owner',last,{criteria:['one'],item:1,outcome:'done',evidence:'commit abc1234'});
     const review=finishGoal(db,'owner',last);
     assert.equal(review.next,'continue');
     assert.match(review.item.title,/goal/);
@@ -95,15 +95,16 @@ test('finalize revises only an authorized run with exactly bound progress', () =
     assert.equal(result.action,'revise');
     assert.ok(result.reason);
     assert.equal(result.retry.idempotencyKey,'atlas-goal');
-    assert.equal(result.retry.maxAttempts,1);
+    assert.equal(result.retry.maxAttempts,3);
     assert.match(result.retry.instruction,/checklist/);
     assert.match(result.retry.instruction,/end/);
     assert.equal(finalize({}, {...ctx,channelId:'telegram'}).action,'revise');
     assert.equal(finalize({}, {...ctx,trigger:'user'}).action,'revise');
     assert.equal(finalize({}, {...ctx,requester:{channel:'telegram',senderId:'7'}}).action,'revise');
     assert.equal(finalize({}, {...ctx,requester:{channel:'telegram',senderId:'8'}}),undefined);
-    for (const changed of [{runId:'other'},{sessionKey:'other'},{channelId:'vk'},{trigger:'cron'},{abortSignal:{aborted:true}},{stopHookActive:true}]) assert.equal(finalize({}, {...ctx,...changed}),undefined);
-    assert.equal(finalize({stopHookActive:true},ctx),undefined);
+    for (const changed of [{runId:'other'},{sessionKey:'other'},{channelId:'vk'},{trigger:'cron'},{abortSignal:{aborted:true}}]) assert.equal(finalize({}, {...ctx,...changed}),undefined);
+    assert.equal(finalize({stopHookActive:true},ctx).action,'revise');
+    assert.equal(finalize({},{...ctx,stopHookActive:true}).action,'revise');
     allow=[]; assert.equal(finalize({},ctx),undefined); allow=['telegram:7','vk:7'];
     denied=true; assert.equal(finalize({},ctx),undefined); denied=false;
     db=open(); const otherKey=JSON.stringify(['vk:7','s','run']); beginProgress(db,'vk:7',otherKey,'other'); db.close();
@@ -124,9 +125,11 @@ test('finishGoal recognizes terminal job states and scopes grant closure', () =>
     const key=JSON.stringify(['owner','s',state]);
     const grant=request(db,key,'goal'); decide(db,key,grant.id,true);
     const id=beginProgress(db,'owner',key,'goal');
-    checklist(db,'owner',key,{criteria:['one'],item:1,outcome:'done',evidence:'verified'});
+    checklist(db,'owner',key,{criteria:['one'],item:1,outcome:'done',evidence:'commit abc1234'});
     db.prepare('INSERT INTO jobs VALUES(?,?,?,?,?)').run('j','r','p','owner',state);
     db.prepare('INSERT INTO assignment_jobs VALUES(?,?,?,?)').run(id,'j','r','p');
+    const review=finishGoal(db,'owner',key);
+    checklist(db,'owner',key,{item:review.item.item,outcome:'done',evidence:'commit abc1234'});
     assert.deepEqual(finishGoal(db,'owner',key),{closed:true,next:'ready'});
     db.close();
   }
@@ -135,10 +138,10 @@ test('finishGoal recognizes terminal job states and scopes grant closure', () =>
   const grant=request(db,key,'goal'); decide(db,key,grant.id,true);
   const id=beginProgress(db,'owner',key,'goal');
   detachRuns(db,['run']);
-  assert.deepEqual(finishGoal(db,'owner',key,id),{closed:true,next:'ready'});
+  assert.deepEqual(finishGoal(db,'owner',key,id),{closed:false,next:'inspect'});
   assert.equal(approved(db,key),true);
   assert.deepEqual(finishGoal(db,'owner',key),{closed:true,next:'ready'});
-  assert.deepEqual(finishGoal(db,'owner',key),{closed:false,next:'ready'});
+  assert.deepEqual(finishGoal(db,'owner',key),{closed:false,next:'inspect'});
   db.close();
 });
 
@@ -163,7 +166,9 @@ test('finishGoal guards progress and preserves consent until completion or block
   db.prepare('DELETE FROM assignment_jobs WHERE assignment=?').run(id);
   checklist(db,'owner',key,{item:1,outcome:'blocked',evidence:'waiting'});
   assert.equal(finishGoal(db,'owner',key).next,'continue');
-  checklist(db,'owner',key,{item:2,outcome:'done',evidence:'verified'});
+  checklist(db,'owner',key,{item:2,outcome:'done',evidence:'commit abc1234'});
+  assert.equal(finishGoal(db,'owner',key).next,'continue');
+  checklist(db,'owner',key,{item:1,outcome:'blocked',evidence:'Пробовал: проверить доступ; Нужен владелец: кто предоставит доступ?'});
   assert.deepEqual(finishGoal(db,'owner',key),{closed:false,next:'blocked'});
   assert.equal(approved(db,key),false);
   assert.equal(discoverProgress(db,'owner')[0].attached,false);
@@ -171,7 +176,9 @@ test('finishGoal guards progress and preserves consent until completion or block
   const fresh=JSON.stringify(['owner','s','fresh']);
   const next=request(db,fresh,'goal'); decide(db,fresh,next.id,true);
   beginProgress(db,'owner',fresh,'goal',id);
-  checklist(db,'owner',fresh,{item:1,outcome:'done',evidence:'resolved'});
+  checklist(db,'owner',fresh,{item:1,outcome:'done',evidence:'fixed in commit abc1234'});
+  const review=finishGoal(db,'owner',fresh);
+  checklist(db,'owner',fresh,{item:review.item.item,outcome:'done',evidence:'commit abc1234'});
   db.exec("CREATE TRIGGER fail_finish BEFORE UPDATE OF state ON assignments WHEN NEW.state='closed' BEGIN SELECT RAISE(ABORT,'fail'); END");
   assert.throws(()=>finishGoal(db,'owner',fresh));
   assert.equal(approved(db,fresh),true);
@@ -247,11 +254,11 @@ test('checklist persists, appends, validates and remains owner scoped', () => {
     assert.throws(()=>checklist(db,'owner',key,{criteria:['three'],item:9,outcome:'pending'}));
     assert.equal(checklist(db,'owner',key).items.length,2);
     checklist(db,'owner',key,{item:1,outcome:'blocked',evidence:'waiting'});
-    assert.equal(checklist(db,'owner',key,{item:2,outcome:'done',evidence:'verified'}).next,'blocked');
+    assert.equal(checklist(db,'owner',key,{item:2,outcome:'done',evidence:'commit abc1234'}).next,'blocked');
     db.close();
     db=new DatabaseSync(path);
     assert.equal(discoverProgress(db,'owner')[0].items[0].evidence,'waiting');
-    assert.equal(checklist(db,'owner',key,{item:1,outcome:'done',evidence:'resolved'}).next,'ready');
+    assert.equal(checklist(db,'owner',key,{item:1,outcome:'done',evidence:'fixed in commit abc1234'}).next,'ready');
     assert.equal(checklist(db,'owner',key,{criteria:['three']}).next,'continue');
     detachRuns(db,['run']);
     assert.throws(()=>checklist(db,'owner',key));
