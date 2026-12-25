@@ -301,6 +301,7 @@ test('routing preserves mixed requests, scoped controls and escalation',async()=
   for (const text of ['Покажи статус и исправь ошибки','Какой статус? Отмени задачу','Какая версия? Установи новую','Какой статус в проекте Atlas?', 'Объясни «какой статус?»'])
     assert.equal(quickTopic(text),undefined);
   assert.equal(quickTopic('Ну и какой статус?'),'progress');
+  assert.equal(initialMode('Не обновляй, покажи статус'),'quick');
   assert.equal(initialMode('Как это устроено?'),'chat');
   assert.equal(initialMode('Проверь последние отчёты'),'quick');
   assert.equal(initialMode('Поставь очередь на паузу'),'action');
@@ -310,4 +311,32 @@ test('routing preserves mixed requests, scoped controls and escalation',async()=
   assert.equal(advanceMode('quick','begin'),'persistent');
   assert.equal(advanceMode('action','launch'),'persistent');
   assert.equal(advanceMode('persistent','status'),'persistent');
+});
+
+test('same text after an error is a fresh goal and explicit ref retains previous receipt',()=>{
+  const db=new DatabaseSync(':memory:');
+  const start=(id,ref)=>beginProgress(db,'owner',JSON.stringify(['owner','s',id]),'check',ref,true);
+  const original=start('first');
+  db.exec("UPDATE assignment_progress SET binding=NULL; UPDATE assignment_runs SET state='sent',receipt='tg:1',answer='Failed'");
+  assert.notEqual(start('new'),original);
+  assert.equal(start('reply',original),original);
+  assert.equal(db.prepare('SELECT previous_receipt FROM assignment_runs WHERE assignment=?').get(original).previous_receipt,'tg:1');
+  db.close();
+});
+test('verify requires inspection and failure requires independent resolution',()=>{
+  const db=new DatabaseSync(':memory:');
+  db.exec('CREATE TABLE jobs(id TEXT PRIMARY KEY, ref TEXT, project TEXT, owner TEXT, state TEXT)');
+  const id=beginProgress(db,'owner','run','goal');
+  db.exec("INSERT INTO jobs VALUES('j','abc123','p','owner','verify')");
+  db.prepare("INSERT INTO assignment_jobs VALUES(?,'j','abc123','p')").run(id);
+  checklist(db,'owner','run',{criteria:['goal'],item:1,outcome:'done',evidence:'one file read'});
+  const end=()=>finishGoal(db,'owner','run');
+  assert.equal(end().next,'inspect');
+  db.exec("UPDATE jobs SET state='applied'");
+  assert.equal(end().ref,'abc123');
+  db.exec("UPDATE jobs SET state='failed'");
+  assert.equal(end().ref,'abc123');
+  checklist(db,'owner','run',{item:1,outcome:'done',evidence:'abc123 replaced by verified commit xyz'});
+  assert.equal(end().next,'continue');
+  db.close();
 });

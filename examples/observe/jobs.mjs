@@ -1,5 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { linkLaunch, linkFollowup } from './assignment.mjs';
+import { linkLaunch, linkFollowup, launchFingerprint } from './assignment.mjs';
 import { dependencyWarnings } from './checks.mjs';
 import { selectAgent } from './select-agent.mjs';
 import { DatabaseSync } from 'node:sqlite';
@@ -140,7 +140,14 @@ export async function draft(db, config, owner, args, parent = null, guard = () =
 function insertDraft(db,owner,details,parent) {
   const {project,agent,task,files,mode,create,tests,page,sources,reviewer,revision,branch,truncated,edit} = details;
   const now = Date.now();
-  db.prepare("DELETE FROM jobs WHERE (state='draft' AND created<?) OR (state NOT IN ('starting','running','review','revising','applying','verify') AND updated<?)")
+  const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(row => row.name));
+  const protections = [];
+  if (['assignment_jobs','assignment_progress'].every(name => tables.has(name)))
+    protections.push("NOT EXISTS (SELECT 1 FROM assignment_jobs j JOIN assignment_progress a ON a.id=j.assignment WHERE j.job=jobs.id AND a.state='open')");
+  if (['assignment_local_plans','assignment_progress','local_plans','local_steps','local_work'].every(name => tables.has(name)) &&
+      db.prepare('PRAGMA table_info(local_work)').all().some(column => column.name === 'job'))
+    protections.push("NOT EXISTS (SELECT 1 FROM assignment_local_plans l JOIN assignment_progress a ON a.id=l.assignment JOIN local_plans p ON p.id=l.plan JOIN local_steps s ON s.plan=p.id JOIN local_work w ON w.id=s.work WHERE a.state='open' AND w.job=jobs.id)");
+  db.prepare(`DELETE FROM jobs WHERE ((state='draft' AND created<?) OR (state NOT IN ('starting','running','review','revising','applying','verify') AND updated<?)) ${protections.map(p => 'AND ' + p).join(' ')}`)
     .run(now - ttl, now - 7 * 86400000);
   if (db.prepare("SELECT count(*) AS n FROM jobs WHERE state='draft' AND owner=?").get(owner).n >= 10) throw Error();
   const id = random(16);
@@ -162,8 +169,7 @@ export async function launch(db, config, owner, args, guard, manage, budget, pro
   const project = config.projects[args.project];
   if (args.mode && args.mode !== 'analysis' && project && Object.hasOwn(project, 'rmjProfile'))
     throw Error('Use the RMJ assignment');
-  const fingerprint = createHash('sha256').update(JSON.stringify([args.project,args.agent,args.task,args.mode ?? 'analysis',
-    args.files ?? [],args.create ?? [],args.tests,args.context ?? [],args.page])).digest('hex');
+  const fingerprint = launchFingerprint(args);
   args = await selectAgent(args, guard, budget ?? quota);
   guard();
   const previous = db.prepare(`SELECT ref,state FROM direct_jobs JOIN jobs USING(id) WHERE owner=? AND fingerprint=?
@@ -265,8 +271,8 @@ export async function waitForJob(db,owner,ref,guard,signal,fullAccess,manage=uni
     if (!pending.includes(job.state) || Date.now()>=probe || Date.now()>=until || stop) {
       const result=await status(db,job,manage,fullAccess);
       guard();
-      if (stop || Date.now()>=until || !['starting','running','queued','applying','revising','verify'].includes(result.state))
-        return result;
+      if (stop || Date.now()>=until || !['starting','running','queued','applying','revising'].includes(result.state))
+        return result.state === 'verify' ? {...result,next:'inspect'} : result;
       probe=Date.now()+10000;
     }
     await sleep(2500,undefined,{signal});

@@ -26,7 +26,7 @@ export function validateBehavior(b, parseHours) {
 }
 
 export async function allows(config, action, ms = Date.now(), clock) {
-  if (!['routine', 'initiative', 'notice'].includes(action)) throw Error('Invalid Atlas action');
+  if (!['routine', 'initiative', 'notice', 'plan'].includes(action)) throw Error('Invalid Atlas action');
   if (!Object.hasOwn(config, 'behavior')) return true; // Pre-preset installations use their existing gates.
   const b = config.behavior;
   if (!clock && (b?.workHours !== undefined || b?.quietHours !== undefined))
@@ -34,7 +34,7 @@ export async function allows(config, action, ms = Date.now(), clock) {
   validateBehavior(b, clock?.parseHours);
   const inside = value => clock.withinHours(value, ms, { overnight: true });
   if (action === 'notice') return b.level !== 'manual' && !(b.quietHours && inside(b.quietHours));
-  return b.level === 'authorized' && b.role === (action === 'initiative' ? 'coordinator' : 'employee') &&
+  return b.level === 'authorized' && (action === 'plan' || b.role === (action === 'initiative' ? 'coordinator' : 'employee')) &&
     (!b.workHours || inside(b.workHours));
 }
 
@@ -297,7 +297,7 @@ function employeeRequest(args, zone) {
   return { input, read: ['list', 'schedules', 'show'].includes(args.action) };
 }
 
-function registerEmployeeTool(api, dialog, authorized) {
+function registerEmployeeTool(api, dialog, authorized, measured) {
   const approvals = new Map();
   const request = args => employeeRequest(args, api.runtime.config.current()?.agents?.defaults?.userTimezone);
   const fallback = 'Нет подтверждения OpenClaw. Проверьте /tasks. Не повторяйте запись автоматически.';
@@ -389,6 +389,7 @@ function registerEmployeeTool(api, dialog, authorized) {
           }
           const result = await dialog(command, conversation, guard, true);
           guard();
+          measured?.(ctx,id,!read && result.saved===true);
           return reply(result.text.split('\n/tasks ')[0], !read && !result.saved);
         } catch { return reply('Проверьте доступ и состояние в /tasks перед повтором.', true); }
       },
@@ -396,10 +397,10 @@ function registerEmployeeTool(api, dialog, authorized) {
   } }, { name: employeeTool });
 }
 
-export function registerTasks(api, authorized=()=>false) {
+export function registerTasks(api, authorized=()=>false, measured) {
   if (!api.registerCommand || !existsSync(new URL('./local.json', import.meta.url)) || local().tasksProject === undefined) return;
   const dialog = taskDialog(local);
-  if (api.registerTool) registerEmployeeTool(api, dialog, authorized);
+  if (api.registerTool) registerEmployeeTool(api, dialog, authorized, measured);
   api.registerCommand({
     name: 'tasks', description: 'Поручения сотрудника и расписание',
     channels: ['telegram', 'webchat', 'tui'], requiredScopes: ['operator.admin'],

@@ -20,10 +20,12 @@ export function localSchema(db) {
     CREATE TABLE IF NOT EXISTS local_steps(plan TEXT,position INTEGER,work TEXT UNIQUE,prerequisites TEXT,
       PRIMARY KEY(plan,position));
     CREATE TABLE IF NOT EXISTS local_stop_notice(owner TEXT,generation INTEGER,PRIMARY KEY(owner,generation));
+    CREATE TABLE IF NOT EXISTS local_stop_delivery(owner TEXT,generation INTEGER,state TEXT,receipt TEXT,PRIMARY KEY(owner,generation));
     CREATE TABLE IF NOT EXISTS local_idle_start_notice(job TEXT PRIMARY KEY);
     CREATE TRIGGER IF NOT EXISTS local_suppress AFTER INSERT ON events
       WHEN EXISTS(SELECT 1 FROM local_work WHERE job=new.job_id)
       BEGIN UPDATE events SET announced=1 WHERE id=new.id; END;`);
+
 }
 
 const scope = (config,p) => JSON.stringify([config.workspace,config.projects[p]]);
@@ -113,7 +115,7 @@ export function plans(db,owner,ref) {
   return list.map(p=>progressOf(p,planRows(db,owner,p.id)));
 }
 export function advancePlans(db,owner) {
-  const assignmentTables=db.prepare("SELECT count(*) n FROM sqlite_master WHERE type='table' AND name IN ('assignment_local_plans','assignment_progress')").get().n===2;
+  const assignmentTables=db.prepare("SELECT count(*) n FROM sqlite_master WHERE type='table' AND name IN ('assignment_local_plans','assignment_progress','assignment_runs')").get().n===3;
   const pending=db.prepare(`SELECT DISTINCT p.* FROM local_plans p JOIN local_steps s ON p.id=s.plan
     JOIN local_work w ON s.work=w.id WHERE p.owner=? AND w.delivery IS NULL ORDER BY p.rowid`).all(owner);
   let final;
@@ -129,8 +131,11 @@ export function advancePlans(db,owner) {
       db.prepare("UPDATE local_work SET phase=?,reason=? WHERE id=? AND phase='waiting'").run(row.phase,row.reason,row.id);
     }
     if (rows.every(r=>r.phase==='done')) {
+      if (assignmentTables && db.prepare(`SELECT 1 FROM assignment_local_plans l JOIN assignment_runs r ON r.assignment=l.assignment
+        WHERE l.plan=? AND r.state='paused'`).get(plan.id)) continue;
       const linked=assignmentTables && db.prepare(`SELECT 1 FROM assignment_local_plans l
-        JOIN assignment_progress a ON a.id=l.assignment WHERE l.plan=? AND a.owner=?`).get(plan.id,owner);
+        JOIN assignment_progress a ON a.id=l.assignment LEFT JOIN assignment_runs r ON r.assignment=a.id
+        WHERE l.plan=? AND a.owner=? AND (a.binding IS NOT NULL OR r.state IS NOT 'local_resumed')`).get(plan.id,owner);
       if (linked) {
         db.prepare(`UPDATE local_work SET delivery='assignment' WHERE owner=? AND delivery IS NULL
           AND id IN (SELECT work FROM local_steps WHERE plan=?)
@@ -180,14 +185,16 @@ function planGoal(db,config,owner,{project,task,files},key) {
 export function localControl(db,config,owner,args,key) {
   localSchema(db);
   const s=localState(db,owner);
-  if (args.action==='localStatus') return {...s,initiative:idleStatus(db,owner),lastConfirmedAt:s.expires == null ? null : s.expires-7*24*60*60*1000,plans:plans(db,owner,args.ref),
+  if (args.action==='localStatus') return {...s,
+    stopDelivery:db.prepare(`SELECT coalesce(d.state,'uncertain') state,d.receipt FROM local_stop_notice n
+      LEFT JOIN local_stop_delivery d USING(owner,generation) WHERE n.owner=? AND n.generation=?`).get(owner,s.generation),initiative:idleStatus(db,owner),lastConfirmedAt:s.expires == null ? null : s.expires-7*24*60*60*1000,plans:plans(db,owner,args.ref),
     notice:['reports','expired'].includes(s.reason) ? stopText(s) : undefined,items:db.prepare(
     'SELECT w.phase,w.reason,w.delivery,j.ref,j.state FROM local_work w LEFT JOIN jobs j ON w.job=j.id WHERE w.owner=? ORDER BY w.rowid DESC LIMIT 20').all(owner)};
   if (args.action==='localPause') return pauseLocal(db,owner);
   if (!config.fullAccess || !config.directLaunch || db.prepare('SELECT 1 FROM atlas_stop').get()) throw Error();
   if (args.action==='localPreference') return preference(db,owner,args);
   if (args.action==='localResume') {
-    if (s.state==='active') return s;
+    if (s.state==='active' && s.expires-Date.now()>1800000) return s;
     db.prepare("UPDATE local_work SET delivery='uncertain' WHERE owner=? AND delivery='sending' AND next<=?").run(owner,Date.now());
     return resumeLocal(db,owner);
   }
@@ -281,8 +288,15 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
         WHERE w.owner=? AND j.state IN ('starting','running')`).all(owner))
       await (options.manage??unit)('stop',id);
     if (deliver && ['reports','expired'].includes(s.reason) && state().state==='paused' &&
-        db.prepare('INSERT OR IGNORE INTO local_stop_notice VALUES(?,?)').run(owner,s.generation).changes)
-      await deliver(stopText(s));
+        db.prepare("INSERT OR IGNORE INTO local_stop_notice(owner,generation) VALUES(?,?)").run(owner,s.generation).changes) {
+      try {
+        const receipt=await deliver(stopText(s));
+        if (typeof receipt!=='string' || !receipt) throw Error('No receipt');
+        db.prepare("INSERT OR REPLACE INTO local_stop_delivery VALUES(?,?,'confirmed',?)").run(owner,s.generation,receipt);
+      } catch {
+        db.prepare("INSERT OR REPLACE INTO local_stop_delivery VALUES(?,?,'uncertain',NULL)").run(owner,s.generation);
+      }
+    }
   };
   if (s.state==='paused') return stop();
   if (!config.fullAccess) { s=pauseLocal(db,owner); return stop(); }
@@ -355,7 +369,7 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
   const final=advancePlans(db,owner);
   const rows=final?.rows ?? db.prepare(`SELECT w.*,j.state,j.result,j.edit FROM local_work w LEFT JOIN jobs j ON w.job=j.id
     WHERE w.owner=? AND phase='done' AND delivery IS NULL AND NOT EXISTS(SELECT 1 FROM local_steps WHERE work=w.id) ORDER BY w.rowid LIMIT 4`).all(owner);
-  const canStart=s.expires-Date.now()>1800000 && options.allowWork!==false &&
+  const canStart=s.expires-Date.now()>1800000 && (options.allowPlan ?? options.allowWork)!==false &&
     (options.memory??freemem())>=1024**3 &&
     !db.prepare("SELECT 1 FROM jobs WHERE state IN ('starting','running','queued','applying','revising')").get();
   const ready=db.prepare("SELECT 1 FROM local_work WHERE owner=? AND phase='ready' AND next<=?").get(owner,Date.now());
@@ -395,6 +409,12 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
       const receipt=await deliver(message);
       s=recordReport(db,owner,s.generation,typeof receipt==='string'?receipt:id);
       db.prepare("UPDATE local_work SET delivery='sent' WHERE owner=? AND delivery='sending' AND id IN (SELECT value FROM json_each(?))").run(owner,batch);
+      if (final && typeof receipt==='string' && receipt && db.prepare("SELECT 1 FROM sqlite_master WHERE name='assignment_runs'").get())
+        db.prepare(`UPDATE assignment_runs SET state='sent',receipt=? WHERE state='local_resumed'
+          AND assignment IN (SELECT assignment FROM assignment_local_plans WHERE plan=?)
+          AND NOT EXISTS (SELECT 1 FROM assignment_local_plans l JOIN local_steps s ON s.plan=l.plan
+            JOIN local_work w ON w.id=s.work WHERE l.assignment=assignment_runs.assignment AND w.delivery IS NOT 'sent')`)
+          .run(receipt,final.plan.id);
     } catch {
       db.prepare("UPDATE local_work SET delivery='uncertain' WHERE owner=? AND delivery='sending' AND id IN (SELECT value FROM json_each(?))").run(owner,batch);
       pauseLocal(db,owner);

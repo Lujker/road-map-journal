@@ -68,6 +68,10 @@ export function idle(db) {
     UNION ALL SELECT 1 FROM atlas_batches WHERE state IN ('ready','starting','verify') LIMIT 1`).get(now-600000)) return false;
   const exists=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?");
   const cutoff=now-24*60*60*1000;
+  // A day-old binding alone may be stale. A scheduled recovery is still live.
+  if(exists.get('assignment_runs') && exists.get('assignment_progress') && db.prepare(`SELECT 1
+    FROM assignment_runs r JOIN assignment_progress a ON a.id=r.assignment AND a.binding=r.binding
+    WHERE a.state='open' AND r.state IN ('waiting','checking') LIMIT 1`).get()) return false;
   if(exists.get('assignment_progress') && db.prepare("SELECT 1 FROM assignment_progress WHERE state='open' AND binding IS NOT NULL AND created>=? LIMIT 1").get(cutoff)) return false;
   if(exists.get('assignments') && db.prepare("SELECT 1 FROM assignments WHERE state IN ('active','pending') AND created_at>=? LIMIT 1").get(cutoff)) return false;
   return true;

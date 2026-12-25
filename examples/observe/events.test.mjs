@@ -409,13 +409,15 @@ test('concurrent ticks claim once and recheck consent and abort after async perm
 
 test('turn metrics deduplicate bindings, isolate owners and retain no binding', t => {
   const {d}=fixture(t);
-  const turn={initial:'chat',mode:'persistent',started:100,finished:300,calls:2};
+  const turn={initial:'chat',mode:'persistent',started:100,finished:300,calls:2,waitMs:110};
   recordTurn(d,'me','secret binding',turn);
-  recordTurn(d,'me','secret binding',{...turn,calls:8});
+  recordTurn(d,'me','secret binding',{...turn,calls:8,waitMs:160});
+  recordTurn(d,'me','secret binding',turn);
   recordTurn(d,'other','secret binding',turn);
   assert.deepEqual(turnStats(d,'me').map(x => ({...x})),
-    [{mode:'persistent',turns:1,avgMs:200,avgCalls:2,promotions:1}]);
+    [{mode:'persistent',turns:1,avgMs:200,avgCalls:2,avgWaitMs:160,promotions:1}]);
   assert.equal(turnStats(d,'other')[0].turns,1);
+  assert.equal(turnStats(d,'other')[0].avgWaitMs,110);
   assert.doesNotMatch(JSON.stringify(d.prepare('SELECT * FROM turn_metrics').all()),/secret binding/);
   assert.throws(() => recordTurn(d,'me','bad',{...turn,finished:99}));
   for (let i=0;i<1001;i++) recordTurn(d,'me',String(i),{...turn,finished:301+i});

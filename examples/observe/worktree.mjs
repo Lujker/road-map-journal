@@ -84,9 +84,6 @@ export async function developInWorktree(root, id, base, run) {
     rmSync(dir, { recursive: true, force: true });
   }
 }
-export function withWorktree(root, id, base, changes, check) {
-  return developInWorktree(root, id, base, (_, candidate) => candidate(changes, check));
-}
 export function mergeWorktree(root, id, base, changes, expectedTree) {
   validate(root, id, base, changes);
   if (!oid(expectedTree)) throw Error('Invalid tree');

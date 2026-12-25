@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { request, decide, current, close, revokeAll } from './assignment.mjs';
+import { request, decide, current, finishGoal, revokeAll } from './assignment.mjs';
 
 test('consent is exclusive, owner scoped, and persistent', () => {
   const dir = mkdtempSync(join(tmpdir(), 'assignment-'));
@@ -15,13 +15,13 @@ test('consent is exclusive, owner scoped, and persistent', () => {
     assert.match(item.id, /^[0-9a-f]{16}$/);
     assert.throws(() => request(db, 'alice', 'another'));
     assert.equal(decide(db, 'bob', item.id, true), null);
-    assert.equal(close(db, 'bob', item.id), false);
+    assert.equal(finishGoal(db, 'bob', 'bob').closed, false);
     assert.deepEqual(decide(db, 'alice', item.id, true), { ...item, state: 'active' });
     assert.equal(decide(db, 'alice', item.id, false), null);
     db.close();
     db = new DatabaseSync(path);
     assert.equal(current(db, 'alice').state, 'active');
-    assert.equal(close(db, 'alice', item.id), true);
+    assert.equal(finishGoal(db, 'alice', 'alice').closed, true);
     const next = request(db, 'alice', 'next');
     assert.equal(decide(db, 'alice', next.id, false).state, 'denied');
     request(db, 'alice', 'third');

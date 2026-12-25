@@ -751,6 +751,10 @@ test('wait checks the local row between service probes and respects stop and rev
   const completed=await wait(()=>db.exec("UPDATE jobs SET state='review'"));
   assert.equal(completed.state,'review');
   assert.equal(Date.now()-start,57500);
+  db.exec("UPDATE jobs SET state='verify'");
+  const verify=await wait();
+  assert.equal(verify.next,'inspect');
+  assert.equal(Date.now()-start,57500);
   db.exec("UPDATE jobs SET state='running'");
   await wait(()=>db.exec('INSERT INTO atlas_stop VALUES(1)'));
   assert.equal(Date.now()-start,60000);
@@ -865,6 +869,28 @@ test('a failed revision prevents rechecking the superseded input',async t=>{
   await assert.rejects(run('recheck'));
   assert.equal(starts,2);
   assert.equal(db.prepare('SELECT count(*) n FROM jobs').get().n,2);
+});
+
+test('draft cleanup preserves evidence linked to open goals across owners', async t=>{
+  const {db,prepare}=fixture(t);
+  db.exec(`CREATE TABLE assignment_progress(id TEXT PRIMARY KEY,state TEXT);
+    CREATE TABLE assignment_jobs(assignment TEXT,job TEXT);
+    CREATE TABLE assignment_local_plans(assignment TEXT,plan TEXT);
+    CREATE TABLE local_plans(id TEXT PRIMARY KEY);
+    CREATE TABLE local_steps(plan TEXT,work TEXT);
+    CREATE TABLE local_work(id TEXT PRIMARY KEY,job TEXT);`);
+  const refs=[];
+  for (let i=0;i<3;i++) {
+    const ref=await prepare(); refs.push(ref);
+
+  }
+  const ids=refs.map(ref=>db.prepare('SELECT id FROM jobs WHERE ref=?').get(ref).id);
+  for (const ref of refs) db.prepare("UPDATE jobs SET owner='other',state='completed',updated=0 WHERE ref=?").run(ref);
+  db.exec("INSERT INTO assignment_progress VALUES('a','open'); INSERT INTO assignment_local_plans VALUES('a','p'); INSERT INTO local_plans VALUES('p'); INSERT INTO local_steps VALUES('p','w')");
+  db.prepare("INSERT INTO assignment_jobs VALUES('a',?)").run(ids[0]);
+  db.prepare("INSERT INTO local_work VALUES('w',?)").run(ids[1]);
+  await prepare();
+  assert.deepEqual(refs.map(ref=>!!db.prepare('SELECT 1 FROM jobs WHERE ref=?').get(ref)),[true,true,false]);
 });
 
 test('draft cleanup keeps pending decisions and uncertain writes', async t=>{

@@ -5,7 +5,10 @@ import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { readBase } from './checkout.mjs';
-import { withWorktree, mergeWorktree } from './worktree.mjs';
+import { developInWorktree, mergeWorktree } from './worktree.mjs';
+function withWorktree(root, id, base, changes, check) {
+  return developInWorktree(root, id, base, (_, candidate) => candidate(changes, check));
+}
 const id = 'a'.repeat(32);
 function repo(t) {
   const root = mkdtempSync(join(tmpdir(), 'atlas-wt-test-'));

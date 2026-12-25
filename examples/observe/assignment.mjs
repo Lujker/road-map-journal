@@ -24,6 +24,8 @@ export function initialMode(text) {
   if (/^(?:поставь (?:очередь|автономность) на паузу|(?:приостанови|останови|возобнови) (?:очередь|автономность|инициативу)|pause|resume)[.!]?$/iu.test(text)) return 'action';
   // Questions about how to do work and quoted commands are not instructions to execute.
   if (/^(?:как (?:мне|можно|бы)|объясни|давай обсудим|что значит|what does|how (?:do|can))\s/iu.test(text)) return 'chat';
+  if (/(?:^|\s)не (?:обновляй|публикуй|исправляй|меняй|запускай)(?=[\s,.!?]|$)/iu.test(text))
+    return /статус|покажи|проверь/iu.test(text)?'quick':'chat';
   const words=text.toLowerCase().match(/[\p{L}]+/gu)??[];
   if (words.some(w=>/^(?:исправь|исправим|исправить|доделай|доделывай|реализуй|реализуем|реализацию|опубликуй|публикуй|обнови|обновим|обновляй|выпусти|выпустим|внедри|почини|сделай|сделаем|разработай|продолжай|продолжи|запушь|засинхри|засинхрим|deploy|implement|fix)$/.test(w))) return 'persistent';
   if (/(?:проведи (?:аудит|исследование)|доведи до|начни (?:новое )?поручение)/iu.test(text)) return 'persistent';
@@ -81,9 +83,8 @@ export function current(db, owner) {
   return result ? { ...result } : null;
 }
 
-export function close(db, owner, id) {
-  prepare(db);
-  return db.prepare("UPDATE assignments SET state = 'closed' WHERE owner = ? AND id = ? AND state IN ('pending', 'active')").run(owner, id).changes > 0;
+function closeConsent(db,key) {
+  return db.prepare("UPDATE assignments SET state='closed' WHERE owner=? AND state IN ('pending','active')").run(key).changes>0;
 }
 
 export function revokeAll(db) {
@@ -115,6 +116,7 @@ export function revokeOwner(db,owner) {
   atomic(db,()=>{
     prepare(db);
     prepareProgress(db);
+    stopSuspended(db,owner);
     detach(db,'owner=?',owner);
     db.prepare("UPDATE assignments SET state='revoked' WHERE state IN ('pending','active') AND json_valid(owner) AND json_extract(owner,'$[0]')=?").run(owner);
   });
@@ -270,6 +272,7 @@ export function registerConsent(api,openJobs,identify,isFull,blocked,onEnd) {
     prepare(db);
     prepareProgress(db);
     const ids=JSON.stringify(runIds);
+    stopSuspended(db,null,ids);
     db.prepare(`UPDATE assignment_runs SET state='stopped' WHERE state IN ('active','waiting','checking')
       AND json_extract(binding,'$[2]') IN (SELECT value FROM json_each(?))`).run(ids);
     if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='local_steps'").get()) {
@@ -289,13 +292,27 @@ export function registerConsent(api,openJobs,identify,isFull,blocked,onEnd) {
     withDb(db=>atomic(db,()=>{
       prepareProgress(db);
       const waiting=db.prepare(`SELECT json_extract(binding,'$[2]') run FROM assignment_runs
-        WHERE (state IN ('waiting','checking') OR (state='active' AND gateway<>?)) AND json_extract(binding,'$[1]')=?`);
+        WHERE (state IN ('waiting','checking','paused','local_resumed') OR (state='active' AND gateway<>?)) AND json_extract(binding,'$[1]')=?`);
       stopRuns(db,[...runIds,...sessions.flatMap(s=>waiting.all(gateway,s.sessionKey).map(r=>r.run))]);
     }));
   });
   return (key,call,target)=>switches.delete(JSON.stringify([key,call,target]));
 }
 
+
+function stopSuspended(db,owner=null,runs=null) {
+  const stopped=db.prepare(`UPDATE assignment_runs SET state='stopped'
+    WHERE state IN ('paused','local_resumed') AND assignment IN (
+      SELECT id FROM assignment_progress WHERE (? IS NULL OR owner=?) AND binding IS NULL)
+      AND (? IS NULL OR json_extract(binding,'$[2]') IN (SELECT value FROM json_each(?))) RETURNING assignment`)
+    .all(owner,owner,runs,runs);
+  if (!stopped.length || !db.prepare("SELECT 1 FROM sqlite_master WHERE name='local_steps'").get()) return;
+  db.prepare(`UPDATE local_work SET phase='done',delivery='assignment' WHERE phase<>'done' AND id IN (
+    SELECT s.work FROM local_steps s JOIN assignment_local_plans l ON l.plan=s.plan
+    WHERE l.assignment IN (SELECT value FROM json_each(?))
+    AND NOT EXISTS (SELECT 1 FROM assignment_local_plans x JOIN assignment_progress a ON a.id=x.assignment
+      WHERE x.plan=s.plan AND a.state='open' AND a.binding IS NOT NULL))`).run(JSON.stringify(stopped.map(r=>r.assignment)));
+}
 
 function prepareProgress(db) {
   db.exec(`CREATE TABLE IF NOT EXISTS assignment_progress (
@@ -324,6 +341,8 @@ function prepareProgress(db) {
     assignment TEXT NOT NULL, item INTEGER NOT NULL, title TEXT NOT NULL,
     outcome TEXT NOT NULL, evidence TEXT, PRIMARY KEY(assignment,item), UNIQUE(assignment,title)
   );`);
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('assignment_runs') WHERE name='previous_receipt'").get())
+    db.exec('ALTER TABLE assignment_runs ADD COLUMN previous_receipt TEXT');
   if (!db.prepare("SELECT 1 FROM pragma_table_info('assignment_runs') WHERE name='delay_reason'").get())
     db.exec('ALTER TABLE assignment_runs ADD COLUMN delay_reason TEXT');
   if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='events'").get())
@@ -348,7 +367,7 @@ export function beginProgress(db, owner, key, goal, id, persistent=false) {
   return atomic(db,()=>{
     const assignment=attach(db,owner,key,goal,id);
     if (persistent) db.prepare(`INSERT INTO assignment_runs(assignment,binding,gateway,state) VALUES(?,?,?,'active')
-      ON CONFLICT(assignment) DO UPDATE SET binding=excluded.binding,gateway=excluded.gateway,state='active',attempts=0,due=0,receipt=NULL,anchor=NULL,answer=NULL,delay_reason=NULL
+      ON CONFLICT(assignment) DO UPDATE SET binding=excluded.binding,gateway=excluded.gateway,state='active',attempts=0,due=0,previous_receipt=coalesce(receipt,previous_receipt),receipt=NULL,anchor=NULL,answer=NULL,delay_reason=NULL
       WHERE binding<>excluded.binding`).run(assignment,key,gateway);
     return assignment;
   });
@@ -365,19 +384,27 @@ export function ensureProgress(db,owner,key,goal) {
   });
 }
 
+export const runLabels={active:'В работе',waiting:'Ожидание',checking:'Проверка',paused:'Локальный план приостановлен',local_resumed:'Отчёт через локальный план'};
+
+export function resultStatus(db,id,goal,state,answer) {
+  if (goal==='closed') return 'verified';
+  if (state==='question') return 'question';
+  if (!['inspect','sending','sent','uncertain'].includes(state)) return 'pending';
+  return asksOwner(db,id,answer)?'question':'unverified';
+}
+
 export function recoveryStatus(db,owner) {
   prepareProgress(db);
-  const rows=db.prepare(`SELECT r.assignment,r.state,r.receipt,r.answer,r.attempts,r.delay_reason AS delayReason,
-      CASE WHEN a.state='closed' THEN 'verified' WHEN r.state='question' THEN 'question'
-        WHEN r.state IN ('inspect','sending','sent','uncertain') THEN 'unverified' ELSE 'pending' END AS resultStatus,
+  const rows=db.prepare(`SELECT r.assignment,r.state,r.receipt,r.previous_receipt AS previousReceipt,r.answer,r.attempts,r.delay_reason AS delayReason,
+      a.state AS goalState,
       CASE WHEN r.receipt IS NOT NULL THEN 'confirmed' WHEN r.state IN ('sending','uncertain') THEN r.state ELSE 'pending' END AS deliveryStatus,
       CASE WHEN r.state='waiting' AND r.due>0 THEN r.due END AS nextCheck
     FROM assignment_runs r JOIN assignment_progress a ON r.assignment=a.id
-    WHERE a.owner=? AND a.state<>'archived' AND (r.state IN ('uncertain','inspect','sending','sent','complete','question')
+    WHERE a.owner=? AND a.state<>'archived' AND (r.state IN ('paused','local_resumed','uncertain','inspect','sending','sent','complete','question')
       OR (a.state='open' AND a.binding=r.binding AND r.state IN ('active','waiting','checking')))
-    ORDER BY (a.binding IS NOT NULL AND a.binding=r.binding) DESC,a.created DESC LIMIT 10`).all(owner);
+    ORDER BY (a.binding IS NOT NULL AND a.binding=r.binding) DESC,(a.state='open') DESC,a.created DESC LIMIT 10`).all(owner);
   for (const row of rows)
-    if (row.resultStatus==='unverified' && asksOwner(db,row.assignment,row.answer)) row.resultStatus='question';
+    row.resultStatus=resultStatus(db,row.assignment,row.goalState,row.state,row.answer);
   return rows;
 }
 
@@ -389,13 +416,7 @@ function attach(db, owner, key, goal, id) {
     if ((id && id!==existing.id) || goal!==existing.goal) throw Error();
     return existing.id;
   }
-  if (!id && key.startsWith('[')) {
-    const replies=db.prepare(`SELECT a.id FROM assignment_progress a JOIN assignment_runs r ON r.assignment=a.id
-      WHERE a.owner=? AND a.state='open' AND a.binding IS NULL AND a.goal=?
-      AND json_extract(r.binding,'$[1]')=json_extract(?, '$[1]') AND r.state IN ('sent','question') LIMIT 2`)
-      .all(owner,goal,key);
-    if (replies.length===1) id=replies[0].id;
-  }
+  // A repeated instruction may request fresh work. Only an explicit ref resumes a detached goal.
   if (id) {
     const result=db.prepare(`UPDATE assignment_progress SET binding=? WHERE id=? AND owner=? AND state='open' AND goal=?
       AND NOT EXISTS (SELECT 1 FROM assignment_runs r WHERE r.assignment=assignment_progress.id
@@ -465,6 +486,45 @@ export function linkLocalPlan(db, owner, key, planId) {
       JOIN assignment_progress a ON a.id=r.assignment WHERE a.owner=? AND a.binding=? AND a.state='open')`).run(owner,key);
 }
 
+// Keep every result, but don't repeat the same task and files on each revision.
+// Only a later, linked merge on the same inputs can resolve a failed attempt.
+export function jobFacts(db,owner,jobs) {
+  const read=db.prepare(`SELECT j.task,j.agent,j.files,j.result,p.ref AS source
+    FROM jobs j LEFT JOIN revisions r ON r.child=j.id
+    LEFT JOIN jobs p ON p.id=coalesce(r.source,j.parent) AND p.owner=j.owner AND p.project=j.project
+      AND p.revision=j.revision AND p.task=j.task AND p.files=j.files
+      AND CASE WHEN json_valid(p.edit) AND json_valid(j.edit) THEN
+        json_extract(p.edit,'$.tests')=json_extract(j.edit,'$.tests') AND
+        json_extract(p.edit,'$.root','$.branch','$.context','$.create','$.page')=
+        json_extract(j.edit,'$.root','$.branch','$.context','$.create','$.page') END
+    WHERE j.owner=? AND j.ref=?`);
+  const seen=new Map(), merged=new Map();
+  for (const job of jobs) {
+    const {source,...details}=read.get(owner,job.ref) ?? {};
+    const parent=seen.get(source);
+    if (parent) {
+      details.retryOf=parent.retryOf ?? source;
+      delete details.task;
+      delete details.files;
+    }
+    seen.set(job.ref,{...job,...details});
+  }
+  const records=[...seen.values()];
+  for (let i=records.length-1;i>=0;i--) {
+    const job=records[i], root=job.retryOf ?? job.ref;
+    if (job.retryOf && job.state==='merged' && !merged.has(root)) merged.set(root,job.ref);
+    if (merged.has(root) && ['failed','interrupted','applied','blocked','superseded'].includes(job.state)) job.resolvedBy=merged.get(root);
+  }
+  return records;
+}
+
+const needsResolution=state=>['failed','interrupted','applied'].includes(state);
+export function unresolved(job,items,review) {
+  return needsResolution(job.state) && !job.resolvedBy &&
+    !items.some(i=>i.item!==review && i.outcome==='done' && i.evidence?.includes(job.ref) &&
+      substantive(i.evidence.replace(job.ref,'')));
+}
+
 export function discoverProgress(db, owner, id=null) {
   prepareProgress(db);
   return db.prepare("SELECT id,goal, binding IS NOT NULL AS attached FROM assignment_progress WHERE owner=? AND state='open' AND (? IS NULL OR id=?) ORDER BY created DESC").all(owner,id,id).map(item=>({
@@ -472,7 +532,7 @@ export function discoverProgress(db, owner, id=null) {
     items:checklistItems(db,item.id),
     jobs:db.prepare(`SELECT assignment_jobs.ref,assignment_jobs.project,COALESCE(jobs.state,'unavailable') AS state FROM assignment_jobs LEFT JOIN jobs ON jobs.id=assignment_jobs.job AND jobs.owner=?
       WHERE assignment_jobs.assignment=? ORDER BY assignment_jobs.rowid`).all(owner,item.id).map(job=>({...job,
-      next:job.state==='unavailable'?'inspect':(['starting','running','queued','applying','verify','revising'].includes(job.state)?'wait':'recover')})),
+      next:job.state==='unavailable'?'inspect':(job.state==='verify'?'inspect':['starting','running','queued','applying','revising'].includes(job.state)?'wait':'recover')})),
     plans:db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='local_plans'").get()
       ? db.prepare(`SELECT p.id,COUNT(CASE WHEN s.position IS NOT NULL AND (w.id IS NULL OR w.phase IS NULL OR w.phase<>'done') THEN 1 END) AS unfinished
           FROM assignment_local_plans a JOIN local_plans p ON p.id=a.plan AND p.owner=?
@@ -486,11 +546,15 @@ export function discoverProgress(db, owner, id=null) {
   }));
 }
 
+export function launchFingerprint(args) {
+  return digest(JSON.stringify([args.project,args.agent,args.task,args.mode ?? 'analysis',args.files ?? [],args.create ?? [],args.tests,args.context ?? [],args.page]));
+}
+
 export function trackLaunch(db, owner, key, args) {
   prepareProgress(db);
   const item=db.prepare("SELECT id FROM assignment_progress WHERE owner=? AND binding=? AND state='open'").get(owner,key);
   if (!item) return null;
-  const fingerprint=createHash('sha256').update(JSON.stringify([args.project,args.agent,args.task,args.mode ?? 'analysis',args.files ?? [],args.create ?? [],args.tests,args.context ?? [],args.page])).digest('hex');
+  const fingerprint=launchFingerprint(args);
   return {id:item.id,fingerprint,owner,key,replay:!!db.prepare("SELECT 1 FROM assignment_launches WHERE assignment=? AND fingerprint=?").get(item.id,fingerprint)};
 }
 
@@ -525,6 +589,7 @@ export function recordWait(db,owner,key,ref) {
 }
 
 export function ownerQuestion(text) {
+  if (/(?:^|[.!:\n]\s*)(?:хотите,? чтобы я продолжил[аи]?|делаем дальше|продолжаем работу|(?:should|shall|may|can) (?:i|we) (?:proceed|go on|keep going))\s*\?$/iu.test(text.trim())) return false;
   return /^[^?]+\?$/.test(text.trim()) &&
     !/(?:^|[.!:\n]\s*)(?:(?:можно|мне|нужно|стоит|ли|давайте|вы хотите,? чтобы я|могу|я)\s+)*продолж(?:ить|ать|аем|им|ал|ил)(?:\s|[?])/i.test(text.trim()) &&
     !/(?:^|[.!:\n]\s*)(?:(?:can|shall|should|may|do you want)\s+(?:i|me to)\s+)?continue\b/i.test(text.trim());
@@ -570,11 +635,15 @@ export function finishGoal(db, owner, key, ref, archive=false) {
             WHERE a.assignment=? AND w.phase IN ('claim','bound') ORDER BY a.rowid LIMIT 1`).get(owner,bound.id);
           if (running) return {closed:false,next:'wait',plan:running.id};
         }
+        db.prepare("UPDATE assignment_runs SET state='paused' WHERE assignment=? AND binding=?").run(bound.id,key);
         db.prepare("UPDATE assignment_progress SET binding=NULL WHERE id=? AND owner=? AND binding=? AND state='open'").run(bound.id,owner,key);
-        db.prepare("UPDATE assignments SET state='closed' WHERE owner=? AND state IN ('pending','active')").run(key);
+        closeConsent(db,key);
         return {closed:false,next:'blocked'};
       }
-      if (progress.uncertain || progress.jobs.some(job=>job.state==='unavailable' || !['starting','running','queued','applying','verify','revising','done','failed','cancelled','blocked','merged','completed','review','discarded','stopped','superseded','limit','expired'].includes(job.state))) return {closed:false,next:'inspect'};
+      if (progress.uncertain || progress.jobs.some(job=>job.state==='unavailable' || !['starting','running','queued','applying','verify','revising','done','applied','interrupted','failed','cancelled','blocked','merged','completed','review','discarded','stopped','superseded','limit','expired'].includes(job.state))) return {closed:false,next:'inspect'};
+      const ambiguous=progress.jobs.find(j=>j.state==='verify');
+      if (ambiguous) return {closed:false,next:'inspect',ref:ambiguous.ref,project:ambiguous.project,
+        instruction:'Проверь Git, ветку, HEAD и дерево. Подтверди уже созданный коммит через merge только при наличии прав. Не повторяй запись. Если исход нельзя установить, сообщи о блокировке.'};
       if (progress.jobs.some(job=>job.next==='wait')) return {closed:false,next:'wait'};
       if (!progress.items.length) return {closed:false,next:'plan'};
       const review=db.prepare('SELECT item FROM assignment_goal_reviews WHERE assignment=?').get(bound.id);
@@ -586,8 +655,16 @@ export function finishGoal(db, owner, key, ref, archive=false) {
         if (invalid) return {closed:false,next:'continue',item:invalid,instruction:'Укажите evidence: Пробовал: <текст>; Нужен владелец: <вопрос>?'};
         db.prepare("UPDATE assignment_runs SET state='question' WHERE assignment=? AND binding=?").run(bound.id,key);
         db.prepare("UPDATE assignment_progress SET binding=NULL WHERE id=? AND owner=? AND binding=? AND state='open'").run(bound.id,owner,key);
-        db.prepare("UPDATE assignments SET state='closed' WHERE owner=? AND state IN ('pending','active')").run(key);
+        closeConsent(db,key);
         return {closed:false,next:'blocked'};
+      }
+      // A local write or unsuccessful attempt needs a linked fix, or a separate checked result naming it.
+      if (progress.jobs.some(j=>needsResolution(j.state))) {
+        const records=db.prepare("SELECT 1 FROM sqlite_master WHERE name='revisions'").get()
+          ? jobFacts(db,owner,progress.jobs) : progress.jobs;
+        const failed=records.find(j=>unresolved(j,progress.items,review?.item));
+        if (failed) return {closed:false,next:'inspect',ref:failed.ref,project:failed.project,
+          instruction:'Применение патча не подтверждает коммит или публикацию. Проверь через recover. Устрани причину или внеси в критерий ссылку на задание и независимое доказательство достижения цели. При блокировке укажи, что требуется от владельца.'};
       }
       if (!review) {
         const number=progress.items.reduce((max,item)=>Math.max(max,item.item),0)+1;
@@ -609,10 +686,10 @@ export function finishGoal(db, owner, key, ref, archive=false) {
       if (!progress.items.every(item=>item.outcome==='done')) return {closed:false,next:'inspect'};
       db.prepare("UPDATE assignment_runs SET state='complete' WHERE assignment=? AND binding=? AND state='active'").run(bound.id,key);
       endProgress(db,owner,key);
-      db.prepare("UPDATE assignments SET state='closed' WHERE owner=? AND state IN ('pending','active')").run(key);
+      closeConsent(db,key);
       return {closed:true,next:'ready'};
     }
-    const closed=!!key && db.prepare("UPDATE assignments SET state='closed' WHERE owner=? AND state IN ('pending','active')").run(key).changes>0;
+    const closed=!!key && closeConsent(db,key);
     return {closed,next:closed?'ready':'inspect'};
   });
 }
@@ -642,5 +719,6 @@ export function detachRuns(db, runIds) {
 
 export function detachAll(db) {
   prepareProgress(db);
+  stopSuspended(db);
   detach(db,'1');
 }

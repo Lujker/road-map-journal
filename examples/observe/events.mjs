@@ -9,6 +9,9 @@ export function eventSchema(db) {
       owner TEXT NOT NULL, binding_hash TEXT NOT NULL, initial TEXT NOT NULL, mode TEXT NOT NULL,
       started INTEGER NOT NULL, finished INTEGER NOT NULL, calls INTEGER NOT NULL,
       PRIMARY KEY(owner,binding_hash));
+    CREATE TABLE IF NOT EXISTS turn_wait(owner TEXT NOT NULL, binding_hash TEXT NOT NULL, ms INTEGER NOT NULL, PRIMARY KEY(owner,binding_hash));
+    CREATE TRIGGER IF NOT EXISTS forget_wait AFTER DELETE ON turn_metrics BEGIN
+      DELETE FROM turn_wait WHERE owner=old.owner AND binding_hash=old.binding_hash; END;
     CREATE TABLE IF NOT EXISTS events(
       id TEXT PRIMARY KEY, owner TEXT, job_id TEXT UNIQUE, ref TEXT, project TEXT, state TEXT, gen INTEGER,
       at INTEGER, seen INTEGER DEFAULT 0, announced INTEGER DEFAULT 0);
@@ -65,19 +68,22 @@ export function claimNotice(db, owner) {
     .sort((a,b) => a.at-b.at);
 }
 
-export function recordTurn(db, owner, key, {initial, mode, started, finished, calls}) {
+export function recordTurn(db, owner, key, {initial, mode, started, finished, calls, waitMs=0}) {
   const modes = ['chat','quick','action','persistent'];
   if (!modes.includes(initial) || !modes.includes(mode) || !Number.isSafeInteger(started) ||
       !Number.isSafeInteger(finished) || finished < started || !Number.isSafeInteger(calls) || calls < 0 ||
       typeof key !== 'string' || typeof owner !== 'string') throw Error('Invalid turn metrics');
+  if (!Number.isSafeInteger(waitMs) || waitMs<0) throw Error('Invalid wait time');
   const hash = createHash('sha256').update(key).digest('hex');
   db.prepare('INSERT OR IGNORE INTO turn_metrics VALUES(?,?,?,?,?,?,?)').run(owner,hash,initial,mode,started,finished,calls);
+  if (waitMs) db.prepare(`INSERT INTO turn_wait VALUES(?,?,?)
+    ON CONFLICT(owner,binding_hash) DO UPDATE SET ms=max(ms,excluded.ms)`).run(owner,hash,waitMs);
   db.prepare(`DELETE FROM turn_metrics WHERE owner=? AND rowid IN
     (SELECT rowid FROM turn_metrics WHERE owner=? ORDER BY finished DESC,rowid DESC LIMIT -1 OFFSET 1000)`).run(owner,owner);
 }
 
 export function turnStats(db, owner) {
   return db.prepare(`SELECT mode, count(*) AS turns, avg(finished-started) AS avgMs,
-    avg(calls) AS avgCalls, sum(initial <> 'persistent' AND mode = 'persistent') AS promotions
-    FROM turn_metrics WHERE owner=? GROUP BY mode ORDER BY mode`).all(owner);
+    avg(calls) AS avgCalls, avg(coalesce(ms,0)) AS avgWaitMs, sum(initial <> 'persistent' AND mode = 'persistent') AS promotions
+    FROM turn_metrics LEFT JOIN turn_wait USING(owner,binding_hash) WHERE owner=? GROUP BY mode ORDER BY mode`).all(owner);
 }

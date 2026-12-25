@@ -116,3 +116,14 @@ test('review proof covers all commits, push is fast-forward only',async t=>{
   assert.equal(git('--git-dir='+remote,'rev-parse','main'),head);
   assert.equal(reviewedRange(db,'o','demo',p,base,commit()),false);
 });
+
+test('scheduled recovery protects an old assignment but not a detached record',()=>{
+  const db=new DatabaseSync(':memory:');
+  db.exec(`CREATE TABLE jobs(state,updated); CREATE TABLE host_operation(id); CREATE TABLE atlas_batches(state);
+    CREATE TABLE assignment_progress(id,binding,state,created); CREATE TABLE assignment_runs(assignment,binding,state);
+    INSERT INTO assignment_progress VALUES('id','run','open',0); INSERT INTO assignment_runs VALUES('id','run','waiting');`);
+  assert.equal(idle(db),false);
+  db.exec("UPDATE assignment_progress SET binding=NULL");
+  assert.equal(idle(db),true);
+  db.close();
+});

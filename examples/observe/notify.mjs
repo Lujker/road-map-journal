@@ -1,5 +1,5 @@
 import { copyHints } from './rmj.mjs';
-import { asksOwner } from './assignment.mjs';
+import { resultStatus, runLabels } from './assignment.mjs';
 import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -51,14 +51,14 @@ export async function progressCard(db, owner, deliver, guard=() => true) {
     if (exists && (typeof a.message_id !== 'string' || !/^[1-9][0-9]*$/.test(a.message_id))) continue;
     if (a.busy && now-a.busy < 90000) continue;
     let stage, final = true;
-    if (a.state === 'closed') stage = 'Итог готов';
+    const result=resultStatus(db,a.id,a.state,a.run_state,a.answer);
+    if (result==='verified') stage = 'Итог готов';
     else if (a.state === 'archived' || a.run_state === 'stopped') stage = 'Остановлено';
-    else if (a.run_state === 'question') stage = 'Нужен ответ';
-    else if (a.state === 'open' && a.run_state === 'sent') {
-      stage = asksOwner(db,a.id,a.answer) ? 'Нужен ответ' : 'Требует внимания';
-    }
+    else if (result==='question') stage = 'Нужен ответ';
+    else if (result==='unverified' && a.run_state!=='sending') stage = 'Требует внимания';
+    else if (['paused','local_resumed'].includes(a.run_state)) stage=runLabels[a.run_state];
     else if (a.state === 'open' && a.binding != null && a.binding !== '' && a.binding === a.run_binding) {
-      stage = {active:'В работе', waiting:'Ожидание', checking:'Проверка'}[a.run_state];
+      stage = runLabels[a.run_state];
       if (a.run_state === 'active' || a.run_state === 'waiting') {
         const job = db.prepare(`SELECT j.id, j.state FROM assignment_jobs aj
           JOIN jobs j ON j.id=aj.job

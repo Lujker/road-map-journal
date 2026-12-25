@@ -2,7 +2,7 @@ import { unit } from './units.mjs';
 import { localTick, plans } from './local-run.mjs';
 import { send, deliveryId } from './notify.mjs';
 import { allows } from './rmj.mjs';
-import { revokeAll, gateway, discoverProgress, checklist, finishGoal, ownerQuestion, substantive, pendingDelivery } from './assignment.mjs';
+import { unresolved, jobFacts, revokeAll, gateway, discoverProgress, checklist, finishGoal, ownerQuestion, substantive, pendingDelivery } from './assignment.mjs';
 import { sourceProject } from './projects.mjs';
 import { active, globalAccess, restricted, useTrusted } from './host-access.mjs';
 import { eligibleIds, queueControl } from './queue-control.mjs';
@@ -132,7 +132,7 @@ export async function maintain(load, current, signal, dir, subagent) {
         await localTick(db,config,owner,p=>{
           guard(p);
           if (!globalAccess(db,owner)) throw Error();
-        },deliver,{allowWork:await allows(config,'initiative'),channel:match[1]});
+        },deliver,{allowWork:await allows(config,'initiative'),allowPlan:await allows(config,'plan'),channel:match[1]});
       }
       if (deliver && globalAccess(db,owner)) await resumeGoals(db,owner,project=>{
         guard(project);
@@ -210,36 +210,31 @@ export function ownerConfig(db,config,owner,assignmentKey) {
   return {...config,projects,reviewedProjects,assignmentKey,fullAccess:global};
 }
 
-// Keep every result, but don't repeat the same task and files on each revision.
-// Only a later, linked merge on the same inputs can resolve a failed attempt.
-function jobFacts(db,owner,jobs) {
-  const read=db.prepare(`SELECT j.task,j.agent,j.files,j.result,p.ref AS source
-    FROM jobs j LEFT JOIN revisions r ON r.child=j.id
-    LEFT JOIN jobs p ON p.id=coalesce(r.source,j.parent) AND p.owner=j.owner AND p.project=j.project
-      AND p.revision=j.revision AND p.task=j.task AND p.files=j.files
-      AND CASE WHEN json_valid(p.edit) AND json_valid(j.edit) THEN
-        json_extract(p.edit,'$.tests')=json_extract(j.edit,'$.tests') AND
-        json_extract(p.edit,'$.root','$.branch','$.context','$.create','$.page')=
-        json_extract(j.edit,'$.root','$.branch','$.context','$.create','$.page') END
-    WHERE j.owner=? AND j.ref=?`);
-  const seen=new Map(), merged=new Map();
-  for (const job of jobs) {
-    const {source,...details}=read.get(owner,job.ref) ?? {};
-    const parent=seen.get(source);
-    if (parent) {
-      details.retryOf=parent.retryOf ?? source;
-      delete details.task;
-      delete details.files;
-    }
-    seen.set(job.ref,{...job,...details});
+// Require a separate, checkable citation for every unfinished user criterion.
+// The final review itself is the verifier's job, not a user criterion.
+const normalized=value=>value.trim().replace(/\s+/gu,' ');
+function recoveryDecision(text,verdict,facts) {
+  if (typeof text!=='string' || text.length>16000) throw Error();
+  const parsed=JSON.parse(text.trim().replace(/^```(?:json)?\s*|\s*```$/gi,''));
+  const {proof=[], ...answer}=parsed;
+  const decision=verdict(JSON.stringify(answer));
+  if (!decision.approve) return decision;
+  const pending=facts.items.filter(i=>i.item!==facts.review && i.outcome==='pending');
+  if (!Array.isArray(proof) || proof.length!==pending.length) throw Error();
+  const evidence=new Map();
+  const used=new Set(facts.items.filter(i=>i.outcome==='done').map(i=>normalized(i.evidence??'')));
+  for (const entry of proof) {
+    if (!Array.isArray(entry) || entry.length!==3) throw Error();
+    const [item,source,quote]=entry;
+    const record=[...facts.jobs,...facts.steps].find(r=>r.sourceId===source);
+    if (!record || !pending.some(i=>i.item===item) || evidence.has(item) ||
+        typeof quote!=='string' || quote.length>300 || quote.trim().length<4 || !substantive(quote) || used.has(normalized(quote)) ||
+        ![record.result, ...(['reviewed','merged'].includes(record.state)?[record.task]:[])]
+          .some(value=>typeof value==='string' && normalized(value).includes(normalized(quote)))) throw Error();
+    used.add(normalized(quote));
+    evidence.set(item,source+' · '+record.state+' · '+quote);
   }
-  const records=[...seen.values()];
-  for (let i=records.length-1;i>=0;i--) {
-    const job=records[i], root=job.retryOf ?? job.ref;
-    if (job.retryOf && job.state==='merged' && !merged.has(root)) merged.set(root,job.ref);
-    if (merged.has(root) && ['failed','blocked','superseded'].includes(job.state)) job.resolvedBy=merged.get(root);
-  }
-  return records;
+  return {...decision,evidence};
 }
 
 // Background verification gets only recorded facts, never the owner's shell or a new launch.
@@ -272,6 +267,8 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subs
       for (const step of steps) if (guard(step.project)===false) return;
       const jobs=jobFacts(db,owner,a.jobs);
       for (const job of jobs) if (guard(job.project)===false) return;
+      jobs.forEach(j=>j.sourceId='job:'+j.ref);
+      steps.forEach((step,i)=>step.sourceId='step:'+(i+1));
       const review=db.prepare('SELECT item FROM assignment_goal_reviews WHERE assignment=?').get(id)?.item;
       const waits=db.prepare('SELECT ref FROM assignment_waits WHERE assignment=? ORDER BY ref').all(id).map(w=>w.ref);
       return {goal:a.goal,items:a.items,review,jobs,steps,commands:a.commands,uncertain:a.uncertain,endReturnedWait:waits.includes(''),waitRefs:waits.filter(Boolean)};
@@ -287,7 +284,9 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subs
     if (facts===undefined) continue;
     const input=JSON.stringify(facts);
     const unknown=facts?.commands.find(c=>c.exitCode===null);
-    const problem=unknown ? 'неизвестен исход команды '+unknown.id+'. Повторный запуск исключён'
+    const checkGit=facts?.jobs.find(j=>j.state==='verify');
+    const problem=checkGit ? 'необходимо сверить Git для '+checkGit.ref+'. Запись не повторялась'
+      : unknown ? 'неизвестен исход команды '+unknown.id+'. Повторный запуск исключён'
       : !facts ? 'повреждена запись плана' : input.length>40000 ? 'объём записей превышает 40 000 символов'
       : sensitive.test(input) ? 'в записях возможны секретные данные' : null;
     const claim=db.prepare(`UPDATE assignment_runs SET state='checking',gateway=?,due=?,attempts=attempts+1,delay_reason=NULL
@@ -304,7 +303,7 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subs
     if (problem) {
       decision={approve:false,reason:'Автоматическая сверка остановлена, '+problem+'. Поручение осталось открытым. Данные не передавались на сверку.'};
     } else if (exhausted) {
-      decision={approve:false,reason:'Сверка цели не удалась за три попытки. Поручение открыто, результаты сохранены. Повторных запусков не было.'};
+      decision={approve:false,reason:'За три попытки не удалось подтвердить все требования. Результаты сохранены, поручение открыто. Для сверки используй номер поручения. Работа повторно не запускалась.'};
     } else try {
       const availability=await budget('terra');
       if (!availability.ready) {
@@ -330,6 +329,9 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subs
         'Не требуй повторного чтения или доступа для себя. Не выдавай её за собственное наблюдение. '+
         'Обещание, имя файла, черновик или голый статус недостаточны. Для pending требуется подтверждение в jobs или steps. reviewed — локальный кандидат без слияния и публикации. В ответе владельцу опусти служебные поля и статусы сверки. '+
         'Верни только JSON {"approve":true,"reason":"итог с конкретными доказательствами до 400 символов"} при полном выполнении. '+
+        'Если есть pending, при approve=true добавь поле proof с массивом троек [номер пункта, sourceId, точная цитата результата от 4 до 300 символов] для каждого pending. '+
+        (row.attempts ? 'Проверь формат proof и sourceId. Скопируй текст из записи буквально, без пересказа. ' : '')+
+        'Не повторяй одно доказательство для разных пунктов. Для reviewed или merged допустима точная цитата из task лишь для фактически реализованного изменения. Не подставляй цель вместо результата. Если подтверждения нет, отклони. '+
         'Иначе approve=false. Если нужен выбор владельца или его доступ, задай один точный вопрос. Если после обрыва неизвестен исход действия, только назови это действие и причину остановки без вопроса. Никогда не проси продолжить, найти доказательства или проверить работу агента.\n'+
         JSON.stringify({...records,items:items.filter(i=>i.item!==review || i.outcome!=='pending')});
       const timeout=AbortSignal.any([signal,AbortSignal.timeout(120000)]);
@@ -339,7 +341,7 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subs
             tools:[],signal:timeout,prompt,timeoutMs:120000,onSettled:outcome=>outcome});
           if (result.status!=='settled' || result.value.cancelled) throw Error();
           if (!result.value.ok) throw result.value.error;
-          decision=verdict(result.value.text);
+          decision=recoveryDecision(result.value.text,verdict,facts);
         } catch (error) {
           // A Codex-backed chat may have no OpenAI route for a fork. Never bypass a policy refusal.
           if ((error?.message??error)!=='No route-compatible authentication source is configured for openai.') throw error;
@@ -349,13 +351,14 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subs
         if (timeout.aborted || !current()) return;
         const result=await (ask??invoke)('terra',prompt,undefined,true,timeout);
         if (result.state!=='completed') throw Error();
-        decision=verdict(result.text);
+        decision=recoveryDecision(result.text,verdict,facts);
       }
       if (!substantive(decision.reason) || (decision.reason.includes('?') && (decision.approve || !ownerQuestion(decision.reason)))) throw Error();
       if (!decision.approve && /продолж(ать|ить|аем)|continue\s*\?|(?:где|предоставьте|можете).*?(?:подтверждени|доказательств)/i.test(decision.reason)) throw Error();
     } catch { retry(); return; }
     const verified=!problem && !facts.uncertain && facts.steps.every(s=>['reviewed','inspected'].includes(s.state)) &&
-      facts.jobs.every(j=>j.resolvedBy || ['done','merged','completed','review'].includes(j.state)) &&
+      facts.jobs.every(j=>j.resolvedBy || ['done','merged','completed','review'].includes(j.state) ||
+        (['applied','interrupted','failed'].includes(j.state) && !unresolved(j,facts.items,facts.review))) &&
       (facts.steps.length || facts.jobs.length || (facts.items.length && facts.items.every(i=>i.item===facts.review || i.outcome==='done')));
     const done=decision?.approve && verified && !facts.items.some(i=>i.outcome==='blocked');
     if (decision.approve && !done) { retry(); return; }
@@ -370,9 +373,10 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subs
       const items=problem ? [] : checklist(db,owner,key).items;
       if (done) {
         for (const item of items) if (item.outcome==='pending')
-          checklist(db,owner,key,{item:item.item,outcome:'done',evidence:reason});
+          checklist(db,owner,key,{item:item.item,outcome:'done',
+            evidence:item.item===facts.review || !facts.items.length ? reason : decision.evidence.get(item.item)});
         const next=finishGoal(db,owner,key);
-        if (next.next==='continue') checklist(db,owner,key,{item:next.item.item,outcome:'done',evidence:reason});
+        if (next.next==='continue' && next.item.item===db.prepare('SELECT item FROM assignment_goal_reviews WHERE assignment=?').get(id)?.item) checklist(db,owner,key,{item:next.item.item,outcome:'done',evidence:reason});
         if (!next.closed && !finishGoal(db,owner,key).closed) throw Error();
       } else {
         const item=items.find(i=>i.outcome!=='done');

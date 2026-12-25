@@ -413,7 +413,7 @@ function dialog(t) {
   };
   const recover=(ask,send=async text=>{f.messages.push(text);return 'telegram:7'})=>
     resumeGoals(db,owner,()=>{},send,new AbortController().signal,{ask,budget:async()=>({ready:true})});
-  const ack=()=>({state:'completed',text:JSON.stringify({approve:true,reason:'Обновлены one.md и two.md, обе проверки прошли.'})});
+  const ack=()=>({state:'completed',text:JSON.stringify({approve:true,proof:[[1,'step:1','Improve one'],[2,'step:2','Improve two']],reason:'Обновлены one.md и two.md, обе проверки прошли.'})});
   return {...f,ctx,id,key,hooks,advance,recover,ack,settle:e=>settle({...ctx,data:{executionSettled:true},...e}),p};
 }
 
@@ -494,7 +494,7 @@ test('a session-bound review asks once, then the exact reply resumes the same go
   assert.equal(recoveryStatus(db,'owner')[0].deliveryStatus,'confirmed');
   const a=discoverProgress(db,'owner')[0];
   assert.equal(a.attached,false);
-  assert.equal(beginProgress(db,'owner',JSON.stringify(['owner','s','next']),a.goal,undefined,true),id);
+  assert.equal(beginProgress(db,'owner',JSON.stringify(['owner','s','next']),a.goal,id,true),id);
   assert.equal(discoverProgress(db,'owner').length,1);
 });
 test('session review falls back to isolated verification only for a missing auth route',async t=>{
@@ -619,7 +619,7 @@ test('after a lost wait the verifier sees the full analysis and the actual wait 
   let facts;
   const ask=async(_,prompt)=>{
     facts=JSON.parse(prompt.split('\n').at(-1));
-    return {state:'completed',text:JSON.stringify({approve:true,reason:'uncertain prevents duplicates'})};
+    return {state:'completed',text:JSON.stringify({approve:true,proof:[[1,'job:abcd','uncertain prevents duplicates']],reason:'uncertain prevents duplicates'})};
   };
   await resumeGoals(db,'owner',()=>{},async()=> 'telegram:7',new AbortController().signal,{ask,budget:async()=>({ready:true})});
   assert.match(facts.jobs[0].result,/uncertain prevents duplicates/);
@@ -664,7 +664,7 @@ test('a direct goal cannot request continue, and its final receipt stays tied to
   registerConsent({on:(n,fn)=>hooks[n]=fn},()=>openJobs(join(config.workspace,'state')));
   beginProgress(db,owner,key,'two files',undefined,true);
   checklist(db,owner,key,{criteria:['one']});
-  for (const q of ['продолжить?', 'Можно продолжать работу?', 'Готов первый шаг. Продолжить?', 'Какой файл? И какую ветку?', 'Should I continue?', 'Step completed. Continue?']) {
+  for (const q of ['Хотите, чтобы я продолжил?', 'Делаем дальше?', 'Should I proceed?', 'продолжить?', 'Можно продолжать работу?', 'Готов первый шаг. Продолжить?', 'Какой файл? И какую ветку?', 'Should I continue?', 'Step completed. Continue?']) {
     checklist(db,owner,key,{item:1,outcome:'blocked',evidence:'Пробовал: один файл; Нужен владелец: '+q});
     assert.equal(finishGoal(db,owner,key).next,'continue');
   }
@@ -774,4 +774,73 @@ test('lost wait with a blocked dependency preserves independent work without dup
     assert.ok(messages[0].endsWith(reason));
     assert.equal(discoverProgress(other,'owner')[0].items[0].outcome,'blocked');
   } finally { other.close(); }
+});
+
+test('direct work uses plan permission independently of initiative',async t=>{
+  const {action,tick,starts}=fixture(t);
+  action('localResume'); action('localPlan');
+  await tick({allowWork:false,allowPlan:false});
+  assert.deepEqual(starts,[]);
+  await tick({allowWork:false,allowPlan:true});
+  assert.deepEqual(starts,['start']);
+});
+
+test('failed expiry notice retains unknown outcome without replay',async t=>{
+  const {db,action,tick}=fixture(t);
+  action('localResume');
+  db.prepare('UPDATE local_leases SET expires=? WHERE owner=?').run(Date.now()-1,'owner');
+  let attempts=0;
+  await tick({},async()=>{attempts++;throw Error('lost response');});
+  await tick({},async()=>{attempts++;});
+  assert.equal(attempts,1);
+  assert.equal(db.prepare('SELECT state FROM local_stop_delivery').get().state,'uncertain');
+});
+
+test('a linked result for A cannot prove pending criterion B after restart',async t=>{
+  const {db}=fixture(t), key=JSON.stringify(['owner','s','lost']);
+  const id=beginProgress(db,'owner',key,'Read A and B',undefined,true);
+  checklist(db,'owner',key,{criteria:['read A','read B'],item:1,outcome:'done',evidence:'A has 42 bytes'});
+  db.exec("INSERT INTO jobs(id,ref,owner,project,state,agent,result) VALUES('job','abcd','owner','demo','completed','terra','A has 42 bytes')");
+  db.prepare("INSERT INTO assignment_jobs VALUES(?,'job','abcd','demo')").run(id);
+  db.exec("UPDATE assignment_runs SET gateway='previous'");
+  for (const proof of [undefined,[[2,'job:abcd','B has 42 bytes']],[[2,'job:abcd','A has 42 bytes']]]) {
+    db.exec('UPDATE assignment_runs SET due=0');
+    const ask=async()=>({state:'completed',text:JSON.stringify({approve:true,reason:'A has 42 bytes',proof})});
+    await resumeGoals(db,'owner',()=>{},assert.fail,new AbortController().signal,{ask,budget:async()=>({ready:true})});
+    assert.equal(discoverProgress(db,'owner')[0].items[1].outcome,'pending');
+  }
+});
+
+test('paused plan transfers one report on explicit resume, never after reset or revoke',async t=>{
+  for (const operation of ['resume','reset','revoke']) {
+    const {db,key,action,hooks,tick,messages,starts}=dialog(t);
+    db.exec('UPDATE local_leases SET expires=0');
+    assert.equal(finishGoal(db,'owner',key).next,'blocked');
+    assert.equal(recoveryStatus(db,'owner')[0].state,'paused');
+    if (operation==='reset') hooks.session_end({sessionKey:'s',reason:'reset'});
+    if (operation==='revoke') { revoke(db); db.exec('DELETE FROM atlas_stop'); }
+    action('localResume');
+    if (operation==='resume') db.exec("UPDATE local_work SET phase='done',reason='checked'");
+    await tick({},async text=>{ messages.push(text);return 'telegram:9'; }); await tick();
+    if (operation==='resume') {
+      const [status]=recoveryStatus(db,'owner');
+      assert.equal(status.receipt,'telegram:9');
+      assert.equal(status.resultStatus,'unverified');
+    }
+    assert.equal(messages.length,operation==='resume'?1:0);
+    assert.equal(starts.length,0);
+  }
+});
+
+test('two distinct facts from one result can prove two pending criteria',async t=>{
+  const {db}=fixture(t), key=JSON.stringify(['owner','s','lost']);
+  const id=beginProgress(db,'owner',key,'Read A and B',undefined,true);
+  checklist(db,'owner',key,{criteria:['read A','read B']});
+  db.exec("INSERT INTO jobs(id,ref,owner,project,state,agent,result) VALUES('job','abcd','owner','demo','completed','terra','A has 42 bytes. B   has 22 bytes.')");
+  db.prepare("INSERT INTO assignment_jobs VALUES(?,'job','abcd','demo')").run(id);
+  db.exec("UPDATE assignment_runs SET gateway='previous'");
+  const proof=[[1,'job:abcd','A has 42 bytes'],[2,'job:abcd','B has 22 bytes']];
+  const ask=async()=>({state:'completed',text:JSON.stringify({approve:true,reason:'A and B verified',proof})});
+  await resumeGoals(db,'owner',()=>{},async()=>'telegram:1',new AbortController().signal,{ask,budget:async()=>({ready:true})});
+  assert.equal(recoveryStatus(db,'owner')[0].resultStatus,'verified');
 });

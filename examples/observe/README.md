@@ -1234,3 +1234,12 @@ accounts remain independent. Headless workers do not inherit chat capabilities.
 ответов — localAck только по реальному подтверждению. Пауза не снимается.
 Изолированный пилот local-pilot.mjs --live использует две подписки по очереди,
 временный репозиторий и перехватывает отчёт без доставки в мессенджер.
+
+### Control compatibility check
+
+With a sibling Atlas checkout, run `bash scripts/testkit/atlas-control-compat.sh` from the RMJ root.
+Set `ATLAS_ROOT` to override the sibling path. This checks the Host bridge and receipt recovery
+against both the RMJ revision pinned by Atlas packaging and the current RMJ commit.
+The command prints both revisions. It uses temporary profiles and does not install a package.
+Add `--stack` to also run the isolated Atlas integration harness with each RMJ and Hub pair.
+It needs OpenClaw, bubblewrap and the Hub virtual environment. Set `ATLAS_HUB` to override its location.

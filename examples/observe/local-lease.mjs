@@ -34,6 +34,9 @@ function run(db, owner, now, action, generation, reportId) {
       VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(owner) DO UPDATE SET
       state=excluded.state, reason=excluded.reason, count=excluded.count,
       expires=excluded.expires, generation=excluded.generation`).run(owner, row.state, row.reason, row.count, row.expires, row.generation);
+    if (action==='resume' && db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='assignment_runs'").get())
+      db.prepare(`UPDATE assignment_runs SET state='local_resumed' WHERE state='paused' AND assignment IN
+        (SELECT id FROM assignment_progress WHERE owner=? AND binding IS NULL AND state='open')`).run(owner);
     db.exec('COMMIT');
     return { ...row };
   } catch (error) {
