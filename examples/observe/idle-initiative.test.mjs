@@ -57,13 +57,13 @@ function complete(f, row) {
 test('local formatter separates hypotheses, blockers and owner reply',()=>{
   const items=[{kind:'FIX',project:'atlas',text:'проверить ошибку'}, {kind:'BLOCKED',project:'atlas-control',text:'Нет проверенного результата.',reason:'доступ отозван'}];
   const text=formatLocal(items);
-  assert.match(text,/Гипотеза, требует проверки/);
-  assert.match(text,/Блокировка · atlas-control: доступ отозван/);
+  assert.match(text,/\*\*Гипотеза · Atlas\*\*\nпроверить ошибку/);
+  assert.match(text,/\*\*Отложено · Atlas\*\*\nдоступ отозван/);
   assert.doesNotMatch(text,/Нет проверенного результата/);
-  assert.match(text,/\*\*Инициативы Атласа · локально\*\*/);
+  assert.match(text,/^📋/);
   assert.equal((text.match(/`/g)||[]).length,2);
-  assert.match(text,/`Уточните причину блокировки\.`/);
-  assert.match(text,/Публикация не разрешена/);
+  assert.match(text,/`Продолжай после устранения причины\.`/);
+  assert.match(text,/Локально · без публикации/);
   const plain=formatLocal(items,{telegram:false});
   assert.doesNotMatch(plain,/[`*]/);
   const short=formatLocal(items,{summary:false});
@@ -78,6 +78,21 @@ test('local formatter neutralizes markup, links and control characters',()=>{
   assert.ok(text.length<4096);
   const long=formatLocal(Array.from({length:20},()=>({kind:'IDEA',project:'p'.repeat(5000),text:'я'.repeat(5000)})),{title:'я'.repeat(5000)});
   assert.ok(long.length<4096);
+});
+
+test('formatter keeps all sixteen items within the Telegram limit',()=>{
+  const items=Array.from({length:16},(_,i)=>({kind:'IDEA',project:'atlas',text:`Пункт ${i+1} `+'😀'.repeat(500)}));
+  const text=formatLocal(items);
+  for(let i=1;i<=16;i++) assert.match(text,new RegExp(`Пункт ${i} `));
+  assert.ok(text.length<=3900);
+  assert.match(text,/`Расскажи подробнее\.`/);
+});
+
+test('dependency blocker and hypothesis offer a local next step',()=>{
+  const text=formatLocal([{kind:'BLOCKED',reason:'зависимости тестов'}, {kind:'FIX',text:'гипотеза'}]);
+  assert.match(text,/Сверь зависимости тестов и проверь гипотезу локально, без публикации\./);
+  assert.match(text,/\*\*Вопрос к тебе\*\*/);
+  assert.match(text,/\*\*Ответ для копирования\*\*/);
 });
 
 test('digest includes blocking reason and retains ids and delay',t=>{
