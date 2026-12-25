@@ -164,7 +164,8 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
         'Conclude with only one JSON object and no other text. Use exactly two fields: {"approve":true,"reason":"brief evidence"} or {"approve":false,"reason":"concrete objections"}. Keep the reason a short plain sentence targeting 180 characters or fewer; the hard limit is 400 characters.',
         'Originals: ' + JSON.stringify(base.originals), renderDiff(base.originals, changes)].join('\n');
       let v;
-      const direct = !job.parent && db.prepare('SELECT 1 FROM direct_jobs WHERE id=?').get(id);
+      // A recheck may repair the verdict format once, but it never reruns the developer.
+      const direct = db.prepare('SELECT 1 FROM direct_jobs WHERE id=?').get(id);
       for (let attempt=0; ; attempt++) {
         const review = await ask(edit.reviewer, reviewPrompt + (attempt ? '\nOnly the JSON object. No Markdown or extra fields. Keep the reason a short plain sentence targeting 180 characters or fewer; the hard limit is 400.' : ''), undefined, true);
         if (review.state !== 'completed') {

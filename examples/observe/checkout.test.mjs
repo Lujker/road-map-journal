@@ -27,6 +27,16 @@ function repo(t) {
   return { root, git };
 }
 
+test('combined index and flag check still rejects hidden changes', t => {
+  const {root,git}=repo(t);
+  for (const flag of ['assume-unchanged','skip-worktree']) {
+    git('update-index','--'+flag,'a.txt');
+    assert.throws(()=>readBase(root,['a.txt']),/Unsafe tracked file/);
+    git('update-index','--no-'+flag,'a.txt');
+  }
+  assert.equal(readBase(root,['a.txt']).originals['a.txt'],'before\n');
+});
+
 test('prepares and applies multiple files without changing index', t => {
   const { root, git } = repo(t);
   assert.throws(() => findPaths({ root }));

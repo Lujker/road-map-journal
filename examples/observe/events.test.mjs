@@ -55,6 +55,31 @@ test('progress card claims once, edits stages and finalizes once', async t => {
   assert.equal(log.length,3);
 });
 
+test('progress card separates partial evidence from completed items and updates the count', async t => {
+  const {progressCard}=await import('./notify.mjs');
+  const {d}=fixture(t);
+  const id=beginProgress(d,'me',JSON.stringify(['me','s','r']),'secret goal',undefined,true);
+  d.exec('UPDATE assignment_progress SET created=0');
+  const insert=d.prepare('INSERT INTO assignment_checklist VALUES(?,?,?,?,?)');
+  insert.run(id,1,'secret title','done','secret evidence');
+  insert.run(id,2,'two','pending','secret evidence');
+  insert.run(id,3,'three','pending',null);
+  insert.run(id,4,'four','blocked','secret evidence');
+  const log=[];
+  const deliver=async (text,messageId) => { log.push([text,messageId]); return '123'; };
+  await progressCard(d,'me',deliver);
+  assert.match(log[0][0],/Готово 1\/4 · Частично 1 · Заблокировано 1/);
+  assert.doesNotMatch(log[0][0],/secret/);
+  d.prepare("UPDATE assignment_checklist SET evidence='more secret' WHERE assignment=? AND item=3").run(id);
+  await progressCard(d,'me',deliver);
+  assert.match(log[1][0],/Готово 1\/4 · Частично 2 · Заблокировано 1/);
+  assert.equal(log[1][1],'123');
+  d.prepare("UPDATE assignment_checklist SET outcome='done' WHERE assignment=?").run(id);
+  await progressCard(d,'me',deliver);
+  assert.match(log[2][0],/Готово 4\/4/);
+  assert.doesNotMatch(log[2][0],/Частично|Заблокировано/);
+});
+
 test('progress card uses only linked owner jobs and edits when the role changes', async t => {
   const {progressCard}=await import('./notify.mjs');
   const {d,add}=fixture(t);

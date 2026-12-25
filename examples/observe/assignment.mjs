@@ -9,7 +9,7 @@ export const goalSchema = {
   evidence: { type: 'string', maxLength: 600 }
 };
 
-export const goalHelp = 'For every actionable owner assignment, including ordinary requests without a mode keyword, begin with the complete original outcome and constraints. For a reply to a blocker recover the same assignment via discoverAssignments and begin with ref. After begin ALWAYS use checklist criteria for all owner requirements. Use checklist item, outcome and evidence to record progress; add missing scope to criteria. Do not stop at an intermediate result. Always compare the final review item to the original request, adding missing criteria. Never ask whether to continue. Call end and follow next: plan, continue, wait or inspect means continue in the same run. After an interim report, failure or empty patch, continue toward the goal or an owner question without duplicating work. Mark blocked only if nothing actionable remains; use evidence "Пробовал: <текст>; Нужен владелец: <вопрос>?".';
+export const goalHelp = 'For every actionable owner assignment, including ordinary requests without a mode keyword, begin with the complete original outcome and constraints. For a reply to a blocker recover the same assignment via discoverAssignments and begin with ref. After begin ALWAYS use checklist criteria for all owner requirements. Update each checklist item immediately after verification. Mark done only with evidence for the entire criterion. Record partial evidence as pending; add missing scope to criteria. Do not stop at an intermediate result. Always compare the final review item to the original request, adding missing criteria. Never ask whether to continue. Call end and follow next: plan, continue, wait or inspect means continue in the same run. After an interim report, failure or empty patch, continue toward the goal or an owner question without duplicating work. Mark blocked only if nothing actionable remains; use evidence "Пробовал: <текст>; Нужен владелец: <вопрос>?".';
 
 function prepare(db) {
   db.exec(`CREATE TABLE IF NOT EXISTS assignments (
@@ -457,6 +457,16 @@ export function linkLaunch(db, progress, ref) {
   if (!db.prepare('INSERT OR IGNORE INTO assignment_launches(assignment,fingerprint,ref,project) SELECT ?,?,ref,project FROM jobs WHERE owner=? AND ref=?').run(id,fingerprint,owner,ref).changes) return false;
   db.prepare('INSERT OR IGNORE INTO assignment_jobs SELECT ?,id,ref,project FROM jobs WHERE owner=? AND ref=?').run(id,owner,ref);
   return true;
+}
+
+// A revision/recheck belongs to the active run only when its source does.
+export function linkFollowup(db,owner,key,source,ref) {
+  if (!key || !db.prepare("SELECT 1 FROM sqlite_master WHERE name='assignment_jobs'").get()) return;
+  db.prepare(`INSERT OR IGNORE INTO assignment_jobs
+    SELECT a.id,j.id,j.ref,j.project FROM assignment_progress a
+    JOIN assignment_jobs parent ON parent.assignment=a.id AND parent.job=?
+    JOIN jobs j ON j.owner=a.owner AND j.project=parent.project AND j.ref=?
+    WHERE a.owner=? AND a.binding=? AND a.state='open'`).run(source,ref,owner,key);
 }
 
 // An empty ref records end -> wait. A concrete ref records entry into wait, not completion.

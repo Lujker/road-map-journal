@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
+import { Worker, parentPort, workerData } from 'node:worker_threads';
 import { uptime } from 'node:os';
 import { readBase, renderDiff, applyChanges } from './checkout.mjs';
 import { cleanText, parseEdits } from './edits.mjs';
@@ -30,6 +31,21 @@ export function editBase(project, files, create, expected, tests = expected?.tes
   }
   validateEditInputs(base.originals, base.tests);
   return base;
+}
+
+// Keep the synchronous Git snapshot checks off the Gateway event loop.
+// Only the read phase moves to a thread. Authorization and writes stay with the caller.
+if (parentPort && workerData?.atlasEditBase) {
+  parentPort.postMessage(editBase(...workerData.atlasEditBase));
+}
+
+export function readEditBase(...args) {
+  return new Promise((resolve,reject) => {
+    const worker = new Worker(new URL(import.meta.url), {workerData:{atlasEditBase:args}, execArgv:[]});
+    worker.once('message',resolve);
+    worker.once('error',reject);
+    worker.once('exit',()=>reject(Error('Missing edit snapshot')));
+  });
 }
 
 // Rebuild the proposed files from the exact committed inputs. No caller-supplied patch or path reaches Git.

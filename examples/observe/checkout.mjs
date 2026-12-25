@@ -61,7 +61,7 @@ export function readBase(root, files, create = [], expected) {
     }
     const full = join(root, file);
     const tree = output(git('ls-tree', revision, '--', file));
-    const index = output(git('ls-files', '--stage', '--', file));
+    const index = output(git('ls-files', '-v', '--stage', '--', file));
     if (creating) {
       if (tree || index) throw Error('Already tracked');
       try { lstatSync(full); throw Error('File exists'); } catch (e) { if (e.code !== 'ENOENT') throw e; }
@@ -70,7 +70,7 @@ export function readBase(root, files, create = [], expected) {
       continue;
     }
     const match = /^(100644|100755) blob ([a-f0-9]+)\t(.+)$/.exec(tree);
-    if (!match || match[3] !== file || index !== `${match[1]} ${match[2]} 0\t${file}` || output(git('ls-files', '-v', '--', file)) !== `H ${file}`) throw Error('Unsafe tracked file');
+    if (!match || match[3] !== file || index !== `H ${match[1]} ${match[2]} 0\t${file}`) throw Error('Unsafe tracked file');
     const stat = lstatSync(full);
     if (!stat.isFile() || (stat.mode & 0o111 ? '100755' : '100644') !== match[1]) throw Error('Unsafe file');
     const blob = git('cat-file', 'blob', match[2]);

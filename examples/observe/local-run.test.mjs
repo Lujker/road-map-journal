@@ -547,6 +547,31 @@ test('oversized or sensitive records produce one safe blocker without sending th
     assert.equal(discoverProgress(db,'owner',id)[0].attached,false);
   }
 });
+test('recovery accepts a linked merged correction only for the same failed step', async t=>{
+  for (const related of [true,false]) {
+    const {db}=fixture(t), key=JSON.stringify(['owner','s','lost']);
+    const id=beginProgress(db,'owner',key,'fix demo',undefined,true);
+    const add=db.prepare(`INSERT INTO jobs(id,ref,owner,project,state,agent,task,files,edit,revision)
+      VALUES(?,?,'owner','demo',?,'terra','fix demo','["one.md"]','{"tests":["one.test.mjs"]}','same')`);
+    add.run('a','first','failed');
+    add.run('b','second','merged');
+    if (related) db.exec("INSERT INTO revisions VALUES('b','a','fix')");
+    db.prepare('INSERT INTO assignment_jobs SELECT ?,id,ref,project FROM jobs ORDER BY rowid').run(id);
+    db.exec("UPDATE assignment_runs SET gateway='previous'");
+    let facts, sent=0;
+    const ask=async(_,prompt)=>{
+      facts=JSON.parse(prompt.split('\n').at(-1));
+      return {state:'completed',text:JSON.stringify({approve:true,reason:'demo corrected in second'})};
+    };
+    await resumeGoals(db,'owner',()=>{},async()=>{sent++;return 'telegram:7'},new AbortController().signal,
+      {ask,budget:async()=>({ready:true})});
+    assert.equal(facts.jobs[0].resolvedBy,related?'second':undefined);
+    assert.equal(facts.jobs[1].retryOf,related?'first':undefined);
+    assert.equal(sent,Number(related));
+    assert.equal(discoverProgress(db,'owner').length,related?0:1);
+  }
+});
+
 test('after a lost wait the verifier sees the full analysis and the actual wait target',async t=>{
   const {db}=fixture(t), key=JSON.stringify(['owner','s','lost']);
   const id=beginProgress(db,'owner',key,'Check delivery and duplicates',undefined,true);

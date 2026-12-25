@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { registerWake, startAssignment, wake } from './rmj.mjs';
 import plugin, { ownerKey } from './index.mjs';
-import { recoverJob, savedWork, command, draft, launch, preflight, resumeQueued, getJob, openJobs, status } from './jobs.mjs';
+import { waitForJob, recoverJob, savedWork, command, draft, launch, preflight, resumeQueued, getJob, openJobs, status } from './jobs.mjs';
 import { beginProgress, discoverProgress, trackLaunch, registerConsent, revokeOwner } from './assignment.mjs';
 
 const task = { project: 'test', agent: 'terra', task: 'Check changes' };
@@ -736,6 +736,41 @@ test('queued analysis survives reopen but a changed HEAD or revoked grant preven
   assert.deepEqual(db.prepare("SELECT state FROM jobs WHERE task IN ('three','four') ORDER BY rowid").all().map(row=>row.state),['blocked','stopped']);
 });
 
+test('wait checks the local row between service probes and respects stop and revocation',async t=>{
+  const {db,prepare}=fixture(t), ref=prepare();
+  db.exec("UPDATE jobs SET state='running'");
+  const start=Date.now();
+  t.mock.timers.enable({apis:['Date'],now:start});
+  let probes=0, allowed=true;
+  const wait=onTick=>waitForJob(db,'owner',ref,()=>assert.ok(allowed),undefined,true,
+    async()=>{ probes++; return {state:'running'}; },
+    async ms=>{ t.mock.timers.tick(ms); onTick?.(); });
+  assert.equal((await wait()).state,'running');
+  assert.equal(Date.now()-start,55000);
+  assert.equal(probes,7);
+  const completed=await wait(()=>db.exec("UPDATE jobs SET state='review'"));
+  assert.equal(completed.state,'review');
+  assert.equal(Date.now()-start,57500);
+  db.exec("UPDATE jobs SET state='running'");
+  await wait(()=>db.exec('INSERT INTO atlas_stop VALUES(1)'));
+  assert.equal(Date.now()-start,60000);
+  db.exec('DELETE FROM atlas_stop');
+  await assert.rejects(wait(()=>{allowed=false;}));
+});
+
+test('Git validation yields to the event loop, holds no write lock and rechecks authorization',async t=>{
+  const {db,cfg,request}=development(t);
+  cfg.directLaunch=true;
+  let live=true;
+  const pending=launch(db,cfg,'owner',request,()=>{if (!live) throw Error('revoked');},
+    ()=>assert.fail('unexpected dispatch'),async()=>true);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(db.isTransaction,false);
+  live=false;
+  await assert.rejects(pending,/revoked/);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM jobs').get().n,0);
+});
+
 test('owner access and saved proposal recheck stay scoped and single-use', {skip:skipChecks}, async t=>{
   const {db,cfg,request,git}=development(t);
   const {work}=await import('./worker.mjs');
@@ -751,28 +786,44 @@ test('owner access and saved proposal recheck stay scoped and single-use', {skip
     if(action==='start') await work(db,id,cfg.projects,async agent=>{
       seen.push(agent);
       const text=agent==='terra' ? JSON.stringify({summary:'ok',edits:[{file:'note.md',before:'before',after:'after'}]})
-        : seen.length<4 ? 'invalid' : '{"approve":true,"reason":"checked"}';
+        : seen.length<4 ? 'invalid' : seen.length===4 ? '{"approve":true,"reason":""}' : '{"approve":true,"reason":"checked"}';
       return {state:'completed',text};
     },budget);
     return {state:'ended'};
   };
-  const initial=await launch(db,cfg,'owner',{...request,create:[]},guard,manage,budget);
+  const key='primary', args={...request,create:[]};
+  beginProgress(db,'owner',key,'goal',undefined,true);
+  beginProgress(db,'owner','other-run','parallel',undefined,true);
+  const initial=await launch(db,cfg,'owner',args,guard,manage,budget,trackLaunch(db,'owner',key,args));
   assert.equal(initial.state,'failed');
   assert.deepEqual(seen,['terra','glm','glm']);
-  const run=(action,owner='owner')=>savedWork(db,cfg,owner,{action,project:'test',ref:initial.ref},guard,manage,budget);
+  const run=(action,owner='owner')=>savedWork(db,cfg,owner,{action,project:'test',ref:initial.ref},guard,manage,budget,key);
   await assert.rejects(run('candidate','other'));
   assert.match((await run('candidate')).diff,/\+after/);
   const restore=owner=>recoverJob(db,cfg,owner,{project:'test',ref:initial.ref});
   assert.throws(()=>restore('other'));
   assert.equal(restore('owner').recheck,true);
+  assert.equal(restore('owner').next,'recheck');
+  assert.equal((await status(db,getJob(db,'owner',initial.ref))).recheck,true);
   assert.deepEqual(restore('owner').reviewErrors,['REVIEW_FORMAT','REVIEW_FORMAT']);
   const child=await run('recheck');
   assert.equal(child.state,'review');
+  const progress=discoverProgress(db,'owner');
+  assert.deepEqual(progress.find(p=>p.goal==='goal').jobs.map(j=>j.ref),[initial.ref,child.ref]);
+  assert.deepEqual(progress.find(p=>p.goal==='parallel').jobs,[]);
   assert.equal(restore('owner').successor.ref,child.ref);
   assert.equal(restore('owner').recheck,false);
   assert.equal(recoverJob(db,cfg,'owner',{project:'test',ref:child.ref}).parent,initial.ref);
   assert.ok((await run('recheck')).duplicate);
-  assert.deepEqual(seen,['terra','glm','glm','glm']);
+  const duplicate=await savedWork(db,cfg,'owner',{action:'revise',project:'test',ref:initial.ref,feedback:'retry'},
+    guard,manage,budget,key);
+  assert.equal(duplicate.duplicate,true);
+  assert.equal(duplicate.ref,child.ref);
+  assert.deepEqual(seen,['terra','glm','glm','glm','glm']);
+  const childJob=getJob(db,'owner',child.ref);
+  assert.deepEqual(JSON.parse(childJob.edit).reviewErrors,['REVIEW_SCHEMA']);
+  assert.equal(db.prepare('SELECT merge_allowed FROM direct_jobs WHERE id=?').get(childJob.id).merge_allowed,0);
+  await work(db,childJob.id,cfg.projects,()=>assert.fail('started twice'),budget);
   git('commit','--allow-empty','-qm','changed');
   await assert.rejects(run('recheck'));
 });
@@ -809,9 +860,12 @@ test('revise preserves a manual proposal across failure and supersedes only afte
     }
     return {state:'ended'};
   };
-  const initial=await launch(db,cfg,'owner',{...request,create:[]},guard,manage,budget);
+  const key='primary', args={...request,create:[]};
+  beginProgress(db,'owner',key,'goal',undefined,true);
+  beginProgress(db,'owner','other-run','parallel',undefined,true);
+  const initial=await launch(db,cfg,'owner',args,guard,manage,budget,trackLaunch(db,'owner',key,args));
   original=initial.ref;
-  const revise=(feedback,owner='owner')=>savedWork(db,cfg,owner,{action:'revise',project:'test',ref:original,feedback},guard,manage,budget);
+  const revise=(feedback,owner='owner')=>savedWork(db,cfg,owner,{action:'revise',project:'test',ref:original,feedback},guard,manage,budget,key);
   assert.equal(initial.state,'review');
   const old=lastCommand(await run('diff '+original));
   await assert.rejects(revise('check','other'));
@@ -824,6 +878,7 @@ test('revise preserves a manual proposal across failure and supersedes only afte
   const next=await revise('fix another issue');
   assert.equal(next.state,'review');
   assert.equal(getJob(db,'owner',original).state,'superseded');
+  assert.ok(discoverProgress(db,'owner').find(p=>p.goal==='goal').jobs.some(j=>j.ref===next.ref));
   assert.equal(recoverJob(db,cfg,'owner',{project:'test',ref:original}).replacement.ref,next.ref);
   assert.equal(recoverJob(db,cfg,'owner',{project:'test',ref:next.ref}).parent,original);
   assert.equal(seen.length,6);

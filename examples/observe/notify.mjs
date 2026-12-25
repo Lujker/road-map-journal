@@ -72,9 +72,15 @@ export async function progressCard(db, owner, deliver, guard=() => true) {
       final = false;
     }
     if (!stage || (!exists && (final || now-a.created <= 30000))) continue;
-    const counts = db.prepare("SELECT count(*) AS total, coalesce(sum(outcome='done'),0) AS done FROM assignment_checklist WHERE assignment=?").get(a.id);
+    const counts = db.prepare(`SELECT count(*) AS total,
+      count(*) FILTER (WHERE outcome='done') AS done,
+      count(*) FILTER (WHERE outcome='pending' AND length(trim(evidence))>0) AS partial,
+      count(*) FILTER (WHERE outcome='blocked') AS blocked
+      FROM assignment_checklist WHERE assignment=?`).get(a.id);
     const details = [stage];
-    if (counts.total) details.push(`${counts.done}/${counts.total}`);
+    if (counts.total) details.push(`Готово ${counts.done}/${counts.total}`);
+    if (counts.partial) details.push(`Частично ${counts.partial}`);
+    if (counts.blocked) details.push(`Заблокировано ${counts.blocked}`);
     if (!final) {
       const minutes = Math.max(0,Math.floor((now-a.created)/60000));
       details.push(minutes ? `${minutes} мин.` : 'меньше минуты');
