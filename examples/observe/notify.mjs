@@ -41,10 +41,14 @@ export async function progressCard(db, owner, deliver, guard=() => true) {
     FROM assignment_progress a
     LEFT JOIN assignment_runs r ON r.assignment=a.id
     LEFT JOIN progress_cards c ON c.owner=a.owner AND c.assignment=a.id
-    WHERE a.owner=? AND (a.state='open' OR c.assignment IS NOT NULL)`).all(owner);
+    WHERE a.owner=? AND (a.state='open' OR (c.assignment IS NOT NULL AND
+      (c.busy<>0 OR c.rendered<>c.attempted OR
+       (a.state='closed' AND c.rendered NOT LIKE '📋 **Ход поручения**' || char(10) || 'Итог готов%') OR
+       (a.state='archived' AND c.rendered NOT LIKE '📋 **Ход поручения**' || char(10) || 'Остановлено%'))))`).all(owner);
   for (const a of rows) {
     const exists = a.card_assignment != null;
-    if (a.busy || (exists && !a.message_id)) continue;
+    if (exists && (typeof a.message_id !== 'string' || !/^[1-9][0-9]*$/.test(a.message_id))) continue;
+    if (a.busy && now-a.busy < 90000) continue;
     let stage, final = true;
     if (a.state === 'closed') stage = 'Итог готов';
     else if (a.state === 'archived' || a.run_state === 'stopped') stage = 'Остановлено';
@@ -83,16 +87,17 @@ export async function progressCard(db, owner, deliver, guard=() => true) {
       WHERE a.id=? AND a.owner=?`).get(a.id,owner);
     if (!current || current.state !== a.state || current.binding !== a.binding ||
         current.run_state !== a.run_state || current.run_binding !== a.run_binding) continue;
+    const claim = Math.max(1, Date.now());
     const claimed = exists
-      ? db.prepare('UPDATE progress_cards SET busy=1, attempted=? WHERE owner=? AND assignment=? AND busy=0 AND message_id=? AND rendered=? AND attempted=?').run(text,owner,a.id,a.message_id,a.rendered,a.attempted).changes
-      : db.prepare("INSERT OR IGNORE INTO progress_cards(owner,assignment,rendered,attempted,busy) VALUES(?,?,'',?,1)").run(owner,a.id,text).changes;
+      ? db.prepare('UPDATE progress_cards SET busy=?, attempted=? WHERE owner=? AND assignment=? AND busy=? AND message_id=? AND rendered=? AND attempted=?').run(claim,text,owner,a.id,a.busy,a.message_id,a.rendered,a.attempted).changes
+      : db.prepare("INSERT OR IGNORE INTO progress_cards(owner,assignment,rendered,attempted,busy) VALUES(?,?,'',?,?)").run(owner,a.id,text,claim).changes;
     if (!claimed) continue;
     try {
       const id = await deliver(text,exists ? a.message_id : undefined);
       if (typeof id !== 'string' || !/^[1-9][0-9]*$/.test(id) || (exists && id !== a.message_id)) throw Error('Delivery unconfirmed');
-      db.prepare('UPDATE progress_cards SET message_id=?, rendered=?, busy=0 WHERE owner=? AND assignment=?').run(id,text,owner,a.id);
+      db.prepare('UPDATE progress_cards SET message_id=?, rendered=?, busy=0 WHERE owner=? AND assignment=? AND busy=? AND attempted=?').run(id,text,owner,a.id,claim,text);
     } catch {
-      if (exists) db.prepare('UPDATE progress_cards SET busy=0 WHERE owner=? AND assignment=?').run(owner,a.id);
+      if (exists) db.prepare('UPDATE progress_cards SET busy=0 WHERE owner=? AND assignment=? AND busy=? AND attempted=?').run(owner,a.id,claim,text);
     }
   }
 }

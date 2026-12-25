@@ -139,6 +139,44 @@ test('lost progress card send is never repeated', async t => {
   assert.equal(calls,1);
 });
 
+test('expired edit can be replaced without a second send and ignores its late response', async t => {
+  const {progressCard}=await import('./notify.mjs');
+  const {d}=fixture(t);
+  const id=beginProgress(d,'me',JSON.stringify(['me','s','r']),'secret',undefined,true);
+  d.exec('UPDATE assignment_progress SET created=0');
+  let sends=0, release;
+  await progressCard(d,'me',async (_text,messageId) => { assert.equal(messageId,undefined); sends++; return '123'; });
+  d.prepare("UPDATE assignment_runs SET state='waiting' WHERE assignment=?").run(id);
+  const gate=new Promise(resolve => { release=resolve; });
+  const old=progressCard(d,'me',async (_text,messageId) => { assert.equal(messageId,'123'); await gate; return '123'; });
+  await new Promise(resolve => setImmediate(resolve));
+  d.prepare('UPDATE progress_cards SET busy=1 WHERE assignment=?').run(id);
+  d.prepare("UPDATE assignment_runs SET state='checking' WHERE assignment=?").run(id);
+  await progressCard(d,'me',async (text,messageId) => { assert.equal(messageId,'123'); assert.match(text,/Проверка/); return '123'; });
+  release();
+  await old;
+  const card=d.prepare('SELECT * FROM progress_cards WHERE assignment=?').get(id);
+  assert.match(card.rendered,/Проверка/);
+  assert.equal(card.busy,0);
+  assert.equal(sends,1);
+});
+
+test('lost send remains claimed after hours and invalid ids are never delivered', async t => {
+  const {progressCard}=await import('./notify.mjs');
+  const {d}=fixture(t);
+  const id=beginProgress(d,'me',JSON.stringify(['me','s','r']),'secret',undefined,true);
+  d.exec('UPDATE assignment_progress SET created=0');
+  let calls=0;
+  await progressCard(d,'me',async () => { calls++; throw Error('lost'); });
+  d.prepare('UPDATE progress_cards SET busy=1 WHERE assignment=?').run(id);
+  d.prepare("UPDATE assignment_runs SET state='waiting' WHERE assignment=?").run(id);
+  await progressCard(d,'me',async () => { calls++; });
+  assert.equal(calls,1);
+  d.prepare("UPDATE progress_cards SET message_id='bad', busy=0 WHERE assignment=?").run(id);
+  await progressCard(d,'me',async () => { calls++; });
+  assert.equal(calls,1);
+});
+
 test('persistent job transitions stay in the journal without a second message',t=>{
   const {d,add}=fixture(t), now=Date.now();
   d.exec("INSERT INTO watches VALUES('me',0)");
