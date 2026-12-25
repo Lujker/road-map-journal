@@ -310,9 +310,10 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
           !config.projects[job.project] || !config.reviewedProjects.has(job.project) ||
           scope(config,job.project)!==job.scope || !idleAllowed(db,owner,args)) continue;
       if (!db.prepare('INSERT OR IGNORE INTO local_idle_start_notice(job) VALUES(?)').run(job.id).changes) continue;
-      const action=args.mode==='analysis'?'анализ':'разработка';
-      const timing=job.state==='running'?'начат':`начат ${Math.floor((now-job.updated)/1000)} с назад`;
-      try { await deliver(`🌙 ${job.project} · ${action}: ${timing}`); } catch {}
+      const message=job.state==='running'
+        ? (args.mode==='analysis'?'анализ начат':'разработка начата')
+        : (args.mode==='analysis'?'анализ завершён':'изменения готовы к проверке');
+      try { await deliver(`🌙 ${job.project} · ${message}`); } catch {}
     }
   };
   await announceIdle();

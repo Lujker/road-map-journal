@@ -147,7 +147,7 @@ test('idle notices cover running and fresh completion after reconciliation witho
   await run(async text=>{messages.push(text);throw Error('lost receipt');});
   await run(async text=>messages.push(text));
   assert.equal(messages.length,1);
-  assert.match(messages[0],/atlas.*анализ.*начат/);
+  assert.equal(messages[0],'🌙 atlas · анализ начат');
   assert.doesNotMatch(messages[0],/src\/api|snapshot/);
   assert.equal(f.control({action:'localStatus'}).count,0);
   f.db.prepare("UPDATE jobs SET state='completed',updated=? WHERE id='start'").run(Date.now());
@@ -166,7 +166,7 @@ test('fresh completed and review idle jobs are announced after bound becomes don
     const run=()=>localTick(f.db,f.config,'owner',()=>{},async text=>messages.push(text),{allowWork:true,memory:0});
     await run(); await run();
     assert.equal(messages.length,1);
-    assert.match(messages[0],mode==='analysis'?/atlas.*анализ.*5 с назад/:/atlas.*разработка.*5 с назад/);
+    assert.equal(messages[0],mode==='analysis'?'🌙 atlas · анализ завершён':'🌙 atlas · изменения готовы к проверке');
     assert.doesNotMatch(messages[0],/src\/api|snapshot/);
     assert.equal(f.control({action:'localStatus'}).count,0);
   }
