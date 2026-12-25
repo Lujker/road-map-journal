@@ -72,6 +72,8 @@ export function capacityReason(db, job, projects, localOnly = false) {
   return busy ? 'busy' : null;
 }
 
+import { idleAllowed, idleBusy } from './idle-initiative.mjs';
+
 function claim(db, job, nonce, now, ttl, projects, allowQueue) {
   if (nonce===null && !allowQueue) return 'expired';
   db.exec('BEGIN IMMEDIATE');
@@ -86,8 +88,13 @@ function claim(db, job, nonce, now, ttl, projects, allowQueue) {
       if (source?.state==='review')
         db.prepare("UPDATE jobs SET state='revising',nonce=NULL WHERE id=?").run(source.id);
       const localOnly = db.prepare('SELECT local_only FROM direct_jobs WHERE id=?').get(current.id)?.local_only === 1;
-      const reason = capacityReason(db, current, projects, localOnly);
-      state = !reason ? 'starting' : allowQueue && !current.edit && reason === 'busy' ? 'queued' : 'conflict';
+      const idle=localOnly && db.prepare("SELECT 1 FROM sqlite_master WHERE name='local_work'").get()
+        && db.prepare("SELECT id,args FROM local_work WHERE job=? AND delivery='idle' AND owner=?").get(current.id,current.owner);
+      const denied=idle && (idleBusy(db,current.owner,idle.id,!current.edit,now) ||
+        !idleAllowed(db,current.owner,JSON.parse(idle.args)) ||
+        !db.prepare("SELECT 1 FROM local_leases WHERE owner=? AND state='active' AND expires>?").get(current.owner,now+1800000));
+      const reason = denied ? 'conflict' : capacityReason(db, current, projects, localOnly);
+      state = !reason ? 'starting' : !idle && allowQueue && !current.edit && reason === 'busy' ? 'queued' : 'conflict';
       if (state==='conflict' && source?.state==='review') {
         db.exec('ROLLBACK');
         return state;

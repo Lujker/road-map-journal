@@ -7,7 +7,10 @@ import { sensitive, validPath, gitFor, readBase } from './checkout.mjs';
 import { unit } from './units.mjs';
 import { linkLocalPlan } from './assignment.mjs';
 
+import { idleSchema, idleStatus, preference, idleAllowed, discover, collectIdle, digest, idleBusy } from './idle-initiative.mjs';
+
 export function localSchema(db) {
+  idleSchema(db);
   db.exec(`CREATE TABLE IF NOT EXISTS local_work(
     id TEXT PRIMARY KEY, owner TEXT NOT NULL, scope TEXT NOT NULL, args TEXT NOT NULL,
     phase TEXT DEFAULT 'ready', job TEXT UNIQUE, next INTEGER DEFAULT 0, tries INTEGER DEFAULT 0,
@@ -164,11 +167,12 @@ function planGoal(db,config,owner,{project,task,files},key) {
 export function localControl(db,config,owner,args,key) {
   localSchema(db);
   const s=localState(db,owner);
-  if (args.action==='localStatus') return {...s,lastConfirmedAt:s.expires == null ? null : s.expires-7*24*60*60*1000,plans:plans(db,owner,args.ref),
+  if (args.action==='localStatus') return {...s,initiative:idleStatus(db,owner),lastConfirmedAt:s.expires == null ? null : s.expires-7*24*60*60*1000,plans:plans(db,owner,args.ref),
     notice:['reports','expired'].includes(s.reason) ? stopText(s) : undefined,items:db.prepare(
     'SELECT w.phase,w.reason,w.delivery,j.ref,j.state FROM local_work w LEFT JOIN jobs j ON w.job=j.id WHERE w.owner=? ORDER BY w.rowid DESC LIMIT 20').all(owner)};
   if (args.action==='localPause') return pauseLocal(db,owner);
   if (!config.fullAccess || !config.directLaunch || db.prepare('SELECT 1 FROM atlas_stop').get()) throw Error();
+  if (args.action==='localPreference') return preference(db,owner,args);
   if (args.action==='localResume') {
     if (s.state==='active') return s;
     db.prepare("UPDATE local_work SET delivery='uncertain' WHERE owner=? AND delivery='sending' AND next<=?").run(owner,Date.now());
@@ -277,6 +281,8 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
     }
     return;
   }
+  const enabled=options.allowWork===true && config.directLaunch===true;
+  if (enabled) collectIdle(db,config,owner,check,scope);
   const final=advancePlans(db,owner);
   const rows=final?.rows ?? db.prepare(`SELECT w.*,j.state,j.result,j.edit FROM local_work w LEFT JOIN jobs j ON w.job=j.id
     WHERE w.owner=? AND phase='done' AND delivery IS NULL AND NOT EXISTS(SELECT 1 FROM local_steps WHERE work=w.id) ORDER BY w.rowid LIMIT 4`).all(owner);
@@ -286,15 +292,26 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
   const ready=db.prepare("SELECT 1 FROM local_work WHERE owner=? AND phase='ready' AND next<=?").get(owner,Date.now());
   const canGroup=!final && canStart && rows.length<4 && ready &&
     rows.every(row=>JSON.parse(row.args).snapshot && ['review','completed'].includes(row.state));
-  if (rows.length && !canGroup && deliver) {
+  const note=enabled && deliver && !ready ? digest(db,owner,rows.length>0) : null;
+  if ((rows.length || note) && !canGroup && deliver) {
     const id=randomUUID();
-    check(JSON.parse(rows[0].args).project);
+    if (rows.length) check(JSON.parse(rows[0].args).project);
     const report=final ? planReport(final.plan,rows) : ['🌙 Атлас · локальный отчёт',...rows.map(summary),'Без слияния и публикации.'].join('\n\n');
-    const message=[report,expiryWarning(state().expires)].filter(Boolean).join('\n\n');
-    const batch=JSON.stringify(rows.map(r=>r.id));
-    const changed=db.prepare("WITH busy AS MATERIALIZED (SELECT 1 FROM local_work WHERE owner=? AND delivery='sending') UPDATE local_work SET delivery='sending',next=? WHERE owner=? AND delivery IS NULL AND id IN (SELECT value FROM json_each(?)) AND NOT EXISTS(SELECT 1 FROM busy)")
-      .run(owner,Date.now()+120000,owner,batch).changes;
-    if (!changed) return;
+    const message=[rows.length ? report : '',note?.text,expiryWarning(state().expires)].filter(Boolean).join('\n\n');
+    const batch=JSON.stringify([...rows.map(r=>r.id),...note?.ids??[]]);
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const changed=db.prepare("WITH busy AS MATERIALIZED (SELECT 1 FROM local_work WHERE owner=? AND delivery='sending') UPDATE local_work SET delivery='sending',next=? WHERE owner=? AND (delivery IS NULL OR delivery='recorded') AND id IN (SELECT value FROM json_each(?)) AND NOT EXISTS(SELECT 1 FROM busy)")
+        .run(owner,Date.now()+120000,owner,batch).changes;
+      if (changed!==rows.length+(note?.ids.length??0)) {
+        db.exec('ROLLBACK');
+        return;
+      }
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
     try {
       const receipt=await deliver(message);
       s=recordReport(db,owner,s.generation,typeof receipt==='string'?receipt:id);
@@ -310,11 +327,25 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
   // During quiet hours keep a bounded backlog, without counting unsent reports.
   if (!deliver && rows.length>=4) return;
   if (!canStart) return;
-  const item=db.prepare("SELECT * FROM local_work WHERE owner=? AND phase='ready' AND next<=? ORDER BY rowid LIMIT 1").get(owner,Date.now());
-  if (!item) return;
+  const item=db.prepare("SELECT * FROM local_work WHERE owner=? AND phase='ready' AND next<=? ORDER BY CASE WHEN delivery='idle' THEN 1 ELSE 0 END,rowid LIMIT 1").get(owner,Date.now());
+  if (!item) {
+    if (enabled && !db.prepare("SELECT 1 FROM local_work WHERE owner=? AND phase!='done'").get(owner))
+      discover(db,config,owner,check,scope);
+    return;
+  }
   const {snapshot,...args}=JSON.parse(item.args);
   const p=args.project;
+  const idle=item.delivery==='idle';
+  const occupied=()=>db.prepare("SELECT 1 FROM local_work WHERE owner=? AND phase!='done' AND id<>? AND (delivery IS NOT 'idle' OR phase IN ('bound','claim'))").get(owner,item.id);
+  const allowed=()=>enabled && idleAllowed(db,owner,args) && config.reviewedProjects.has(p) && scope(config,p)===item.scope;
+  if (idle && (!enabled || idleBusy(db,owner,item.id,args.mode==='analysis',Date.now()))) return;
+  if (idle && !allowed()) {
+    db.prepare("UPDATE local_work SET phase='done',reason='Изменились настройки или доступ.' WHERE id=? AND phase='ready' AND delivery='idle'").run(item.id);
+    collectIdle(db,config,owner,check,scope);
+    return;
+  }
   const valid=()=>{
+    if (idle && (!allowed() || occupied())) throw Error();
     check(p);
     if (!config.reviewedProjects.has(p) || scope(config,p)!==item.scope) throw Error();
   };
@@ -329,8 +360,9 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
   let expectedRevision=snapshot;
   try { probe=await (options.probe??preflight)(db,config,args,valid,options.budget,snapshot,owner); }
   catch { return defer('Не удалось проверить материалы проекта.'); }
+  if (idle && (occupied() || !allowed() || state().state!=='active')) return;
   valid();
-  if (!probe.ready && probe.reason==='conflict' && item.job==null && item.tries===0 &&
+  if (!idle && !probe.ready && probe.reason==='conflict' && item.job==null && item.tries===0 &&
       !db.prepare('SELECT 1 FROM local_steps WHERE work=?').get(item.id) &&
       args.mode==='develop' && args.agent==='auto' && Array.isArray(args.files) && args.files.length===1 &&
       Array.isArray(args.tests) && args.tests.length===1 &&
@@ -369,6 +401,7 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
   }
   if (expectedRevision && probe.revision!==expectedRevision) return defer('Ветка изменилась. Нужен свежий план.');
   if (probe.warnings?.length) return defer('Нужна сверка зависимостей тестов.');
+  if (idle && idleBusy(db,owner,item.id,args.mode==='analysis',Date.now())) return;
   if (!db.prepare("UPDATE local_work SET phase='claim',next=?,reason='' WHERE id=? AND phase='ready' AND tries=? AND next=?").run(Date.now()+120000,item.id,item.tries,item.next).changes) return;
   try {
     await launch(db,config,owner,args,valid,options.manage??((op,id,guard)=>unit(op,id,guard,true)),options.budget,undefined,item.id,expectedRevision);

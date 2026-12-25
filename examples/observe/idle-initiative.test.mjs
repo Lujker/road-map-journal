@@ -1,0 +1,219 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { execFileSync } from 'node:child_process';
+import { openJobs } from './jobs.mjs';
+import { localControl, localTick } from './local-run.mjs';
+
+function fixture(t) {
+  const root=mkdtempSync(join(tmpdir(),'atlas-idle-'));
+  const db=openJobs(join(root,'state'));
+  const realNow=Date.now;
+  let now=realNow();
+  Date.now=()=>now;
+  t.after(()=>{Date.now=realNow;db.close();rmSync(root,{recursive:true,force:true});});
+  const git=(...args)=>execFileSync('git',args,{cwd:root}).toString().trim();
+  git('init','-q','-b','main');
+  mkdirSync(join(root,'src'));
+  for (const file of ['src/api.mjs','src/api.test.mjs']) writeFileSync(join(root,file),'// fixture');
+  git('add','src/api.mjs','src/api.test.mjs');
+  git('-c','user.name=Test','-c','user.email=test@example.org','commit','-qm','initial');
+  const config={workspace:root,directLaunch:true,fullAccess:true,reviewedProjects:new Set(['atlas']),
+    projects:{atlas:{root,allowDevelop:true,allowEdits:true,trustedMerge:true,trustedBranch:'main'}}};
+  const control=args=>localControl(db,config,'owner',args);
+  let probes=0;
+  const tick=()=>localTick(db,config,'owner',()=>{},null,{allowWork:true,memory:2**31,
+    budget:async()=>true,probe:async()=>{probes++;return {ready:false,reason:'busy'};}});
+  const rows=()=>db.prepare('SELECT * FROM local_work ORDER BY rowid').all();
+  const advance=()=>{now+=30*60*1000;};
+  control({action:'localResume'});
+  return {db,config,control,tick,rows,advance,probes:()=>probes};
+}
+
+async function analysisReady(f) {
+  await f.tick();
+  assert.equal(f.rows().length,0);
+  f.advance();
+  await f.tick();
+  const rows=f.rows();
+  assert.equal(rows.length,1);
+  assert.equal(rows[0].phase,'ready');
+  const args=JSON.parse(rows[0].args);
+  assert.equal(args.mode,'analysis');
+  assert.deepEqual(new Set(args.files),new Set(['src/api.mjs','src/api.test.mjs']));
+  assert.equal(f.probes(),0);
+  return rows[0];
+}
+
+function complete(f, row) {
+  f.db.prepare('INSERT INTO jobs(id,owner,project,updated,state,result) VALUES(?,?,?,?,?,?)')
+    .run('analysis-job','owner','atlas',Date.now(),'completed','FIX: конкретная ошибка');
+  f.db.prepare("UPDATE local_work SET phase='bound',job=? WHERE id=?").run('analysis-job',row.id);
+}
+
+test('idle analysis queues a develop task scoped to the source and its test',async t=>{
+  const f=fixture(t);
+  const row=await analysisReady(f);
+  await f.tick();
+  assert.equal(f.probes(),1);
+  assert.equal(f.rows()[0].phase,'ready');
+  complete(f,row);
+  await f.tick();
+  const develop=f.rows().map(r=>JSON.parse(r.args)).filter(a=>a.mode==='develop');
+  assert.equal(develop.length,1);
+  assert.deepEqual(develop[0].files,['src/api.mjs']);
+  assert.deepEqual(develop[0].tests,['src/api.test.mjs']);
+});
+
+test('ideas preference forbids FIX from becoming development work',async t=>{
+  const f=fixture(t);
+  f.control({action:'localPreference',task:'ideas'});
+  const row=await analysisReady(f);
+  complete(f,row);
+  await f.tick();
+  assert.equal(f.rows().filter(r=>JSON.parse(r.args).mode==='develop').length,0);
+});
+
+test('ignore preference excludes the project from idle initiative',async t=>{
+  const f=fixture(t);
+  f.control({action:'localPreference',task:'ignore',project:'atlas'});
+  await f.tick();
+  f.advance();
+  await f.tick();
+  assert.equal(f.rows().length,0);
+  assert.equal(f.probes(),0);
+});
+
+test('manual request arriving during probe wins; no dispatch',async t=>{
+  const f=fixture(t);
+  const row=await analysisReady(f);
+  let started=false;
+  await localTick(f.db,f.config,'owner',()=>{},null,{allowWork:true,memory:2**31,
+    manage:async()=>{started=true;},budget:async()=>true,probe:async()=>{
+      f.control({action:'localPlan',project:'atlas',task:'manual',files:['src/api.mjs'],tests:['src/api.test.mjs']});
+      return {ready:true,revision:JSON.parse(row.args).snapshot};
+    }});
+  assert.equal(started,false);
+  assert.equal(f.rows().length,2);
+  assert.equal(f.rows()[0].phase,'ready');
+  let seen;
+  await localTick(f.db,f.config,'owner',()=>{},null,{allowWork:true,memory:2**31,
+    probe:async(db,c,args)=>{seen=args.task;return {ready:false,reason:'busy'};}});
+  assert.equal(seen,'manual');
+});
+
+test('empty attempt consumes interval; pause blocks dispatch',async t=>{
+  const f=fixture(t);
+  await f.tick();
+  f.config.reviewedProjects.clear();
+  f.advance(); await f.tick();
+  f.config.reviewedProjects.add('atlas');
+  for(let n=0;n<5;n++){f.advance();await f.tick();}
+  assert.equal(f.rows().length,0);
+  f.advance(); await f.tick();
+  assert.equal(f.rows().length,1);
+  f.control({action:'localPause'});
+  await f.tick();
+  assert.equal(f.probes(),0);
+});
+
+test('real preflight and launch register only local work, independent review, no merge',async t=>{
+  const f=fixture(t);
+  await analysisReady(f);
+  const ids=[];
+  const tick=budget=>localTick(f.db,f.config,'owner',()=>{},null,{allowWork:true,memory:2**31,
+    budget:async()=>budget,manage:async(op,id,guard)=>{guard();assert.equal(op,'start');ids.push(id);return {state:'running'};}});
+  await tick(true);
+  assert.equal(ids.length,1);
+  f.db.prepare("UPDATE jobs SET state='completed',result='FIX: ошибка проверки' WHERE id=?").run(ids[0]);
+  await tick(true);
+  assert.equal(ids.length,2);
+  const rows=f.db.prepare('SELECT * FROM direct_jobs JOIN jobs USING(id) ORDER BY created').all();
+  assert.ok(rows.every(r=>r.local_only===1 && r.merge_allowed===0 && ['terra','glm'].includes(r.agent)));
+  assert.equal(rows[0].edit,null);
+  assert.notEqual(JSON.parse(rows[1].edit).reviewer,rows[1].agent);
+  assert.deepEqual(JSON.parse(rows[1].edit).tests,['src/api.test.mjs']);
+});
+
+test('quota denial prevents idle model start',async t=>{
+  const f=fixture(t);
+  await analysisReady(f);
+  let starts=0;
+  await localTick(f.db,f.config,'owner',()=>{},null,{allowWork:true,memory:2**31,
+    budget:async()=>false,manage:async()=>{starts++;}});
+  assert.equal(starts,0);
+  assert.equal(f.db.prepare('SELECT count(*) n FROM jobs').get().n,0);
+});
+
+test('three attempts in rolling 24h, unchanged pair stays suppressed',async t=>{
+  const f=fixture(t);
+  const row=await analysisReady(f);
+  complete(f,row);
+  f.db.prepare("UPDATE jobs SET result='SKIP'").run();
+  await f.tick();
+  for(let i=0;i<6;i++){for(let j=0;j<6;j++) f.advance(); await f.tick();}
+  assert.equal(f.rows().length,1);
+  assert.equal(f.db.prepare('SELECT count(*) n FROM idle_attempts').get().n,3);
+  assert.equal(f.control({action:'localStatus'}).initiative.history[0].kind,'SKIP');
+});
+
+test('digest delayed, failed delivery is durable and not replayed',async t=>{
+  const f=fixture(t);
+  const row=await analysisReady(f);
+  complete(f,row);
+  f.db.prepare("UPDATE jobs SET result='IDEA: сократить повторные проверки'").run();
+  const messages=[];
+  const run=()=>localTick(f.db,f.config,'owner',()=>{},async msg=>{messages.push(msg);throw Error('lost receipt');},
+    {allowWork:true,memory:0});
+  await run();
+  assert.equal(messages.length,0);
+  for(let i=0;i<12;i++) f.advance();
+  await run();await run();
+  assert.equal(messages.length,1);
+  assert.match(messages[0],/сократить повторные проверки/);
+  assert.equal(f.rows()[0].delivery,'uncertain');
+});
+
+test('fresh manual job delays already queued analysis by another 30 minutes',async t=>{
+  const f=fixture(t);
+  await analysisReady(f);
+  f.db.prepare("INSERT INTO jobs(id,owner,state,updated) VALUES('manual','owner','completed',?)").run(Date.now());
+  await f.tick();
+  assert.equal(f.probes(),0);
+  f.advance();await f.tick();
+  assert.equal(f.probes(),1);
+});
+
+test('withdrawn project stays in history and never starts',async t=>{
+  const f=fixture(t);
+  await analysisReady(f);
+  f.control({action:'localPreference',task:'ignore',project:'atlas'});
+  await f.tick();
+  assert.equal(f.probes(),0);
+  const [entry]=f.control({action:'localStatus'}).initiative.history;
+  assert.equal(entry.kind,'BLOCKED');
+  assert.match(entry.reason,/доступ/);
+});
+
+test('partially claimed digest rolls back before delivery',async t=>{
+  const f=fixture(t);
+  const row=await analysisReady(f);
+  complete(f,row);
+  f.db.prepare("UPDATE jobs SET result='IDEA: идея'").run();
+  await f.tick();
+  f.db.exec(`INSERT INTO local_work(id,owner,scope,args,phase,delivery) VALUES('extra','owner','s','{}','done','recorded');
+    INSERT INTO idle_history(id,owner,project,kind,text,at) VALUES('extra','owner','atlas','IDEA','ещё',1);
+    CREATE TRIGGER partial BEFORE UPDATE OF delivery ON local_work WHEN old.id='extra' AND new.delivery='sending'
+    BEGIN SELECT RAISE(IGNORE); END;`);
+  let calls=0;
+  const run=()=>localTick(f.db,f.config,'owner',()=>{},async()=>{calls++;return 'receipt';},{allowWork:true,memory:0});
+  await run();
+  assert.equal(calls,0);
+  assert.ok(f.rows().every(r=>r.delivery==='recorded'));
+  f.db.exec('DROP TRIGGER partial');
+  await run();await run();
+  assert.equal(calls,1);
+  assert.ok(f.rows().every(r=>r.delivery==='sent'));
+});
