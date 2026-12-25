@@ -412,7 +412,7 @@ function dialog(t) {
     proof(db);
   };
   const recover=(ask,send=async text=>{f.messages.push(text);return 'telegram:7'})=>
-    resumeGoals(db,owner,()=>{},send,new AbortController().signal,{ask,budget:async()=>true});
+    resumeGoals(db,owner,()=>{},send,new AbortController().signal,{ask,budget:async()=>({ready:true})});
   const ack=()=>({state:'completed',text:JSON.stringify({approve:true,reason:'Обновлены one.md и two.md, обе проверки прошли.'})});
   return {...f,ctx,id,key,hooks,advance,recover,ack,settle:e=>settle({...ctx,data:{executionSettled:true},...e}),p};
 }
@@ -487,7 +487,7 @@ test('a session-bound review asks once, then the exact reply resumes the same go
     return {status:'settled',value:await options.onSettled({ok:true,text})};
   }};
   const deliver=async text=>{messages.push(text);return 'telegram:8'};
-  await resumeGoals(db,'owner',()=>{},deliver,new AbortController().signal,{budget:async()=>true,subagent,ask:assert.fail});
+  await resumeGoals(db,'owner',()=>{},deliver,new AbortController().signal,{budget:async()=>({ready:true}),subagent,ask:assert.fail});
   assert.equal(messages.length,1);
   assert.match(messages[0],/репозиториев/);
   const a=discoverProgress(db,'owner')[0];
@@ -512,7 +512,7 @@ test('one broken plan and a deferred quota do not starve other recoveries',async
   const {db,advance,settle,id,messages}=dialog(t);
   await advance();await advance();await advance();settle();
   db.exec("UPDATE local_work SET args='{' WHERE rowid=(SELECT min(rowid) FROM local_work)");
-  for (const run of ['first','second']) {
+  for (const run of ['unverified','quota_reserve','available']) {
     const key=JSON.stringify(['owner','s',run]);
     beginProgress(db,'owner',key,run,undefined,true);
     checklist(db,'owner',key,{criteria:['read'],item:1,outcome:'done',evidence:'read 42 bytes'});
@@ -520,10 +520,13 @@ test('one broken plan and a deferred quota do not starve other recoveries',async
   }
   let calls=0;
   await resumeGoals(db,'owner',()=>{},async text=>{messages.push(text);return 'telegram:7'},new AbortController().signal,{
-    budget:async()=>++calls>1,ask:async()=>({state:'completed',text:JSON.stringify({approve:true,reason:'read 42 bytes'})})});
+    budget:async()=>[{ready:false,reason:'unverified'},{ready:false,reason:'quota_reserve'},{ready:true}][calls++],
+    ask:async()=>({state:'completed',text:JSON.stringify({approve:true,reason:'read 42 bytes'})})});
   assert.equal(db.prepare('SELECT state FROM assignment_runs WHERE assignment=?').get(id).state,'inspect');
   assert.equal(messages.length,1);
-  assert.equal(db.prepare("SELECT attempts FROM assignment_runs WHERE state='waiting'").get().attempts,0);
+  const pending=db.prepare("SELECT attempts,due FROM assignment_runs WHERE state='waiting' ORDER BY due").all();
+  assert.deepEqual(pending.map(r=>r.attempts),[0,0]);
+  assert.ok(pending[0].due<Date.now()+90000 && pending[1].due>Date.now()+3500000);
 });
 test('after a lost wait the verifier sees the full analysis and the actual wait target',async t=>{
   const {db}=fixture(t), key=JSON.stringify(['owner','s','lost']);
@@ -540,7 +543,7 @@ test('after a lost wait the verifier sees the full analysis and the actual wait 
     facts=JSON.parse(prompt.split('\n').at(-1));
     return {state:'completed',text:JSON.stringify({approve:true,reason:'uncertain prevents duplicates'})};
   };
-  await resumeGoals(db,'owner',()=>{},async()=> 'telegram:7',new AbortController().signal,{ask,budget:async()=>true});
+  await resumeGoals(db,'owner',()=>{},async()=> 'telegram:7',new AbortController().signal,{ask,budget:async()=>({ready:true})});
   assert.match(facts.jobs[0].result,/uncertain prevents duplicates/);
   assert.equal(facts.endReturnedWait,true);
   assert.deepEqual(facts.waitRefs,['abcd']);
@@ -552,7 +555,7 @@ test('a positive review cannot substitute evidence for a missing direct step',as
   checklist(db,'owner',key,{criteria:['one','two'],item:1,outcome:'done',evidence:'one.txt: 200 bytes'});
   db.exec("UPDATE assignment_runs SET gateway='previous'");
   const ask=async()=>({state:'completed',text:JSON.stringify({approve:true,reason:'one.txt: 200 bytes'})});
-  await resumeGoals(db,'owner',()=>{},async text=>messages.push(text),new AbortController().signal,{ask,budget:async()=>true});
+  await resumeGoals(db,'owner',()=>{},async text=>messages.push(text),new AbortController().signal,{ask,budget:async()=>({ready:true})});
   assert.equal(messages.length,0);
   assert.equal(discoverProgress(db,'owner')[0].items[1].outcome,'pending');
   checklist(db,'owner',key,{item:2,outcome:'done',evidence:'two.txt: 300 bytes'});
@@ -560,7 +563,7 @@ test('a positive review cannot substitute evidence for a missing direct step',as
   db.exec('UPDATE assignment_runs SET due=0');
   let prompt;
   await resumeGoals(db,'owner',()=>{},async()=> 'telegram:7',new AbortController().signal,{
-    budget:async()=>true,ask:async(_,text)=>{prompt=text;return {state:'completed',text:JSON.stringify({approve:true,reason:'one.txt: 200 bytes, two.txt: 300 bytes'})}}});
+    budget:async()=>({ready:true}),ask:async(_,text)=>{prompt=text;return {state:'completed',text:JSON.stringify({approve:true,reason:'one.txt: 200 bytes, two.txt: 300 bytes'})}}});
   assert.doesNotMatch(prompt,/Сверить исходную цель/);
   assert.match(prompt,/two.txt: 300 bytes/);
   assert.equal(discoverProgress(db,'owner').length,0);
