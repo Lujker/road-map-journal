@@ -100,7 +100,7 @@ function inspect(config, args, parent) {
   return {project,agent,task,files,mode,create,tests,page,sources,reviewer,revision,branch,truncated,edit};
 }
 
-export async function preflight(db,config,args,guard,budget=quota,localSnapshot=undefined) {
+export async function preflight(db,config,args,guard,budget=quota,localSnapshot=undefined,localOwner=undefined) {
   guard();
   if (config.directLaunch!==true || !['terra','glm','auto'].includes(args.agent) || args.ref!==undefined)
     return {ready:false,reason:'subscription_required'};
@@ -120,7 +120,7 @@ export async function preflight(db,config,args,guard,budget=quota,localSnapshot=
     if (!await check(name)) unavailable.push({agent:name,model:models[name],role:name===agent?'worker':'reviewer'});
   }
   const enough=unavailable.length===0;
-  const reason = enough ? capacityReason(db,{project,task,files:JSON.stringify(files),edit,revision},config.projects,Boolean(revision && localSnapshot===revision)) : 'quota';
+  const reason = enough ? capacityReason(db,{project,task,files:JSON.stringify(files),edit,revision,...(localSnapshot===revision ? {owner:localOwner} : {})},config.projects,Boolean(revision && localSnapshot===revision)) : 'quota';
   const warnings = args.tests ? dependencyWarnings(config.projects[project].root,revision,args.tests) : [];
   return {ready:!reason,reason,warnings,unavailable,canQueue:reason==='busy' && !edit,agent,model:models[agent],reviewer,revision,truncated};
 }
