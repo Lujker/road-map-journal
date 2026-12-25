@@ -3,7 +3,7 @@ import { localControl } from './local-run.mjs';
 const localActions=['persistentPlan','localGoal','localResume','localPlan','localPreference','localPause','localAck','localStatus'];
 import { beginProgress, discoverProgress, trackLaunch, checklist, finishGoal, goalSchema, goalHelp } from './assignment.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
-import { registerConsent, binding, approved, current } from './assignment.mjs';
+import { registerConsent, binding, approved, current, recordWait } from './assignment.mjs';
 import { previewLog, recordLog } from './journal.mjs';
 import { publish, requestRollback, updateStatus } from './release.mjs';
 import { createHash } from 'node:crypto';
@@ -324,6 +324,7 @@ export default {
                 } else if (args.action==='end') {
                   if (args.archive===true && (!args.ref || !globalAccess(db,owner) || stopped(db))) throw Error();
                   result=finishGoal(db,owner,key,args.ref,args.archive===true);
+                  if (result.next==='wait') recordWait(db,owner,key,'');
                 } else if (args.action==='checklist') {
                   if (!config.fullAccess || sensitive.test(JSON.stringify(args))) throw Error();
                   result=checklist(db,owner,key,args);
@@ -331,6 +332,7 @@ export default {
                   if (Object.keys(args).length!==1) throw Error();
                   result=discoverProgress(db,owner);
                 } else if (args.action==='wait') {
+                  if (args.ref) recordWait(db,owner,key,args.ref);
                   const plan=/^[0-9a-f]{24}$/.test(args.ref??'');
                   const until=Date.now()+25000;
                   for (;;) {

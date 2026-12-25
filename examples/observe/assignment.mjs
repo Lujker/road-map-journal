@@ -274,6 +274,7 @@ function prepareProgress(db) {
   CREATE TABLE IF NOT EXISTS assignment_local_plans (assignment TEXT NOT NULL, plan TEXT NOT NULL, PRIMARY KEY(assignment,plan));
   CREATE TABLE IF NOT EXISTS assignment_launches (assignment TEXT NOT NULL, fingerprint TEXT NOT NULL, ref TEXT, project TEXT, PRIMARY KEY(assignment,fingerprint));
   CREATE TABLE IF NOT EXISTS assignment_goal_reviews (assignment TEXT PRIMARY KEY, item INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS assignment_waits (assignment TEXT NOT NULL, ref TEXT NOT NULL, PRIMARY KEY(assignment,ref));
   CREATE TABLE IF NOT EXISTS assignment_checklist (
     assignment TEXT NOT NULL, item INTEGER NOT NULL, title TEXT NOT NULL,
     outcome TEXT NOT NULL, evidence TEXT, PRIMARY KEY(assignment,item), UNIQUE(assignment,title)
@@ -411,6 +412,17 @@ export function linkLaunch(db, progress, ref) {
   if (!db.prepare('INSERT OR IGNORE INTO assignment_launches(assignment,fingerprint,ref,project) SELECT ?,?,ref,project FROM jobs WHERE owner=? AND ref=?').run(id,fingerprint,owner,ref).changes) return false;
   db.prepare('INSERT OR IGNORE INTO assignment_jobs SELECT ?,id,ref,project FROM jobs WHERE owner=? AND ref=?').run(id,owner,ref);
   return true;
+}
+
+// An empty ref records end -> wait. A concrete ref records entry into wait, not completion.
+export function recordWait(db,owner,key,ref) {
+  if (!key || typeof ref!=='string') return;
+  prepareProgress(db);
+  db.prepare(`INSERT OR IGNORE INTO assignment_waits
+    SELECT id,? FROM assignment_progress WHERE owner=? AND binding=? AND state='open'
+      AND (?='' OR EXISTS(SELECT 1 FROM assignment_jobs WHERE assignment=id AND ref=?)
+        OR EXISTS(SELECT 1 FROM assignment_local_plans WHERE assignment=id AND plan=?))`)
+    .run(ref,owner,key,ref,ref,ref);
 }
 
 export function ownerQuestion(text) {

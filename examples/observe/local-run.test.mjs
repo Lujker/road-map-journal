@@ -8,7 +8,7 @@ import { openJobs } from './jobs.mjs';
 import { localControl, localTick } from './local-run.mjs';
 import { recordReport, localState } from './local-lease.mjs';
 import { revoke, resumeGoals } from './autonomy.mjs';
-import { request, decide, registerConsent, beginProgress, checklist, finishGoal, discoverProgress } from './assignment.mjs';
+import { request, decide, registerConsent, beginProgress, checklist, finishGoal, discoverProgress, recordWait } from './assignment.mjs';
 
 function fixture(t) {
   const root=mkdtempSync(join(tmpdir(),'atlas-local-'));
@@ -524,6 +524,27 @@ test('one broken plan and a deferred quota do not starve other recoveries',async
   assert.equal(db.prepare('SELECT state FROM assignment_runs WHERE assignment=?').get(id).state,'inspect');
   assert.equal(messages.length,1);
   assert.equal(db.prepare("SELECT attempts FROM assignment_runs WHERE state='waiting'").get().attempts,0);
+});
+test('after a lost wait the verifier sees the full analysis and the actual wait target',async t=>{
+  const {db}=fixture(t), key=JSON.stringify(['owner','s','lost']);
+  const id=beginProgress(db,'owner',key,'Check delivery and duplicates',undefined,true);
+  checklist(db,'owner',key,{criteria:['explain delivery']});
+  db.exec("INSERT INTO jobs(id,ref,owner,project,state,agent) VALUES('job','abcd','owner','demo','running','terra')");
+  db.prepare("INSERT INTO assignment_jobs VALUES(?,'job','abcd','demo')").run(id);
+  assert.equal(finishGoal(db,'owner',key).next,'wait');
+  for (const ref of ['','unrelated','abcd','abcd']) recordWait(db,'owner',key,ref);
+  db.prepare("UPDATE jobs SET state='completed',result=?").run('proof '.repeat(200)+'uncertain prevents duplicates');
+  db.exec("UPDATE assignment_runs SET gateway='previous'");
+  let facts;
+  const ask=async(_,prompt)=>{
+    facts=JSON.parse(prompt.split('\n').at(-1));
+    return {state:'completed',text:JSON.stringify({approve:true,reason:'uncertain prevents duplicates'})};
+  };
+  await resumeGoals(db,'owner',()=>{},async()=> 'telegram:7',new AbortController().signal,{ask,budget:async()=>true});
+  assert.match(facts.jobs[0].result,/uncertain prevents duplicates/);
+  assert.equal(facts.endReturnedWait,true);
+  assert.deepEqual(facts.waitRefs,['abcd']);
+  assert.equal(discoverProgress(db,'owner').length,0);
 });
 test('a positive review cannot substitute evidence for a missing direct step',async t=>{
   const {db,messages}=fixture(t), key=JSON.stringify(['owner','s','lost']);
