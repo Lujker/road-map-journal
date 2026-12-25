@@ -435,7 +435,7 @@ test('two early finals, process loss after wait and duplicate wake produce one v
   await Promise.all([recover(review),recover(review)]);
   await recover(assert.fail);
   assert.equal(checks,1);
-  assert.deepEqual(starts,['start','start']);
+  assert.deepEqual(starts,['start','start'],JSON.stringify(db.prepare('SELECT phase,reason FROM local_work').all()));
   assert.equal(messages.length,1);
   assert.equal(db.prepare('SELECT receipt FROM assignment_runs').get().receipt,'telegram:7');
   assert.equal(discoverProgress(db,'owner').length,0);
@@ -519,14 +519,33 @@ test('one broken plan and a deferred quota do not starve other recoveries',async
     settle({runId:run});
   }
   let calls=0;
-  await resumeGoals(db,'owner',()=>{},async text=>{messages.push(text);return 'telegram:7'},new AbortController().signal,{
+  const recover=()=>resumeGoals(db,'owner',()=>{},async text=>{messages.push(text);return 'telegram:7'},new AbortController().signal,{
     budget:async()=>[{ready:false,reason:'unverified'},{ready:false,reason:'quota_reserve'},{ready:true}][calls++],
     ask:async()=>({state:'completed',text:JSON.stringify({approve:true,reason:'read 42 bytes'})})});
-  assert.equal(db.prepare('SELECT state FROM assignment_runs WHERE assignment=?').get(id).state,'inspect');
-  assert.equal(messages.length,1);
-  const pending=db.prepare("SELECT attempts,due FROM assignment_runs WHERE state='waiting' ORDER BY due").all();
+  await recover(); await recover(); await recover();
+  assert.equal(db.prepare('SELECT state FROM assignment_runs WHERE assignment=?').get(id).state,'sent');
+  assert.equal(discoverProgress(db,'owner',id)[0].attached,false);
+  assert.equal(messages.length,2);
+  assert.equal(messages.filter(m=>m.includes('повреждена запись плана')).length,1);
+  const pending=db.prepare("SELECT attempts,due,delay_reason FROM assignment_runs WHERE state='waiting' ORDER BY due").all();
+  assert.deepEqual(pending.map(r=>r.delay_reason),['unverified','quota_reserve']);
   assert.deepEqual(pending.map(r=>r.attempts),[0,0]);
   assert.ok(pending[0].due<Date.now()+90000 && pending[1].due>Date.now()+3500000);
+});
+test('oversized or sensitive records produce one safe blocker without sending them to a model',async t=>{
+  for (const goal of ['api_key='+'A'.repeat(25),'private'.repeat(6000)]) {
+    const {db,messages}=fixture(t), key=JSON.stringify(['owner','s','lost']);
+    const id=beginProgress(db,'owner',key,goal,undefined,true);
+    db.exec("UPDATE assignment_runs SET gateway='previous'");
+    let probes=0;
+    const recover=()=>resumeGoals(db,'owner',()=>{},async text=>{messages.push(text);return 'telegram:8'},
+      new AbortController().signal,{budget:async()=>{probes++;return {ready:false}}});
+    await Promise.all([recover(),recover()]);
+    assert.equal(probes,0);
+    assert.equal(messages.length,1);
+    assert.doesNotMatch(messages[0],/api_key|private/);
+    assert.equal(discoverProgress(db,'owner',id)[0].attached,false);
+  }
 });
 test('after a lost wait the verifier sees the full analysis and the actual wait target',async t=>{
   const {db}=fixture(t), key=JSON.stringify(['owner','s','lost']);
@@ -568,13 +587,25 @@ test('a positive review cannot substitute evidence for a missing direct step',as
   assert.match(prompt,/two.txt: 300 bytes/);
   assert.equal(discoverProgress(db,'owner').length,0);
 });
+test('a premature negative verdict gets one recheck without replaying work',async t=>{
+  const {db,advance,settle,recover,ack,messages,starts}=dialog(t);
+  await advance();await advance();await advance();settle();
+  await recover(()=>({state:'completed',text:JSON.stringify({approve:false,reason:'Пока выполнен только первый шаг.'})}));
+  assert.equal(messages.length,0);
+  assert.equal(db.prepare('SELECT state FROM assignment_runs').get().state,'waiting');
+  db.exec('UPDATE assignment_runs SET due=0');
+  await recover(ack);
+  assert.equal(messages.length,1);
+  assert.deepEqual(starts,['start','start']);
+  assert.equal(discoverProgress(db,'owner').length,0);
+});
 test('a direct goal cannot request continue, and its final receipt stays tied to the run',t=>{
   const {db,config}=fixture(t), owner='owner', ctx={sessionKey:'s',runId:'direct',channelId:'telegram'};
   const key=JSON.stringify([owner,ctx.sessionKey,ctx.runId]), hooks={};
   registerConsent({on:(n,fn)=>hooks[n]=fn},()=>openJobs(join(config.workspace,'state')));
   beginProgress(db,owner,key,'two files',undefined,true);
   checklist(db,owner,key,{criteria:['one']});
-  for (const q of ['продолжить?', 'Можно продолжать работу?', 'Какой файл? И какую ветку?', 'Should I continue?']) {
+  for (const q of ['продолжить?', 'Можно продолжать работу?', 'Готов первый шаг. Продолжить?', 'Какой файл? И какую ветку?', 'Should I continue?', 'Step completed. Continue?']) {
     checklist(db,owner,key,{item:1,outcome:'blocked',evidence:'Пробовал: один файл; Нужен владелец: '+q});
     assert.equal(finishGoal(db,owner,key).next,'continue');
   }
@@ -592,4 +623,35 @@ test('a direct goal cannot request continue, and its final receipt stays tied to
   assert.equal(db.prepare('SELECT receipt FROM assignment_runs').get().receipt,null);
   hooks.message_sent({success:true,messageId:2,content},telegram);
   assert.equal(db.prepare('SELECT receipt FROM assignment_runs').get().receipt,'telegram:2');
+});
+
+test('lost wait with a blocked dependency preserves independent work without duplicates',async t=>{
+  const {db,plan,steps,tick,proof,config,messages,starts,git}=planFixture(t);
+  const key=JSON.stringify(['owner','session','blocked-run']);
+  beginProgress(db,'owner',key,'Pilot',undefined,true);
+  checklist(db,'owner',key,{criteria:['Pilot']});
+  const p=plan(steps,key);
+  assert.equal(finishGoal(db,'owner',key).next,'wait');
+  await tick({probe:async()=>({ready:false,reason:'conflict'})});
+  db.exec("UPDATE assignment_runs SET gateway='previous'");
+  const other=openJobs(join(config.workspace,'state'));
+  try {
+    const next=()=>localTick(other,config,'owner',()=>{},async m=>messages.push(m),{
+      memory:2**31,probe:async()=>({ready:true,revision:git('rev-parse','HEAD')}),
+      manage:async op=>{starts.push(op);return {state:'running'};},budget:async()=>true});
+    await next(); proof(other); await next(); await next(); await next();
+    const status=localControl(other,config,'owner',{action:'localStatus',ref:p.id}).plans[0];
+    assert.deepEqual(status.steps.map(s=>s.state),['blocked','blocked','reviewed']);
+    assert.equal(other.prepare('SELECT count(*) n FROM local_steps WHERE plan=?').get(p.id).n,3);
+    assert.equal(other.prepare('SELECT count(*) n FROM jobs').get().n,1);
+    assert.equal(messages.length,0);
+    const reason='Какую ветку выбрать для первого шага?';
+    const recover=()=>resumeGoals(other,'owner',()=>{},async text=>{messages.push(text);return 'telegram:1'},
+      new AbortController().signal,{budget:async()=>({ready:true}),
+        ask:async()=>({state:'completed',text:JSON.stringify({approve:false,reason})})});
+    await recover(); await recover();
+    assert.equal(messages.length,1);
+    assert.ok(messages[0].endsWith(reason));
+    assert.equal(discoverProgress(other,'owner')[0].items[0].outcome,'blocked');
+  } finally { other.close(); }
 });

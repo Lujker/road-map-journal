@@ -78,7 +78,7 @@ export function revokeOwner(db,owner) {
   atomic(db,()=>{
     prepare(db);
     prepareProgress(db);
-    db.prepare("UPDATE assignment_progress SET binding=NULL WHERE owner=? AND state='open'").run(owner);
+    detach(db,'owner=?',owner);
     db.prepare("UPDATE assignments SET state='revoked' WHERE state IN ('pending','active') AND json_valid(owner) AND json_extract(owner,'$[0]')=?").run(owner);
   });
 }
@@ -251,8 +251,8 @@ export function registerConsent(api,openJobs,identify,isFull,blocked) {
     withDb(db=>atomic(db,()=>{
       prepareProgress(db);
       const waiting=db.prepare(`SELECT json_extract(binding,'$[2]') run FROM assignment_runs
-        WHERE state IN ('waiting','checking') AND json_extract(binding,'$[1]')=?`);
-      stopRuns(db,[...runIds,...sessions.flatMap(s=>waiting.all(s.sessionKey).map(r=>r.run))]);
+        WHERE (state IN ('waiting','checking') OR (state='active' AND gateway<>?)) AND json_extract(binding,'$[1]')=?`);
+      stopRuns(db,[...runIds,...sessions.flatMap(s=>waiting.all(gateway,s.sessionKey).map(r=>r.run))]);
     }));
   });
   return (key,call,target)=>switches.delete(JSON.stringify([key,call,target]));
@@ -266,7 +266,7 @@ function prepareProgress(db) {
   );
   CREATE TABLE IF NOT EXISTS assignment_runs (
     assignment TEXT PRIMARY KEY, binding TEXT NOT NULL, gateway TEXT NOT NULL,
-    state TEXT NOT NULL, attempts INTEGER DEFAULT 0, due INTEGER DEFAULT 0, receipt TEXT, anchor TEXT, answer TEXT
+    state TEXT NOT NULL, attempts INTEGER DEFAULT 0, due INTEGER DEFAULT 0, receipt TEXT, anchor TEXT, answer TEXT, delay_reason TEXT
   );
   CREATE TABLE IF NOT EXISTS assignment_jobs (
     assignment TEXT NOT NULL, job TEXT NOT NULL, ref TEXT NOT NULL, project TEXT NOT NULL, PRIMARY KEY(assignment,job)
@@ -279,6 +279,14 @@ function prepareProgress(db) {
     assignment TEXT NOT NULL, item INTEGER NOT NULL, title TEXT NOT NULL,
     outcome TEXT NOT NULL, evidence TEXT, PRIMARY KEY(assignment,item), UNIQUE(assignment,title)
   );`);
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('assignment_runs') WHERE name='delay_reason'").get())
+    db.exec('ALTER TABLE assignment_runs ADD COLUMN delay_reason TEXT');
+  if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='events'").get())
+    db.exec(`CREATE TRIGGER IF NOT EXISTS assignment_suppress AFTER INSERT ON events
+      WHEN EXISTS(SELECT 1 FROM assignment_jobs j JOIN assignment_progress a ON a.id=j.assignment
+        JOIN assignment_runs r ON r.assignment=a.id AND r.binding=a.binding
+        WHERE j.job=new.job_id AND a.owner=new.owner AND a.state='open' AND r.state IN ('active','waiting','checking'))
+      BEGIN UPDATE events SET announced=1 WHERE id=new.id; END;`);
 }
 
 // An old process cannot still own the run after the Gateway has restarted.
@@ -288,10 +296,20 @@ export function beginProgress(db, owner, key, goal, id, persistent=false) {
   return atomic(db,()=>{
     const assignment=attach(db,owner,key,goal,id);
     if (persistent) db.prepare(`INSERT INTO assignment_runs(assignment,binding,gateway,state) VALUES(?,?,?,'active')
-      ON CONFLICT(assignment) DO UPDATE SET binding=excluded.binding,gateway=excluded.gateway,state='active',attempts=0,due=0,receipt=NULL,anchor=NULL,answer=NULL
+      ON CONFLICT(assignment) DO UPDATE SET binding=excluded.binding,gateway=excluded.gateway,state='active',attempts=0,due=0,receipt=NULL,anchor=NULL,answer=NULL,delay_reason=NULL
       WHERE binding<>excluded.binding`).run(assignment,key,gateway);
     return assignment;
   });
+}
+
+export function recoveryStatus(db,owner) {
+  prepareProgress(db);
+  return db.prepare(`SELECT r.assignment,r.state,r.receipt,r.answer,r.attempts,r.delay_reason AS delayReason,
+      CASE WHEN r.state='waiting' AND r.due>0 THEN r.due END AS nextCheck
+    FROM assignment_runs r JOIN assignment_progress a ON r.assignment=a.id
+    WHERE a.owner=? AND a.state<>'archived' AND (r.state IN ('uncertain','inspect','sending','sent','complete','question')
+      OR (a.state='open' AND a.binding=r.binding AND r.state IN ('active','waiting','checking')))
+    ORDER BY (a.binding IS NOT NULL AND a.binding=r.binding) DESC,a.created DESC LIMIT 10`).all(owner);
 }
 
 function attach(db, owner, key, goal, id) {
@@ -427,8 +445,8 @@ export function recordWait(db,owner,key,ref) {
 
 export function ownerQuestion(text) {
   return /^[^?]+\?$/.test(text.trim()) &&
-    !/^(?:(?:можно|мне|нужно|стоит|ли|давайте|вы хотите,? чтобы я|могу|я)\s+)*продолж(?:ить|ать|аем|им|ал|ил)(?:\s|[?])/i.test(text.trim()) &&
-    !/^(?:(?:can|shall|should|may|do you want)\s+(?:i|me to)\s+)?continue\b/i.test(text.trim());
+    !/(?:^|[.!:\n]\s*)(?:(?:можно|мне|нужно|стоит|ли|давайте|вы хотите,? чтобы я|могу|я)\s+)*продолж(?:ить|ать|аем|им|ал|ил)(?:\s|[?])/i.test(text.trim()) &&
+    !/(?:^|[.!:\n]\s*)(?:(?:can|shall|should|may|do you want)\s+(?:i|me to)\s+)?continue\b/i.test(text.trim());
 }
 
 export function finishGoal(db, owner, key, ref, archive=false) {
@@ -515,12 +533,25 @@ export function endProgress(db, owner, key) {
   return db.prepare("UPDATE assignment_progress SET state='closed',binding=NULL WHERE owner=? AND binding=? AND state='open'").run(owner,key).changes>0;
 }
 
+function detach(db,where,...params) {
+  const detached=db.prepare(`UPDATE assignment_progress SET binding=NULL WHERE state='open' AND binding IS NOT NULL AND ${where}
+    RETURNING id`).all(...params);
+  if (!detached.length || !db.prepare("SELECT 1 FROM sqlite_master WHERE name='direct_jobs'").get()) return;
+  // A second live assignment may still need the same deduplicated job.
+  db.prepare(`UPDATE jobs SET state='stopped',nonce=NULL,updated=? WHERE state IN ('draft','queued')
+    AND id IN (SELECT j.job FROM assignment_jobs j JOIN direct_jobs d ON d.id=j.job
+      WHERE d.local_only=0 AND j.assignment IN (SELECT value FROM json_each(?)))
+    AND NOT EXISTS (SELECT 1 FROM assignment_jobs j JOIN assignment_progress a ON a.id=j.assignment
+      WHERE j.job=jobs.id AND a.owner=jobs.owner AND a.state='open' AND a.binding IS NOT NULL)`)
+    .run(Date.now(),JSON.stringify(detached.map(a=>a.id)));
+}
+
 export function detachRuns(db, runIds) {
   prepareProgress(db);
-  db.prepare("UPDATE assignment_progress SET binding=NULL WHERE state='open' AND json_valid(binding) AND json_extract(binding,'$[2]') IN (SELECT value FROM json_each(?))").run(JSON.stringify(runIds));
+  detach(db,"json_valid(binding) AND json_extract(binding,'$[2]') IN (SELECT value FROM json_each(?))",JSON.stringify(runIds));
 }
 
 export function detachAll(db) {
   prepareProgress(db);
-  db.prepare("UPDATE assignment_progress SET binding=NULL WHERE state='open'").run();
+  detach(db,'1');
 }

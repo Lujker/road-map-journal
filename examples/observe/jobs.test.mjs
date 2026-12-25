@@ -7,7 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { registerWake, startAssignment, wake } from './rmj.mjs';
 import plugin, { ownerKey } from './index.mjs';
 import { recoverJob, savedWork, command, draft, launch, preflight, resumeQueued, getJob, openJobs, status } from './jobs.mjs';
-import { beginProgress, discoverProgress, trackLaunch } from './assignment.mjs';
+import { beginProgress, discoverProgress, trackLaunch, registerConsent, revokeOwner } from './assignment.mjs';
 
 const task = { project: 'test', agent: 'terra', task: 'Check changes' };
 function fixture(t) {
@@ -642,6 +642,65 @@ test('preflight is read-only and direct analyses wait once, with live revalidati
   await resume();
   assert.equal(state(g),'blocked');
   assert.equal(starts.length,4);
+});
+
+test('a persistent analysis waits for fresh quota and starts once after reopen', async t=>{
+  const {db,cfg,root}=fixture(t), key=JSON.stringify(['owner','s','r']);
+  Object.assign(cfg,{directLaunch:true,fullAccess:true});
+  beginProgress(db,'owner',key,'goal',undefined,true);
+  const starts=[], manage=async(op,id)=>{if(op==='start') starts.push(id);return {state:'running'}};
+  const job=await launch(db,cfg,'owner',task,()=>{},manage,async()=>false,trackLaunch(db,'owner',key,task));
+  assert.equal(job.state,'queued');
+  assert.equal(trackLaunch(db,'owner',key,task).replay,true);
+  const reopened=openJobs(join(root,'.local/state/rmj-atlas'));
+  try {
+    const resume=ok=>resumeQueued(reopened,cfg,'owner',()=>{},manage,async()=>ok);
+    await resume(false);
+    assert.equal(starts.length,0);
+    await Promise.all([resume(true),resume(true)]);
+    assert.deepEqual(starts,[getJob(db,'owner',job.ref).id]);
+  } finally { reopened.close(); }
+});
+
+test('a shared queued analysis stops only when the last assignment stops',async t=>{
+  const {db,cfg,root}=fixture(t), hooks={};
+  Object.assign(cfg,{directLaunch:true,fullAccess:true});
+  registerConsent({on:(name,f)=>hooks[name]=f},()=>openJobs(join(root,'.local/state/rmj-atlas')));
+  const submit=run=>{
+    const key=JSON.stringify(['owner','s',run]);
+    beginProgress(db,'owner',key,'goal',undefined,true);
+    return launch(db,cfg,'owner',task,()=>{},()=>assert.fail('unexpected start'),async()=>false,trackLaunch(db,'owner',key,task));
+  };
+  const first=await submit('first'), second=await submit('second');
+  assert.equal(first.ref,second.ref);
+  hooks.run_stopped({runIds:['first']});
+  assert.equal(getJob(db,'owner',first.ref).state,'queued');
+  hooks.run_stopped({runIds:['second']});
+  assert.equal(getJob(db,'owner',first.ref).state,'stopped');
+});
+
+test('stop or revoke while a queued analysis checks its budget prevents dispatch',async t=>{
+  for (const stop of ['stop','revoke','old-session']) {
+    const {db,cfg,root}=fixture(t),key=JSON.stringify(['owner','s','r']), hooks={};
+    Object.assign(cfg,{directLaunch:true,fullAccess:true});
+    registerConsent({on:(name,f)=>hooks[name]=f},()=>openJobs(join(root,'.local/state/rmj-atlas')));
+    const start=async()=>({state:'running'});
+    for (const name of ['one','two']) await launch(db,cfg,'owner',{...task,task:name},()=>{},start,async()=>true);
+    beginProgress(db,'owner',key,'goal',undefined,true);
+    const job=await launch(db,cfg,'owner',task,()=>{},start,async()=>true,trackLaunch(db,'owner',key,task));
+    assert.equal(job.state,'queued');
+    db.exec("UPDATE jobs SET state='completed' WHERE state='starting'");
+    await resumeQueued(db,cfg,'owner',()=>{},()=>assert.fail('started after stop'),async()=>{
+      if(stop==='stop') hooks.run_stopped({runIds:['r']});
+      else if(stop==='old-session') {
+        db.exec("UPDATE assignment_runs SET gateway='old'");
+        hooks.run_stopped({sessions:[{sessionKey:'s'}]});
+      }
+      else revokeOwner(db,'owner');
+      return true;
+    });
+    assert.equal(getJob(db,'owner',job.ref).state,'stopped');
+  }
 });
 
 test('queued work skips an agent without quota', async t => {

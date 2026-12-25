@@ -6,7 +6,8 @@ import { tmpdir } from 'node:os';
 import * as clock from '../../scripts/roadctl.mjs';
 import { allows } from './rmj.mjs';
 import { openJobs } from './jobs.mjs';
-import { syncEvents, listEvents, ackEvent } from './events.mjs';
+import { syncEvents, listEvents, ackEvent, claimNotice, hasNotice } from './events.mjs';
+import { beginProgress } from './assignment.mjs';
 
 function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), 'rmj-events-'));
@@ -21,6 +22,19 @@ function fixture(t) {
   };
   return { d, add, root, reopen() { d.close(); return d = openJobs(root); } };
 }
+
+test('persistent job transitions stay in the journal without a second message',t=>{
+  const {d,add}=fixture(t), now=Date.now();
+  d.exec("INSERT INTO watches VALUES('me',0)");
+  const id=beginProgress(d,'me',JSON.stringify(['me','s','run']),'goal',undefined,true);
+  add('me','abc','running',now);
+  d.prepare("INSERT INTO assignment_jobs VALUES(?,'abcabcabc','abc','atlas')").run(id);
+  d.exec("UPDATE jobs SET state='review' WHERE ref='abc'");
+  assert.equal(hasNotice(d,'me'),false);
+  assert.equal(listEvents(d,'me')[0].ref,'abc');
+  add('me','xyz','failed',now);
+  assert.deepEqual(claimNotice(d,'me').map(e=>e.ref),['xyz']);
+});
 
 test('only significant states of this owner are recorded, listed newest first without owner or task text', t => {
   const now = Date.now();

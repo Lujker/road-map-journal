@@ -3,7 +3,7 @@ import { localControl } from './local-run.mjs';
 const localActions=['persistentPlan','localGoal','localResume','localPlan','localPreference','localPause','localAck','localStatus'];
 import { beginProgress, discoverProgress, trackLaunch, checklist, finishGoal, goalSchema, goalHelp } from './assignment.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
-import { registerConsent, binding, approved, current, recordWait } from './assignment.mjs';
+import { registerConsent, binding, approved, current, recordWait, recoveryStatus } from './assignment.mjs';
 import { previewLog, recordLog } from './journal.mjs';
 import { publish, requestRollback, updateStatus } from './release.mjs';
 import { createHash } from 'node:crypto';
@@ -56,9 +56,7 @@ const local = () => {
 const refusal = 'Действие отклонено. Проверь канал, номер, срок подтверждения и состояние через /atlas.';
 
 function policy(db,config,owner,project,cfg) {
-  const recovery=db.prepare("SELECT 1 FROM sqlite_master WHERE name='assignment_runs'").get()
-    ? db.prepare(`SELECT r.assignment,r.state,r.receipt,r.answer FROM assignment_runs r JOIN assignment_progress a ON r.assignment=a.id
-        WHERE a.owner=? AND r.state IN ('uncertain','inspect','sending','sent','complete','question') ORDER BY a.created DESC LIMIT 10`).all(owner) : [];
+  const recovery=recoveryStatus(db,owner);
   return { controller, recovery, update:updateStatus(), pushOwner:config.pushOwner, host:hostStatus(db,owner,cfg,true,config), stopped:stopped(db), analysis:{files:4,characters:40000,maxFileBytes:1048576,extraReads:2,parallel:2,queueMinutes:10},
     recentFailures:db.prepare('SELECT code,at FROM launch_failures WHERE owner=? ORDER BY rowid DESC LIMIT 5').all(owner), nextBatchAfter:db.prepare('SELECT until_ms FROM atlas_break WHERE until_ms>?').get(Date.now())?.until_ms, subscriptions:['terra','glm'],
     projects:Object.entries(config.projects).filter(([name])=>!project || project===name)
@@ -217,8 +215,13 @@ export default {
           if (control==='policy' && local().directLaunch===true) {
             const info = policy(db,ownerConfig(db,local(),owner),owner,undefined,api.runtime.config.current());
             const {parallel,queueMinutes,files,characters,extraReads} = info.analysis;
+            const states={active:'в работе',waiting:'ожидание',checking:'идёт сверка',inspect:'требуется проверка',
+              uncertain:'доставка не подтверждена',sending:'отправка'};
+            const delays={quota_reserve:'резерв подписки',unverified:'лимит не подтверждён',retry:'повтор сверки'};
             return {text:['Atlas Control '+version+' · '+(controller.revision?.slice(0,10) ?? 'ревизия неизвестна'),info.host.profile==='RESTRICTED' ? 'Прямой запуск остановлен' : 'Прямой запуск по поручению владельца',
               'Профиль · '+info.host.profile,
+              ...info.recovery.filter(r=>states[r.state]).map(r=>[r.assignment,states[r.state],delays[r.delayReason],
+                r.nextCheck && 'проверка с '+new Date(r.nextCheck).toLocaleString('ru-RU',{timeZone:'Europe/Moscow'})+' МСК'].filter(Boolean).join(' · ')),
               'Подписки · '+info.subscriptions.join(', '),
               'Анализ · до '+parallel+' параллельно · очередь до '+queueMinutes+' мин · до '+files+' файлов · '+characters+' символов · до '+extraReads+' дочитываний',
               ...info.projects.map(p=>p.name+' · '+(p.managed ? 'RMJ' : p.develop ? (p.mergeBranch ? 'develop → '+p.mergeBranch : 'develop') : p.edits ? 'edit' : 'analysis')),

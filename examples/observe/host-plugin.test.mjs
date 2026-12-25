@@ -167,6 +167,16 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.equal((await call(args)).exitCode,0);
       assert.equal((await call({action:'policy'})).projects[0].mergeBranch,'main');
       const db=(await import('./jobs.mjs')).openJobs();
+      const {beginProgress,revokeOwner}=await import('./assignment.mjs');
+      const owner=(await import('./rmj.mjs')).ownerKey(config,'telegram','7');
+      const id=beginProgress(db,owner,JSON.stringify([owner,'s','r']),'private goal',undefined,true);
+      db.prepare("UPDATE assignment_runs SET state='waiting',delay_reason='unverified',due=? WHERE assignment=?").run(Date.now()+60000,id);
+      const policy=await mode('policy');
+      assert.match(policy,/лимит не подтверждён.*МСК/);
+      assert.doesNotMatch(policy,/private goal/);
+      assert.equal((await call({action:'policy'})).recovery[0].assignment,id);
+      revokeOwner(db,owner);
+      assert.doesNotMatch(await mode('policy'),/лимит не подтверждён/);
       db.exec("INSERT INTO jobs(id,ref,project,owner,state,edit) SELECT 'test','abcd123456','demo',owner,'merged','{}' FROM host_pilot");
       db.close();
       assert.equal((await call({action:'wait',ref:'abcd123456'})).state,'merged');

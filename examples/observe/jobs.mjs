@@ -355,6 +355,16 @@ export async function command(db, config, owner, args, guard, manage = unit, bud
       guard();
       db.exec('BEGIN IMMEDIATE');
       try {
+        if (direct && !edit && !paid && config.fullAccess && !config.assignmentKey &&
+            db.prepare("SELECT 1 FROM sqlite_master WHERE name='assignment_runs'").get() &&
+            db.prepare(`UPDATE jobs SET state='queued',nonce=NULL,updated=? WHERE id=? AND owner=? AND ref=? AND nonce=? AND state='draft'
+              AND EXISTS (SELECT 1 FROM assignment_jobs j JOIN assignment_progress a ON a.id=j.assignment
+                JOIN assignment_runs r ON r.assignment=a.id AND r.binding=a.binding JOIN direct_jobs d ON d.id=j.job
+                WHERE j.job=jobs.id AND d.local_only=0 AND a.owner=jobs.owner AND a.state='open' AND r.state='active')`)
+              .run(Date.now(),id,owner,ref,key).changes) {
+          db.exec('COMMIT');
+          return ref+' · Ожидание резерва подписки до '+new Date(job.created+ttl).toISOString();
+        }
         if (!db.prepare("UPDATE jobs SET state='blocked',nonce=NULL,result='Нет подтверждённого резерва подписки или доступа к модели.',updated=? WHERE id=? AND owner=? AND ref=? AND nonce=? AND state='draft'")
           .run(Date.now(), id, owner, ref, key).changes) throw Error();
         if (direct) db.prepare("INSERT INTO local_refusals(job,reason) SELECT id,'quota' FROM direct_jobs WHERE id=? AND local_only=1").run(id);
