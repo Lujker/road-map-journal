@@ -7,6 +7,43 @@ import { execFileSync } from 'node:child_process';
 import { openJobs } from './jobs.mjs';
 import { localControl, localTick } from './local-run.mjs';
 
+test('stale standalone snapshot retries on a confirmed descendant, but a linked plan does not', async t=>{
+  const root=mkdtempSync(join(tmpdir(),'atlas-stale-'));
+  const db=openJobs(join(root,'state'));
+  t.after(()=>{db.close();rmSync(root,{recursive:true,force:true});});
+  const git=(...args)=>execFileSync('git',args,{cwd:root}).toString().trim();
+  git('init','-q','-b','main');
+  writeFileSync(join(root,'one.md'),'one');
+  writeFileSync(join(root,'one.test.mjs'),'import "node:test";');
+  git('add','one.md','one.test.mjs');
+  git('-c','user.name=Test','-c','user.email=test@example.org','commit','-qm','initial');
+  const old=git('rev-parse','HEAD');
+  const config={workspace:root,directLaunch:true,fullAccess:true,reviewedProjects:new Set(['demo']),projects:{demo:{root,allowDevelop:true,allowEdits:true,trustedMerge:true,trustedBranch:'main'}}};
+  localControl(db,config,'owner',{action:'localResume'});
+  const spec={project:'demo',task:'Standalone',files:['one.md'],tests:['one.test.mjs'],mode:'develop',agent:'auto',snapshot:old};
+  db.prepare('INSERT INTO local_work(id,owner,scope,args) VALUES(?,?,?,?)').run('single','owner',JSON.stringify([root,config.projects.demo]),JSON.stringify(spec));
+  localControl(db,config,'owner',{action:'persistentPlan',project:'demo',task:'Linked',steps:[{task:'Linked',acceptance:'Works',files:['one.md'],tests:['one.test.mjs']}]});
+  writeFileSync(join(root,'one.md'),'two');
+  git('add','one.md');
+  git('-c','user.name=Test','-c','user.email=test@example.org','commit','-qm','next');
+  const current=git('rev-parse','HEAD');
+  const calls=[];
+  const starts=[];
+  const tick=()=>localTick(db,config,'owner',()=>{},null,{memory:2**31,budget:async()=>true,
+    probe:async(_db,_config,_args,guard,_budget,snapshot,owner)=>{guard();calls.push([snapshot,owner]);return snapshot===old?{ready:false,reason:'conflict',revision:current}:{ready:true,revision:current,warnings:[]};},
+    manage:async(_op,id,guard)=>{guard?.();starts.push(id);return {state:'running'};}});
+  await tick();
+  assert.deepEqual(calls,[[old,'owner'],[current,'owner']]);
+  assert.equal(starts.length,1);
+  assert.equal(db.prepare('SELECT revision FROM jobs WHERE id=?').get(starts[0]).revision,current);
+  db.prepare("UPDATE jobs SET state='completed' WHERE id=?").run(starts[0]);
+  calls.length=0;
+  await tick();
+  assert.deepEqual(calls,[[old,'owner']]);
+  assert.equal(starts.length,1);
+  assert.equal(db.prepare("SELECT phase FROM local_work WHERE args LIKE '%Linked%'").get().phase,'done');
+});
+
 test('snapshot review permits a separate local candidate and temporary conflict retries', async t=>{
   const root=mkdtempSync(join(tmpdir(),'atlas-overlap-'));
   const db=openJobs(join(root,'state'));

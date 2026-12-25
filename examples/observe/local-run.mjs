@@ -326,9 +326,35 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
   if (scope(config,p)!==item.scope || !config.reviewedProjects.has(p)) return defer('Изменились условия проекта.');
   valid();
   let probe;
+  let expectedRevision=snapshot;
   try { probe=await (options.probe??preflight)(db,config,args,valid,options.budget,snapshot,owner); }
   catch { return defer('Не удалось проверить материалы проекта.'); }
   valid();
+  if (!probe.ready && probe.reason==='conflict' && item.job==null && item.tries===0 &&
+      !db.prepare('SELECT 1 FROM local_steps WHERE work=?').get(item.id) &&
+      args.mode==='develop' && args.agent==='auto' && Array.isArray(args.files) && args.files.length===1 &&
+      Array.isArray(args.tests) && args.tests.length===1 &&
+      (args.create===undefined || Array.isArray(args.create) && args.create.length===0) &&
+      (args.context===undefined || Array.isArray(args.context) && args.context.length===0) &&
+      typeof snapshot==='string' && typeof probe.revision==='string' &&
+      /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(snapshot) &&
+      /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(probe.revision) &&
+      snapshot.length===probe.revision.length && snapshot!==probe.revision) {
+    const revision=probe.revision;
+    try {
+      const settings=config.projects[p];
+      const base=readBase(settings.root,[]);
+      if (base.branch!==settings.trustedBranch || base.revision!==revision) throw Error();
+      gitFor(settings.root)('merge-base','--is-ancestor',snapshot,revision);
+      valid();
+      probe=await (options.probe??preflight)(db,config,args,valid,options.budget,revision,owner);
+      valid();
+      if (!probe.ready || probe.warnings?.length || probe.revision!==revision) throw Error();
+      const current=readBase(settings.root,[]);
+      if (current.branch!==settings.trustedBranch || current.revision!==revision) throw Error();
+      expectedRevision=revision;
+    } catch { return defer('Ветка изменилась. Нужна свежая проверка.'); }
+  }
   if (!probe.ready) {
     const reasons={quota:'Резерв подписки не подтверждён. Повторить проверку лимитов позже.',busy:'Исполнитель занят.',
       conflict:'Есть пересечение с готовыми правками. Сначала сверить кандидаты.'};
@@ -341,11 +367,11 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
       : 'Шаг отложен: временный конфликт сохраняется после повторных проверок.',true,60000);
     return defer(reasons[probe.reason]??'Предварительная проверка отклонила запуск.', ['quota','busy'].includes(probe.reason));
   }
-  if (snapshot && probe.revision!==snapshot) return defer('Ветка изменилась. Нужен свежий план.');
+  if (expectedRevision && probe.revision!==expectedRevision) return defer('Ветка изменилась. Нужен свежий план.');
   if (probe.warnings?.length) return defer('Нужна сверка зависимостей тестов.');
   if (!db.prepare("UPDATE local_work SET phase='claim',next=?,reason='' WHERE id=? AND phase='ready' AND tries=? AND next=?").run(Date.now()+120000,item.id,item.tries,item.next).changes) return;
   try {
-    await launch(db,config,owner,args,valid,options.manage??((op,id,guard)=>unit(op,id,guard,true)),options.budget,undefined,item.id,snapshot);
+    await launch(db,config,owner,args,valid,options.manage??((op,id,guard)=>unit(op,id,guard,true)),options.budget,undefined,item.id,expectedRevision);
   } finally {
     db.prepare("UPDATE local_work SET phase='done',reason='Задание не создано. Проверь существующую работу.' WHERE id=? AND phase='claim'").run(item.id);
   }
