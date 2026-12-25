@@ -6,6 +6,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { claimNotice, hasNotice } from './events.mjs';
 import { openJobs, status } from './jobs.mjs';
+import { restricted, globalAccess } from './host-access.mjs';
 
 export const send = (channel,target,message,signal) => promisify(execFile)(process.execPath, [
   realpathSync(join(homedir(),'.local/bin/openclaw')), 'message','send','--channel',channel,
@@ -23,7 +24,7 @@ export function deliveryId(channel,target,{stdout}) {
   return channel+':'+id;
 }
 
-export async function progressCard(db, owner, deliver) {
+export async function progressCard(db, owner, deliver, guard=() => true) {
   const required = ['assignment_progress','assignment_runs','assignment_checklist','assignment_jobs','jobs'];
   const table = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?");
   if (!required.every(name => table.get(name))) return;
@@ -59,6 +60,7 @@ export async function progressCard(db, owner, deliver) {
     if (!final) details.push(`${Math.max(0,Math.floor((now-a.created)/60000))} мин.`);
     const text = `📋 **Ход поручения**\n${details.join(' · ')}`;
     if (exists && (a.rendered === text || a.attempted === text)) continue;
+    if (!await guard(a.binding)) continue;
     const claimed = exists
       ? db.prepare('UPDATE progress_cards SET busy=1, attempted=? WHERE owner=? AND assignment=? AND busy=0 AND message_id=? AND rendered=? AND attempted=?').run(text,owner,a.id,a.message_id,a.rendered,a.attempted).changes
       : db.prepare("INSERT OR IGNORE INTO progress_cards(owner,assignment,rendered,attempted,busy) VALUES(?,?,'',?,1)").run(owner,a.id,text).changes;
@@ -73,7 +75,7 @@ export async function progressCard(db, owner, deliver) {
   }
 }
 
-export async function notify(current, ownerKey, signal, deliver=send, dir=join(homedir(),'.local/state/rmj-atlas'), allowNotice=() => true) {
+export async function notify(current, ownerKey, signal, deliver=send, dir=join(homedir(),'.local/state/rmj-atlas'), allowNotice=() => true, opts={}) {
   if (signal.aborted || !existsSync(join(dir,'jobs.sqlite'))) return;
   const db = openJobs(dir);
   try {
@@ -83,7 +85,27 @@ export async function notify(current, ownerKey, signal, deliver=send, dir=join(h
       if (!match) continue;
       const [,channel,target] = match;
       const owner = ownerKey(current(),channel,target);
-      if (!owner || !watching.get(owner)) continue;
+      if (!owner) continue;
+      if (channel === 'telegram') {
+        try {
+          await progressCard(db,owner,async (text,id) => {
+            const run=opts.exec ?? promisify(execFile);
+            const args=['message',id ? 'edit' : 'send','--channel',channel,'--target',target];
+            if (id) args.push('--message-id',id);
+            args.push('--message',text);
+            if (!id) args.push('--silent');
+            args.push('--json');
+            const result=await run(process.execPath,[join(homedir(),'.local/bin/openclaw'),...args],{timeout:30000,signal,maxBuffer:65536});
+            return id ?? deliveryId(channel,target,result).slice(channel.length+1);
+          },async binding => {
+            if (!await allowNotice()) return false;
+            return !signal.aborted && ownerKey(current(),channel,target)===owner &&
+              !db.prepare('SELECT 1 FROM atlas_stop').get() && !restricted(db,owner) &&
+              await (opts.access ?? globalAccess)(db,owner,binding);
+          });
+        } catch { /* Progress delivery must not interrupt ordinary notices. */ }
+      }
+      if (!watching.get(owner)) continue;
       for (const job of db.prepare("SELECT * FROM jobs WHERE owner=? AND state IN ('starting','running')").all(owner))
         await status(db,job);
       if (signal.aborted || ownerKey(current(),channel,target) !== owner) continue;

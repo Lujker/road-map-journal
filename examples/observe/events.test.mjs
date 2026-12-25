@@ -55,6 +55,38 @@ test('progress card claims once, edits stages and finalizes once', async t => {
   assert.equal(log.length,3);
 });
 
+test('notify sends and edits Telegram progress without a watch and respects revoked permission', async t => {
+  const {notify}=await import('./notify.mjs');
+  const {ownerKey}=await import('./index.mjs');
+  const cfg={commands:{ownerAllowFrom:['telegram:7']},channels:{telegram:{allowFrom:['7'],dmPolicy:'allowlist',groupPolicy:'disabled'}}};
+  const owner=ownerKey(cfg,'telegram','7');
+  const {d,root}=fixture(t);
+  const binding=JSON.stringify(['me','s','r']);
+  const id=beginProgress(d,owner,binding,'secret',undefined,true);
+  d.exec('UPDATE assignment_progress SET created=0');
+  const calls=[];
+  const exec=async (_file,args,options) => {
+    calls.push({args,options});
+    return {stdout:JSON.stringify({action:'send',channel:'telegram',dryRun:false,messageId:'42',payload:{chatId:7,messageId:42}})};
+  };
+  const opts={access:(_db,o,b)=>o===owner && b===binding,exec};
+  const controller=new AbortController();
+  const tick=allow=>notify(()=>cfg,ownerKey,controller.signal,undefined,root,allow,opts);
+  await tick(()=>false);
+  assert.equal(calls.length,0);
+  await tick(()=>true);
+  assert.deepEqual(calls[0].args.slice(1,3),['message','send']);
+  assert.ok(calls[0].args.includes('--silent'));
+  assert.equal(calls[0].options.signal,controller.signal);
+  d.prepare("UPDATE assignment_runs SET state='waiting' WHERE assignment=?").run(id);
+  await tick(()=>true);
+  assert.deepEqual(calls[1].args.slice(1,3),['message','edit']);
+  assert.equal(calls[1].args[calls[1].args.indexOf('--message-id')+1],'42');
+  d.prepare("UPDATE assignment_runs SET state='checking' WHERE assignment=?").run(id);
+  await tick(async()=>{ cfg.channels.telegram.allowFrom=[]; return true; });
+  assert.equal(calls.length,2);
+});
+
 test('lost progress card send is never repeated', async t => {
   const {progressCard}=await import('./notify.mjs');
   const {d}=fixture(t);
