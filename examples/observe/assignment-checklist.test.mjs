@@ -32,6 +32,64 @@ test('checklist schema, help and validation cover bounds and normalized duplicat
   } finally { db.close(); }
 });
 
+test('linked plans prioritize ordinary work, reset review and validate every blocked item', () => {
+  const setup=()=>{
+    const db=new DatabaseSync(':memory:');
+    db.exec('CREATE TABLE jobs(id TEXT PRIMARY KEY, ref TEXT, project TEXT, owner TEXT, state TEXT); CREATE TABLE local_plans(id TEXT PRIMARY KEY, owner TEXT); CREATE TABLE local_steps(plan TEXT, position INTEGER, work TEXT); CREATE TABLE local_work(id TEXT PRIMARY KEY, owner TEXT, phase TEXT)');
+    beginProgress(db,'owner','key','goal');
+    db.exec("INSERT INTO local_plans VALUES('plan','owner')");
+    linkLocalPlan(db,'owner','key','plan');
+    checklist(db,'owner','key',{criteria:['one'],item:1,outcome:'done',evidence:'verified'});
+    const review=finishGoal(db,'owner','key').item.item;
+    return {db,review};
+  };
+  {
+    const {db,review}=setup();
+    try {
+      checklist(db,'owner','key',{item:review,outcome:'blocked',evidence:'waiting'});
+      const result=finishGoal(db,'owner','key');
+      assert.equal(result.next,'continue');
+      assert.equal(result.item.item,review);
+      assert.match(result.instruction,/Пробовал/);
+    } finally { db.close(); }
+  }
+  {
+    const {db,review}=setup();
+    try {
+      checklist(db,'owner','key',{item:1,outcome:'blocked',evidence:'waiting'});
+      let result=finishGoal(db,'owner','key');
+      assert.equal(result.next,'continue');
+      assert.equal(result.item.item,1);
+      assert.match(result.instruction,/Нужен владелец/);
+      checklist(db,'owner','key',{item:1,outcome:'blocked',evidence:'Пробовал: проверить доступ; Нужен владелец: кто предоставит доступ?'});
+      checklist(db,'owner','key',{item:review,outcome:'blocked',evidence:'waiting'});
+      result=finishGoal(db,'owner','key');
+      assert.equal(result.next,'continue');
+      assert.equal(result.item.item,review);
+      checklist(db,'owner','key',{item:review,outcome:'blocked',evidence:'Пробовал: сверить цель; Нужен владелец: что уточнить?'});
+      assert.deepEqual(finishGoal(db,'owner','key'),{closed:false,next:'blocked'});
+      assert.equal(db.prepare('SELECT binding FROM assignment_progress').get().binding,null);
+    } finally { db.close(); }
+  }
+  {
+    const {db,review}=setup();
+    try {
+      checklist(db,'owner','key',{item:review,outcome:'done',evidence:'reviewed'});
+      checklist(db,'owner','key',{criteria:['two']});
+      let result=finishGoal(db,'owner','key');
+      assert.equal(result.item.title,'two');
+      assert.equal(checklist(db,'owner','key').items.find(item=>item.item===review).outcome,'pending');
+      checklist(db,'owner','key',{item:result.item.item,outcome:'done',evidence:'verified'});
+      checklist(db,'owner','key',{item:review,outcome:'done',evidence:'reviewed again'});
+      checklist(db,'owner','key',{item:1,outcome:'done',evidence:'new evidence'});
+      result=finishGoal(db,'owner','key');
+      assert.equal(result.item.item,review);
+      assert.equal(result.item.outcome,'pending');
+      assert.equal(result.item.evidence,null);
+    } finally { db.close(); }
+  }
+});
+
 test('finish creates a unique review for long collisions and supports 40 criteria plus review', () => {
   const db=new DatabaseSync(':memory:');
   try {

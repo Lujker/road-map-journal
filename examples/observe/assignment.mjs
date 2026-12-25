@@ -9,7 +9,7 @@ export const goalSchema = {
   evidence: { type: 'string', maxLength: 600 }
 };
 
-export const goalHelp = 'After begin ALWAYS use checklist criteria for all owner requirements. Use checklist item, outcome and evidence to record progress; add missing scope to criteria. Call end and follow next: plan, continue, wait or inspect means continue in the same run without reporting. Mark blocked only if nothing actionable remains.';
+export const goalHelp = 'After begin ALWAYS use checklist criteria for all owner requirements. Use checklist item, outcome and evidence to record progress; add missing scope to criteria. Call end and follow next: plan, continue, wait or inspect means continue in the same run. After an interim report, failure or empty patch, continue toward the goal or an owner question without duplicating work. Mark blocked only if nothing actionable remains; for linked plans use evidence "Пробовал: <текст>; Нужен владелец: <вопрос>?".';
 
 function prepare(db) {
   db.exec(`CREATE TABLE IF NOT EXISTS assignments (
@@ -160,7 +160,7 @@ export function registerConsent(api,openJobs,identify,isFull,blocked) {
       if (matches.length!==1) return;
       const owner=matches[0], key=binding(owner,ctx);
       if (blocked(db,owner) || !(isFull(db,owner) || approved(db,key))) return;
-      return {action:'revise',reason:'Поручение ещё открыто.',retry:{instruction:'Продолжи поручение через checklist и end, не запуская дублирующие задачи.',idempotencyKey:'atlas-goal',maxAttempts:1}};
+      return {action:'revise',reason:'Поручение ещё открыто.',retry:{instruction:'Продолжи поручение через checklist и end после промежуточного отчёта, сбоя или пустого патча до достижения цели или вопроса владельцу, не запуская дублирующие задачи.',idempotencyKey:'atlas-goal',maxAttempts:1}};
     });
   });
   api.on?.('run_stopped',({runIds})=>{
@@ -232,13 +232,19 @@ export function checklist(db, owner, key, args={}) {
       const insert=db.prepare("INSERT INTO assignment_checklist VALUES(?,?,?,'pending',NULL)");
       const last=existing.reduce((max,item)=>Math.max(max,item.item),0);
       criteria.forEach((title,index)=>insert.run(id,last+index+1,title));
+      if (review) db.prepare("UPDATE assignment_checklist SET outcome='pending',evidence=NULL WHERE assignment=? AND item=?").run(id,review.item);
     }
     if (args.item!==undefined || args.outcome!==undefined || args.evidence!==undefined) {
       if (!Number.isInteger(args.item) || args.item<1 || args.item>41 || !['done','blocked','pending'].includes(args.outcome) ||
           (args.outcome!=='pending' && (typeof args.evidence!=='string' || !args.evidence.trim())) ||
           (args.evidence!==undefined && (typeof args.evidence!=='string' || Array.from(args.evidence).length>600))) throw new TypeError('invalid outcome');
-      const result=db.prepare('UPDATE assignment_checklist SET outcome=?, evidence=? WHERE assignment=? AND item=?').run(args.outcome,args.evidence ?? null,id,args.item);
-      if (!result.changes) throw Error('item not found');
+      const previous=db.prepare('SELECT outcome,evidence FROM assignment_checklist WHERE assignment=? AND item=?').get(id,args.item);
+      if (!previous) throw Error('item not found');
+      const evidence=args.evidence ?? null;
+      db.prepare('UPDATE assignment_checklist SET outcome=?, evidence=? WHERE assignment=? AND item=?').run(args.outcome,evidence,id,args.item);
+      const review=db.prepare('SELECT item FROM assignment_goal_reviews WHERE assignment=?').get(id);
+      if (review && review.item!==args.item && (previous.outcome!==args.outcome || previous.evidence!==evidence))
+        db.prepare("UPDATE assignment_checklist SET outcome='pending',evidence=NULL WHERE assignment=? AND item=?").run(id,review.item);
     }
     const items=checklistItems(db,id);
     const next=items.some(item=>item.outcome==='pending')?'continue':items.some(item=>item.outcome==='blocked')?'blocked':items.length?'ready':'plan';
@@ -326,6 +332,16 @@ export function finishGoal(db, owner, key, ref) {
       if (progress.jobs.some(job=>job.next==='wait')) return {closed:false,next:'wait'};
       if (progress.plans.length) {
         let review=db.prepare('SELECT item FROM assignment_goal_reviews WHERE assignment=?').get(bound.id);
+        const ordinaryPending=progress.items.find(item=>item.item!==review?.item && item.outcome==='pending');
+        if (ordinaryPending) return {closed:false,next:'continue',item:ordinaryPending};
+        const blockedItems=progress.items.filter(item=>item.outcome==='blocked');
+        if (blockedItems.length) {
+          const invalid=blockedItems.find(item=>!/^Пробовал:\s*\S(?:[\s\S]*?\S)?\s*;\s*Нужен владелец:\s*[^\s?](?:[\s\S]*?[^\s?])?\?\s*$/.test(item.evidence || ''));
+          if (invalid) return {closed:false,next:'continue',item:invalid,instruction:'Укажите evidence: Пробовал: <текст>; Нужен владелец: <вопрос>?'};
+          db.prepare("UPDATE assignment_progress SET binding=NULL WHERE id=? AND owner=? AND binding=? AND state='open'").run(bound.id,owner,key);
+          db.prepare("UPDATE assignments SET state='closed' WHERE owner=? AND state IN ('pending','active')").run(key);
+          return {closed:false,next:'blocked'};
+        }
         if (!review) {
           const number=progress.items.reduce((max,item)=>Math.max(max,item.item),0)+1;
           if (number>41) return {closed:false,next:'inspect'};
