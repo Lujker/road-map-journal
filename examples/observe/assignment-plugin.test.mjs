@@ -3,6 +3,11 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync, readdirSync, copyFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { createRequire } from 'node:module';
+
+test('Gateway can require the complete plugin synchronously',()=>{
+  assert.equal(createRequire(import.meta.url)('./index.mjs').default.id,'atlas-control');
+});
 
 test('plugin discovers and reauthorizes progress after a lost run', () => {
   const dir=mkdtempSync('/tmp/atlas-assignment-plugin-');
