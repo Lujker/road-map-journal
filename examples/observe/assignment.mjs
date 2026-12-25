@@ -163,6 +163,9 @@ export function registerConsent(api,openJobs,identify,isFull,blocked) {
       return {action:'revise',reason:'Поручение ещё открыто.',retry:{instruction:'Продолжи поручение через checklist и end после промежуточного отчёта, сбоя или пустого патча до достижения цели или вопроса владельцу, не запуская дублирующие задачи.',idempotencyKey:'atlas-goal',maxAttempts:3}};
     });
   });
+  // Telegram may omit runId on message_sent. Only correlate a unique recent final.
+  const finals=new Map();
+  const receiptKey=(session,text)=>session+':'+createHash('sha256').update(text).digest('hex');
   api.on?.('reply_payload_sending',(event,ctx)=>{
     const session=ctx.sessionKey??event.sessionKey, run=ctx.runId??event.runId;
     if (!session || !run || event.payload?.isError || event.kind==='tool' || event.payload?.channelData) return;
@@ -172,11 +175,22 @@ export function registerConsent(api,openJobs,identify,isFull,blocked) {
           WHERE a.state='open' AND r.state IN ('active','waiting','checking')
           AND json_extract(r.binding,'$[1]')=? AND json_extract(r.binding,'$[2]')=?`).get(session,run))
         return {cancel:true,reason:'Atlas is still working on this assignment'};
+      if (ctx.channelId==='telegram' && event.kind==='final' && typeof event.payload?.text==='string' && event.payload.text) {
+        const key=receiptKey(session,event.payload.text), previous=finals.get(key);
+        const entry={run:previous && previous.run!==run ? null : run};
+        finals.set(key,entry);
+        setTimeout(()=>{if(finals.get(key)===entry) finals.delete(key)},60000).unref();
+      }
     });
   });
   api.on?.('message_sent',(event,ctx)=>{
-    const session=ctx.sessionKey??event.sessionKey, run=ctx.runId??event.runId;
-    if (!session || !run || !event.messageId || !event.success) return;
+    const session=ctx.sessionKey??event.sessionKey;
+    if (!session) return;
+    const key=ctx.channelId==='telegram' && typeof event.content==='string' && event.content && receiptKey(session,event.content);
+    const run=ctx.runId??event.runId??finals.get(key)?.run;
+    if (!run) return;
+    if (finals.get(key)?.run===run) finals.delete(key);
+    if (!event.messageId || !event.success) return;
     withDb(db=>{
       prepareProgress(db);
       db.prepare(`UPDATE assignment_runs SET state='sent',receipt=? WHERE state IN ('complete','question')
@@ -294,7 +308,10 @@ function attach(db, owner, key, goal, id) {
     if (replies.length===1) id=replies[0].id;
   }
   if (id) {
-    const result=db.prepare("UPDATE assignment_progress SET binding=? WHERE id=? AND owner=? AND state='open' AND goal=? RETURNING id").get(key,id,owner,goal);
+    const result=db.prepare(`UPDATE assignment_progress SET binding=? WHERE id=? AND owner=? AND state='open' AND goal=?
+      AND NOT EXISTS (SELECT 1 FROM assignment_runs r WHERE r.assignment=assignment_progress.id
+        AND r.binding=assignment_progress.binding AND r.gateway=? AND (r.state='active' OR (r.state='checking' AND r.due>?)))
+      RETURNING id`).get(key,id,owner,goal,gateway,Date.now());
     if (!result) throw Error();
     return result.id;
   }
@@ -393,6 +410,12 @@ export function linkLaunch(db, progress, ref) {
   return true;
 }
 
+export function ownerQuestion(text) {
+  return /^[^?]+\?$/.test(text.trim()) &&
+    !/^(?:(?:можно|мне|нужно|стоит|ли|давайте|вы хотите,? чтобы я|могу|я)\s+)*продолж(?:ить|ать|аем|им|ал|ил)(?:\s|[?])/i.test(text.trim()) &&
+    !/^(?:(?:can|shall|should|may|do you want)\s+(?:i|me to)\s+)?continue\b/i.test(text.trim());
+}
+
 export function finishGoal(db, owner, key, ref) {
   return atomic(db,()=>{
     prepare(db);
@@ -427,7 +450,10 @@ export function finishGoal(db, owner, key, ref) {
       if (ordinaryPending) return {closed:false,next:'continue',item:ordinaryPending};
       const blockedItems=progress.items.filter(item=>item.outcome==='blocked');
       if (blockedItems.length) {
-        const invalid=blockedItems.find(item=>/Нужен владелец:\s*(продолж(ать|ить|аем)|continue)\s*\?/i.test(item.evidence) || !/^Пробовал:\s*\S(?:[\s\S]*?\S)?\s*;\s*Нужен владелец:\s*[^\s?](?:[\s\S]*?[^\s?])?\?\s*$/.test(item.evidence || ''));
+        const invalid=blockedItems.find(item=>{
+          const question=/^Пробовал:\s*\S[\s\S]*?;\s*Нужен владелец:\s*([\s\S]+)$/.exec(item.evidence)?.[1];
+          return !question || !ownerQuestion(question);
+        });
         if (invalid) return {closed:false,next:'continue',item:invalid,instruction:'Укажите evidence: Пробовал: <текст>; Нужен владелец: <вопрос>?'};
         db.prepare("UPDATE assignment_runs SET state='question' WHERE assignment=? AND binding=?").run(bound.id,key);
         db.prepare("UPDATE assignment_progress SET binding=NULL WHERE id=? AND owner=? AND binding=? AND state='open'").run(bound.id,owner,key);

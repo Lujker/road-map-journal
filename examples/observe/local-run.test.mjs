@@ -418,7 +418,9 @@ function dialog(t) {
 }
 
 test('two early finals, process loss after wait and duplicate wake produce one verified answer',async t=>{
-  const {db,key,ctx,hooks,advance,recover,ack,starts,messages,p}=dialog(t);
+  const {db,key,ctx,hooks,advance,recover,ack,starts,messages,p,id}=dialog(t);
+  const other=JSON.stringify(['owner',ctx.sessionKey,'other']);
+  assert.throws(()=>beginProgress(db,'owner',other,'Improve one and two locally',id,true));
   for (const stopHookActive of [false,true]) assert.equal(hooks.before_agent_finalize({stopHookActive},ctx).action,'revise');
   assert.equal(hooks.reply_payload_sending({kind:'final'},ctx).cancel,true);
   assert.equal(hooks.reply_payload_sending({kind:'final'},{...ctx,runId:'other'}),undefined);
@@ -503,20 +505,38 @@ test('recovery cannot ask for continue or certify an uncertain launch',async t=>
   assert.equal(messages.length,0);
   assert.equal(discoverProgress(db,'owner')[0].uncertain,1);
 });
+test('a positive review cannot substitute evidence for a missing direct step',async t=>{
+  const {db,messages}=fixture(t), key=JSON.stringify(['owner','s','lost']);
+  beginProgress(db,'owner',key,'Read both files',undefined,true);
+  checklist(db,'owner',key,{criteria:['one','two'],item:1,outcome:'done',evidence:'one.txt: 200 bytes'});
+  db.exec("UPDATE assignment_runs SET gateway='previous'");
+  const ask=async()=>({state:'completed',text:JSON.stringify({approve:true,reason:'one.txt: 200 bytes'})});
+  await resumeGoals(db,'owner',()=>{},async text=>messages.push(text),new AbortController().signal,{ask,budget:async()=>true});
+  assert.equal(messages.length,0);
+  assert.equal(discoverProgress(db,'owner')[0].items[1].outcome,'pending');
+});
 test('a direct goal cannot request continue, and its final receipt stays tied to the run',t=>{
   const {db,config}=fixture(t), owner='owner', ctx={sessionKey:'s',runId:'direct',channelId:'telegram'};
   const key=JSON.stringify([owner,ctx.sessionKey,ctx.runId]), hooks={};
   registerConsent({on:(n,fn)=>hooks[n]=fn},()=>openJobs(join(config.workspace,'state')));
   beginProgress(db,owner,key,'two files',undefined,true);
-  checklist(db,owner,key,{criteria:['one'],item:1,outcome:'blocked',evidence:'Пробовал: один файл; Нужен владелец: продолжить?'});
-  assert.equal(finishGoal(db,owner,key).next,'continue');
+  checklist(db,owner,key,{criteria:['one']});
+  for (const q of ['продолжить?', 'Можно продолжать работу?', 'Какой файл? И какую ветку?', 'Should I continue?']) {
+    checklist(db,owner,key,{item:1,outcome:'blocked',evidence:'Пробовал: один файл; Нужен владелец: '+q});
+    assert.equal(finishGoal(db,owner,key).next,'continue');
+  }
   checklist(db,owner,key,{item:1,outcome:'done',evidence:'one.txt saved'});
   const review=finishGoal(db,owner,key);
   assert.match(review.item.title,/two files/);
   checklist(db,owner,key,{item:review.item.item,outcome:'done',evidence:'one.txt and two.txt checked'});
   assert.equal(finishGoal(db,owner,key).closed,true);
-  assert.equal(hooks.reply_payload_sending({kind:'final'},ctx),undefined);
+  const content='Результат 42';
+  assert.equal(hooks.reply_payload_sending({kind:'final',payload:{text:content}},ctx),undefined);
   hooks.message_sent({success:true,messageId:1},{...ctx,runId:'unrelated'});
-  hooks.message_sent({success:true,messageId:2},ctx);
+  const telegram={sessionKey:ctx.sessionKey,channelId:'telegram'};
+  hooks.message_sent({success:true,messageId:1,content:'другая задача'},telegram);
+  hooks.message_sent({success:true,messageId:1,content},{...telegram,sessionKey:'other'});
+  assert.equal(db.prepare('SELECT receipt FROM assignment_runs').get().receipt,null);
+  hooks.message_sent({success:true,messageId:2,content},telegram);
   assert.equal(db.prepare('SELECT receipt FROM assignment_runs').get().receipt,'telegram:2');
 });
