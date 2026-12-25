@@ -17,7 +17,7 @@ function fixture(t) {
   t.after(() => { db.close(); rmSync(root, { recursive: true, force: true }); });
   const run = (args, manage, budget = async () => true, guard = () => {}) =>
     command(db, cfg, 'owner', args, guard, manage, budget);
-  const prepare = (args = task) => draft(db, cfg, 'owner', args).ref;
+  const prepare = async (args = task) => (await draft(db, cfg, 'owner', args)).ref;
   const confirm = async ref => (await run('show ' + ref)).split('/atlas ').at(-1);
   return { root, cfg, db, run, prepare, confirm };
 }
@@ -37,21 +37,21 @@ test('only allowlisted owners in supported channels can prepare or approve', asy
 
 test('only one live launch, nonce rotation, channel isolation, owner revocation, quota and expiry', async t => {
   const { db, cfg, prepare, run, confirm } = fixture(t);
-  const ref = prepare();
+  const ref = await prepare();
   let calls = 0;
   const start = async action => { if (action === 'start') calls++; return { state: 'running' }; };
   const old = await confirm(ref), code = await confirm(ref);
   await assert.rejects(run(old, start));
   await assert.rejects(command(db, cfg, 'elsewhere', code, () => {}, start, async () => true));
   await assert.rejects(run(code, start, async () => true, () => { throw Error(); }));
-  const blocked = prepare();
+  const blocked = await prepare();
   assert.match(await run(await confirm(blocked), start, async () => false), /30%/);
   assert.match(await run('handoff ' + blocked + ' glm', async () => ({ state: 'absent' })), /glm-5.3-flash/);
   assert.equal(calls, 0);
   await Promise.allSettled([run(code, start), run(code, start)]);
   assert.equal(calls, 1);
   await assert.rejects(run(code, start));
-  const second = await confirm(prepare());
+  const second = await confirm(await prepare());
   assert.match(await run(second, start), /отклонён/);
   db.exec("UPDATE jobs SET created=1 WHERE state='draft'");
   await assert.rejects(run(second, start));
@@ -66,10 +66,10 @@ test('only committed allowlisted files at the reviewed revision', async t => {
   git('add','note.md');
   git('commit','-qm','fixture');
   for (const files of [['../note.md'],['.env'],['missing.md'],['.git/config']])
-    assert.throws(() => prepare({ ...task, files }));
-  assert.throws(() => prepare({ ...task, agent: 'dsh' }));
-  assert.throws(() => prepare({ ...task, project: '__proto__' }));
-  const code = await confirm(prepare({ ...task, files: ['note.md'] }));
+    await assert.rejects(prepare({ ...task, files }));
+  await assert.rejects(prepare({ ...task, agent: 'dsh' }));
+  await assert.rejects(prepare({ ...task, project: '__proto__' }));
+  const code = await confirm(await prepare({ ...task, files: ['note.md'] }));
   git('commit','--allow-empty','-qm','another');
   let launched = false;
   await assert.rejects(run(code, async () => { launched = true; }));
@@ -78,7 +78,7 @@ test('only committed allowlisted files at the reviewed revision', async t => {
 
 test('stale active record reconciles without restart, handoff requires a fresh owner decision and preserves partial text', async t => {
   const { db, run, prepare, confirm } = fixture(t);
-  const ref = prepare();
+  const ref = await prepare();
   const absent = async action => { assert.equal(action, 'status'); return { state: 'absent' }; };
   await run(await confirm(ref), async () => ({ state: 'running' }));
   await assert.rejects(run('handoff ' + ref + ' glm', absent));
@@ -104,7 +104,7 @@ test('isolated worker uses only approved inputs and reports quota exhaustion', {
     console.log(JSON.stringify({type:'turn.failed',error:{message:'429'}}));
     process.exitCode=1;
   `, { mode: 0o700 });
-  const ref = prepare();
+  const ref = await prepare();
   await run(await confirm(ref), async (action, id) => {
     assert.equal(action, 'start');
     execFileSync(process.execPath, [join(root, 'worker.mjs'), id], { env: { HOME: root, PRIVATE: 'private' }, timeout: 10000 });
@@ -126,7 +126,7 @@ function editingFixture(t) {
   cfg.projects.test.allowEdits = true;
   const request = { ...task, mode: 'edit', files: ['note.md'], create: ['new.md'] };
   async function propose(after = 'after') {
-    const ref = prepare(request);
+    const ref = await prepare(request);
     const code = await confirm(ref);
     const answer = JSON.stringify({ summary: 'updated', edits: [
       { file: 'note.md', before: 'before', after },
@@ -172,8 +172,8 @@ test('reviewing a change does not write, and only its owner can apply the curren
 
 test('rejects dirty targets, changed proposal contents, expired approvals and disabled roots', async t => {
   const { db, root, cfg, run, prepare, request, propose } = editingFixture(t);
-  assert.throws(() => prepare({ ...request, mode:'analysis' }));
-  assert.throws(() => prepare({ ...request, files:[], create:[] }));
+  await assert.rejects(prepare({ ...request, mode:'analysis' }));
+  await assert.rejects(prepare({ ...request, files:[], create:[] }));
   const ref = await propose("original change");
   const code = async () => lastCommand(await run('diff ' + ref));
   const expired = await code();
@@ -184,7 +184,7 @@ test('rejects dirty targets, changed proposal contents, expired approvals and di
   assert.match(await run(tampered), /заблокирована/);
   const disabled = await code();
   cfg.projects.test.allowEdits = false;
-  assert.throws(() => prepare(request));
+  await assert.rejects(prepare(request));
   assert.match(await run(disabled), /заблокирована/);
   cfg.projects.test.allowEdits = true;
   const stale = await code();
@@ -226,12 +226,12 @@ test('development needs explicit opt-in, valid tests and both quotas, including 
   const { cfg, request, prepare, run, confirm } = development(t);
   const project = cfg.projects.test;
   project.allowDevelop = false;
-  assert.throws(() => prepare(request));
+  await assert.rejects(prepare(request));
   project.allowDevelop = true;
   for (const tests of [undefined, [], ['note.md'], ['missing.test.js'], ['note.test.mjs','note.test.mjs'], ['../x.test.js']])
-    assert.throws(() => prepare({ ...request, tests }));
-  assert.throws(() => prepare({ ...request, mode: 'edit' }));
-  const ref = prepare(request);
+    await assert.rejects(prepare({ ...request, tests }));
+  await assert.rejects(prepare({ ...request, mode: 'edit' }));
+  const ref = await prepare(request);
   const seen = [];
   assert.match(await run(await confirm(ref), () => assert.fail(), async a => { seen.push(a); return a === 'terra'; }), /обе подписки/);
   assert.deepEqual(seen, ['terra', 'glm']);
@@ -245,7 +245,7 @@ test('worktree, real test, other reviewer, owner diff, single local merge and no
   const { work } = await import('./worker.mjs');
   const { root, db, cfg, request, prepare, run, confirm, git } = development(t);
   const before = git('rev-parse', 'HEAD').toString();
-  const ref = prepare(request), seen = [];
+  const ref = await prepare(request), seen = [];
   const answer = JSON.stringify({ summary: 'ready', edits: [
     { file:'note.md', before:'before', after:'after' }, { file:'new.md', before:'', after:'created' },
   ] });
@@ -280,7 +280,7 @@ test('failed check, stale quota, negative or malformed review never offer merge'
   const { work } = await import('./worker.mjs');
   const { db, cfg, request, prepare, run, confirm, git } = development(t);
   for (const fail of ['check','quota','review','malformed']) {
-    const ref = prepare(request), seen = [];
+    const ref = await prepare(request), seen = [];
     await run(await confirm(ref), async (_, id) => {
       await work(db, id, cfg.projects, async agent => {
         seen.push(agent);
@@ -302,11 +302,11 @@ test('failed check, stale quota, negative or malformed review never offer merge'
 
 test('DSH is opt-in and paid even on handoff, Pro never replaces Flash implicitly', async t => {
   const { cfg, run, prepare, confirm } = fixture(t);
-  assert.throws(() => prepare({...task, agent:'dsh'}));
+  await assert.rejects(prepare({...task, agent:'dsh'}));
   cfg.allowDsh = true;
-  const ref = prepare({...task, agent:'dsh'});
+  const ref = await prepare({...task, agent:'dsh'});
   assert.match(await run('show '+ref), /deepseek-flash.*Платный API DeepSeek/s);
-  assert.match(await run('show '+prepare({...task,agent:'dsh-pro'})), /deepseek-v4-pro.*Платный API/s);
+  assert.match(await run('show '+await prepare({...task,agent:'dsh-pro'})), /deepseek-v4-pro.*Платный API/s);
   const nonce = await confirm(ref);
   cfg.allowDsh = false;
   await assert.rejects(run(nonce, () => assert.fail()));
@@ -315,7 +315,7 @@ test('DSH is opt-in and paid even on handoff, Pro never replaces Flash implicitl
 test('sibling commit requires new owner launch, reruns tests and review only on unchanged inputs', {skip:skipChecks}, async t => {
   const { work } = await import('./worker.mjs');
   const { cfg, db, run, prepare, confirm, git, request } = development(t);
-  const ref = prepare(request), seen = [];
+  const ref = await prepare(request), seen = [];
   const start = async (_, id) => {
     await work(db, id, cfg.projects, async a => {
       seen.push(a);
@@ -342,8 +342,8 @@ test('search and read authorized context, repair a failed candidate, retest and 
   writeFileSync(join(root,'reference.md'),'expected: after\n');
   git('add','reference.md');
   git('commit','-qm','context');
-  assert.throws(() => prepare({...request, context:['.env']}));
-  const ref = prepare({...request, context:['reference.md']});
+  await assert.rejects(prepare({...request, context:['.env']}));
+  const ref = await prepare({...request, context:['reference.md']});
   const outputs = [{action:'search',query:'expected'}, {action:'read',file:'reference.md'},
     ...['wrong','after'].map(after => ({summary:after, edits:[
       {file:'note.md',before:'before',after}, {file:'new.md',before:'',after}
@@ -373,7 +373,7 @@ test('two developers run in distinct worktrees, conflicting third job stays a dr
   writeFileSync(join(root,'other.md'),'before\n');
   git('add','other.md');
   git('commit','-qm','second target');
-  const refs = ['note.md','other.md','note.md'].map(f=>prepare({...request,files:[f],create:[]}));
+  const refs = await Promise.all(['note.md','other.md','note.md'].map(f=>prepare({...request,files:[f],create:[]})));
   const codes = await Promise.all(refs.map(confirm));
   const pending = [], holds = [];
   const manage = async (action,id) => {
@@ -401,7 +401,7 @@ test('two developers run in distinct worktrees, conflicting third job stays a dr
 test('blocked review preserves a valid proposal for one freshly authorized handoff', {skip:skipChecks}, async t => {
   const { work } = await import('./worker.mjs');
   const { db,cfg,run,prepare,confirm,request } = development(t);
-  const ref = prepare(request);
+  const ref = await prepare(request);
   const answer = JSON.stringify({summary:'private-first-try',edits:[
     {file:'note.md',before:'before',after:'after'},{file:'new.md',before:'',after:'created'}]});
   await run(await confirm(ref),async (_,id) => {
@@ -434,11 +434,11 @@ test('blocked review preserves a valid proposal for one freshly authorized hando
 
 test('managed development refuses legacy drafts, stale confirmations and uncertain writers', async t => {
   const { cfg, db, run, prepare, confirm, request, propose } = editingFixture(t);
-  const old = await confirm(prepare(request));
+  const old = await confirm(await prepare(request));
   const pending = await propose();
   cfg.projects.test.rmjProfile = 'worker';
   const id = 'a-' + '1'.repeat(32);
-  assert.throws(() => prepare(request));
+  await assert.rejects(prepare(request));
   await assert.rejects(run(old));
   let calls = 0;
   const launch = async (_, project, args) => {
@@ -455,7 +455,7 @@ test('managed development refuses legacy drafts, stale confirmations and uncerta
   assert.equal(calls, 0);
   assert.match(await start(), /r-abc/);
   assert.equal(calls, 1);
-  assert.doesNotThrow(() => prepare());
+  await assert.doesNotReject(prepare());
 });
 
 test('one selected wake source per project, no retry after failure or overlapping tick', async () => {
@@ -531,7 +531,7 @@ test('Atlas restricts background checks by role and level, independently of deli
 
 test('owner launch starts only fresh subscription work and retains quota and live checks', async t => {
   const { db, cfg, prepare } = fixture(t);
-  const ref = prepare();
+  const ref = await prepare();
   const starts = [];
   const run = (args = task, budget = async () => true, guard = () => {}) =>
     launch(db, cfg, 'owner', args, guard, async (action, id) => {
@@ -737,7 +737,7 @@ test('queued analysis survives reopen but a changed HEAD or revoked grant preven
 });
 
 test('wait checks the local row between service probes and respects stop and revocation',async t=>{
-  const {db,prepare}=fixture(t), ref=prepare();
+  const {db,prepare}=fixture(t), ref=await prepare();
   db.exec("UPDATE jobs SET state='running'");
   const start=Date.now();
   t.mock.timers.enable({apis:['Date'],now:start});
@@ -769,6 +769,19 @@ test('Git validation yields to the event loop, holds no write lock and rechecks 
   live=false;
   await assert.rejects(pending,/revoked/);
   assert.equal(db.prepare('SELECT count(*) AS n FROM jobs').get().n,0);
+});
+
+test('prepare yields for analysis and development, rechecks access and preserves diagnostics',async t=>{
+  const {db,cfg,request}=development(t);
+  for (const args of [{...task,files:['note.md']},request]) {
+    let live=true;
+    const pending=draft(db,cfg,'owner',args,null,()=>{if (!live) throw Error('revoked');});
+    await new Promise(resolve=>setImmediate(resolve));
+    live=false;
+    await assert.rejects(pending,/revoked/);
+  }
+  assert.equal(db.prepare('SELECT count(*) AS n FROM jobs').get().n,0);
+  await assert.rejects(draft(db,cfg,'owner',{...task,files:['missing.md']}),{code:'ATLAS_CONTEXT_FILE'});
 });
 
 test('owner access and saved proposal recheck stay scoped and single-use', {skip:skipChecks}, async t=>{
@@ -828,13 +841,13 @@ test('owner access and saved proposal recheck stay scoped and single-use', {skip
   await assert.rejects(run('recheck'));
 });
 
-test('draft cleanup keeps pending decisions and uncertain writes', t=>{
+test('draft cleanup keeps pending decisions and uncertain writes', async t=>{
   const {db,prepare}=fixture(t);
   for (const state of ['review','applying','verify','completed']) {
-    const ref=prepare();
+    const ref=await prepare();
     db.prepare('UPDATE jobs SET state=?,updated=0 WHERE ref=?').run(state,ref);
   }
-  prepare();
+  await prepare();
   assert.deepEqual(db.prepare('SELECT state FROM jobs WHERE updated=0 ORDER BY state').all().map(row=>row.state),['applying','review','verify']);
 });
 

@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { Worker, parentPort, workerData } from 'node:worker_threads';
+import { context } from './analysis-context.mjs';
 import { uptime } from 'node:os';
 import { readBase, renderDiff, applyChanges } from './checkout.mjs';
 import { cleanText, parseEdits } from './edits.mjs';
@@ -35,18 +36,34 @@ export function editBase(project, files, create, expected, tests = expected?.tes
 
 // Keep the synchronous Git snapshot checks off the Gateway event loop.
 // Only the read phase moves to a thread. Authorization and writes stay with the caller.
-if (parentPort && workerData?.atlasEditBase) {
-  parentPort.postMessage(editBase(...workerData.atlasEditBase));
+if (parentPort && workerData?.atlasRead) {
+  const {atlasRead,args}=workerData;
+  if (atlasRead==='edit') parentPort.postMessage(editBase(...args));
+  if (atlasRead==='analysis') {
+    const {revision,truncated}=context(...args);
+    parentPort.postMessage({revision,truncated});
+  }
 }
 
-export function readEditBase(...args) {
+function readSnapshot(atlasRead,args) {
   return new Promise((resolve,reject) => {
-    const worker = new Worker(new URL(import.meta.url), {workerData:{atlasEditBase:args}, execArgv:[]});
-    worker.once('message',resolve);
-    worker.once('error',reject);
-    worker.once('exit',()=>reject(Error('Missing edit snapshot')));
+    const worker = new Worker(new URL(import.meta.url), {workerData:{atlasRead,args}, execArgv:[]});
+    const missing = () => reject(Error('Missing Git snapshot'));
+    worker.once('exit',missing);
+    worker.once('message',value=>{ worker.off('exit',missing); resolve(value); });
+    worker.once('error',error=>{
+      worker.off('exit',missing);
+      // Node serializes Error.message across threads, but can omit custom fields.
+      if (/^ATLAS_CONTEXT_[A-Z]+$/.test(error.message)) error.code=error.message;
+      reject(error);
+    });
   });
 }
+
+export const readEditBase = (...args) => readSnapshot('edit',args);
+export const readAnalysis = (root,files,expected,task) => Array.isArray(files) && !files.length
+  ? context(root,files,expected,task)
+  : readSnapshot('analysis',[root,files,expected,task]);
 
 // Rebuild the proposed files from the exact committed inputs. No caller-supplied patch or path reaches Git.
 export function proposal(project, job, edit) {

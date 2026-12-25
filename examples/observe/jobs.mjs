@@ -7,13 +7,12 @@ import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
 import { homedir, uptime } from 'node:os';
 import { join } from 'node:path';
-import { context } from './analysis-context.mjs';
-export { context };
+export { context } from './analysis-context.mjs';
 import { unit } from './units.mjs';
 import { observeLimits } from './limits.mjs';
 import { parseEdits } from './edits.mjs';
 import { renderDiff, sensitive, validPath, unchangedInputs } from './checkout.mjs';
-import { editBase, readEditBase, reviewCommand } from './review.mjs';
+import { readAnalysis, readEditBase, reviewCommand } from './review.mjs';
 import { deepseekModels } from './dsh.mjs';
 import { deepseekKey } from './deepseek.mjs';
 import { elapsed, usageSchema, formatReport, usageReport } from './accounting.mjs';
@@ -75,7 +74,7 @@ export const getJob = (db, owner, ref) => db.prepare('SELECT * FROM jobs WHERE o
 
 function reject(code) { throw Object.assign(Error(code),{code}); }
 
-function inspect(config, args, parent, read = editBase) {
+async function inspect(config, args, parent, snapshot) {
   const { project, agent, task, files = [], mode = 'analysis', create = [], tests, page, context: sources = [] } = args;
   if (!Object.hasOwn(config.projects, project) || !Object.hasOwn(models, agent) ||
       ![project, agent, task].every(clean) || !task.trim() || task.length > 1000 ||
@@ -89,17 +88,16 @@ function inspect(config, args, parent, read = editBase) {
   const settings = config.projects[project];
   const previous = parent?.edit ? { ...JSON.parse(parent.edit), revision: parent.revision } : undefined;
   const reviewer = tests ? other(agent) : undefined;
-  function describe({ revision, branch, truncated }) {
-    const edit = mode !== 'analysis' ? JSON.stringify({ root: settings.root, branch, create, tests, reviewer, context: sources,
-      page, resume: previous?.candidate ?? previous?.resume }) : null;
-    return {project,agent,task,files,mode,create,tests,page,sources,reviewer,revision,branch,truncated,edit};
+  let base=snapshot;
+  if (mode === 'analysis') base=await readAnalysis(settings.root,files,parent?.revision,task);
+  else if (!base) {
+    try { base=await readEditBase(settings,files,create,previous,tests,sources); }
+    catch { reject('ATLAS_EDIT_SCOPE'); }
   }
-  if (mode === 'analysis') return describe(context(settings.root,files,parent?.revision,task));
-  const invalid = () => reject('ATLAS_EDIT_SCOPE');
-  try {
-    const base = read(settings,files,create,previous,tests,sources);
-    return base instanceof Promise ? base.then(describe,invalid) : describe(base);
-  } catch { invalid(); }
+  const {revision,branch,truncated}=base;
+  const edit = mode !== 'analysis' ? JSON.stringify({ root: settings.root, branch, create, tests, reviewer, context: sources,
+    page, resume: previous?.candidate ?? previous?.resume }) : null;
+  return {project,agent,task,files,mode,create,tests,page,sources,reviewer,revision,branch,truncated,edit};
 }
 
 export async function preflight(db,config,args,guard,budget=quota,localSnapshot=undefined,localOwner=undefined) {
@@ -116,7 +114,7 @@ export async function preflight(db,config,args,guard,budget=quota,localSnapshot=
     return available.get(agent)===true;
   };
   const selected = await selectAgent(args,guard,check);
-  const {project,agent,task,files,edit,revision,truncated,reviewer} = await inspect(config,selected,null,readEditBase);
+  const {project,agent,task,files,edit,revision,truncated,reviewer} = await inspect(config,selected);
   guard();
   const unavailable=[];
   for (const name of [agent,reviewer].filter(Boolean)) {
@@ -128,8 +126,15 @@ export async function preflight(db,config,args,guard,budget=quota,localSnapshot=
   return {ready:!reason,reason,warnings,unavailable,canQueue:reason==='busy' && !edit,agent,model:models[agent],reviewer,revision,truncated};
 }
 
-export function draft(db, config, owner, args, parent = null) {
-  return insertDraft(db,owner,inspect(config,args,parent),parent);
+export async function draft(db, config, owner, args, parent = null, guard = () => {}) {
+  const details=await inspect(config,args,parent);
+  guard();
+  if (parent) {
+    const source=getJob(db,owner,parent.ref);
+    if (source?.id!==parent.id || source.state!==parent.state || source.edit!==parent.edit ||
+        db.prepare("SELECT 1 FROM jobs WHERE parent=? AND state<>'draft'").get(parent.id)) throw Error();
+  }
+  return insertDraft(db,owner,details,parent);
 }
 
 function insertDraft(db,owner,details,parent) {
@@ -165,7 +170,7 @@ export async function launch(db, config, owner, args, guard, manage, budget, pro
       AND (state IN ('queued','starting','running','review','applying','verify') OR (created>? AND state<>'blocked'))
       ORDER BY created DESC LIMIT 1`);
   // Recheck inside the transaction in case another caller won while reading Git.
-  const details = previous.get(owner,fingerprint,Date.now()-ttl) ? null : await inspect(config,args,null,readEditBase);
+  const details = previous.get(owner,fingerprint,Date.now()-ttl) ? null : await inspect(config,args);
   guard();
   let ref;
   db.exec('BEGIN IMMEDIATE');
@@ -353,8 +358,8 @@ export async function command(db, config, owner, args, guard, manage = unit, bud
         !terminal.includes(job.state) || target === agent || !Object.hasOwn(models, target) ||
         !['absent','ended'].includes((await manage('status', id)).state)) throw Error();
     guard();
-    const next = draft(db, config, owner, { project, task, files, agent: target,
-      mode: modeOf(edit), create: edit?.create, tests: edit?.tests, context: edit?.context, page: edit?.page }, job);
+    const next = await draft(db, config, owner, { project, task, files, agent: target,
+      mode: modeOf(edit), create: edit?.create, tests: edit?.tests, context: edit?.context, page: edit?.page }, job, guard);
     return command(db, config, owner, 'show ' + next.ref, guard, manage, budget);
   }
   if (action === 'show' || action === 'run') {
@@ -414,7 +419,7 @@ export async function command(db, config, owner, args, guard, manage = unit, bud
         ? 'Для разработки нужны обе подписки.' : '/atlas handoff ' + ref + ' ' + other(agent));
     }
     if (edit) await readEditBase(config.projects[project], files, edit.create, { ...edit, revision: job.revision });
-    else context(config.projects[project].root, files, job.revision, task);
+    else await readAnalysis(config.projects[project].root, files, job.revision, task);
     guard();
     const now = Date.now();
     const claim = direct ? reserveOrQueue : reserve;
@@ -483,8 +488,9 @@ export async function resumeQueued(db,config,owner,guard,manage=unit,budget=quot
   const available = await budget(job.agent);
   guard(job.project);
   if (available !== true) continue;
-  try { context(settings.root,JSON.parse(job.files),job.revision,job.task); }
+  try { await readAnalysis(settings.root,JSON.parse(job.files),job.revision,job.task); }
   catch { return block('Изменилась ревизия или недоступны файлы.'); }
+  guard(job.project);
   const state = reserveOrQueue(db,job,null,Date.now(),lifetime(),config.projects);
   if (state==='starting') await manage('start',job.id,()=>guard(job.project));
   else if (state!=='queued') block('Истёк срок или пересекаются файлы.');
@@ -498,7 +504,7 @@ function savedStatus(db,job,edit) {
   const available = !!(edit?.candidate || edit?.answer || edit?.resume);
   const recheck = available && !successor && !job.parent && edit.tests?.length>0 &&
     !db.prepare("SELECT 1 FROM revisions JOIN jobs ON child=jobs.id WHERE source=? AND state IN ('draft','starting','running','review','applying','verify','merged')").get(job.id) &&
-    ['failed','blocked','limit','interrupted'].includes(job.state) && !job.result.startsWith('Ревью отклонило') &&
+    ['failed','blocked','limit','interrupted'].includes(job.state) && !(job.result??'').startsWith('Ревью отклонило') &&
     ['terra','glm'].includes(job.agent) && !!db.prepare('SELECT 1 FROM direct_jobs WHERE id=?').get(job.id);
   return {available,successor,recheck};
 }
@@ -547,11 +553,11 @@ export async function savedWork(db,config,owner,{project,ref,action,offset=0,fee
   }
   // The saved patch was parsed against this exact snapshot. Dispatch checks it
   // again after the quota probe, outside the write transaction.
+  const details=await inspect(config,{project,task:job.task,agent:job.agent,mode:'develop',files,
+    create:edit.create,tests:edit.tests,context:edit.context,page:edit.page},job,base);
   const prepareChild=()=>{
     const current=getJob(db,owner,ref);
     if (current.state!==job.state || current.edit!==job.edit || current.revision!==job.revision) throw Error();
-    const details=inspect(config,{project,task:job.task,agent:job.agent,mode:'develop',files,
-      create:edit.create,tests:edit.tests,context:edit.context,page:edit.page},job,()=>base);
     const next=insertDraft(db,owner,details,job);
     linkFollowup(db,owner,key,job.id,next.ref);
     return next;
@@ -585,7 +591,7 @@ export async function savedWork(db,config,owner,{project,ref,action,offset=0,fee
     } catch (e) { db.exec('ROLLBACK'); throw e; }
     return startDirect(db,config,owner,next.ref,guard,manage,budget);
   }
-  if (action!=='recheck' || job.result.startsWith('Ревью отклонило') || job.parent || job.state==='review' || !edit.tests?.length ||
+  if (action!=='recheck' || (job.result??'').startsWith('Ревью отклонило') || job.parent || job.state==='review' || !edit.tests?.length ||
       !['terra','glm'].includes(job.agent) || edit.reviewer!==other(job.agent) ||
       !db.prepare('SELECT 1 FROM direct_jobs WHERE id=?').get(job.id)) throw Error();
   if (!['absent','ended'].includes((await manage('status',job.id)).state)) throw Error();

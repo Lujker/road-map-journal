@@ -23,7 +23,7 @@ for (const target of ['agent','main']) test('trusted merge consumes one authoriz
   const initial = git('rev-parse','HEAD');
   const project = {root, allowEdits:true, allowDevelop:true, trustedBranch:target};
   const cfg = {projects:{demo:project}, directLaunch:true};
-  const {ref} = draft(db,cfg,'owner',{project:'demo',mode:'develop',agent:'terra',task:'update',files:['note.md'],tests:['note.test.mjs']});
+  const {ref} = await draft(db,cfg,'owner',{project:'demo',mode:'develop',agent:'terra',task:'update',files:['note.md'],tests:['note.test.mjs']});
   const {id} = getJob(db,'owner',ref);
   db.exec('CREATE TABLE IF NOT EXISTS direct_jobs(id TEXT PRIMARY KEY, merge_allowed INTEGER)');
   db.prepare("UPDATE jobs SET state='starting' WHERE id=?").run(id);

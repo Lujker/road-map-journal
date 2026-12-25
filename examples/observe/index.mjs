@@ -467,7 +467,17 @@ export default {
                 else result = await queueControl(config,args.action,args.project,guard);
               }
             }
-            else if (args.action === 'prepare') result = draft(db, access(), owner, args);
+            else if (args.action === 'prepare') {
+              const config=access();
+              result=await draft(db,config,owner,args,null,()=>{
+                ctx.assertInvocationCurrent();
+                const live=access();
+                if (signal?.aborted || restricted(db,owner) || (assignmentKey && !approved(db,assignmentKey)) ||
+                    ownerKey(api.runtime.config.current(),ctx.messageChannel,ctx.requesterSenderId)!==owner ||
+                    live.workspace!==config.workspace ||
+                    JSON.stringify(live.projects[args.project])!==JSON.stringify(config.projects[args.project])) throw Error();
+              });
+            }
             else if (args.action === 'status') result = await status(db, getJob(db, owner, args.ref),undefined,access().fullAccess);
             else if (['list','usage','brief','events'].includes(args.action)) {
               if (args.ref !== undefined && (typeof args.ref !== 'string' || !/^[a-f0-9]{10}$/.test(args.ref))) throw Error();
