@@ -1,0 +1,31 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
+import { advancePlans } from './local-run.mjs';
+
+test('assignment plans are retained without a separate report; unrelated plans still report',t=>{
+  const db=new DatabaseSync(':memory:');
+  t.after(()=>db.close());
+  db.exec(`CREATE TABLE local_plans(id TEXT PRIMARY KEY,owner TEXT,goal TEXT,project TEXT,revision TEXT,initiative INTEGER);
+    CREATE TABLE local_work(id TEXT PRIMARY KEY,owner TEXT,phase TEXT,delivery TEXT,reason TEXT,job TEXT);
+    CREATE TABLE local_steps(plan TEXT,position INTEGER,work TEXT,prerequisites TEXT);
+    CREATE TABLE jobs(id TEXT,owner TEXT,ref TEXT,state TEXT,result TEXT,edit TEXT);
+    CREATE TABLE assignment_local_plans(assignment TEXT,plan TEXT,PRIMARY KEY(assignment,plan));
+    CREATE TABLE assignment_progress(id TEXT PRIMARY KEY,owner TEXT,goal TEXT,binding TEXT UNIQUE,state TEXT,created INTEGER);
+    INSERT INTO local_plans VALUES('linked','owner','goal','demo','rev',0),('unlinked','owner','goal','demo','rev',0),('foreign','owner','goal','demo','rev',0);
+    INSERT INTO local_work VALUES('l1','owner','done',NULL,'',NULL),('l2','owner','ready',NULL,'',NULL),('u','owner','done',NULL,'',NULL),('f','owner','done',NULL,'',NULL);
+    INSERT INTO local_steps VALUES('linked',1,'l1','[]'),('linked',2,'l2','[]'),('unlinked',1,'u','[]'),('foreign',1,'f','[]');
+    INSERT INTO assignment_progress VALUES('a','owner','goal','binding','closed',0),('b','other','goal','other-binding','active',0);
+    INSERT INTO assignment_local_plans VALUES('a','linked'),('b','foreign');`);
+  assert.equal(advancePlans(db,'owner').plan.id,'unlinked');
+  assert.equal(db.prepare("SELECT delivery FROM local_work WHERE id='l1'").get().delivery,null);
+  db.exec("UPDATE local_work SET phase='done' WHERE id='l2'");
+  assert.equal(advancePlans(db,'owner').plan.id,'unlinked');
+  assert.deepEqual(db.prepare("SELECT delivery FROM local_work WHERE id IN ('l1','l2') ORDER BY id").all().map(r=>r.delivery),['assignment','assignment']);
+  assert.equal(db.prepare("SELECT delivery FROM local_work WHERE id='f'").get().delivery,null);
+  db.exec("UPDATE local_work SET delivery='sent' WHERE id='u'");
+  assert.equal(advancePlans(db,'owner').plan.id,'foreign');
+  assert.equal(advancePlans(db,'owner').plan.id,'foreign');
+  db.exec('DROP TABLE assignment_local_plans; DROP TABLE assignment_progress');
+  assert.equal(advancePlans(db,'owner').plan.id,'foreign');
+});

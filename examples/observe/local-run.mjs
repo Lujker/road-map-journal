@@ -111,7 +111,8 @@ function plans(db,owner,ref) {
     : db.prepare('SELECT * FROM local_plans WHERE owner=? ORDER BY rowid DESC LIMIT 10').all(owner);
   return list.map(p=>progressOf(p,planRows(db,owner,p.id)));
 }
-function advancePlans(db,owner) {
+export function advancePlans(db,owner) {
+  const assignmentTables=db.prepare("SELECT count(*) n FROM sqlite_master WHERE type='table' AND name IN ('assignment_local_plans','assignment_progress')").get().n===2;
   const pending=db.prepare(`SELECT DISTINCT p.* FROM local_plans p JOIN local_steps s ON p.id=s.plan
     JOIN local_work w ON s.work=w.id WHERE p.owner=? AND w.delivery IS NULL ORDER BY p.rowid`).all(owner);
   let final;
@@ -126,7 +127,18 @@ function advancePlans(db,owner) {
       row.reason=blocked?'Не выполнено условие предыдущего шага.':'';
       db.prepare("UPDATE local_work SET phase=?,reason=? WHERE id=? AND phase='waiting'").run(row.phase,row.reason,row.id);
     }
-    if (!final && rows.every(r=>r.phase==='done' && !r.delivery)) final={plan,rows};
+    if (rows.every(r=>r.phase==='done')) {
+      const linked=assignmentTables && db.prepare(`SELECT 1 FROM assignment_local_plans l
+        JOIN assignment_progress a ON a.id=l.assignment WHERE l.plan=? AND a.owner=?`).get(plan.id,owner);
+      if (linked) {
+        db.prepare(`UPDATE local_work SET delivery='assignment' WHERE owner=? AND delivery IS NULL
+          AND id IN (SELECT work FROM local_steps WHERE plan=?)
+          AND NOT EXISTS (SELECT 1 FROM local_steps s JOIN local_work w ON w.id=s.work
+            WHERE s.plan=? AND (w.owner<>? OR w.phase<>'done'))
+          AND EXISTS (SELECT 1 FROM assignment_local_plans l JOIN assignment_progress a ON a.id=l.assignment
+            WHERE l.plan=? AND a.owner=?)`).run(owner,plan.id,plan.id,owner,plan.id,owner);
+      } else if (!final && rows.every(r=>!r.delivery)) final={plan,rows};
+    }
   }
   return final;
 }
