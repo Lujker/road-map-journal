@@ -135,48 +135,75 @@ export function collectIdle(db, config, owner, check, scope) {
   }
 }
 const localLabels={FIX:'Гипотеза',IDEA:'Идея',RESEARCH:'Исследование',NO_CHANGE:'Проверка',BLOCKED:'Отложено',REVIEW:'На проверке',SKIP:'Без предложения'};
-function localSafe(value, max=300) {
+const localSensitive=new RegExp(sensitive.source,sensitive.flags.replace(/[gy]/g,''));
+const graphemes=new Intl.Segmenter('ru',{granularity:'grapheme'});
+function shorten(value,max) {
+  if (value.length<=max) return value;
+  if (max<=0) return '';
+  let prefix='';
+  for (const {segment} of graphemes.segment(value)) {
+    if (prefix.length+segment.length>max-1) break;
+    prefix+=segment;
+  }
+  const rest=value.slice(prefix.length);
+  if (/[\p{L}\p{N}]$/u.test(prefix) && /^[\p{L}\p{N}]/u.test(rest)) {
+    const boundary=prefix.search(/\s+\S*$/u);
+    if (boundary>0) prefix=prefix.slice(0,boundary);
+  }
+  return prefix.trimEnd()+'…';
+}
+function localSafe(value,max=300) {
   if (typeof value!=='string') return '';
-  if (new RegExp(sensitive.source,sensitive.flags.replace(/[gy]/g,'')).test(value)) return '[скрыто]';
-  return Array.from(value.replace(/[\p{Cc}\p{Cf}\p{Cs}]/gu,' ').replace(/https?:\/\/\S+|www\.\S+/giu,'[ссылка скрыта]').replace(/[\\`*_{}\[\]()<>!#|~]/g,' ').replace(/\s+/g,' ').trim()).slice(0,max).join('');
+  if (localSensitive.test(value)) return '[скрыто]';
+  return shorten(value.replace(/[\p{Cc}\p{Cs}]/gu,' ').replace(/\p{Cf}/gu,c=>c==='\u200d'?c:' ').replace(/https?:\/\/\S+|www\.\S+/giu,'[ссылка скрыта]').replace(/[\\`*_{}\[\]()<>!#|~]/g,' ').replace(/\s+/g,' ').trim(),max);
 }
 export function formatLocal(items,{title,telegram=true,summary=true}={}) {
-  const safe=(Array.isArray(items)?items:[]).slice(0,16).map(item=>({kind:Object.hasOwn(localLabels,item?.kind)?item.kind:'BLOCKED',project:localSafe(item?.project,40),text:localSafe(item?.text,80),reason:localSafe(item?.reason,80)}));
+  const safe=(Array.isArray(items)?items:[]).slice(0,16).map(item=>({kind:Object.hasOwn(localLabels,item?.kind)?item.kind:'BLOCKED',project:localSafe(item?.project,40),text:localSafe(item?.text,440),reason:localSafe(item?.reason,440)}));
   const blocker=safe.find(item=>item.kind==='BLOCKED');
-  const focus=blocker ?? safe[0];
+  const focus=blocker ?? safe.find(item=>item.kind==='REVIEW') ?? safe.find(item=>item.kind==='FIX') ?? safe[0];
   const bold=text=>telegram?'**'+text+'**':text;
+  const name=item=>item.project==='atlas-control'?'Atlas Control':item.project==='atlas'?'Atlas':item.project || 'Atlas';
+  const detail=item=>item.kind==='BLOCKED'?(item.reason || 'Причина не указана'):item.text;
   if (!summary) {
     if (!focus) return '🌙 Нет локальных инициатив';
-    return Array.from('🌙 '+localLabels[focus.kind]+' · '+(focus.kind==='BLOCKED'?(focus.reason || 'Причина не указана'):focus.text)).slice(0,180).join('');
+    const prefix='🌙 '+bold(localLabels[focus.kind]+' · '+name(focus));
+    return prefix+(detail(focus)?'\n'+shorten(detail(focus),180-prefix.length-1):'');
   }
   const hasFix=safe.some(item=>item.kind==='FIX');
   const dependency=blocker && /зависимост/iu.test(blocker.reason);
   let recommendation,question,reply;
   if (blocker && dependency && hasFix) {
-    recommendation='Сверь зависимости тестов и проверь гипотезу локально, без публикации.';
-    question='Продолжить локальную проверку?'; reply='Продолжай локальную проверку.';
+    recommendation='Сначала стоит проверить зависимости тестов, затем воспроизвести ошибку.';
+    question='Проверить зависимости и гипотезу локально?'; reply='Сверь зависимости тестов и проверь гипотезу локально, без публикации.';
   } else if (blocker) {
-    recommendation='Разберусь с причиной остановки и продолжу, когда это станет возможно.';
-    question='Продолжить, когда причина будет устранена?'; reply='Продолжай после устранения причины.';
+    recommendation='Стоит разобраться с причиной остановки.';
+    question='Показать причину подробнее?'; reply='Покажи причину остановки подробнее.';
   } else if (focus?.kind==='REVIEW') {
     recommendation='Предлагаю рассмотреть подготовленный кандидат.';
     question='Показать кандидат подробнее?'; reply='Покажи кандидат подробнее.';
   } else if (focus?.kind==='FIX') {
-    recommendation='Проверю гипотезу локально.';
-    question='Продолжить проверку?'; reply='Продолжай локальную проверку.';
+    recommendation='Стоит проверить гипотезу локально.';
+    question='Проверить гипотезу локально?'; reply='Проверь гипотезу локально, без публикации.';
   } else if (focus?.kind==='IDEA' || focus?.kind==='RESEARCH') {
     recommendation='Предлагаю обсудить эту идею.';
     question='Рассмотреть её подробнее?'; reply='Расскажи подробнее.';
   } else {
     recommendation='Пока оставим всё как есть.';
-    question='Продолжить поиск улучшений?'; reply='Продолжай поиск улучшений.';
+    question='Показать сводку подробнее?'; reply='Покажи сводку подробнее.';
   }
-  const sections=safe.map(item=>{
-    const name=item.project==='atlas' || item.project==='atlas-control'?'Atlas':item.project || 'Atlas';
-    const detail=item.kind==='BLOCKED'?(item.reason || 'Причина не указана'):item.text;
-    return bold(localLabels[item.kind]+' · '+name)+(detail?'\n'+detail:'');
+  const header='📋 '+(localSafe(title,60) || 'Локальные инициативы');
+  const tail=[bold('Рекомендую')+'\n'+recommendation,bold('Вопрос к тебе')+'\n'+question,bold('Ответ для копирования')+'\n'+(telegram?'`'+reply+'`':reply),'Локально · без публикации'];
+  const headings=safe.map(item=>bold(localLabels[item.kind]+' · '+name(item)));
+  let remaining=3800-[header,...headings,...tail].join('\n\n').length;
+  const sections=safe.map((item,i)=>{
+    const value=detail(item);
+    if (!value) return headings[i];
+    const budget=Math.min(440,Math.max(0,Math.floor(remaining/(safe.length-i))-1));
+    const clipped=shorten(value,budget);
+    remaining-=clipped?clipped.length+1:0;
+    return headings[i]+(clipped?'\n'+clipped:'');
   });
-  return ['📋 '+(localSafe(title,60) || 'Локальные инициативы'),...sections,bold('Рекомендую')+'\n'+recommendation,bold('Вопрос к тебе')+'\n'+question,bold('Ответ для копирования')+'\n'+(telegram?'`'+reply+'`':reply),'Локально · без публикации'].join('\n\n');
+  return [header,...sections,...tail].join('\n\n');
 }
 // Background summaries use the existing sending/sent/uncertain receipt protocol.
 export function digest(db,owner,withReport) {

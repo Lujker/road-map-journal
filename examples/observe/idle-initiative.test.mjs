@@ -58,17 +58,21 @@ test('local formatter separates hypotheses, blockers and owner reply',()=>{
   const items=[{kind:'FIX',project:'atlas',text:'проверить ошибку'}, {kind:'BLOCKED',project:'atlas-control',text:'Нет проверенного результата.',reason:'доступ отозван'}];
   const text=formatLocal(items);
   assert.match(text,/\*\*Гипотеза · Atlas\*\*\nпроверить ошибку/);
-  assert.match(text,/\*\*Отложено · Atlas\*\*\nдоступ отозван/);
+  assert.match(text,/\*\*Отложено · Atlas Control\*\*\nдоступ отозван/);
   assert.doesNotMatch(text,/Нет проверенного результата/);
   assert.match(text,/^📋/);
   assert.equal((text.match(/`/g)||[]).length,2);
-  assert.match(text,/`Продолжай после устранения причины\.`/);
+  assert.match(text,/`Покажи причину остановки подробнее\.`/);
   assert.match(text,/Локально · без публикации/);
   const plain=formatLocal(items,{telegram:false});
   assert.doesNotMatch(plain,/[`*]/);
   const short=formatLocal(items,{summary:false});
-  assert.ok(Array.from(short).length<=180);
-  assert.match(short,/доступ отозван/);
+  assert.ok(short.length<=180);
+  assert.match(short,/^🌙 \*\*Отложено · Atlas Control\*\*\nдоступ отозван/);
+  const plainShort=formatLocal(items,{summary:false,telegram:false});
+  assert.ok(plainShort.length<=180);
+  assert.equal(plainShort,'🌙 Отложено · Atlas Control\nдоступ отозван');
+  assert.doesNotMatch(plainShort,/\*\*/);
 });
 
 test('local formatter neutralizes markup, links and control characters',()=>{
@@ -84,15 +88,36 @@ test('formatter keeps all sixteen items within the Telegram limit',()=>{
   const items=Array.from({length:16},(_,i)=>({kind:'IDEA',project:'atlas',text:`Пункт ${i+1} `+'😀'.repeat(500)}));
   const text=formatLocal(items);
   for(let i=1;i<=16;i++) assert.match(text,new RegExp(`Пункт ${i} `));
-  assert.ok(text.length<=3900);
+  assert.ok(text.length<=3800);
   assert.match(text,/`Расскажи подробнее\.`/);
 });
 
 test('dependency blocker and hypothesis offer a local next step',()=>{
   const text=formatLocal([{kind:'BLOCKED',reason:'зависимости тестов'}, {kind:'FIX',text:'гипотеза'}]);
-  assert.match(text,/Сверь зависимости тестов и проверь гипотезу локально, без публикации\./);
+  assert.match(text,/\*\*Рекомендую\*\*\nСначала стоит проверить зависимости тестов, затем воспроизвести ошибку\./);
+  assert.match(text,/\*\*Ответ для копирования\*\*\n`Сверь зависимости тестов и проверь гипотезу локально, без публикации\.`/);
   assert.match(text,/\*\*Вопрос к тебе\*\*/);
   assert.match(text,/\*\*Ответ для копирования\*\*/);
+});
+
+test('formatter preserves project names, long details and priority',()=>{
+  const detail='слово '.repeat(60).trim();
+  const items=[{kind:'IDEA',project:'atlas-control',text:detail},{kind:'FIX',project:'atlas',text:'дефект'}];
+  const text=formatLocal(items);
+  assert.match(text,/\*\*Идея · Atlas Control\*\*/);
+  assert.match(text,/\*\*Гипотеза · Atlas\*\*/);
+  assert.ok(text.includes(detail));
+  assert.match(text,/Стоит проверить гипотезу локально/);
+  assert.match(text,/\*\*Вопрос к тебе\*\*\nПроверить гипотезу локально\?/);
+  assert.match(text,/\*\*Ответ для копирования\*\*\n`Проверь гипотезу локально, без публикации\.`/);
+  assert.match(formatLocal(items,{summary:false}),/^🌙 \*\*Гипотеза · Atlas\*\*\nдефект/);
+  assert.match(formatLocal([items[0],{kind:'REVIEW',project:'atlas-control',text:'кандидат'}]),/рассмотреть подготовленный кандидат/);
+  const clipped=formatLocal([{kind:'IDEA',project:'atlas',text:'слово '.repeat(100)+'👩‍💻'}]);
+  assert.match(clipped,/слово…/);
+  const short=formatLocal([{kind:'IDEA',project:'atlas',text:'👩‍💻'.repeat(200)}],{summary:false});
+  assert.ok(short.length<=180);
+  assert.doesNotMatch(short,/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u);
+  assert.doesNotMatch(short,/\u200d(?:…|$)/u);
 });
 
 test('digest includes blocking reason and retains ids and delay',t=>{
