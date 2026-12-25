@@ -7,8 +7,18 @@ import { gitFor } from './checkout.mjs';
 import { globalAccess } from './host-access.mjs';
 
 const state = join(homedir(),'.local/state/rmj-atlas');
+const loadedRevision = (()=>{
+  try { return JSON.parse(readFileSync(new URL('./package.json',import.meta.url),'utf8')).atlasRevision; }
+  catch { return undefined; }
+})();
+export function statusInfo(release,loaded) {
+  const {slot,...info}=release;
+  if (info.status==='healthy' && typeof loaded==='string' && loaded && loaded!==info.current)
+    return {...info,status:'revision_mismatch',loaded};
+  return info;
+}
 export function updateStatus() {
-  try { const {slot,...info}=JSON.parse(readFileSync(join(state,'release.json'),'utf8')); return info; }
+  try { return statusInfo(JSON.parse(readFileSync(join(state,'release.json'),'utf8')),loadedRevision); }
   catch { return {status:'not configured'}; }
 }
 export function requestRollback(db,owner,revision) {

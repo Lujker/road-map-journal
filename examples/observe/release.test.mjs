@@ -2,10 +2,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { publishReviewed } from './release.mjs';
+import { publishReviewed, statusInfo } from './release.mjs';
 
 test('publication reconciles origin and never repeats an uncertain push', async t => {
   const dir=mkdtempSync(join(tmpdir(),'atlas-release-test-'));
@@ -27,6 +27,7 @@ test('publication reconciles origin and never repeats an uncertain push', async 
   const options={cwd:dir,env,timeout:10000};
   const publish=()=>publishReviewed(db,'owner','p',{root,trustedMerge:true,trustedBranch:'main'},remote,head,'refs/heads/main',options,()=>{});
   const hook=join(remote,'hooks','pre-receive');
+  mkdirSync(join(remote,'hooks'),{recursive:true});
   writeFileSync(hook,'#!/bin/sh\nexit 1\n',{mode:0o755});
   assert.equal((await publish()).reason,'push_outcome_unknown');
   rmSync(hook);
@@ -36,6 +37,15 @@ test('publication reconciles origin and never repeats an uncertain push', async 
   assert.deepEqual(await publish(),{published:true,commit:head,alreadyPublished:true});
   db.exec("UPDATE jobs SET agent='glm'");
   assert.equal((await publish()).reason,'unreviewed_history_or_diverged');
+});
+
+test('status compares the loaded revision only when healthy', () => {
+  const healthy={status:'healthy',current:'rev-a',previous:'rev-old',slot:'secret'};
+  const visible={status:'healthy',current:'rev-a',previous:'rev-old'};
+  assert.deepEqual(statusInfo(healthy,'rev-a'),visible);
+  assert.deepEqual(statusInfo(healthy,undefined),visible);
+  assert.deepEqual(statusInfo(healthy,'rev-b'),{...visible,status:'revision_mismatch',loaded:'rev-b'});
+  assert.deepEqual(statusInfo({...healthy,status:'activating'},'rev-b'),{...visible,status:'activating'});
 });
 
 test('interrupted reviewed merge is recovered only from the exact clean commit', async t => {
