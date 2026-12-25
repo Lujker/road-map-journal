@@ -20,6 +20,7 @@ export function localSchema(db) {
     CREATE TABLE IF NOT EXISTS local_steps(plan TEXT,position INTEGER,work TEXT UNIQUE,prerequisites TEXT,
       PRIMARY KEY(plan,position));
     CREATE TABLE IF NOT EXISTS local_stop_notice(owner TEXT,generation INTEGER,PRIMARY KEY(owner,generation));
+    CREATE TABLE IF NOT EXISTS local_idle_start_notice(job TEXT PRIMARY KEY);
     CREATE TRIGGER IF NOT EXISTS local_suppress AFTER INSERT ON events
       WHEN EXISTS(SELECT 1 FROM local_work WHERE job=new.job_id)
       BEGIN UPDATE events SET announced=1 WHERE id=new.id; END;`);
@@ -294,6 +295,27 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
     return;
   }
   const enabled=options.allowWork===true && config.directLaunch===true;
+  const announceIdle=async()=>{
+    if (!enabled || !deliver || state().state!=='active') return;
+    const now=Date.now();
+    const jobs=db.prepare(`SELECT j.id,j.project,j.state,j.updated,w.args,w.scope FROM local_work w
+      JOIN jobs j ON j.id=w.job AND j.owner=w.owner
+      WHERE w.owner=? AND w.delivery='idle' AND w.phase IN ('bound','done')
+        AND (j.state='running' OR (j.state IN ('completed','review') AND j.updated BETWEEN ? AND ?))`)
+      .all(owner,now-120000,now);
+    for (const job of jobs) {
+      let args;
+      try { args=JSON.parse(job.args); } catch { continue; }
+      if (!args || !['analysis','develop'].includes(args.mode) || args.project!==job.project ||
+          !config.projects[job.project] || !config.reviewedProjects.has(job.project) ||
+          scope(config,job.project)!==job.scope || !idleAllowed(db,owner,args)) continue;
+      if (!db.prepare('INSERT OR IGNORE INTO local_idle_start_notice(job) VALUES(?)').run(job.id).changes) continue;
+      const action=args.mode==='analysis'?'анализ':'разработка';
+      const timing=job.state==='running'?'начат':`начат ${Math.floor((now-job.updated)/1000)} с назад`;
+      try { await deliver(`🌙 ${job.project} · ${action}: ${timing}`); } catch {}
+    }
+  };
+  await announceIdle();
   if (enabled) collectIdle(db,config,owner,check,scope);
   const final=advancePlans(db,owner);
   const rows=final?.rows ?? db.prepare(`SELECT w.*,j.state,j.result,j.edit FROM local_work w LEFT JOIN jobs j ON w.job=j.id
@@ -304,7 +326,7 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
   const ready=db.prepare("SELECT 1 FROM local_work WHERE owner=? AND phase='ready' AND next<=?").get(owner,Date.now());
   const canGroup=!final && canStart && rows.length<4 && ready &&
     rows.every(row=>JSON.parse(row.args).snapshot && ['review','completed'].includes(row.state));
-  const note=enabled && deliver && !ready ? digest(db,owner,rows.length>0) : null;
+  const note=enabled && deliver && !ready ? digest(db,owner,false) : null;
   if ((rows.length || note) && !canGroup && deliver) {
     const id=randomUUID();
     if (rows.length) check(JSON.parse(rows[0].args).project);
@@ -417,6 +439,7 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
   if (!db.prepare("UPDATE local_work SET phase='claim',next=?,reason='' WHERE id=? AND phase='ready' AND tries=? AND next=?").run(Date.now()+120000,item.id,item.tries,item.next).changes) return;
   try {
     await launch(db,config,owner,args,valid,options.manage??((op,id,guard)=>unit(op,id,guard,true)),options.budget,undefined,item.id,expectedRevision);
+    if (idle) await announceIdle();
   } finally {
     db.prepare("UPDATE local_work SET phase='done',reason='Задание не создано. Проверь существующую работу.' WHERE id=? AND phase='claim'").run(item.id);
   }

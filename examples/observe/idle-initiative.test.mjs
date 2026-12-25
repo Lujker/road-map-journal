@@ -137,6 +137,61 @@ test('real preflight and launch register only local work, independent review, no
   assert.deepEqual(JSON.parse(rows[1].edit).tests,['src/api.test.mjs']);
 });
 
+test('idle notices cover running and fresh completion after reconciliation without repeats',async t=>{
+  const f=fixture(t);
+  const row=await analysisReady(f);
+  const messages=[];
+  const run=send=>localTick(f.db,f.config,'owner',()=>{},send,{allowWork:true,memory:0});
+  f.db.prepare("INSERT INTO jobs(id,owner,project,state,updated) VALUES('start','owner','atlas','running',?)").run(Date.now());
+  f.db.prepare("UPDATE local_work SET phase='bound',job='start' WHERE id=?").run(row.id);
+  await run(async text=>{messages.push(text);throw Error('lost receipt');});
+  await run(async text=>messages.push(text));
+  assert.equal(messages.length,1);
+  assert.match(messages[0],/atlas.*анализ.*начат/);
+  assert.doesNotMatch(messages[0],/src\/api|snapshot/);
+  assert.equal(f.control({action:'localStatus'}).count,0);
+  f.db.prepare("UPDATE jobs SET state='completed',updated=? WHERE id='start'").run(Date.now());
+  await run(async text=>messages.push(text));
+  assert.equal(messages.length,1);
+});
+
+test('fresh completed and review idle jobs are announced after bound becomes done',async t=>{
+  for (const [mode,state] of [['analysis','completed'],['develop','review']]) {
+    const f=fixture(t);
+    const row=await analysisReady(f);
+    const args=JSON.parse(row.args); args.mode=mode;
+    f.db.prepare('UPDATE local_work SET args=?,phase=\'bound\',job=? WHERE id=?').run(JSON.stringify(args),'fast',row.id);
+    f.db.prepare('INSERT INTO jobs(id,owner,project,state,updated) VALUES(?,?,?,?,?)').run('fast','owner','atlas',state,Date.now()-5000);
+    const messages=[];
+    const run=()=>localTick(f.db,f.config,'owner',()=>{},async text=>messages.push(text),{allowWork:true,memory:0});
+    await run(); await run();
+    assert.equal(messages.length,1);
+    assert.match(messages[0],mode==='analysis'?/atlas.*анализ.*5 с назад/:/atlas.*разработка.*5 с назад/);
+    assert.doesNotMatch(messages[0],/src\/api|snapshot/);
+    assert.equal(f.control({action:'localStatus'}).count,0);
+  }
+});
+
+test('idle notices respect quiet delivery, owner, enabled and stale completion',async t=>{
+  const f=fixture(t);
+  const row=await analysisReady(f);
+  f.db.prepare("INSERT INTO jobs(id,owner,project,state,updated) VALUES('quiet','owner','atlas','running',?)").run(Date.now());
+  f.db.prepare("UPDATE local_work SET phase='bound',job='quiet' WHERE id=?").run(row.id);
+  const messages=[];
+  const run=(owner,deliver,allowWork)=>localTick(f.db,f.config,owner,()=>{},deliver,{allowWork,memory:0});
+  const send=async text=>messages.push(text);
+  await run('owner',null,true);
+  await run('owner',send,false);
+  await run('stranger',send,true);
+  assert.equal(messages.length,0);
+  await run('owner',send,true);
+  assert.equal(messages.length,1);
+  f.db.prepare("DELETE FROM local_idle_start_notice WHERE job='quiet'").run();
+  f.db.prepare("UPDATE jobs SET state='completed',updated=? WHERE id='quiet'").run(Date.now()-120001);
+  await run('owner',send,true);
+  assert.equal(messages.length,1);
+});
+
 test('quota denial prevents idle model start',async t=>{
   const f=fixture(t);
   await analysisReady(f);
@@ -164,6 +219,7 @@ test('digest delayed, failed delivery is durable and not replayed',async t=>{
   const row=await analysisReady(f);
   complete(f,row);
   f.db.prepare("UPDATE jobs SET result='IDEA: сократить повторные проверки'").run();
+  await f.tick();
   const messages=[];
   const run=()=>localTick(f.db,f.config,'owner',()=>{},async msg=>{messages.push(msg);throw Error('lost receipt');},
     {allowWork:true,memory:0});
