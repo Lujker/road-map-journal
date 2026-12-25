@@ -7,7 +7,7 @@ import { sensitive, validPath, gitFor, readBase } from './checkout.mjs';
 import { unit } from './units.mjs';
 import { linkLocalPlan } from './assignment.mjs';
 
-import { idleSchema, idleStatus, preference, idleAllowed, discover, collectIdle, digest, idleBusy, formatLocal } from './idle-initiative.mjs';
+import { idleSchema, idleStatus, preference, idleAllowed, discover, collectIdle, notifyIdleResults, digest, idleBusy, formatLocal } from './idle-initiative.mjs';
 
 export function localSchema(db) {
   idleSchema(db);
@@ -325,26 +325,33 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
   const announceIdle=async()=>{
     if (!enabled || !deliver || state().state!=='active') return;
     const now=Date.now();
-    const jobs=db.prepare(`SELECT j.id,j.project,j.state,j.updated,w.args,w.scope FROM local_work w
+    const jobs=db.prepare(`SELECT j.id,j.project,j.state,j.updated,w.args,w.scope,w.delivery FROM local_work w
       JOIN jobs j ON j.id=w.job AND j.owner=w.owner
-      WHERE w.owner=? AND w.delivery='idle' AND w.phase IN ('bound','done')
-        AND (j.state='running' OR (j.state IN ('completed','review') AND j.updated BETWEEN ? AND ?))`)
-      .all(owner,now-120000,now);
+      WHERE w.owner=? AND ((w.delivery='idle' AND w.phase IN ('bound','done')
+        AND (j.state='running' OR (? IS NULL AND j.state IN ('completed','review') AND j.updated BETWEEN ? AND ?)))
+        OR (? IS NOT NULL AND w.delivery IS NULL AND w.phase='bound' AND j.state='running'))`)
+      .all(owner,options.channel??null,now-120000,now,options.channel??null);
     for (const job of jobs) {
       let args;
       try { args=JSON.parse(job.args); } catch { continue; }
       if (!args || !['analysis','develop'].includes(args.mode) || args.project!==job.project ||
           !config.projects[job.project] || !config.reviewedProjects.has(job.project) ||
-          scope(config,job.project)!==job.scope || !idleAllowed(db,owner,args)) continue;
+          scope(config,job.project)!==job.scope || (job.delivery==='idle' && !idleAllowed(db,owner,args))) continue;
+      try { check(job.project); } catch { continue; }
       if (!db.prepare('INSERT OR IGNORE INTO local_idle_start_notice(job) VALUES(?)').run(job.id).changes) continue;
       const message=job.state==='running'
         ? (args.mode==='analysis'?'анализ начат':'разработка начата')
         : (args.mode==='analysis'?'анализ завершён':'изменения готовы к проверке');
-      try { await deliver(`🌙 ${job.project} · ${message}`); } catch {}
+      const project=job.project==='atlas'?'Atlas':job.project==='atlas-control'?'Atlas Control':job.project;
+      const title=`${project} · ${args.mode==='analysis'?'Анализ начат':'Разработка начата'}`;
+      try { await deliver(options.channel ? `🌙 ${options.channel==='telegram'?`**${title}**`:title}` : `🌙 ${job.project} · ${message}`); } catch {}
     }
   };
   await announceIdle();
-  if (enabled) collectIdle(db,config,owner,check,scope);
+  if (enabled) {
+    const ids=collectIdle(db,config,owner,check,scope);
+    await notifyIdleResults(db,config,owner,ids,check,scope,options.channel,deliver);
+  }
   const final=advancePlans(db,owner);
   const rows=final?.rows ?? db.prepare(`SELECT w.*,j.state,j.result,j.edit FROM local_work w LEFT JOIN jobs j ON w.job=j.id
     WHERE w.owner=? AND phase='done' AND delivery IS NULL AND NOT EXISTS(SELECT 1 FROM local_steps WHERE work=w.id) ORDER BY w.rowid LIMIT 4`).all(owner);
@@ -477,7 +484,7 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
   if (!db.prepare("UPDATE local_work SET phase='claim',next=?,reason='' WHERE id=? AND phase='ready' AND tries=? AND next=?").run(Date.now()+120000,item.id,item.tries,item.next).changes) return;
   try {
     await launch(db,config,owner,args,valid,options.manage??((op,id,guard)=>unit(op,id,guard,true)),options.budget,undefined,item.id,expectedRevision);
-    if (idle) await announceIdle();
+    if (idle || options.channel) await announceIdle();
   } finally {
     db.prepare("UPDATE local_work SET phase='done',reason='Задание не создано. Проверь существующую работу.' WHERE id=? AND phase='claim'").run(item.id);
   }
