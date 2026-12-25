@@ -5,7 +5,7 @@ import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {activate,idle} from './atlas-update.mjs';
+import {activate,idle,prepareStop} from './atlas-update.mjs';
 import {DatabaseSync} from 'node:sqlite';
 import {pushCommit,reviewedRange} from '../examples/observe/release.mjs';
 import {openJobs} from '../examples/observe/jobs.mjs';
@@ -39,6 +39,34 @@ test('idle protects fresh assignments and retains legacy and job checks',t=>{
   }
   db.exec("INSERT INTO jobs VALUES('running',0)");
   assert.equal(idle(db),false, 'busy job');
+});
+
+test('prepareStop requires a valid lease, stable PID and renewed permission',async()=>{
+  const now=100000;
+  async function check(result,{pids=['42','42','42'],allowed=true,fail=false}={}) {
+    const calls=[];
+    const rpc=async(method,params)=>{ calls.push([method,params]); if(fail && method.endsWith('prepare')) throw Error('RPC'); return result; };
+    const ok=await prepareStop(rpc,()=>pids.shift()??'42',async()=>allowed,()=>now);
+    return {ok,calls};
+  }
+  const ready={status:'ready',suspensionId:'lease',expiresAtMs:now+6000};
+  const success=await check(ready);
+  assert.equal(success.ok,true);
+  assert.match(success.calls[0][1].requestId,/^[0-9a-f-]{36}$/);
+  assert.equal(success.calls.length,1);
+  for(const [result,options] of [
+    [{status:'busy'},{}],
+    [{...ready,status:'busy'},{}],
+    [{...ready,suspensionId:''},{}],
+    [{...ready,expiresAtMs:now+5000},{}],
+    [ready,{pids:['42','43']}],
+    [ready,{allowed:false}],
+    [ready,{fail:true}]
+  ]) {
+    const {ok,calls}=await check(result,options);
+    assert.equal(ok,false);
+    if(result.suspensionId && !options.fail) assert.deepEqual(calls.at(-1),['gateway.suspend.resume',{suspensionId:'lease'}]);
+  }
 });
 
 function fixture(t) {

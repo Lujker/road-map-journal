@@ -1,6 +1,6 @@
 // Standalone systemd user service. Keep recovery independent of the plugin being replaced.
 import {execFileSync} from 'node:child_process';
-import {createHash} from 'node:crypto';
+import crypto,{createHash} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
 import {homedir} from 'node:os';
 import {join} from 'node:path';
@@ -105,6 +105,25 @@ export async function activate(dir,target,record,write,restart,probe) {
     throw e;
   }
 }
+export async function prepareStop(rpc,pid,allowed,now=()=>Date.now()) {
+  let suspensionId;
+  try {
+    const before=pid();
+    if(!/^[1-9]\d*$/.test(before)) return false;
+    const result=await rpc('gateway.suspend.prepare',{requestId:crypto.randomUUID()});
+    if(typeof result?.suspensionId==='string' && result.suspensionId) suspensionId=result.suspensionId;
+    if(result?.status!=='ready' || !suspensionId || typeof result.expiresAtMs!=='number' ||
+       !Number.isFinite(result.expiresAtMs) || result.expiresAtMs<=now()+5000 || pid()!==before || !await allowed() ||
+       result.expiresAtMs<=now()+5000 || pid()!==before) {
+      if(suspensionId) await rpc('gateway.suspend.resume',{suspensionId});
+      return false;
+    }
+    return true;
+  } catch {
+    if(suspensionId) { try { await rpc('gateway.suspend.resume',{suspensionId}); } catch {} }
+    return false;
+  }
+}
 async function main() {
   if(process.getuid()===0) throw Error('User service only');
   process.umask(0o077);
@@ -145,7 +164,6 @@ async function main() {
     return reviewedRange(db,owner,'atlas-control',project,current,head);
   };
   if(!await allowed()) {
-    if(rollback) rmSync(request,{force:true});
     console.log('Update deferred: owner, mode or reviewed history did not match');
     return;
   }
@@ -156,14 +174,17 @@ async function main() {
     save({...s,checked:head});
     return;
   }
-  if(!await allowed()) { if(!rollback) rmSync(target,{recursive:true}); return; }
+  const rpc=(method,params)=>JSON.parse(run(process.execPath,[join(home,'.local/share/openclaw-app/node_modules/openclaw/openclaw.mjs'),'gateway','call',method,'--params',JSON.stringify(params),'--json']).toString());
   copyFileSync(join(live,'local.json'),join(target,'local.json'));
-  if(rollback) rmSync(request);
-  // Stop admission before the final busy check. The timer recovers an interrupted activation.
+  if(!await prepareStop(rpc,()=>ctl('show',unit,'-p','MainPID','--value'),allowed)) {
+    if(!rollback) rmSync(target,{recursive:true,force:true});
+    return;
+  }
+  // Persist recovery information before stopping the suspended gateway.
   save({status:'activating',current,candidate:pkg(target).atlasRevision,slot:target});
   ctl('stop',unit);
-  if(!await allowed()) { start(); save(s); return; }
   await activate(live,target,{rollback},save,start,ready);
+  if(rollback) rmSync(request,{force:true});
   if(!rollback && s.slot?.startsWith(live+'.release-') && s.slot!==target && !s.slot.slice(live.length).includes('/'))
     rmSync(s.slot,{recursive:true,force:true});
 }
