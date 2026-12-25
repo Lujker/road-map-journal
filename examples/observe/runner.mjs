@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { readFileSync } from 'node:fs';
 
-const send = (text, state, usage) => process.stdout.write(JSON.stringify({ text: text?.slice(0,12000), state, usage }) + '\n');
+const send = (text, state, usage) => process.stdout.write(JSON.stringify({ text: text?.slice(0, ['dsh','dsh-pro'].includes(process.argv[2]) ? 65536 : 12000), state, usage }) + '\n');
 async function terra(prompt) {
   const child = spawn('/runtime/codex', ['exec', '--ephemeral', '--ignore-user-config', '--ignore-rules',
     '--disable', 'shell_tool', '--disable', 'unified_exec', '--disable', 'multi_agent',

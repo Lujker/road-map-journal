@@ -63,7 +63,7 @@ async function invoke(agent, prompt, progress, review=false) {
   let result = { state: 'failed' };
   for await (const line of createInterface({ input: child.stdout })) {
     const msg = JSON.parse(line);
-    if (typeof msg.text === 'string' && (msg.text.length || msg.state === 'failed')) progress?.(msg.text.slice(0, 12000));
+    if (!Object.hasOwn(deepseekModels, agent) && typeof msg.text === 'string' && (msg.text.length || msg.state === 'failed')) progress?.(msg.text.slice(0, 12000));
     if (['completed', 'limit', 'failed'].includes(msg.state)) result = msg;
   }
   return await exit === 0 ? result : { state: 'failed' };
@@ -91,7 +91,15 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
   const edit = job.edit && JSON.parse(job.edit);
   let state = 'failed';
   try {
-    ask = meter(db, job, models, ask);
+    const originalAsk = ask;
+    ask = meter(db, job, models, async (agent, ...args) => {
+      const answer = await originalAsk(agent, ...args);
+      if (!edit && agent === job.agent && Object.hasOwn(deepseekModels, agent) && answer.state === 'completed') {
+        if (typeof answer.text !== 'string' || answer.text.length > 65536 || !cleanText(answer.text) || !answer.text.trim() || sensitive.test(answer.text)) return {state:'failed', usage:answer.usage};
+        progress(answer.text);
+      }
+      return answer;
+    });
     const project = projects[job.project];
     const files = JSON.parse(job.files);
     const base = edit && editBase(project, files, edit.create, { ...edit, revision: job.revision });
@@ -179,7 +187,7 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
     db.prepare("UPDATE jobs SET result=?,edit=?,updated=?,state=? WHERE id=? AND state='running'")
       .run(result, JSON.stringify(edit), Date.now(), edit.answer ? 'review' : 'completed', id);
   } catch {
-    if (!edit) progress('Не удалось проверить материалы или завершить анализ.');
+    if (!edit && !Object.hasOwn(deepseekModels, job.agent)) progress('Не удалось проверить материалы или завершить анализ.');
     if (edit && state !== 'stopped') db.prepare("UPDATE jobs SET result=result||?,updated=? WHERE id=? AND state='running'")
       .run('\nЭтап не подтверждён. Запись заблокирована.', Date.now(), id);
   } finally {
