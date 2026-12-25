@@ -201,7 +201,7 @@ function summary(row) {
   const detail=String(row.result||'').replace(/\s+/g,' ').slice(0,200);
   return [label+' · '+project+' · '+(snapshot?files[0]:task.replace(/\s+/g,' ').slice(0,100)),
     detail && !sensitive.test(row.result) ? detail : row.reason,
-    !ready && row.state!=='completed' && 'Рекомендую отложить этот пункт и продолжить независимые задачи. Как поступить?'
+    !ready && row.state!=='completed' && 'Этот пункт отложен; независимые задачи могут продолжаться.'
   ].filter(Boolean).join('\n');
 }
 
@@ -318,20 +318,27 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
     check(p);
     if (!config.reviewedProjects.has(p) || scope(config,p)!==item.scope) throw Error();
   };
-  const defer=(reason,retry=false)=>{
+  const defer=(reason,retry=false,delay=3600000)=>{
     const wait=retry && item.tries<2;
     db.prepare("UPDATE local_work SET phase=?,tries=tries+1,next=?,reason=? WHERE id=? AND phase='ready' AND tries=? AND next=?")
-      .run(wait?'ready':'done',Date.now()+3600000,reason,item.id,item.tries,item.next);
+      .run(wait?'ready':'done',Date.now()+delay,reason,item.id,item.tries,item.next);
   };
   if (scope(config,p)!==item.scope || !config.reviewedProjects.has(p)) return defer('Изменились условия проекта.');
   valid();
   let probe;
-  try { probe=await (options.probe??preflight)(db,config,args,valid,options.budget,snapshot); }
+  try { probe=await (options.probe??preflight)(db,config,args,valid,options.budget,snapshot,owner); }
   catch { return defer('Не удалось проверить материалы проекта.'); }
   valid();
   if (!probe.ready) {
     const reasons={quota:'Резерв подписки не подтверждён. Повторить проверку лимитов позже.',busy:'Исполнитель занят.',
       conflict:'Есть пересечение с готовыми правками. Сначала сверить кандидаты.'};
+    const transientConflict=probe.reason==='conflict' && snapshot &&
+      db.prepare(`SELECT 1 FROM local_steps s JOIN local_plans p ON p.id=s.plan
+        WHERE s.work=? AND p.owner=?`).get(item.id,owner) &&
+      db.prepare("SELECT 1 FROM jobs WHERE project=? AND state IN ('starting','running','applying','verify')").get(p);
+    if (transientConflict) return defer(item.tries<2
+      ? 'Шаг отложен из-за временного конфликта. Повторная проверка через минуту.'
+      : 'Шаг отложен: временный конфликт сохраняется после повторных проверок.',true,60000);
     return defer(reasons[probe.reason]??'Предварительная проверка отклонила запуск.', ['quota','busy'].includes(probe.reason));
   }
   if (snapshot && probe.revision!==snapshot) return defer('Ветка изменилась. Нужен свежий план.');
