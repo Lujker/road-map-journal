@@ -164,7 +164,7 @@ function planGoal(db,config,owner,{project,task,files},key) {
 export function localControl(db,config,owner,args,key) {
   localSchema(db);
   const s=localState(db,owner);
-  if (args.action==='localStatus') return {...s,plans:plans(db,owner,args.ref),
+  if (args.action==='localStatus') return {...s,lastConfirmedAt:s.expires == null ? null : s.expires-7*24*60*60*1000,plans:plans(db,owner,args.ref),
     notice:['reports','expired'].includes(s.reason) ? stopText(s) : undefined,items:db.prepare(
     'SELECT w.phase,w.reason,w.delivery,j.ref,j.state FROM local_work w LEFT JOIN jobs j ON w.job=j.id WHERE w.owner=? ORDER BY w.rowid DESC LIMIT 20').all(owner)};
   if (args.action==='localPause') return pauseLocal(db,owner);
@@ -189,7 +189,7 @@ export function localControl(db,config,owner,args,key) {
 
 export function stopText(s) {
   return ['🛑🔴 АВТОНОМНАЯ РАЗРАБОТКА ОСТАНОВЛЕНА',
-    s.reason==='reports'?'10 отчётов без ответа.':'7 суток без подтверждения владельца.',
+    s.reason==='reports'?'Пауза по прежнему правилу: 10 отчётов без ответа.':'7 суток без подтверждения владельца.',
     'Локальные результаты сохранены. Для продолжения напиши «Возобнови автономную работу».'].join('\n');
 }
 
@@ -214,6 +214,12 @@ function planReport(plan,rows) {
     const detail=r.reason || (r.result && !sensitive.test(r.result) ? r.result.replace(/\s+/g,' ').slice(0,120) : r.state);
     return label+' '+step.position+'. '+JSON.parse(r.args).files[0].slice(0,100)+' · '+(step.ref??'—')+' · '+(detail||'Нужна сверка');
   }), 'План '+p.id+' · Локально, без слияния и публикации.'].join('\n');
+}
+
+export function expiryWarning(expires,now=Date.now()) {
+  if (expires == null || expires<=now || expires-now>24*60*60*1000) return '';
+  const time=new Intl.DateTimeFormat('ru-RU',{timeZone:'Europe/Moscow',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'}).format(new Date(expires));
+  return `⚠️ Подтверждение истекает ${time} МСК.`;
 }
 
 export async function localTick(db,config,owner,guard,deliver,options={}) {
@@ -283,7 +289,8 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
   if (rows.length && !canGroup && deliver) {
     const id=randomUUID();
     check(JSON.parse(rows[0].args).project);
-    const message=final ? planReport(final.plan,rows) : ['🌙 Атлас · локальный отчёт',...rows.map(summary),'Без слияния и публикации.'].join('\n\n');
+    const report=final ? planReport(final.plan,rows) : ['🌙 Атлас · локальный отчёт',...rows.map(summary),'Без слияния и публикации.'].join('\n\n');
+    const message=[report,expiryWarning(state().expires)].filter(Boolean).join('\n\n');
     const batch=JSON.stringify(rows.map(r=>r.id));
     const changed=db.prepare("WITH busy AS MATERIALIZED (SELECT 1 FROM local_work WHERE owner=? AND delivery='sending') UPDATE local_work SET delivery='sending',next=? WHERE owner=? AND delivery IS NULL AND id IN (SELECT value FROM json_each(?)) AND NOT EXISTS(SELECT 1 FROM busy)")
       .run(owner,Date.now()+120000,owner,batch).changes;
