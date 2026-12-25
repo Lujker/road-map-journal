@@ -49,16 +49,26 @@ test('explicit local work stays non-mergeable by scheduler even with full access
   assert.equal(db.prepare('SELECT announced FROM events').get().announced,1);
   assert.equal(git('rev-parse','HEAD'),base);
 });
-test('tenth report stops before next job, one red notice, owner ack cannot resume',async t=>{
+test('tenth report does not stop the queue or prevent independent work',async t=>{
   const {db,action,tick,messages,starts}=fixture(t);
   const s=action('localResume');
   for(let i=0;i<9;i++) recordReport(db,'owner',s.generation,String(i));
   action('localPlan');action('localPlan','Next');
   await tick({probe:async()=>({ready:false,reason:'conflict'})});
   await tick();await tick();
-  assert.equal(messages.length,2);
-  assert.match(messages[1],/🔴.*ОСТАНОВЛЕНА/);
+  assert.equal(action('localStatus').count,10);
+  assert.equal(localState(db,'owner').state,'active');
+  assert.ok(messages.every(message=>!/🔴.*ОСТАНОВЛЕНА/.test(message)));
+  assert.deepEqual(starts,['start']);
+  assert.equal(db.prepare('SELECT task FROM jobs').get().task,'Next');
+});
+test('explicit pause cannot be resumed by owner ack',async t=>{
+  const {db,action,tick,starts}=fixture(t);
+  action('localResume');
+  action('localPlan');
+  action('localPause');
   assert.equal(action('localAck').state,'paused');
+  await tick();
   assert.deepEqual(starts,[]);
   action('localResume');await tick();
   assert.deepEqual(starts,['start']);
