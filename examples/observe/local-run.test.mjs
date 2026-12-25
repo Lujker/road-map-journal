@@ -478,8 +478,8 @@ test('a session-bound review asks once, then the exact reply resumes the same go
   const {db,id,advance,settle,ctx,hooks,messages}=dialog(t);
   await advance();await advance();await advance();
   const through={sessionId:'s1',entryId:'e1'};
-  hooks.agent_end({},{...ctx,completedTurn:through});
   settle();
+  hooks.agent_end({},{...ctx,completedTurn:through});
   const subagent={async runForkedTurn(options){
     assert.deepEqual(options.through,through);
     assert.deepEqual(options.tools,[]);
@@ -487,7 +487,7 @@ test('a session-bound review asks once, then the exact reply resumes the same go
     return {status:'settled',value:await options.onSettled({ok:true,text})};
   }};
   const deliver=async text=>{messages.push(text);return 'telegram:8'};
-  await resumeGoals(db,'owner',()=>{},deliver,new AbortController().signal,{budget:async()=>true,subagent});
+  await resumeGoals(db,'owner',()=>{},deliver,new AbortController().signal,{budget:async()=>true,subagent,ask:assert.fail});
   assert.equal(messages.length,1);
   assert.match(messages[0],/репозиториев/);
   const a=discoverProgress(db,'owner')[0];
@@ -498,12 +498,32 @@ test('a session-bound review asks once, then the exact reply resumes the same go
 test('recovery cannot ask for continue or certify an uncertain launch',async t=>{
   const {db,advance,settle,recover,ack,messages,id}=dialog(t);
   await advance();await advance();await advance();settle();
+  await recover(()=>({state:'completed',text:JSON.stringify({approve:true,reason:'Готово'})}));
+  assert.equal(db.prepare('SELECT state FROM assignment_runs').get().state,'waiting');
+  db.exec('UPDATE assignment_runs SET due=0');
   await recover(()=>({state:'completed',text:JSON.stringify({approve:false,reason:'Продолжить?'})}));
   db.exec('UPDATE assignment_runs SET due=0');
   db.prepare("INSERT INTO assignment_launches VALUES(?,'unknown',NULL,NULL)").run(id);
   await recover(ack);
   assert.equal(messages.length,0);
   assert.equal(discoverProgress(db,'owner')[0].uncertain,1);
+});
+test('one broken plan and a deferred quota do not starve other recoveries',async t=>{
+  const {db,advance,settle,id,messages}=dialog(t);
+  await advance();await advance();await advance();settle();
+  db.exec("UPDATE local_work SET args='{' WHERE rowid=(SELECT min(rowid) FROM local_work)");
+  for (const run of ['first','second']) {
+    const key=JSON.stringify(['owner','s',run]);
+    beginProgress(db,'owner',key,run,undefined,true);
+    checklist(db,'owner',key,{criteria:['read'],item:1,outcome:'done',evidence:'read 42 bytes'});
+    settle({runId:run});
+  }
+  let calls=0;
+  await resumeGoals(db,'owner',()=>{},async text=>{messages.push(text);return 'telegram:7'},new AbortController().signal,{
+    budget:async()=>++calls>1,ask:async()=>({state:'completed',text:JSON.stringify({approve:true,reason:'read 42 bytes'})})});
+  assert.equal(db.prepare('SELECT state FROM assignment_runs WHERE assignment=?').get(id).state,'inspect');
+  assert.equal(messages.length,1);
+  assert.equal(db.prepare("SELECT attempts FROM assignment_runs WHERE state='waiting'").get().attempts,0);
 });
 test('a positive review cannot substitute evidence for a missing direct step',async t=>{
   const {db,messages}=fixture(t), key=JSON.stringify(['owner','s','lost']);

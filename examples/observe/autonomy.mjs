@@ -2,7 +2,7 @@ import { unit } from './units.mjs';
 import { localTick, plans } from './local-run.mjs';
 import { send, deliveryId } from './notify.mjs';
 import { allows } from './rmj.mjs';
-import { revokeAll, gateway, discoverProgress, checklist, finishGoal, ownerQuestion } from './assignment.mjs';
+import { revokeAll, gateway, discoverProgress, checklist, finishGoal, ownerQuestion, substantive } from './assignment.mjs';
 import { sourceProject } from './projects.mjs';
 import { globalAccess, restricted, useTrusted } from './host-access.mjs';
 import { eligibleIds, queueControl } from './queue-control.mjs';
@@ -220,10 +220,10 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=quot
     ORDER BY r.due,a.created`).all(owner,gateway,Date.now());
   for (const row of rows) {
     const {assignment:id,binding:key}=row;
-    const snapshot=()=>{
+    const readFacts=()=>{
       if (signal.aborted || stopped(db)) return;
       if (guard()===false) return;
-      const a=discoverProgress(db,owner).find(a=>a.id===id);
+      const [a]=discoverProgress(db,owner,id);
       if (!a || db.prepare("SELECT 1 FROM host_operation WHERE owner=?").get(owner) || a.plans.some(p=>p.unfinished) || a.jobs.some(j=>j.next==='wait')) return;
       if (a.plans.length) {
         const lease=db.prepare("SELECT state,expires FROM local_leases WHERE owner=?").get(owner);
@@ -232,7 +232,9 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=quot
       const steps=a.plans.flatMap(p=>plans(db,owner,p.id).flatMap(plan=>plan.steps.map(step=>{
         const {args,result}=db.prepare(`SELECT w.args,j.result FROM local_steps s JOIN local_work w ON w.id=s.work
           LEFT JOIN jobs j ON j.id=w.job AND j.owner=w.owner WHERE s.plan=? AND s.position=? AND w.owner=?`).get(p.id,step.position,owner);
-        const {task,tests}=JSON.parse(args);
+        const parsed=JSON.parse(args);
+        if (typeof parsed?.task!=='string') throw new SyntaxError('Invalid local task');
+        const {task,tests}=parsed;
         return {...step,project:plan.project,task,tests,result:result?.slice(0,600)};
       })));
       for (const step of steps) if (guard(step.project)===false) return;
@@ -241,10 +243,17 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=quot
       const review=db.prepare('SELECT item FROM assignment_goal_reviews WHERE assignment=?').get(id)?.item;
       return {goal:a.goal,items:a.items,review,jobs,steps,uncertain:a.uncertain};
     };
+    const snapshot=()=>{
+      try { return readFacts(); }
+      catch (error) {
+        if (error instanceof SyntaxError) return null;
+        throw error;
+      }
+    };
     const facts=snapshot();
-    if (!facts) continue;
+    if (facts===undefined) continue;
     const input=JSON.stringify(facts);
-    if (input.length>40000 || sensitive.test(input)) {
+    if (!facts || input.length>40000 || sensitive.test(input)) {
       db.prepare("UPDATE assignment_runs SET state='inspect' WHERE assignment=? AND binding=? AND state=? AND attempts=?")
         .run(id,key,row.state,row.attempts);
       continue;
@@ -266,9 +275,8 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=quot
       if (!await budget('terra')) {
         db.prepare("UPDATE assignment_runs SET state='waiting',attempts=attempts-1,due=? WHERE assignment=? AND binding=? AND state='checking' AND attempts=?")
           .run(Date.now()+3600000,id,key,row.attempts+1);
-        return;
+        continue;
       }
-      if (!current()) return;
       // OpenClaw requires the plugin synchronously. The worker CLI uses top-level await.
       const {invoke,verdict}=await import('./worker.mjs');
       if (!current()) return;
@@ -290,10 +298,9 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=quot
         if (result.state!=='completed') throw Error();
         decision=verdict(result.text);
       }
-      if (decision.reason.includes('?') && (decision.approve || !ownerQuestion(decision.reason))) throw Error();
+      if (!substantive(decision.reason) || (decision.reason.includes('?') && (decision.approve || !ownerQuestion(decision.reason)))) throw Error();
       if (!decision.approve && /продолж(ать|ить|аем)|continue\s*\?|(?:где|предоставьте|можете).*?(?:подтверждени|доказательств)/i.test(decision.reason)) throw Error();
     } catch { retry(); return; }
-    if (!current()) return;
     const verified=!facts.uncertain && facts.steps.every(s=>['reviewed','inspected'].includes(s.state)) &&
       facts.jobs.every(j=>['done','merged','completed','review'].includes(j.state)) &&
       (facts.steps.length || facts.jobs.length || (facts.items.length && facts.items.every(i=>i.item===facts.review || i.outcome==='done')));

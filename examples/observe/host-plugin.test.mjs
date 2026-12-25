@@ -229,7 +229,9 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.equal((await api.execute('denied',shell)).isError,true);
       const proposal=ask().requireApproval;
       proposal.onResolution('allow-once');
-      assert.equal((await call(begin)).mode,'TRUSTED');
+      const started=await call(begin);
+      assert.equal(started.mode,'TRUSTED');
+      const archive={action:'end',ref:started.assignment,archive:true};
       assert.equal(ask(),undefined);
       assert.equal((await call(shell)).exitCode,0);
       assert.equal((await call(shell)).exitCode,0);
@@ -248,12 +250,15 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.equal(JSON.parse(ended.content[0].text).closed,true);
       assert.equal((await other.execute('denied',shell)).isError,true);
       hooks.run_stopped({runIds:[turn.runId]});
+      assert.equal((await api.execute('denied',archive)).isError,true);
       assert.equal((await api.execute('denied',shell)).isError,true);
       const change={action:'setMode',target:'full-access'};
       assert.equal((await api.execute('check',change)).isError,true);
       const prompt=hooks.before_tool_call({toolName:'atlas_task',toolCallId:'check',params:change},{...turn,trigger:'user',requester:{senderId:'7',senderIsOwner:true,channel:'telegram'}});
       prompt.requireApproval.onResolution('allow-once');
       assert.equal((await call(change)).mode,'FULL_ACCESS');
+      assert.equal((await call(archive)).next,'archived');
+      assert.equal((await call(archive)).next,'inspect');
       assert.equal((await api.execute('check',change)).isError,true);
       await mode('mode trusted');
       assert.equal((await call({action:'policy'})).projects[1].mergeBranch,null);
