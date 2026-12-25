@@ -90,13 +90,25 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
   const progress = text => db.prepare("UPDATE jobs SET result=?,updated=? WHERE id=? AND state='running'").run(text, Date.now(), id);
   const edit = job.edit && JSON.parse(job.edit);
   let state = 'failed';
+  let dshSaved = false;
   try {
     const originalAsk = ask;
     ask = meter(db, job, models, async (agent, ...args) => {
       const answer = await originalAsk(agent, ...args);
-      if (!edit && agent === job.agent && Object.hasOwn(deepseekModels, agent) && answer.state === 'completed') {
-        if (typeof answer.text !== 'string' || answer.text.length > 65536 || !cleanText(answer.text) || !answer.text.trim() || sensitive.test(answer.text)) return {state:'failed', usage:answer.usage};
-        progress(answer.text);
+      if (!edit && agent === job.agent && Object.hasOwn(deepseekModels, agent)) {
+        if (answer?.state === 'completed') {
+          if (typeof answer.text !== 'string' || answer.text.length > 65536 || !cleanText(answer.text) || !answer.text.trim() || sensitive.test(answer.text)) {
+            progress('DSH_INVALID');
+            dshSaved = true;
+            return {state:'failed', usage:answer.usage};
+          }
+          progress(answer.text);
+          dshSaved = true;
+        } else if (answer?.state === 'failed' || answer?.state === 'limit') {
+          const codes = ['DSH_LIMIT','DSH_MAX_BUFFER','DSH_TIMEOUT','DSH_PROCESS','DSH_JSON','DSH_EMPTY','DSH_TOO_LONG'];
+          progress(codes.includes(answer.text) ? answer.text : 'DSH_FAILED');
+          dshSaved = true;
+        }
       }
       return answer;
     });
@@ -187,6 +199,7 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
     db.prepare("UPDATE jobs SET result=?,edit=?,updated=?,state=? WHERE id=? AND state='running'")
       .run(result, JSON.stringify(edit), Date.now(), edit.answer ? 'review' : 'completed', id);
   } catch {
+    if (!edit && Object.hasOwn(deepseekModels, job.agent) && !dshSaved) progress('DSH_FAILED');
     if (!edit && !Object.hasOwn(deepseekModels, job.agent)) progress('Не удалось проверить материалы или завершить анализ.');
     if (edit && state !== 'stopped') db.prepare("UPDATE jobs SET result=result||?,updated=? WHERE id=? AND state='running'")
       .run('\nЭтап не подтверждён. Запись заблокирована.', Date.now(), id);

@@ -28,7 +28,7 @@ export function parseDsh(err, stdout = '', stderr = '') {
   const steps = events.filter(e => e?.type === 'status' && e.phase === 'step_end');
   const usage = steps.length === 1 ? steps[0].usage : undefined;
   const fail = (text, state = 'failed') => ({state, text, usage});
-  if (/\b429\b|rate.limit/i.test(stderr)) return fail('DSH_LIMIT', 'limit');
+  if (err && /\b429\b|rate.limit/i.test(stderr)) return fail('DSH_LIMIT', 'limit');
   if (err?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') return fail('DSH_MAX_BUFFER');
   if (err?.killed && err?.signal === 'SIGTERM') return fail('DSH_TIMEOUT');
   if (err) return fail('DSH_PROCESS');
