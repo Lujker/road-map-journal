@@ -34,12 +34,30 @@ test('unique reports, generations, acknowledgement and explicit pause', () => {
   assert.equal(next.count, 0);
   assert.equal(next.expires, week + 2);
   assert.equal(recordReport(db, 'a', gen, 'stale', 3).count, 0);
-  for (let i = 0; i < 10; i++) recordReport(db, 'a', next.generation, String(i), 3);
-  assert.equal(localState(db, 'a', 3).reason, 'reports');
-  assert.equal(recordReport(db, 'a', next.generation, 'extra', 3).count, 10);
-  assert.equal(resumeLocal(db, 'a', 4).count, 0);
+  for (let i = 0; i < 11; i++) recordReport(db, 'a', next.generation, String(i), 3);
+  assert.equal(localState(db, 'a', 3).state, 'active');
+  assert.equal(localState(db, 'a', 3).count, 11);
+  assert.equal(localState(db, 'a', 3).expires, week + 2);
+  assert.equal(recordReport(db, 'a', next.generation, 'extra', 3).count, 12);
+  const renewed = acknowledgeLocal(db, 'a', 4);
+  assert.equal(renewed.state, 'active');
+  assert.equal(renewed.count, 0);
+  assert.equal(renewed.expires, week + 4);
+  assert.equal(renewed.generation, next.generation + 1);
   assert.equal(pauseLocal(db, 'a', 5).reason, 'paused');
   assert.equal(acknowledgeLocal(db, 'a', 6).state, 'paused');
+  db.close();
+});
+test('legacy reports pause stays paused until explicit resume', () => {
+  const db = new DatabaseSync(':memory:');
+  const gen = resumeLocal(db, 'a', 0).generation;
+  recordReport(db, 'a', gen, 'old', 1);
+  db.prepare("UPDATE local_leases SET state='paused', reason='reports', count=10 WHERE owner=?").run('a');
+  assert.equal(localState(db, 'a', 2).reason, 'reports');
+  assert.equal(recordReport(db, 'a', gen, 'new', 3).count, 10);
+  assert.equal(acknowledgeLocal(db, 'a', 4).state, 'paused');
+  assert.equal(localState(db, 'a', week + 1).reason, 'reports');
+  assert.equal(resumeLocal(db, 'a', week + 2).state, 'active');
   db.close();
 });
 test('Telegram direct reply must match this owner, channel and lease; duplicate cannot renew',async()=>{

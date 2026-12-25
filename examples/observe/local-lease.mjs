@@ -28,10 +28,7 @@ function run(db, owner, now, action, generation, reportId) {
     } else if (action === 'report' && row.state === 'active' && row.generation === generation) {
       const result = db.prepare('INSERT OR IGNORE INTO local_lease_reports (owner, generation, report_id) VALUES (?, ?, ?)').run(owner, generation, reportId);
       if (result.changes) row.count++;
-      if (row.count >= 10) {
-        row.state = 'paused';
-        row.reason = 'reports';
-      }
+      // Report count is statistical and does not change lease state.
     }
     db.prepare(`INSERT INTO local_leases (owner, state, reason, count, expires, generation)
       VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(owner) DO UPDATE SET
