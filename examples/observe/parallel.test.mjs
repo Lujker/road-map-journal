@@ -114,6 +114,59 @@ test('reservation uses direct_jobs local_only for the review context exception',
   assert.equal(reserve(db, local, local.id, 101, 100, projects), true);
 });
 
+test('independent local review permits only a shared source file', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'atlas-independent-'));
+  const db = openJobs(dir);
+  t.after(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
+  const projects = { a: { root: '/a', trustedBranch: 'main' } };
+  const sha = 'a'.repeat(40);
+  const edit = (tests, extra = {}) => ({ root: '/a', branch: 'main', tests, context: [], create: [], ...extra });
+  const add = (id, state, data) => {
+    db.prepare('INSERT INTO jobs(id,ref,owner,project,files,edit,state,nonce,created,revision) VALUES(?,?,?,?,?,?,?,?,?,?)')
+      .run(id, id, 'owner', 'a', JSON.stringify(['shared.js']), JSON.stringify(data), state, id, 100, sha);
+    return db.prepare('SELECT * FROM jobs WHERE id=?').get(id);
+  };
+  const ready = edit(['review.test.js'], { tree: sha, verdict: 'approved', answer: 'answer' });
+  add('review', 'review', ready);
+  const job = add('candidate', 'draft', edit(['candidate.test.js']));
+  db.prepare('INSERT INTO direct_jobs(id,local_only,merge_allowed) VALUES(?,1,0)').run('review');
+  const reason = (candidate = job, local = true, config = projects) => capacityReason(db, candidate, config, local);
+  const update = (column, value) => db.prepare(`UPDATE jobs SET ${column}=? WHERE id='review'`).run(value);
+  assert.equal(reason(), null);
+  assert.equal(reason(job, false), 'conflict');
+  assert.equal(reason(job, 1), 'conflict');
+  for (const candidate of [{ ...job, owner: '' }, { ...job, owner: 'other' }, { ...job, revision: 'bad' },
+    { ...job, edit: JSON.stringify(edit([])) }, { ...job, edit: JSON.stringify(edit(['review.test.js'])) },
+    { ...job, edit: JSON.stringify(edit(['candidate.test.js'], { context: ['shared.js'] })) },
+    { ...job, edit: JSON.stringify(edit(['candidate.test.js'], { root: '/other' })) },
+    { ...job, edit: JSON.stringify(edit(['candidate.test.js'], { branch: 'other' })) }]) {
+    assert.equal(reason(candidate), 'conflict');
+  }
+  for (const config of [{ a: { root: '/a' } }, { a: { root: '/other', trustedBranch: 'main' } },
+    { a: { root: '/a', trustedBranch: 'other' } }]) assert.equal(reason(job, true, config), 'conflict');
+  for (const [local, merge] of [[0, 0], [1, 1]]) {
+    db.prepare('UPDATE direct_jobs SET local_only=?,merge_allowed=? WHERE id=?').run(local, merge, 'review');
+    assert.equal(reason(), 'conflict');
+  }
+  db.prepare('UPDATE direct_jobs SET local_only=1,merge_allowed=0 WHERE id=?').run('review');
+  for (const data of [{ ...ready, tree: 'bad' }, { ...ready, verdict: '' }, { ...ready, answer: '' },
+    { ...ready, reviewErrors: ['error'] }, { ...ready, create: ['shared.js'] },
+    { ...ready, root: '/other' }, { ...ready, branch: 'other' }]) {
+    update('edit', JSON.stringify(data));
+    assert.equal(reason(), 'conflict');
+  }
+  update('edit', JSON.stringify(ready));
+  for (const state of ['starting', 'running', 'applying', 'verify']) {
+    update('state', state);
+    assert.equal(reason(), 'conflict');
+  }
+  update('state', 'review');
+  db.prepare('INSERT INTO direct_jobs(id,local_only,merge_allowed) VALUES(?,1,0)').run(job.id);
+  assert.equal(reserve(db, job, job.id, 101, 100, projects), true);
+  assert.equal(db.prepare('SELECT merge_allowed FROM direct_jobs WHERE id=?').get(job.id).merge_allowed, 0);
+  assert.equal(db.prepare('SELECT state FROM jobs WHERE id=?').get('review').state, 'review');
+});
+
 test('openJobs migrates the old active index and retains transfer protection', t => {
   const dir = mkdtempSync(join(tmpdir(), 'atlas-migrate-'));
   let db = openJobs(dir);

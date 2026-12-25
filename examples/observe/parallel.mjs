@@ -10,6 +10,37 @@ const conflict = (a, b) => {
     right.write.some(x => left.read.some(y => overlap(x, y)));
 };
 
+const independentLocalReview = (db, job, other, projects, localOnly) => {
+  try {
+    const present = value => typeof value === 'string' && value.trim().length > 0;
+    const sha = value => typeof value === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(value);
+    const list = value => Array.isArray(value) && value.every(present);
+    if (localOnly !== true || other.state !== 'review' || !present(job.owner) || job.owner !== other.owner ||
+        !present(job.project) || job.project !== other.project || !present(projects[job.project]?.root) ||
+        !present(projects[job.project]?.trustedBranch) || !sha(job.revision) || !sha(other.revision) ||
+        job.revision.toLowerCase() !== other.revision.toLowerCase()) return false;
+    const direct = db.prepare('SELECT local_only,merge_allowed FROM direct_jobs WHERE id=?').get(other.id);
+    if (direct?.local_only !== 1 || direct?.merge_allowed !== 0) return false;
+    const a = JSON.parse(job.edit), b = JSON.parse(other.edit);
+    const af = JSON.parse(job.files), bf = JSON.parse(other.files);
+    if (!a || !b || !present(a.root) || a.root !== b.root || a.root !== projects[job.project].root ||
+        !present(a.branch) || a.branch !== b.branch || a.branch !== projects[job.project].trustedBranch ||
+        !list(af) || !list(bf) || !list(a.tests) || !list(b.tests) ||
+        !list(a.context ?? []) || !list(b.context ?? []) || !list(a.create ?? []) || !list(b.create ?? []) ||
+        !a.tests.length || !b.tests.length || !sha(b.tree) || !present(b.verdict) || !present(b.answer) ||
+        (b.reviewErrors != null && (!Array.isArray(b.reviewErrors) || b.reviewErrors.length))) return false;
+    const intersections = af.flatMap(x => bf.filter(y => overlap(x, y)).map(y => [x, y]));
+    if (intersections.length !== 1 || intersections[0][0] !== intersections[0][1]) return false;
+    const aw = [...af, ...(a.create ?? [])], bw = [...bf, ...(b.create ?? [])];
+    const ar = [...a.tests, ...(a.context ?? [])], br = [...b.tests, ...(b.context ?? [])];
+    const intersects = (left, right) => left.some(x => right.some(y => overlap(x, y)));
+    return !intersects(a.tests, b.tests) && !intersects(aw, br) && !intersects(bw, ar) &&
+      !intersects(a.create ?? [], bw) && !intersects(b.create ?? [], aw);
+  } catch {
+    return false;
+  }
+};
+
 export function capacityReason(db, job, projects, localOnly = false) {
   const active = db.prepare("SELECT * FROM jobs WHERE state IN ('starting','running')").all();
   const sameProject = other => {
@@ -21,6 +52,7 @@ export function capacityReason(db, job, projects, localOnly = false) {
   const validRevision = revision => typeof revision === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(revision);
   if (pending.some(other => {
     if (!(job.edit || other.state !== 'review') || !sameProject(other)) return false;
+    if (independentLocalReview(db, job, other, projects, localOnly)) return false;
     if (localOnly === true && develop && other.state === 'review' && other.project === job.project &&
         validRevision(job.revision) && validRevision(other.revision) &&
         job.revision.toLowerCase() !== other.revision.toLowerCase() && other.edit) {
