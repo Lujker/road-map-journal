@@ -37,9 +37,19 @@ export function preference(db, owner, args) {
   db.prepare('INSERT INTO idle_preferences(owner,task,focus,ignore) VALUES(?,?,?,?) ON CONFLICT(owner) DO UPDATE SET task=excluded.task,focus=excluded.focus,ignore=excluded.ignore').run(owner,current.task,current.focus,current.ignore);
   return idleStatus(db,owner);
 }
+// The status query and the scheduler share one rolling window. Reading it never reserves a turn.
+function idleWindow(db,owner,now) {
+  const timing=db.prepare('SELECT first,attempt FROM idle_timing WHERE owner=?').get(owner);
+  const last=db.prepare('SELECT MAX(updated) AS at FROM jobs WHERE owner=?').get(owner).at ?? 0;
+  const {n,oldest}=db.prepare('SELECT count(*) n,min(at) oldest FROM idle_attempts WHERE owner=? AND at>?').get(owner,now-86400000);
+  const idleMinutes=30, spacingHours=3, limit24h=3;
+  const earliestAttempt=Math.max(now,Math.max(timing?.first??now,last)+idleMinutes*60000,
+    timing?.attempt ? timing.attempt+spacingHours*3600000 : 0,n>=limit24h ? oldest+86400000 : 0);
+  return {attempts24h:n,limit24h,idleMinutes,spacingHours,earliestAttempt};
+}
 export function idleStatus(db, owner) {
   idleSchema(db);
-  return {...settings(db,owner), history:db.prepare('SELECT h.id,h.project,h.kind,h.text,h.at,w.delivery,w.reason,j.ref FROM idle_history h JOIN local_work w ON w.id=h.id LEFT JOIN jobs j ON j.id=w.job WHERE h.owner=? ORDER BY h.at DESC LIMIT 10').all(owner)};
+  return {...settings(db,owner),...idleWindow(db,owner,Date.now()), history:db.prepare('SELECT h.id,h.project,h.kind,h.text,h.at,w.delivery,w.reason,j.ref FROM idle_history h JOIN local_work w ON w.id=h.id LEFT JOIN jobs j ON j.id=w.job WHERE h.owner=? ORDER BY h.at DESC LIMIT 10').all(owner)};
 }
 export function idleAllowed(db, owner, args) {
   idleSchema(db);
@@ -55,10 +65,7 @@ export function discover(db, config, owner, check, scope) {
   const now=Date.now();
   const reserved=transaction(db,()=>{
     db.prepare('INSERT OR IGNORE INTO idle_timing(owner,first) VALUES(?,?)').run(owner,now);
-    const timing=db.prepare('SELECT * FROM idle_timing WHERE owner=?').get(owner);
-    const last=db.prepare('SELECT MAX(updated) AS at FROM jobs WHERE owner=?').get(owner).at ?? 0;
-    const count=db.prepare('SELECT COUNT(*) AS n FROM idle_attempts WHERE owner=? AND at>?').get(owner,now-86400000).n;
-    if (now-Math.max(timing.first,last)<1800000 || (timing.attempt && now-timing.attempt<10800000) || count>=3) return false;
+    if (idleWindow(db,owner,now).earliestAttempt>now) return false;
     db.prepare('UPDATE idle_timing SET attempt=? WHERE owner=?').run(now,owner);
     db.prepare('DELETE FROM idle_attempts WHERE owner=? AND at<=?').run(owner,now-86400000);
     db.prepare('INSERT INTO idle_attempts(owner,at) VALUES(?,?)').run(owner,now);

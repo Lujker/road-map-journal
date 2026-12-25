@@ -1034,6 +1034,9 @@ old files. Recovery and explicit rollback pause automatic deployment until
 local reconciliation. Rollback does not revert Git, data or schema changes.
 
 FULL_ACCESS gives the verified direct owner a real user shell via `atlas_task hostExec`.
+Use localStatus for version, initiative timing and reporting questions.
+Start an assignment with begin before running shell commands. An unbound hostExec
+returns guidance without executing the command or opening a goal.
 Supply command and optionally project. The default working directory is home.
 This is account-wide access to files, programs and networking. Project exclusions
 do not sandbox the shell. The command starts with no_new_privs and a Bash login

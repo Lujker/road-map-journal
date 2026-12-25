@@ -486,6 +486,11 @@ export function ownerQuestion(text) {
     !/(?:^|[.!:\n]\s*)(?:(?:can|shall|should|may|do you want)\s+(?:i|me to)\s+)?continue\b/i.test(text.trim());
 }
 
+export function blockedQuestion(evidence) {
+  const question=/^Пробовал:\s*\S[\s\S]*?;\s*Нужен владелец:\s*([\s\S]+)$/.exec(evidence??'')?.[1];
+  return !!question && ownerQuestion(question);
+}
+
 export function finishGoal(db, owner, key, ref, archive=false) {
   return atomic(db,()=>{
     prepare(db);
@@ -527,10 +532,7 @@ export function finishGoal(db, owner, key, ref, archive=false) {
       if (ordinaryPending) return {closed:false,next:'continue',item:ordinaryPending};
       const blockedItems=progress.items.filter(item=>item.outcome==='blocked');
       if (blockedItems.length) {
-        const invalid=blockedItems.find(item=>{
-          const question=/^Пробовал:\s*\S[\s\S]*?;\s*Нужен владелец:\s*([\s\S]+)$/.exec(item.evidence)?.[1];
-          return !question || !ownerQuestion(question);
-        });
+        const invalid=blockedItems.find(item=>!blockedQuestion(item.evidence));
         if (invalid) return {closed:false,next:'continue',item:invalid,instruction:'Укажите evidence: Пробовал: <текст>; Нужен владелец: <вопрос>?'};
         db.prepare("UPDATE assignment_runs SET state='question' WHERE assignment=? AND binding=?").run(bound.id,key);
         db.prepare("UPDATE assignment_progress SET binding=NULL WHERE id=? AND owner=? AND binding=? AND state='open'").run(bound.id,owner,key);

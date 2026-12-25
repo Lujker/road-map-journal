@@ -339,7 +339,11 @@ test('three attempts in rolling 24h, unchanged pair stays suppressed',async t=>{
   for(let i=0;i<6;i++){for(let j=0;j<6;j++) f.advance(); await f.tick();}
   assert.equal(f.rows().length,1);
   assert.equal(f.db.prepare('SELECT count(*) n FROM idle_attempts').get().n,3);
-  assert.equal(f.control({action:'localStatus'}).initiative.history[0].kind,'SKIP');
+  const {initiative}=f.control({action:'localStatus'});
+  assert.equal(initiative.history[0].kind,'SKIP');
+  assert.equal(initiative.attempts24h,3);
+  assert.equal(initiative.earliestAttempt,f.db.prepare('SELECT min(at)+86400000 AS time FROM idle_attempts').get().time);
+  assert.equal(f.db.prepare('SELECT count(*) n FROM idle_attempts').get().n,3);
 });
 
 test('digest delayed, failed delivery is durable and not replayed',async t=>{

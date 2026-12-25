@@ -495,6 +495,35 @@ test('a session-bound review asks once, then the exact reply resumes the same go
   assert.equal(beginProgress(db,'owner',JSON.stringify(['owner','s','next']),a.goal,undefined,true),id);
   assert.equal(discoverProgress(db,'owner').length,1);
 });
+test('session review falls back to isolated verification only for a missing auth route',async t=>{
+  const {db,advance,settle,ctx,hooks,messages,ack,starts}=dialog(t);
+  await advance();await advance();await advance();settle();
+  hooks.agent_end({},{...ctx,completedTurn:{sessionId:'s1',entryId:'e1'}});
+  const error=Error('No route-compatible authentication source is configured for openai.');
+  const deliver=async text=>{messages.push(text);return 'telegram:8'};
+  let calls=0;
+  const ask=async(agent,prompt,progress,review)=>{
+    calls++;
+    assert.equal(agent,'terra');assert.equal(review,true);
+    assert.match(prompt,/Improve one and two locally/);
+    return ack();
+  };
+  const recover=runForkedTurn=>resumeGoals(db,'owner',()=>{},deliver,new AbortController().signal,
+    {budget:async()=>({ready:true}),subagent:{runForkedTurn},ask});
+  await recover(async()=>({status:'refused',reason:'tool_policy'}));
+  assert.equal(calls,0);
+  db.exec('UPDATE assignment_runs SET due=0');
+  await recover(async options=>({status:'settled',value:await options.onSettled({ok:false,error,cancelled:true})}));
+  assert.equal(calls,0);
+  db.exec('UPDATE assignment_runs SET due=0');
+  const before=starts.length;
+  await recover(async options=>({status:'settled',value:await options.onSettled({ok:false,error,cancelled:false})}));
+  assert.equal(calls,1);
+  assert.equal(messages.length,1);
+  assert.equal(starts.length,before);
+  assert.equal(db.prepare('SELECT state FROM assignment_runs').get().state,'sent');
+});
+
 test('recovery cannot ask for continue or certify an uncertain launch',async t=>{
   const {db,advance,settle,recover,ack,messages,id}=dialog(t);
   await advance();await advance();await advance();settle();

@@ -169,8 +169,17 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       const prompt={...turn,trigger:'user',senderId:'7',channel:'telegram'};
       hooks.before_prompt_build({currentUserMessage:'Чужое поручение'},{...prompt,senderId:'8'});
       assert.equal((await call({action:'hostExec',command:'exit 0'})).next,'begin');
-      hooks.before_prompt_build({currentUserMessage:'Проверь журнал'},prompt);
+      hooks.before_prompt_build({currentUserMessage:'Какая версия? Когда будет следующий запуск?'},prompt);
+      const probe=await call({action:'hostExec',command:'echo unexpected > status-command'});
+      assert.equal(probe.ran,false);
+      assert.throws(()=>readFileSync('status-command'));
+      const info=await call({action:'localStatus'});
+      assert.equal(info.version,JSON.parse(readFileSync('openclaw.plugin.json')).version);
+      assert.equal(info.initiative.enabled,false);
+      assert.equal(hooks.before_agent_finalize({},turn),undefined);
+      assert.equal(hooks.reply_payload_sending({kind:'final',payload:{text:'status'}},turn),undefined);
       assert.deepEqual(await call({action:'discoverAssignments'}),[]);
+      assert.ok((await call({action:'begin',task:'Проверь журнал'})).authorized);
       const once={action:'hostExec',command:'echo marker >> ran-once'};
       const first=await call(once);
       assert.equal(first.exitCode,0);

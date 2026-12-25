@@ -334,11 +334,19 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subs
         JSON.stringify({...records,items:items.filter(i=>i.item!==review || i.outcome!=='pending')});
       const timeout=AbortSignal.any([signal,AbortSignal.timeout(120000)]);
       if (row.anchor && subagent?.runForkedTurn) {
-        const result=await subagent.runForkedTurn({sessionKey:JSON.parse(key)[1],through:JSON.parse(row.anchor),
-          tools:[],signal:timeout,prompt,timeoutMs:120000,onSettled:outcome=>outcome.ok?outcome.text:null});
-        if (result.status!=='settled') throw Error();
-        decision=verdict(result.value);
-      } else {
+        try {
+          const result=await subagent.runForkedTurn({sessionKey:JSON.parse(key)[1],through:JSON.parse(row.anchor),
+            tools:[],signal:timeout,prompt,timeoutMs:120000,onSettled:outcome=>outcome});
+          if (result.status!=='settled' || result.value.cancelled) throw Error();
+          if (!result.value.ok) throw result.value.error;
+          decision=verdict(result.value.text);
+        } catch (error) {
+          // A Codex-backed chat may have no OpenAI route for a fork. Never bypass a policy refusal.
+          if ((error?.message??error)!=='No route-compatible authentication source is configured for openai.') throw error;
+        }
+      }
+      if (!decision) {
+        if (timeout.aborted || !current()) return;
         const result=await (ask??invoke)('terra',prompt,undefined,true,timeout);
         if (result.state!=='completed') throw Error();
         decision=verdict(result.text);

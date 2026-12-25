@@ -1,4 +1,5 @@
 import { copyHints } from './rmj.mjs';
+import { blockedQuestion, ownerQuestion } from './assignment.mjs';
 import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -35,7 +36,7 @@ export async function progressCard(db, owner, deliver, guard=() => true) {
   )`);
   const now = Date.now();
   const rows = db.prepare(`SELECT a.id, a.created, a.state, a.binding,
-      r.state AS run_state, r.binding AS run_binding,
+      r.state AS run_state, r.binding AS run_binding, r.answer,
       c.message_id, c.rendered, c.attempted, c.busy,
       c.assignment AS card_assignment
     FROM assignment_progress a
@@ -52,7 +53,13 @@ export async function progressCard(db, owner, deliver, guard=() => true) {
     let stage, final = true;
     if (a.state === 'closed') stage = 'Итог готов';
     else if (a.state === 'archived' || a.run_state === 'stopped') stage = 'Остановлено';
-    else if (a.run_state === 'question' || (a.state === 'open' && a.run_state === 'sent')) stage = 'Нужен ответ';
+    else if (a.run_state === 'question') stage = 'Нужен ответ';
+    else if (a.state === 'open' && a.run_state === 'sent') {
+      const question = a.answer ? ownerQuestion(a.answer) :
+        db.prepare("SELECT evidence FROM assignment_checklist WHERE assignment=? AND outcome='blocked'")
+          .all(a.id).some(item=>blockedQuestion(item.evidence));
+      stage = question ? 'Нужен ответ' : 'Требует внимания';
+    }
     else if (a.state === 'open' && a.binding != null && a.binding !== '' && a.binding === a.run_binding) {
       stage = {active:'В работе', waiting:'Ожидание', checking:'Проверка'}[a.run_state];
       if (a.run_state === 'active' || a.run_state === 'waiting') {

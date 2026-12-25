@@ -55,6 +55,27 @@ test('progress card claims once, edits stages and finalizes once', async t => {
   assert.equal(log.length,3);
 });
 
+test('sent open assignments distinguish questions from failures and update cards', async t => {
+  const {progressCard}=await import('./notify.mjs');
+  const {d}=fixture(t);
+  const id=beginProgress(d,'me',JSON.stringify(['me','s','r']),'goal',undefined,true);
+  d.exec('UPDATE assignment_progress SET created=0');
+  const log=[];
+  const deliver=async (text,messageId) => { log.push([text,messageId]); return '123'; };
+  await progressCard(d,'me',deliver);
+  d.prepare("UPDATE assignment_runs SET state='sent' WHERE assignment=?").run(id);
+  await progressCard(d,'me',deliver);
+  assert.match(log[1][0],/Требует внимания/);
+  assert.equal(log[1][1],'123');
+  d.prepare("INSERT INTO assignment_checklist VALUES(?,1,'blocked','blocked',?)").run(id,'Пробовал: проверку; Нужен владелец: Как поступить?');
+  await progressCard(d,'me',deliver);
+  assert.match(log[2][0],/Нужен ответ/);
+  assert.equal(log[2][1],'123');
+  d.prepare("UPDATE assignment_runs SET answer=? WHERE assignment=?").run('Сверка цели не удалась.',id);
+  await progressCard(d,'me',deliver);
+  assert.match(log[3][0],/Требует внимания/);
+});
+
 test('progress card separates partial evidence from completed items and updates the count', async t => {
   const {progressCard}=await import('./notify.mjs');
   const {d}=fixture(t);
