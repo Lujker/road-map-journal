@@ -23,6 +23,50 @@ function fixture(t) {
   return { d, add, root, reopen() { d.close(); return d = openJobs(root); } };
 }
 
+test('progress card claims once, edits stages and finalizes once', async t => {
+  const {progressCard}=await import('./notify.mjs');
+  const {d}=fixture(t);
+  const id=beginProgress(d,'me',JSON.stringify(['me','s','r']),'secret',undefined,true);
+  d.exec('UPDATE assignment_progress SET created=0');
+  const log=[];
+  let release;
+  const gate=new Promise(resolve => { release=resolve; });
+  const first=progressCard(d,'me',async (text,messageId) => { log.push([text,messageId]); await gate; return '123'; });
+  await progressCard(d,'me',async () => { assert.fail('duplicate send'); });
+  await progressCard(d,'other',async () => { assert.fail('foreign owner'); });
+  release();
+  await first;
+  assert.equal(log.length,1);
+  assert.match(log[0][0],/\*\*Ход поручения\*\*/);
+  assert.doesNotMatch(log[0][0],/0\/0|secret/);
+  const deliver=async (text,messageId) => { log.push([text,messageId]); return '123'; };
+  await progressCard(d,'me',deliver);
+  assert.equal(log.length,1);
+  d.prepare("UPDATE assignment_runs SET state='waiting' WHERE assignment=?").run(id);
+  await progressCard(d,'me',deliver);
+  assert.match(log[1][0],/Ожидание/);
+  assert.equal(log[1][1],'123');
+  d.prepare("UPDATE assignment_progress SET state='closed', binding=NULL WHERE id=?").run(id);
+  await progressCard(d,'me',deliver);
+  assert.match(log[2][0],/Итог готов/);
+  assert.doesNotMatch(log[2][0],/мин\./);
+  d.prepare('UPDATE assignment_progress SET created=created+60000 WHERE id=?').run(id);
+  await progressCard(d,'me',deliver);
+  assert.equal(log.length,3);
+});
+
+test('lost progress card send is never repeated', async t => {
+  const {progressCard}=await import('./notify.mjs');
+  const {d}=fixture(t);
+  beginProgress(d,'me',JSON.stringify(['me','s','r']),'secret',undefined,true);
+  d.exec('UPDATE assignment_progress SET created=0');
+  let calls=0;
+  const deliver=async () => { calls++; throw Error('lost response'); };
+  await progressCard(d,'me',deliver);
+  await progressCard(d,'me',deliver);
+  assert.equal(calls,1);
+});
+
 test('persistent job transitions stay in the journal without a second message',t=>{
   const {d,add}=fixture(t), now=Date.now();
   d.exec("INSERT INTO watches VALUES('me',0)");

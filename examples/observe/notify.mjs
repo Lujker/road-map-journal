@@ -23,6 +23,56 @@ export function deliveryId(channel,target,{stdout}) {
   return channel+':'+id;
 }
 
+export async function progressCard(db, owner, deliver) {
+  const required = ['assignment_progress','assignment_runs','assignment_checklist','assignment_jobs','jobs'];
+  const table = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?");
+  if (!required.every(name => table.get(name))) return;
+  db.exec(`CREATE TABLE IF NOT EXISTS progress_cards (
+    owner TEXT NOT NULL, assignment NOT NULL, message_id TEXT,
+    rendered TEXT NOT NULL, attempted TEXT NOT NULL, busy INTEGER NOT NULL,
+    PRIMARY KEY(owner, assignment)
+  )`);
+  const now = Date.now();
+  const rows = db.prepare(`SELECT a.id, a.created, a.state, a.binding,
+      r.state AS run_state, r.binding AS run_binding,
+      c.message_id, c.rendered, c.attempted, c.busy,
+      c.assignment AS card_assignment
+    FROM assignment_progress a
+    LEFT JOIN assignment_runs r ON r.assignment=a.id
+    LEFT JOIN progress_cards c ON c.owner=a.owner AND c.assignment=a.id
+    WHERE a.owner=? AND (a.state='open' OR c.assignment IS NOT NULL)`).all(owner);
+  for (const a of rows) {
+    const exists = a.card_assignment != null;
+    if (a.busy || (exists && !a.message_id)) continue;
+    let stage, final = true;
+    if (a.state === 'closed') stage = 'Итог готов';
+    else if (a.state === 'archived' || a.run_state === 'stopped') stage = 'Остановлено';
+    else if (a.run_state === 'question' || (a.state === 'open' && a.run_state === 'sent')) stage = 'Нужен ответ';
+    else if (a.state === 'open' && a.binding != null && a.binding !== '' && a.binding === a.run_binding) {
+      stage = {active:'В работе', waiting:'Ожидание', checking:'Проверка'}[a.run_state];
+      final = false;
+    }
+    if (!stage || (!exists && (final || now-a.created <= 30000))) continue;
+    const counts = db.prepare("SELECT count(*) AS total, coalesce(sum(outcome='done'),0) AS done FROM assignment_checklist WHERE assignment=?").get(a.id);
+    const details = [stage];
+    if (counts.total) details.push(`${counts.done}/${counts.total}`);
+    if (!final) details.push(`${Math.max(0,Math.floor((now-a.created)/60000))} мин.`);
+    const text = `📋 **Ход поручения**\n${details.join(' · ')}`;
+    if (exists && (a.rendered === text || a.attempted === text)) continue;
+    const claimed = exists
+      ? db.prepare('UPDATE progress_cards SET busy=1, attempted=? WHERE owner=? AND assignment=? AND busy=0 AND message_id=? AND rendered=? AND attempted=?').run(text,owner,a.id,a.message_id,a.rendered,a.attempted).changes
+      : db.prepare("INSERT OR IGNORE INTO progress_cards(owner,assignment,rendered,attempted,busy) VALUES(?,?,'',?,1)").run(owner,a.id,text).changes;
+    if (!claimed) continue;
+    try {
+      const id = await deliver(text,exists ? a.message_id : undefined);
+      if (typeof id !== 'string' || !/^[1-9][0-9]*$/.test(id) || (exists && id !== a.message_id)) throw Error('Delivery unconfirmed');
+      db.prepare('UPDATE progress_cards SET message_id=?, rendered=?, busy=0 WHERE owner=? AND assignment=?').run(id,text,owner,a.id);
+    } catch {
+      if (exists) db.prepare('UPDATE progress_cards SET busy=0 WHERE owner=? AND assignment=?').run(owner,a.id);
+    }
+  }
+}
+
 export async function notify(current, ownerKey, signal, deliver=send, dir=join(homedir(),'.local/state/rmj-atlas'), allowNotice=() => true) {
   if (signal.aborted || !existsSync(join(dir,'jobs.sqlite'))) return;
   const db = openJobs(dir);
