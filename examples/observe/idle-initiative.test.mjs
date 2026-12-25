@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { openJobs } from './jobs.mjs';
 import { localControl, localTick } from './local-run.mjs';
+import { digest, formatLocal } from './idle-initiative.mjs';
 
 function fixture(t) {
   const root=mkdtempSync(join(tmpdir(),'atlas-idle-'));
@@ -52,6 +53,43 @@ function complete(f, row) {
     .run('analysis-job','owner','atlas',Date.now(),'completed','FIX: конкретная ошибка');
   f.db.prepare("UPDATE local_work SET phase='bound',job=? WHERE id=?").run('analysis-job',row.id);
 }
+
+test('local formatter separates hypotheses, blockers and owner reply',()=>{
+  const items=[{kind:'FIX',project:'atlas',text:'проверить ошибку'}, {kind:'BLOCKED',project:'atlas-control',text:'Нет проверенного результата.',reason:'доступ отозван'}];
+  const text=formatLocal(items);
+  assert.match(text,/Гипотеза, требует проверки/);
+  assert.match(text,/Блокировка · atlas-control: доступ отозван/);
+  assert.doesNotMatch(text,/Нет проверенного результата/);
+  assert.match(text,/\*\*Инициативы Атласа · локально\*\*/);
+  assert.equal((text.match(/`/g)||[]).length,2);
+  assert.match(text,/`Уточните причину блокировки\.`/);
+  assert.match(text,/Публикация не разрешена/);
+  const plain=formatLocal(items,{telegram:false});
+  assert.doesNotMatch(plain,/[`*]/);
+  const short=formatLocal(items,{summary:false});
+  assert.ok(Array.from(short).length<=180);
+  assert.match(short,/доступ отозван/);
+});
+
+test('local formatter neutralizes markup, links and control characters',()=>{
+  const text=formatLocal([{kind:'IDEA',project:'a\u0000b',text:'**важно** `код` https://example.org/x\nследующая строка'}],{title:'[заголовок](https://example.org)'});
+  assert.doesNotMatch(text,/https:\/\/|\u0000|\[заголовок\]\(/);
+  assert.equal((text.match(/`/g)||[]).length,2);
+  assert.ok(text.length<4096);
+  const long=formatLocal(Array.from({length:20},()=>({kind:'IDEA',project:'p'.repeat(5000),text:'я'.repeat(5000)})),{title:'я'.repeat(5000)});
+  assert.ok(long.length<4096);
+});
+
+test('digest includes blocking reason and retains ids and delay',t=>{
+  const f=fixture(t);
+  f.db.exec("INSERT INTO local_work(id,owner,scope,args,phase,delivery,reason) VALUES('blocked','owner','s','{}','done','recorded','доступ отозван')");
+  f.db.prepare("INSERT INTO idle_history(id,owner,project,kind,text,at) VALUES('blocked','owner','atlas','BLOCKED','Нет проверенного результата.',?)").run(Date.now());
+  assert.equal(digest(f.db,'owner',false),null);
+  const report=digest(f.db,'owner',true);
+  assert.deepEqual(report.ids,['blocked']);
+  assert.equal(report.items[0].reason,'доступ отозван');
+  assert.match(report.text,/доступ отозван/);
+});
 
 test('idle analysis queues a develop task scoped to the source and its test',async t=>{
   const f=fixture(t);

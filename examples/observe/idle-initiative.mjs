@@ -134,15 +134,43 @@ export function collectIdle(db, config, owner, check, scope) {
     });
   }
 }
+const localLabels={FIX:'Гипотеза, требует проверки',IDEA:'Идея',RESEARCH:'Исследование',NO_CHANGE:'Проверка',BLOCKED:'Блокировка',REVIEW:'Кандидат для проверки',SKIP:'Без предложения'};
+function localSafe(value, max=300) {
+  if (typeof value!=='string') return '';
+  // Reject entire sensitive fields rather than exposing a fragment of a secret.
+  sensitive.lastIndex=0;
+  if (sensitive.test(value)) { sensitive.lastIndex=0; return '[скрыто]'; }
+  sensitive.lastIndex=0;
+  return Array.from(value.replace(/[\p{Cc}\p{Cf}\p{Cs}]/gu,' ').replace(/https?:\/\/\S+|www\.\S+/giu,'[ссылка скрыта]').replace(/[\\`*_{}\[\]()<>!#|~]/g,' ').replace(/\s+/g,' ').trim()).slice(0,max).join('');
+}
+export function formatLocal(items,{title,telegram=true,summary=true}={}) {
+  const list=Array.isArray(items)?items:[];
+  const safe=list.slice(0,4).map(item=>({kind:localLabels[item?.kind]?item.kind:'BLOCKED',project:localSafe(item?.project,60),text:localSafe(item?.text),reason:localSafe(item?.reason),ref:localSafe(item?.ref,80)}));
+  const blocker=safe.find(item=>item.kind==='BLOCKED');
+  if (!summary) {
+    const item=blocker ?? safe[0];
+    const text=item ? '🌙 '+[item.project,localLabels[item.kind],item.kind==='BLOCKED'?(item.reason || 'Причина не указана'):item.text].filter(Boolean).join(' · ') : '🌙 Нет локальных инициатив';
+    return Array.from(text).slice(0,180).join('');
+  }
+  const heading=localSafe(title,100) || 'Инициативы Атласа · локально';
+  const sections=safe.map(item=>{
+    const detail=item.kind==='BLOCKED'?(item.reason || 'Причина не указана'):item.text;
+    return [localLabels[item.kind],item.project,item.ref].filter(Boolean).join(' · ')+(detail?': '+detail:'');
+  });
+  const recommendation=blocker?'Уточнить причину блокировки перед продолжением.':'Рассмотреть предложения и проверить гипотезы локально.';
+  const question=blocker?'Как устранить блокировку?':'Что следует проверить в первую очередь?';
+  const reply=blocker?'Уточните причину блокировки.':'Проверьте предложения локально.';
+  const headingLine=telegram?'**'+heading+'**':heading;
+  const body=[headingLine,...sections,'Рекомендации: '+recommendation,'Вопросы: '+question,'Предлагаемый ответ владельца: '+(telegram?'`'+reply+'`':reply),'Публикация не разрешена.'];
+  return body.join('\n\n');
+}
 // Background summaries use the existing sending/sent/uncertain receipt protocol.
 export function digest(db,owner,withReport) {
-  const rows=db.prepare(`SELECT h.*,j.ref FROM idle_history h JOIN local_work w ON w.id=h.id
+  const rows=db.prepare(`SELECT h.*,w.reason,j.ref FROM idle_history h JOIN local_work w ON w.id=h.id
     LEFT JOIN jobs j ON j.id=w.job WHERE h.owner=? AND w.delivery='recorded' AND h.kind!='SKIP'
     ORDER BY h.at,h.id LIMIT 4`).all(owner);
   if (!rows.length || (!withReport && Date.now()-rows[0].at<6*3600000)) return null;
-  const labels={FIX:'Гипотеза',IDEA:'Идея',RESEARCH:'Исследование',NO_CHANGE:'Проверка',BLOCKED:'Отложено',REVIEW:'Кандидат'};
-  return {text:'Инициативы Атласа · локально\n'+rows.map(r=>
-    labels[r.kind]+' · '+r.project+(r.ref?' · '+r.ref:'')+': '+r.text).join('\n'),ids:rows.map(r=>r.id)};
+  return {text:formatLocal(rows),items:rows,ids:rows.map(r=>r.id)};
 }
 
 export function idleBusy(db,owner,id,analysis,now) {
