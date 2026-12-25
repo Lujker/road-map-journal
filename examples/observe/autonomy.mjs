@@ -2,9 +2,9 @@ import { unit } from './units.mjs';
 import { localTick, plans } from './local-run.mjs';
 import { send, deliveryId } from './notify.mjs';
 import { allows } from './rmj.mjs';
-import { revokeAll, gateway, discoverProgress, checklist, finishGoal, ownerQuestion, substantive } from './assignment.mjs';
+import { revokeAll, gateway, discoverProgress, checklist, finishGoal, ownerQuestion, substantive, pendingDelivery } from './assignment.mjs';
 import { sourceProject } from './projects.mjs';
-import { globalAccess, restricted, useTrusted } from './host-access.mjs';
+import { active, globalAccess, restricted, useTrusted } from './host-access.mjs';
 import { eligibleIds, queueControl } from './queue-control.mjs';
 import { trustedMerge } from './trusted-merge.mjs';
 import { ownerKey } from './rmj.mjs';
@@ -224,7 +224,7 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subs
       if (signal.aborted || stopped(db)) return;
       if (guard()===false) return;
       const [a]=discoverProgress(db,owner,id);
-      if (!a || db.prepare("SELECT 1 FROM host_operation WHERE owner=?").get(owner) || a.plans.some(p=>p.unfinished) || a.jobs.some(j=>j.next==='wait')) return;
+      if (!a || active(db)?.owner===owner || a.plans.some(p=>p.unfinished) || a.jobs.some(j=>j.next==='wait')) return;
       if (a.plans.length) {
         const lease=db.prepare("SELECT state,expires FROM local_leases WHERE owner=?").get(owner);
         if (lease?.state!=='active' || lease.expires<=Date.now()) return;
@@ -242,7 +242,7 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subs
       for (const job of jobs) if (guard(job.project)===false) return;
       const review=db.prepare('SELECT item FROM assignment_goal_reviews WHERE assignment=?').get(id)?.item;
       const waits=db.prepare('SELECT ref FROM assignment_waits WHERE assignment=? ORDER BY ref').all(id).map(w=>w.ref);
-      return {goal:a.goal,items:a.items,review,jobs,steps,uncertain:a.uncertain,endReturnedWait:waits.includes(''),waitRefs:waits.filter(Boolean)};
+      return {goal:a.goal,items:a.items,review,jobs,steps,commands:a.commands,uncertain:a.uncertain,endReturnedWait:waits.includes(''),waitRefs:waits.filter(Boolean)};
     };
     const snapshot=()=>{
       try { return readFacts(); }
@@ -254,7 +254,9 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subs
     const facts=snapshot();
     if (facts===undefined) continue;
     const input=JSON.stringify(facts);
-    const problem=!facts ? 'повреждена запись плана' : input.length>40000 ? 'объём записей превышает 40 000 символов'
+    const unknown=facts?.commands.find(c=>c.exitCode===null);
+    const problem=unknown ? 'неизвестен исход команды '+unknown.id+'. Повторный запуск исключён'
+      : !facts ? 'повреждена запись плана' : input.length>40000 ? 'объём записей превышает 40 000 символов'
       : sensitive.test(input) ? 'в записях возможны секретные данные' : null;
     const claim=db.prepare(`UPDATE assignment_runs SET state='checking',gateway=?,due=?,attempts=attempts+1,delay_reason=NULL
       WHERE assignment=? AND binding=? AND state=? AND due=? AND attempts=?
@@ -291,7 +293,7 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subs
         'items — сохранённый checklist. Запись done с версией доказывает её внесение. jobs — фактические запуски, endReturnedWait — ответ wait на end, waitRefs — выполненные вызовы wait по ref. '+
         'Итог задания определяет его state. Отсутствие точного времени вызова не означает, что исход завершённого задания неизвестен. '+
         'При одобрении Atlas сам завершит сверку и отправит reason владельцу. Включи все запрошенные выводы и метки. '+
-        'Конкретный результат чтения, команды или теста в evidence — уже выполненная проверка исполнителя. '+
+        'В commands указан только код выхода, он сам по себе не доказывает результат. Конкретный результат чтения, команды или теста в evidence — уже выполненная проверка исполнителя. '+
         'Не требуй повторного чтения или доступа для себя. Не выдавай её за собственное наблюдение. '+
         'Обещание, имя файла, черновик или голый статус недостаточны. Для pending требуется подтверждение в jobs или steps. reviewed — локальный кандидат без слияния и публикации. В ответе владельцу опусти служебные поля и статусы сверки. '+
         'Верни только JSON {"approve":true,"reason":"итог с конкретными доказательствами до 400 символов"} при полном выполнении. '+
@@ -337,16 +339,17 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subs
         db.prepare("UPDATE assignment_progress SET binding=NULL WHERE id=? AND binding=?").run(id,key);
       }
       db.prepare("UPDATE assignment_runs SET state='sending',answer=? WHERE assignment=? AND binding=?").run(reason,id,key);
+      pendingDelivery(db,key,'Атлас · '+id+'\n'+reason);
       db.exec('COMMIT');
     } catch (e) { db.exec('ROLLBACK'); retry(); throw e; }
     // Never replay an ambiguous delivery, including a process loss after sending.
     try {
-      guard();
+      if (guard()===false || signal.aborted) throw Error();
       const receipt=await deliver('Атлас · '+id+'\n'+reason);
       if (typeof receipt!=='string' || !receipt) throw Error();
-      db.prepare("UPDATE assignment_runs SET state='sent',receipt=? WHERE assignment=? AND binding=?").run(receipt,id,key);
+      db.prepare("UPDATE assignment_runs SET state='sent',receipt=? WHERE assignment=? AND binding=? AND state='sending'").run(receipt,id,key);
     } catch {
-      db.prepare("UPDATE assignment_runs SET state='uncertain' WHERE assignment=? AND binding=?").run(id,key);
+      db.prepare("UPDATE assignment_runs SET state='uncertain' WHERE assignment=? AND binding=? AND state='sending'").run(id,key);
     }
     return;
   }

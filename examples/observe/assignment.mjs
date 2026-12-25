@@ -163,9 +163,7 @@ export function registerConsent(api,openJobs,identify,isFull,blocked) {
       return {action:'revise',reason:'Поручение ещё открыто.',retry:{instruction:'Продолжи поручение через checklist и end после промежуточного отчёта, сбоя или пустого патча до достижения цели или вопроса владельцу, не запуская дублирующие задачи.',idempotencyKey:'atlas-goal',maxAttempts:3}};
     });
   });
-  // Telegram may omit runId on message_sent. Only correlate a unique recent final.
-  const finals=new Map();
-  const receiptKey=(session,text)=>session+':'+createHash('sha256').update(text).digest('hex');
+  // Telegram may omit runId. Keep only a digest, scoped to the session and original binding.
   api.on?.('reply_payload_sending',(event,ctx)=>{
     const session=ctx.sessionKey??event.sessionKey, run=ctx.runId??event.runId;
     if (!session || !run || event.payload?.isError || event.kind==='tool' || event.payload?.channelData) return;
@@ -175,29 +173,31 @@ export function registerConsent(api,openJobs,identify,isFull,blocked) {
           WHERE a.state='open' AND r.state IN ('active','waiting','checking')
           AND json_extract(r.binding,'$[1]')=? AND json_extract(r.binding,'$[2]')=?`).get(session,run))
         return {cancel:true,reason:'Atlas is still working on this assignment'};
-      if ((ctx.channelId??event.channel)==='telegram' && event.kind==='final' && typeof event.payload?.text==='string' && event.payload.text) {
-        const key=receiptKey(session,event.payload.text), previous=finals.get(key);
-        const entry={run:previous && previous.run!==run ? null : run};
-        finals.set(key,entry);
-        setTimeout(()=>{if(finals.get(key)===entry) finals.delete(key)},60000).unref();
+      if (event.kind==='final' && typeof event.payload?.text==='string' && event.payload.text) {
+        const row=db.prepare(`SELECT binding FROM assignment_runs WHERE state IN ('complete','question')
+          AND json_extract(binding,'$[1]')=? AND json_extract(binding,'$[2]')=?`).get(session,run);
+        if (row) pendingDelivery(db,row.binding,event.payload.text);
       }
     });
   });
   api.on?.('message_sent',(event,ctx)=>{
-    const session=ctx.sessionKey??event.sessionKey;
-    if (!session) return;
-    const channel=ctx.channelId??event.channelId;
-    const key=channel==='telegram' && typeof event.content==='string' && event.content && receiptKey(session,event.content);
-    const run=ctx.runId??event.runId??finals.get(key)?.run;
-    if (!run) return;
-    if (finals.get(key)?.run===run) finals.delete(key);
-    if (!channel || !event.messageId || !event.success) return;
-    withDb(db=>{
+    const session=ctx.sessionKey??event.sessionKey, channel=ctx.channelId??event.channelId;
+    const run=ctx.runId??event.runId;
+    if (!['telegram','vk'].includes(channel) || !event.messageId || event.success!==true) return;
+    if (channel==='telegram' && !/^[1-9]\d*$/.test(String(event.messageId))) return;
+    if (typeof event.content!=='string' || !event.content || (!run && channel!=='telegram')) return;
+    const owner=event.to && identify?.(api.runtime.config.current(),channel,event.to);
+    if ((event.to && !owner) || (!session && (!owner || !/^Атлас · [0-9a-f]{16}\n/.test(event.content)))) return;
+    withDb(db=>atomic(db,()=>{
       prepareProgress(db);
-      db.prepare(`UPDATE assignment_runs SET state='sent',receipt=? WHERE state IN ('complete','question')
-        AND json_extract(binding,'$[1]')=? AND json_extract(binding,'$[2]')=?`)
-        .run(channel+':'+event.messageId,session,run);
-    });
+      const matches=db.prepare(`SELECT binding FROM assignment_delivery WHERE (? IS NULL OR json_extract(binding,'$[1]')=?)
+        AND (? IS NULL OR json_extract(binding,'$[0]')=?) AND at>=?
+        AND digest=? AND (? IS NULL OR json_extract(binding,'$[2]')=?) LIMIT 2`)
+        .all(session??null,session??null,owner||null,owner||null,Date.now()-3600000,digest(event.content),run??null,run??null);
+      if (matches.length!==1) return;
+      db.prepare(`UPDATE assignment_runs SET state='sent',receipt=? WHERE binding=? AND receipt IS NULL
+        AND state IN ('complete','question','sending','uncertain')`).run(channel+':'+event.messageId,matches[0].binding);
+    }));
   });
   api.on?.('agent_end',(_event,ctx)=>{
     const anchor=ctx.completedTurn;
@@ -268,6 +268,13 @@ function prepareProgress(db) {
     assignment TEXT PRIMARY KEY, binding TEXT NOT NULL, gateway TEXT NOT NULL,
     state TEXT NOT NULL, attempts INTEGER DEFAULT 0, due INTEGER DEFAULT 0, receipt TEXT, anchor TEXT, answer TEXT, delay_reason TEXT
   );
+  CREATE TABLE IF NOT EXISTS assignment_delivery (
+    binding TEXT NOT NULL, digest TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(binding,digest)
+  );
+  CREATE TABLE IF NOT EXISTS assignment_commands (
+    id TEXT PRIMARY KEY, assignment TEXT NOT NULL, binding TEXT NOT NULL, call TEXT NOT NULL,
+    fingerprint TEXT NOT NULL, exit_code INTEGER, UNIQUE(binding,call)
+  );
   CREATE TABLE IF NOT EXISTS assignment_jobs (
     assignment TEXT NOT NULL, job TEXT NOT NULL, ref TEXT NOT NULL, project TEXT NOT NULL, PRIMARY KEY(assignment,job)
   );
@@ -289,6 +296,13 @@ function prepareProgress(db) {
       BEGIN UPDATE events SET announced=1 WHERE id=new.id; END;`);
 }
 
+export const digest=text=>createHash('sha256').update(text).digest('hex');
+
+export function pendingDelivery(db,key,text) {
+  db.prepare('DELETE FROM assignment_delivery WHERE at<?').run(Date.now()-3600000);
+  db.prepare('INSERT OR IGNORE INTO assignment_delivery VALUES(?,?,?)').run(key,digest(text),Date.now());
+}
+
 // An old process cannot still own the run after the Gateway has restarted.
 export const gateway = process.env.INVOCATION_ID || String(process.pid);
 
@@ -299,6 +313,17 @@ export function beginProgress(db, owner, key, goal, id, persistent=false) {
       ON CONFLICT(assignment) DO UPDATE SET binding=excluded.binding,gateway=excluded.gateway,state='active',attempts=0,due=0,receipt=NULL,anchor=NULL,answer=NULL,delay_reason=NULL
       WHERE binding<>excluded.binding`).run(assignment,key,gateway);
     return assignment;
+  });
+}
+
+export function ensureProgress(db,owner,key,goal) {
+  return atomic(db,()=>{
+    prepareProgress(db);
+    const existing=db.prepare("SELECT id FROM assignment_progress WHERE owner=? AND binding=? AND state='open'").get(owner,key);
+    if (existing) return existing.id;
+    if (db.prepare('SELECT 1 FROM assignment_runs WHERE binding=?').get(key)) throw Error('Run ended');
+    if (!goal) return;
+    return beginProgress(db,owner,key,goal,undefined,true);
   });
 }
 
@@ -410,7 +435,9 @@ export function discoverProgress(db, owner, id=null) {
           LEFT JOIN local_steps s ON s.plan=p.id LEFT JOIN local_work w ON w.id=s.work AND w.owner=p.owner
           WHERE a.assignment=? GROUP BY p.id ORDER BY a.rowid`).all(owner,item.id).map(plan=>({...plan}))
       : [],
-    uncertain:db.prepare('SELECT count(*) AS n FROM assignment_launches WHERE assignment=? AND ref IS NULL').get(item.id).n,
+    commands:db.prepare(`SELECT id,exit_code AS exitCode FROM assignment_commands WHERE assignment=? ORDER BY rowid`).all(item.id),
+    uncertain:db.prepare(`SELECT (SELECT count(*) FROM assignment_launches WHERE assignment=? AND ref IS NULL)
+      + (SELECT count(*) FROM assignment_commands WHERE assignment=? AND exit_code IS NULL) AS n`).get(item.id,item.id).n,
     next:'inspect',resume:'begin'
   }));
 }

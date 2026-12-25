@@ -616,6 +616,7 @@ test('a direct goal cannot request continue, and its final receipt stays tied to
   assert.equal(finishGoal(db,owner,key).closed,true);
   const content='Результат 42';
   assert.equal(hooks.reply_payload_sending({kind:'final',payload:{text:content}},ctx),undefined);
+  registerConsent({on:(n,fn)=>hooks[n]=fn},()=>openJobs(join(config.workspace,'state')));
   hooks.message_sent({success:true,messageId:1},{...ctx,runId:'unrelated'});
   const telegram={sessionKey:ctx.sessionKey,channelId:'telegram'};
   hooks.message_sent({success:true,messageId:1,content:'другая задача'},telegram);
@@ -623,6 +624,59 @@ test('a direct goal cannot request continue, and its final receipt stays tied to
   assert.equal(db.prepare('SELECT receipt FROM assignment_runs').get().receipt,null);
   hooks.message_sent({success:true,messageId:2,content},telegram);
   assert.equal(db.prepare('SELECT receipt FROM assignment_runs').get().receipt,'telegram:2');
+});
+
+test('identical answers need a run ID when the Telegram session alone is ambiguous',t=>{
+  const {db,config}=fixture(t), hooks={}, ctx={sessionKey:'s',channelId:'telegram'};
+  registerConsent({on:(n,fn)=>hooks[n]=fn},()=>openJobs(join(config.workspace,'state')));
+  const content='Проверены оба файла';
+  for (const runId of ['first','second']) {
+    const key=JSON.stringify(['owner','s',runId]);
+    beginProgress(db,'owner',key,runId,undefined,true);
+    db.prepare("UPDATE assignment_runs SET state='complete' WHERE binding=?").run(key);
+    hooks.reply_payload_sending({kind:'final',payload:{text:content}},{...ctx,runId});
+  }
+  const event={success:true,messageId:8,content};
+  hooks.message_sent(event,ctx);
+  assert.equal(db.prepare('SELECT count(receipt) n FROM assignment_runs').get().n,0);
+  hooks.message_sent(event,{...ctx,runId:'second'});
+  assert.equal(db.prepare('SELECT count(receipt) n FROM assignment_runs').get().n,1);
+});
+
+test('a late receipt reconciles only the matching answer after recovery without replay',async t=>{
+  const {db,config}=fixture(t), key=JSON.stringify(['owner','s','r']);
+  beginProgress(db,'owner',key,'Check size',undefined,true);
+  checklist(db,'owner',key,{criteria:['read'],item:1,outcome:'done',evidence:'read 42 bytes'});
+  db.exec("UPDATE assignment_runs SET gateway='previous'");
+  let content, deliveries=0;
+  const tick=()=>resumeGoals(db,'owner',()=>{},async text=>{ content=text; deliveries++; throw Error('lost response'); },
+    new AbortController().signal,{budget:async()=>({ready:true}),
+      ask:async()=>({state:'completed',text:JSON.stringify({approve:true,reason:'read 42 bytes'})})});
+  await tick();
+  const hooks={}, telegram={sessionKey:'s',channelId:'telegram'};
+  registerConsent({on:(n,fn)=>hooks[n]=fn,runtime:{config:{current:()=>({})}}},()=>openJobs(join(config.workspace,'state')),
+    (_,channel,id)=>channel==='telegram' && id==='7'?'owner':null);
+  const confirm=change=>hooks.message_sent({to:'7',content,success:true,messageId:8,...change},telegram);
+  for (const change of [{success:false},{to:'8'},{content:'other'},{messageId:'invalid'},{runId:'other'}]) confirm(change);
+  assert.equal(db.prepare('SELECT state FROM assignment_runs').get().state,'uncertain');
+  confirm({});confirm({messageId:9});
+  await tick();
+  assert.equal(db.prepare('SELECT receipt FROM assignment_runs').get().receipt,'telegram:8');
+  assert.equal(deliveries,1);
+});
+
+test('a stale Host slot with no exit receipt cannot certify a command or silently hang',async t=>{
+  const {db,messages}=fixture(t), key=JSON.stringify(['owner','s','lost']);
+  const id=beginProgress(db,'owner',key,'one task',undefined,true);
+  db.prepare("INSERT INTO assignment_commands VALUES('cmd1',?,?,'call','hash',NULL)").run(id,key);
+  db.exec("INSERT INTO host_operation VALUES(1,'owner','cmd1','hostExec',123,'gone','previous'); UPDATE assignment_runs SET gateway='previous'");
+  const tick=()=>resumeGoals(db,'owner',()=>{},async text=>{messages.push(text);return 'telegram:7'},
+    new AbortController().signal,{budget:async()=>{throw Error('must not need a model')}});
+  await tick();await tick();
+  assert.equal(messages.length,1);
+  assert.match(messages[0],/неизвестен исход команды cmd1/);
+  assert.equal(discoverProgress(db,'owner',id)[0].uncertain,1);
+  assert.equal(db.prepare('SELECT count(*) n FROM host_operation').get().n,0);
 });
 
 test('lost wait with a blocked dependency preserves independent work without duplicates',async t=>{

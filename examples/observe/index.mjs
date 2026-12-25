@@ -1,7 +1,7 @@
 import { replyToReport } from './local-lease.mjs';
 import { localControl } from './local-run.mjs';
 const localActions=['persistentPlan','localGoal','localResume','localPlan','localPreference','localPause','localAck','localStatus'];
-import { beginProgress, discoverProgress, trackLaunch, checklist, finishGoal, goalSchema, goalHelp } from './assignment.mjs';
+import { beginProgress, ensureProgress, discoverProgress, trackLaunch, checklist, finishGoal, goalSchema, goalHelp } from './assignment.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { registerConsent, binding, approved, current, recordWait, recoveryStatus } from './assignment.mjs';
 import { previewLog, recordLog } from './journal.mjs';
@@ -72,6 +72,17 @@ export default {
   id: 'atlas-control',
   name: 'Atlas control',
   register(api) {
+    // Keep only the admitted message for this run. A prompt rebuild is not a new task.
+    const requests=new Map();
+    api.on?.('before_prompt_build',({currentUserMessage},ctx)=>{
+      if (ctx.trigger!=='user' || (ctx.inputProvenance && ctx.inputProvenance.kind!=='external_user') ||
+          typeof currentUserMessage!=='string' || currentUserMessage.length>1000 || sensitive.test(currentUserMessage)) return;
+      const owner=ownerKey(api.runtime.config.current(),ctx.channel??ctx.messageProvider,ctx.senderId);
+      const key=binding(owner,ctx), goal=currentUserMessage.trim().replace(/\s+/g,' ');
+      if (!key || !goal || requests.has(key)) return;
+      requests.set(key,goal);
+      setTimeout(()=>requests.delete(key),1800000).unref();
+    });
     api.on?.('message_received',(event,ctx)=>{
       if (!event.replyToId || ctx.channelId!=='telegram') return;
       const owner=ownerKey(api.runtime.config.current(),ctx.channelId,event.senderId);
@@ -321,6 +332,15 @@ export default {
               if (!readOnly && args.action!=='end' && stopped(db)) result = 'Автономность остановлена владельцем. Возврат через /atlas autonomy on.';
               else {
                 guard();
+                if (key && config.fullAccess && !assignmentKey &&
+                    ['launch','persistentPlan','localGoal','hostExec','checklist'].includes(args.action)) {
+                  const goal=requests.get(key) ?? (['launch','persistentPlan','localGoal'].includes(args.action) ? args.task?.trim() : null);
+                  const attached=ensureProgress(db,owner,key,goal && goal.length<=1000 && !sensitive.test(goal) ? goal : null);
+                  if (!attached && args.action==='hostExec') {
+                    const next={ran:false,next:'begin',instruction:'Сначала вызови begin с целью владельца, затем выполни команду в этом же ходе.'};
+                    return {content:[{type:'text',text:JSON.stringify(next)}],details:{}};
+                  }
+                }
                 if (localActions.includes(args.action)) {
                   if (!globalAccess(db,owner) || assignmentKey || !ctx.runId || !ctx.sessionKey) throw Error();
                   result=localControl(db,config,owner,args,key);
@@ -370,7 +390,8 @@ export default {
                 else if (args.action==='hostExec') {
                   if (!['action,command','action,command,project'].includes(Object.keys(args).sort().join(',')) ||
                       (args.project!==undefined && !Object.hasOwn(config.projects,args.project))) throw Error();
-                  result=await pilotAction(db,owner,'hostExec',guard,signal,{settings,command:args.command,assignmentKey});
+                  result=await pilotAction(db,owner,'hostExec',guard,signal,{settings,command:args.command,assignmentKey,
+                    progressKey:!assignmentKey && key,call:_id});
                 } else if (args.action==='merge' || args.action==='finish') {
                   if (Object.keys(args).sort().join(',')!=='action,project,ref' || !globalAccess(db,owner,assignmentKey) ||
                       !config.reviewedProjects.has(args.project) || getJob(db,owner,args.ref)?.project!==args.project) throw Error();

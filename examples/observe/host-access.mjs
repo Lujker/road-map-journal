@@ -1,4 +1,4 @@
-import {approved,revokeOwner} from './assignment.mjs';
+import {approved,revokeOwner,digest} from './assignment.mjs';
 import { execFile, fork } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash, randomUUID } from 'node:crypto';
@@ -202,14 +202,17 @@ function projectAllowed(grant,action,request) {
 }
 const startTime=pid=>readFileSync('/proc/'+pid+'/stat','utf8').split(') ').at(-1).split(' ')[19];
 
-function active(db) {
+export function active(db) {
   const row=db.prepare('SELECT * FROM host_operation WHERE slot=1').get();
   if (!row) return;
   try {
     if (row.boot===boot() && row.started===startTime(row.pid)) return row;
   } catch (e) { if (e.code!=='ENOENT') throw e; }
-  if (db.prepare('DELETE FROM host_operation WHERE id=?').run(row.id).changes)
-    log(db,row.owner,row.action,'unknown_after_restart');
+  if (!db.prepare('DELETE FROM host_operation WHERE id=? AND pid IS ? AND started IS ?').run(row.id,row.pid,row.started).changes)
+    return db.prepare('SELECT * FROM host_operation WHERE slot=1').get();
+  const receipt=row.action==='hostExec' && db.prepare("SELECT 1 FROM sqlite_master WHERE name='assignment_commands'").get()
+    && db.prepare('SELECT exit_code FROM assignment_commands WHERE id=?').get(row.id);
+  log(db,row.owner,row.action,receipt?.exit_code==null?'unknown_after_restart':receipt.exit_code===0?'ok':'command_failed');
 }
 
 export function hostStatus(db,owner,cfg,direct=true,config) {
@@ -225,9 +228,9 @@ export function hostStatus(db,owner,cfg,direct=true,config) {
     recent:db.prepare('SELECT at,action,outcome FROM host_audit WHERE owner=? ORDER BY rowid DESC LIMIT 6').all(owner)};
 }
 
-async function hostExec(check,signal,id,{settings,command}) {
+async function hostExec(check,signal,id,{settings,command,receipt}) {
   check();
-  const result=await runTerminal(settings?.root??homedir(),command,signal,true);
+  const result=await runTerminal(settings?.root??homedir(),command,signal,true,receipt);
   check();
   return {...result,output:sensitive.test(result.output)?'[sensitive output hidden]':result.output};
 }
@@ -274,13 +277,28 @@ export async function pilotAction(db,owner,action,guard,signal,request) {
   };
   active(db);
   const claimed=db.prepare(`INSERT OR IGNORE INTO host_operation
-    SELECT 1,owner,?,?,?,?,boot FROM host_pilot WHERE owner=? AND token=? AND NOT EXISTS(SELECT 1 FROM atlas_stop)`)
-    .run(id,action,process.pid,startTime(process.pid),owner,token);
+    SELECT 1,owner,?,?,?,?,? FROM host_pilot WHERE owner=? AND token=? AND NOT EXISTS(SELECT 1 FROM atlas_stop)`)
+    .run(id,action,process.pid,startTime(process.pid),boot(),owner,token);
   if (!claimed.changes) return {ran:false,reason:'busy_or_revoked'};
   signal?.addEventListener('abort',abort,{once:true});
   const watch=setInterval(()=>{try { check(); } catch { abort(); }},250);
   try {
     check();
+    if (action==='hostExec' && request.progressKey) {
+      const binding=request.progressKey;
+      const goal=db.prepare(`SELECT a.id FROM assignment_progress a JOIN assignment_runs r ON r.assignment=a.id AND r.binding=a.binding
+        WHERE a.owner=? AND a.binding=? AND a.state='open' AND r.state='active'`).get(owner,binding);
+      if (!goal) throw Error('Assignment no longer active');
+      const fingerprint=digest(JSON.stringify([request.settings?.root??homedir(),request.command]));
+      const prior=db.prepare(`SELECT id,exit_code AS exitCode,fingerprint FROM assignment_commands WHERE assignment=?
+        AND ((binding=? AND call=?) OR (fingerprint=? AND (exit_code IS NULL OR binding<>?))) LIMIT 1`)
+        .get(goal.id,binding,request.call,fingerprint,binding);
+      if (prior && prior.fingerprint!==fingerprint) throw Error('Conflicting tool call');
+      if (prior) return {ran:false,replayed:true,operation:prior.id,exitCode:prior.exitCode};
+      db.prepare('INSERT INTO assignment_commands(id,assignment,binding,call,fingerprint) VALUES(?,?,?,?,?)')
+        .run(id,goal.id,binding,request.call,fingerprint);
+      request={...request,receipt:{id,path:db.location()}};
+    }
     log(db,owner,action,'started');
     const runAction={hostExec,hostCheck:probe,hostService:gatewayState,hostSystem:systemInfo,hostTests:projectTests,hostTerminal:sessionRequest,hostPreview:sessionRequest}[action];
     const result=fileActions.includes(action)?await exchange(action,request,policy.roots,controller.signal)
@@ -288,7 +306,7 @@ export async function pilotAction(db,owner,action,guard,signal,request) {
       :await runAction(check,controller.signal,id,request,owner,token,action);
     check();
     log(db,owner,action,result.passed===false?'test_failed':['hostTerminal','hostExec'].includes(action)&&result.exitCode!==0?'command_failed':'ok');
-    return action==='services'?{ran:true,services:result}:{ran:true,...result};
+    return action==='services'?{ran:true,services:result}:{ran:true,...result,...(request?.receipt?{operation:id}:{})};
   } catch {
     log(db,owner,action,'interrupted_or_failed');
     throw Error('Pilot incomplete');
