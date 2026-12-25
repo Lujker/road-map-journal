@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { openJobs } from './jobs.mjs';
 import { localControl, localTick } from './local-run.mjs';
-import { digest, formatLocal } from './idle-initiative.mjs';
+import { collectIdle, notifyIdleResults, digest, formatLocal } from './idle-initiative.mjs';
 
 function fixture(t) {
   const root=mkdtempSync(join(tmpdir(),'atlas-idle-'));
@@ -53,6 +53,56 @@ function complete(f, row) {
     .run('analysis-job','owner','atlas',Date.now(),'completed','FIX: конкретная ошибка');
   f.db.prepare("UPDATE local_work SET phase='bound',job=? WHERE id=?").run('analysis-job',row.id);
 }
+
+test('collects only newly recorded results with eligible jobs and notifies once',async t=>{
+  const f=fixture(t), args=JSON.stringify({project:'atlas',mode:'analysis'}), messages=[];
+  const add=(id,job,reason='')=>f.db.prepare("INSERT INTO local_work(id,owner,scope,args,phase,delivery,job,reason) VALUES(?,'owner','scope',?,'done','idle',?,?)").run(id,JSON.stringify({...JSON.parse(args),task:id}),job,reason);
+  const job=f.db.prepare('INSERT INTO jobs(id,owner,project,state,result,updated) VALUES(?,?,?,?,?,?)');
+  job.run('fresh','owner','atlas','completed','IDEA: полезная идея',Date.now());
+  job.run('old','owner','atlas','completed','IDEA: старая идея',Date.now()-120001);
+  job.run('future','owner','atlas','completed','IDEA: будущая идея',Date.now()+1);
+  job.run('foreign','owner','atlas-control','completed','IDEA: чужая идея',Date.now());
+  add('blocked',null,'доступ отозван'); add('success','fresh'); add('stale','old'); add('future','future'); add('foreign','foreign');
+  const check=()=>{}, scope=()=> 'scope';
+  const ids=collectIdle(f.db,f.config,'owner',check,scope);
+  assert.deepEqual(new Set(ids),new Set(['blocked','success']));
+  assert.deepEqual(collectIdle(f.db,f.config,'owner',check,scope),[]);
+  const send=async text=>{messages.push(text);return 'receipt';};
+  await notifyIdleResults(f.db,f.config,'owner',ids,check,scope,null,send);
+  await notifyIdleResults(f.db,f.config,'owner',ids,check,scope,'telegram',null);
+  await notifyIdleResults(f.db,f.config,'owner',ids,check,scope,'other',send);
+  assert.equal(messages.length,0);
+  await notifyIdleResults(f.db,f.config,'owner',ids,check,scope,'telegram',send);
+  await notifyIdleResults(f.db,f.config,'owner',ids,check,scope,'telegram',send);
+  assert.equal(messages.length,2);
+  assert.ok(messages.some(text=>text.includes('доступ отозван')));
+  assert.ok(messages.some(text=>text.includes('полезная идея')));
+  assert.deepEqual(f.db.prepare("SELECT announced FROM idle_history WHERE id IN ('blocked','success') ORDER BY id").all().map(r=>r.announced),[1,1]);
+  assert.ok(f.rows().every(r=>r.delivery==='recorded'));
+});
+
+test('lost and empty receipts remain claimed; access checks keep results quiet',async t=>{
+  const f=fixture(t), args=JSON.stringify({project:'atlas',mode:'analysis'});
+  const add=id=>f.db.prepare("INSERT INTO local_work(id,owner,scope,args,phase,delivery,reason) VALUES(?,'owner','scope',?,'done','idle','остановлено')").run(id,JSON.stringify({...JSON.parse(args),task:id}));
+  add('lost'); add('empty'); add('positive');
+  const check=()=>{}, scope=()=> 'scope', ids=collectIdle(f.db,f.config,'owner',check,scope);
+  let calls=0;
+  const send=async()=>{calls++;throw Error('lost receipt');};
+  await notifyIdleResults(f.db,f.config,'stranger',ids,check,scope,'vk',send);
+  await notifyIdleResults(f.db,f.config,'owner',ids,()=>{throw Error('denied');},scope,'vk',send);
+  await notifyIdleResults(f.db,f.config,'owner',ids,check,()=> 'other','vk',send);
+  f.config.reviewedProjects.clear();
+  await notifyIdleResults(f.db,f.config,'owner',ids,check,scope,'vk',send);
+  f.config.reviewedProjects.add('atlas');
+  assert.equal(calls,0);
+  await notifyIdleResults(f.db,f.config,'owner',['lost'],check,scope,'vk',send);
+  await notifyIdleResults(f.db,f.config,'owner',['empty'],check,scope,'vk',async()=> '  ');
+  await notifyIdleResults(f.db,f.config,'owner',['positive'],check,scope,'vk',async()=> 1);
+  await notifyIdleResults(f.db,f.config,'owner',ids,check,scope,'vk',send);
+  assert.equal(calls,1);
+  assert.deepEqual(f.db.prepare('SELECT id,announced FROM idle_history ORDER BY id').all().map(r=>[r.id,r.announced]),[['empty',-1],['lost',-1],['positive',1]]);
+  assert.ok(f.rows().every(r=>r.delivery==='recorded'));
+});
 
 test('local formatter separates hypotheses, blockers and owner reply',()=>{
   const items=[{kind:'FIX',project:'atlas',text:'проверить ошибку'}, {kind:'BLOCKED',project:'atlas-control',text:'Нет проверенного результата.',reason:'доступ отозван'}];
