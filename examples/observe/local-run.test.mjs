@@ -534,6 +534,15 @@ test('a positive review cannot substitute evidence for a missing direct step',as
   await resumeGoals(db,'owner',()=>{},async text=>messages.push(text),new AbortController().signal,{ask,budget:async()=>true});
   assert.equal(messages.length,0);
   assert.equal(discoverProgress(db,'owner')[0].items[1].outcome,'pending');
+  checklist(db,'owner',key,{item:2,outcome:'done',evidence:'two.txt: 300 bytes'});
+  assert.equal(finishGoal(db,'owner',key).next,'continue');
+  db.exec('UPDATE assignment_runs SET due=0');
+  let prompt;
+  await resumeGoals(db,'owner',()=>{},async()=> 'telegram:7',new AbortController().signal,{
+    budget:async()=>true,ask:async(_,text)=>{prompt=text;return {state:'completed',text:JSON.stringify({approve:true,reason:'one.txt: 200 bytes, two.txt: 300 bytes'})}}});
+  assert.doesNotMatch(prompt,/Сверить исходную цель/);
+  assert.match(prompt,/two.txt: 300 bytes/);
+  assert.equal(discoverProgress(db,'owner').length,0);
 });
 test('a direct goal cannot request continue, and its final receipt stays tied to the run',t=>{
   const {db,config}=fixture(t), owner='owner', ctx={sessionKey:'s',runId:'direct',channelId:'telegram'};
