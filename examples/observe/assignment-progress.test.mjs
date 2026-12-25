@@ -61,6 +61,18 @@ test('local plans survive restart, remain owner scoped and gate finish', () => {
     db.exec("UPDATE local_work SET phase='done' WHERE id='work'");
     assert.deepEqual(discoverProgress(db,'owner')[0].plans,[{id:'plan',unfinished:0}]);
     checklist(db,'owner',last,{criteria:['one'],item:1,outcome:'done',evidence:'verified'});
+    const review=finishGoal(db,'owner',last);
+    assert.equal(review.next,'continue');
+    assert.match(review.item.title,/goal/);
+    assert.deepEqual(finishGoal(db,'owner',last),review);
+    checklist(db,'owner',last,{item:review.item.item,outcome:'done',evidence:'Исходная цель проверена'});
+    db.exec("INSERT INTO local_plans VALUES('second','owner'); INSERT INTO local_work VALUES('work2','owner','done'); INSERT INTO local_steps VALUES('second',1,'work2');");
+    linkLocalPlan(db,'owner',last,'second');
+    const reopened=finishGoal(db,'owner',last);
+    assert.equal(reopened.next,'continue');
+    assert.equal(reopened.item.item,review.item.item);
+    assert.equal(reopened.item.evidence,null);
+    checklist(db,'owner',last,{item:review.item.item,outcome:'done',evidence:'Цель сверена после второго плана'});
     assert.deepEqual(finishGoal(db,'owner',last),{closed:true,next:'ready'});
     assert.deepEqual(discoverProgress(db,'owner'),[]);
   } finally { if (db) db.close(); rmSync(dir,{recursive:true,force:true}); }

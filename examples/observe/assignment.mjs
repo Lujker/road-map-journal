@@ -185,6 +185,7 @@ function prepareProgress(db) {
   );
   CREATE TABLE IF NOT EXISTS assignment_local_plans (assignment TEXT NOT NULL, plan TEXT NOT NULL, PRIMARY KEY(assignment,plan));
   CREATE TABLE IF NOT EXISTS assignment_launches (assignment TEXT NOT NULL, fingerprint TEXT NOT NULL, ref TEXT, project TEXT, PRIMARY KEY(assignment,fingerprint));
+  CREATE TABLE IF NOT EXISTS assignment_goal_reviews (assignment TEXT PRIMARY KEY, item INTEGER NOT NULL);
   CREATE TABLE IF NOT EXISTS assignment_checklist (
     assignment TEXT NOT NULL, item INTEGER NOT NULL, title TEXT NOT NULL,
     outcome TEXT NOT NULL, evidence TEXT, PRIMARY KEY(assignment,item), UNIQUE(assignment,title)
@@ -246,9 +247,12 @@ export function checklist(db, owner, key, args={}) {
 export function linkLocalPlan(db, owner, key, planId) {
   prepareProgress(db);
   if (!key) return;
-  db.prepare(`INSERT OR IGNORE INTO assignment_local_plans(assignment,plan)
+  const result=db.prepare(`INSERT OR IGNORE INTO assignment_local_plans(assignment,plan)
     SELECT a.id,p.id FROM assignment_progress a JOIN local_plans p ON p.id=? AND p.owner=a.owner
     WHERE a.owner=? AND a.binding=? AND a.state='open'`).run(planId,owner,key);
+  if (result.changes) db.prepare(`UPDATE assignment_checklist SET outcome='pending',evidence=NULL
+    WHERE (assignment,item) IN (SELECT r.assignment,r.item FROM assignment_goal_reviews r
+      JOIN assignment_progress a ON a.id=r.assignment WHERE a.owner=? AND a.binding=? AND a.state='open')`).run(owner,key);
 }
 
 export function discoverProgress(db, owner) {
@@ -318,6 +322,20 @@ export function finishGoal(db, owner, key, ref) {
       }
       if (progress.uncertain || progress.jobs.some(job=>job.state==='unavailable' || !['starting','running','queued','applying','verify','revising','done','failed','cancelled','blocked','merged','completed','review','discarded','stopped','superseded','limit','expired'].includes(job.state))) return {closed:false,next:'inspect'};
       if (progress.jobs.some(job=>job.next==='wait')) return {closed:false,next:'wait'};
+      if (progress.plans.length) {
+        let review=db.prepare('SELECT item FROM assignment_goal_reviews WHERE assignment=?').get(bound.id);
+        if (!review) {
+          const number=progress.items.reduce((max,item)=>Math.max(max,item.item),0)+1;
+          if (number>40) return {closed:false,next:'inspect'};
+          const goal=db.prepare('SELECT goal FROM assignment_progress WHERE id=?').get(bound.id).goal;
+          let title='Сверить исходную цель с доказательством: '+goal;
+          title=Array.from(title).slice(0,300).join('');
+          while (progress.items.some(item=>item.title===title)) title=Array.from(title).slice(0,298).join('')+' #';
+          db.prepare("INSERT INTO assignment_checklist VALUES(?,?,?,'pending',NULL)").run(bound.id,number,title);
+          db.prepare('INSERT INTO assignment_goal_reviews VALUES(?,?)').run(bound.id,number);
+          progress.items=checklistItems(db,bound.id);
+        }
+      }
       if (!progress.items.length) return {closed:false,next:'plan'};
       const pending=progress.items.find(item=>item.outcome==='pending');
       if (pending) return {closed:false,next:'continue',item:pending};
