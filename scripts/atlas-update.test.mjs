@@ -5,9 +5,41 @@ import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {activate} from './atlas-update.mjs';
+import {activate,idle} from './atlas-update.mjs';
+import {DatabaseSync} from 'node:sqlite';
 import {pushCommit,reviewedRange} from '../examples/observe/release.mjs';
 import {openJobs} from '../examples/observe/jobs.mjs';
+
+test('idle protects fresh assignments and retains legacy and job checks',t=>{
+  const db=new DatabaseSync(':memory:');
+  t.after(()=>db.close());
+  db.exec(`CREATE TABLE jobs(state TEXT,updated INTEGER);
+    CREATE TABLE host_operation(id INTEGER);
+    CREATE TABLE atlas_batches(state TEXT);`);
+  assert.equal(idle(db),true, 'legacy database');
+  db.exec(`CREATE TABLE assignment_progress(owner TEXT,state TEXT,binding TEXT,created INTEGER);
+    CREATE TABLE assignments(owner TEXT,state TEXT,created_at INTEGER);`);
+  const now=Date.now(), stale=now-24*60*60*1000-1000;
+  db.prepare('INSERT INTO assignment_progress VALUES(?,?,?,?)').run('other','open','binding',now);
+  assert.equal(idle(db),false, 'open bound assignment');
+  db.exec("UPDATE assignment_progress SET state='closed'");
+  assert.equal(idle(db),true, 'completed assignment');
+  db.exec("UPDATE assignment_progress SET state='open',binding=NULL");
+  assert.equal(idle(db),true, 'detached assignment');
+  db.prepare('UPDATE assignment_progress SET binding=?,created=?').run('binding',stale);
+  assert.equal(idle(db),true, 'stale assignment');
+  for(const state of ['active','pending']) {
+    db.prepare('INSERT INTO assignments VALUES(?,?,?)').run('other',state,now);
+    assert.equal(idle(db),false, state);
+    db.exec("UPDATE assignments SET state='completed'");
+    assert.equal(idle(db),true, 'completed trusted assignment');
+    db.prepare('UPDATE assignments SET state=?,created_at=?').run(state,stale);
+    assert.equal(idle(db),true, 'stale trusted assignment');
+    db.exec('DELETE FROM assignments');
+  }
+  db.exec("INSERT INTO jobs VALUES('running',0)");
+  assert.equal(idle(db),false, 'busy job');
+});
 
 function fixture(t) {
   const dir=mkdtempSync(join(tmpdir(),'atlas-release-'));

@@ -61,10 +61,16 @@ export function stage(dir,root,head,bootstrap=false) {
     return target;
   } catch(e) { rmSync(target,{recursive:true,force:true}); throw e; }
 }
-function idle(db) {
-  return !db.prepare(`SELECT 1 FROM jobs WHERE state IN ('starting','running','applying','verify','revising','queued')
+export function idle(db) {
+  const now=Date.now();
+  if(db.prepare(`SELECT 1 FROM jobs WHERE state IN ('starting','running','applying','verify','revising','queued')
     OR (state='review' AND updated>?) UNION ALL SELECT 1 FROM host_operation
-    UNION ALL SELECT 1 FROM atlas_batches WHERE state IN ('ready','starting','verify') LIMIT 1`).get(Date.now()-600000);
+    UNION ALL SELECT 1 FROM atlas_batches WHERE state IN ('ready','starting','verify') LIMIT 1`).get(now-600000)) return false;
+  const exists=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?");
+  const cutoff=now-24*60*60*1000;
+  if(exists.get('assignment_progress') && db.prepare("SELECT 1 FROM assignment_progress WHERE state='open' AND binding IS NOT NULL AND created>=? LIMIT 1").get(cutoff)) return false;
+  if(exists.get('assignments') && db.prepare("SELECT 1 FROM assignments WHERE state IN ('active','pending') AND created_at>=? LIMIT 1").get(cutoff)) return false;
+  return true;
 }
 async function ready(revision) {
   const port=read(join(home,'.openclaw/openclaw.json')).gateway?.port??18789;
