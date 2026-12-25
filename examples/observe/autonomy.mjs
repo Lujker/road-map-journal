@@ -132,7 +132,7 @@ export async function maintain(load, current, signal, dir, subagent) {
         await localTick(db,config,owner,p=>{
           guard(p);
           if (!globalAccess(db,owner)) throw Error();
-        },deliver,{allowWork:await allows(config,'initiative')});
+        },deliver,{allowWork:await allows(config,'initiative'),channel:match[1]});
       }
       if (deliver && globalAccess(db,owner)) await resumeGoals(db,owner,project=>{
         guard(project);
