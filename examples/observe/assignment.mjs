@@ -4,7 +4,7 @@ const TTL_MS = 15 * 60 * 1000;
 
 export const goalSchema = {
   criteria: { type: 'array', minItems: 1, maxItems: 40, uniqueItems: true, items: { type: 'string', minLength: 1, maxLength: 300 } },
-  item: { type: 'integer', minimum: 1, maximum: 40 },
+  item: { type: 'integer', minimum: 1, maximum: 41 },
   outcome: { type: 'string', enum: ['done', 'blocked', 'pending'] },
   evidence: { type: 'string', maxLength: 600 }
 };
@@ -227,12 +227,14 @@ export function checklist(db, owner, key, args={}) {
       const criteria=args.criteria.map(title=>title.trim());
       if (new Set(criteria).size!==criteria.length) throw new TypeError('invalid criteria');
       const existing=checklistItems(db,id);
-      if (existing.length+criteria.length>40 || criteria.some(title=>existing.some(item=>item.title.trim()===title))) throw Error('duplicate or too many criteria');
+      const review=db.prepare('SELECT item FROM assignment_goal_reviews WHERE assignment=?').get(id);
+      if (existing.length-(review ? 1 : 0)+criteria.length>40 || criteria.some(title=>existing.some(item=>item.title.trim()===title))) throw Error('duplicate or too many criteria');
       const insert=db.prepare("INSERT INTO assignment_checklist VALUES(?,?,?,'pending',NULL)");
-      criteria.forEach((title,index)=>insert.run(id,existing.length+index+1,title));
+      const last=existing.reduce((max,item)=>Math.max(max,item.item),0);
+      criteria.forEach((title,index)=>insert.run(id,last+index+1,title));
     }
     if (args.item!==undefined || args.outcome!==undefined || args.evidence!==undefined) {
-      if (!Number.isInteger(args.item) || args.item<1 || args.item>40 || !['done','blocked','pending'].includes(args.outcome) ||
+      if (!Number.isInteger(args.item) || args.item<1 || args.item>41 || !['done','blocked','pending'].includes(args.outcome) ||
           (args.outcome!=='pending' && (typeof args.evidence!=='string' || !args.evidence.trim())) ||
           (args.evidence!==undefined && (typeof args.evidence!=='string' || Array.from(args.evidence).length>600))) throw new TypeError('invalid outcome');
       const result=db.prepare('UPDATE assignment_checklist SET outcome=?, evidence=? WHERE assignment=? AND item=?').run(args.outcome,args.evidence ?? null,id,args.item);
@@ -326,11 +328,15 @@ export function finishGoal(db, owner, key, ref) {
         let review=db.prepare('SELECT item FROM assignment_goal_reviews WHERE assignment=?').get(bound.id);
         if (!review) {
           const number=progress.items.reduce((max,item)=>Math.max(max,item.item),0)+1;
-          if (number>40) return {closed:false,next:'inspect'};
+          if (number>41) return {closed:false,next:'inspect'};
           const goal=db.prepare('SELECT goal FROM assignment_progress WHERE id=?').get(bound.id).goal;
-          let title='Сверить исходную цель с доказательством: '+goal;
-          title=Array.from(title).slice(0,300).join('');
-          while (progress.items.some(item=>item.title===title)) title=Array.from(title).slice(0,298).join('')+' #';
+          const base=Array.from('Сверить исходную цель с доказательством: '+goal);
+          const titles=new Set(progress.items.map(item=>item.title));
+          let title=base.slice(0,300).join('');
+          for (let suffix=1; titles.has(title); suffix++) {
+            const ending=' #'+suffix;
+            title=base.slice(0,300-ending.length).join('')+ending;
+          }
           db.prepare("INSERT INTO assignment_checklist VALUES(?,?,?,'pending',NULL)").run(bound.id,number,title);
           db.prepare('INSERT INTO assignment_goal_reviews VALUES(?,?)').run(bound.id,number);
           progress.items=checklistItems(db,bound.id);
