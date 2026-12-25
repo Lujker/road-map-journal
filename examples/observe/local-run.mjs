@@ -7,7 +7,7 @@ import { sensitive, validPath, gitFor, readBase } from './checkout.mjs';
 import { unit } from './units.mjs';
 import { linkLocalPlan } from './assignment.mjs';
 
-import { idleSchema, idleStatus, preference, idleAllowed, discover, collectIdle, digest, idleBusy } from './idle-initiative.mjs';
+import { idleSchema, idleStatus, preference, idleAllowed, discover, collectIdle, digest, idleBusy, formatLocal } from './idle-initiative.mjs';
 
 export function localSchema(db) {
   idleSchema(db);
@@ -233,6 +233,33 @@ function planReport(plan,rows) {
   }), 'План '+p.id+' · Локально, без слияния и публикации.'].join('\n');
 }
 
+function safeReportText(value) {
+  if (typeof value!=='string' || sensitive.test(value)) return '';
+  const line=value.split(/\r?\n/,1)[0].trim();
+  if (/^\/(?:atlas|tasks)\b/i.test(line) || /[\p{Cc}\p{Cf}`]/u.test(line) ||
+      /(?:^|\s)(?:sudo|npm|npx|node|git|curl|wget|bash|sh)\s/i.test(line)) return '';
+  return line;
+}
+
+function localEvents(final,rows,single) {
+  const progress=final && progressOf(final.plan,rows);
+  const goal=single && progress ? safeReportText(progress.goal) : '';
+  return rows.map((row,index)=>{
+    const args=JSON.parse(row.args);
+    const step=progress?.steps[index];
+    const state=step?.state ?? outcome(row,false);
+    const kind=state==='reviewed'?'REVIEW':state==='inspected'?'RESEARCH':
+      !final && row.state==='completed'?'NO_CHANGE':'BLOCKED';
+    const detail=safeReportText(row.result) || safeReportText(args.task) || 'Сверить результат';
+    const prefix=step ? `Шаг ${step.position}: ` : '';
+    const reason=safeReportText(step?.reason ?? row.reason) || blockedReasons.get(row.state) || 'Необходимо сверить состояние задания.';
+    const text=prefix+detail;
+    return {kind,project:progress?.project ?? args.project,
+      text:goal ? `Цель: ${goal} · ${text}` : text,
+      reason:kind==='BLOCKED' ? `${prefix}${reason}${goal ? ` · Цель: ${goal}` : ''} · ${detail}` : undefined};
+  });
+}
+
 export function expiryWarning(expires,now=Date.now()) {
   if (expires == null || expires<=now || expires-now>24*60*60*1000) return '';
   const time=new Intl.DateTimeFormat('ru-RU',{timeZone:'Europe/Moscow',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'}).format(new Date(expires));
@@ -327,12 +354,22 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
   const ready=db.prepare("SELECT 1 FROM local_work WHERE owner=? AND phase='ready' AND next<=?").get(owner,Date.now());
   const canGroup=!final && canStart && rows.length<4 && ready &&
     rows.every(row=>JSON.parse(row.args).snapshot && ['review','completed'].includes(row.state));
-  const note=enabled && deliver && !ready ? digest(db,owner,false) : null;
+  let note=enabled && deliver && !ready ? digest(db,owner,false) : null;
+  if (options.channel && !rows.length && note?.items?.length===1 && note.items[0].announced!=0) note=null;
   if ((rows.length || note) && !canGroup && deliver) {
     const id=randomUUID();
     if (rows.length) check(JSON.parse(rows[0].args).project);
-    const report=final ? planReport(final.plan,rows) : ['🌙 Атлас · локальный отчёт',...rows.map(summary),'Без слияния и публикации.'].join('\n\n');
-    const message=[rows.length ? report : '',note?.text,expiryWarning(state().expires)].filter(Boolean).join('\n\n');
+    let body;
+    if (options.channel) {
+      const single=rows.length+(note?.items?.length??0)===1;
+      const events=[...localEvents(final,rows,single),...(note?.items??[])];
+      const title=safeReportText(final?.plan.goal) || undefined;
+      body=events.length ? formatLocal(events,{title,telegram:options.channel==='telegram',summary:!single}) : '';
+    } else {
+      const report=final ? planReport(final.plan,rows) : ['🌙 Атлас · локальный отчёт',...rows.map(summary),'Без слияния и публикации.'].join('\n\n');
+      body=[rows.length ? report : '',note?.text].filter(Boolean).join('\n\n');
+    }
+    const message=[body,expiryWarning(state().expires)].filter(Boolean).join('\n\n');
     const batch=JSON.stringify([...rows.map(r=>r.id),...note?.ids??[]]);
     db.exec('BEGIN IMMEDIATE');
     try {

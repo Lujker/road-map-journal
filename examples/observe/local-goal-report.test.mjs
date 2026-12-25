@@ -1,7 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { advancePlans } from './local-run.mjs';
+import { advancePlans, localControl, localTick } from './local-run.mjs';
+import { openJobs } from './jobs.mjs';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 test('assignment plans are retained without a separate report; unrelated plans still report',t=>{
   const db=new DatabaseSync(':memory:');
@@ -28,4 +32,89 @@ test('assignment plans are retained without a separate report; unrelated plans s
   assert.equal(advancePlans(db,'owner').plan.id,'foreign');
   db.exec('DROP TABLE assignment_local_plans; DROP TABLE assignment_progress');
   assert.equal(advancePlans(db,'owner').plan.id,'foreign');
+});
+
+function tickFixture(t) {
+  const root=mkdtempSync(join(tmpdir(),'atlas-report-'));
+  const db=openJobs(join(root,'state'));
+  t.after(()=>{db.close();rmSync(root,{recursive:true,force:true});});
+  const config={workspace:root,fullAccess:true,directLaunch:true,reviewedProjects:new Set(['atlas']),
+    projects:{atlas:{root,allowDevelop:true,allowEdits:true,trustedBranch:'main'}}};
+  localControl(db,config,'owner',{action:'localResume'});
+  const add=(id,state,result,reason='',edit=null)=>{
+    db.prepare('INSERT INTO jobs(id,owner,project,state,result,edit,updated) VALUES(?,?,?,?,?,?,?)')
+      .run('job-'+id,'owner','atlas',state,result,edit && JSON.stringify(edit),Date.now());
+    db.prepare("INSERT INTO local_work(id,owner,scope,args,phase,job,reason) VALUES(?,?,?,?, 'done',?,?)")
+      .run(id,'owner',id,JSON.stringify({project:'atlas',task:'Проверить задачу '+id,files:['src/a.mjs'],tests:['src/a.test.mjs'],mode:'develop',agent:'auto'}),'job-'+id,reason);
+  };
+  const run=(channel,deliver)=>localTick(db,config,'owner',()=>{},deliver,{allowWork:true,memory:0,channel});
+  return {db,add,run};
+}
+
+test('localTick formats the first line of a multiline result for Telegram',async t=>{
+  const f=tickFixture(t), messages=[];
+  f.add('one','completed','Исправлена проверка ответа\nТесты: пройдены\nРевью: замечаний нет');
+  await f.run('telegram',async text=>{messages.push(text);return 'receipt';});
+  assert.equal(messages.length,1);
+  assert.match(messages[0],/^🌙/);
+  assert.match(messages[0],/Исправлена проверка ответа/);
+  assert.doesNotMatch(messages[0],/Проверить задачу one|Тесты:|Ревью:|Ответ для копирования/);
+  assert.ok(messages[0].length<=180);
+});
+
+test('одиночный план не показывает команду и сохраняет цель',async t=>{
+  const f=tickFixture(t), messages=[];
+  f.add('one','failed','/atlas secret-command','Нужна сверка');
+  f.db.prepare('INSERT INTO local_plans VALUES(?,?,?,?,?,?)').run('plan','owner','Улучшить обработку запросов','atlas','rev',0);
+  f.db.prepare('INSERT INTO local_steps VALUES(?,?,?,?)').run('plan',1,'one','[]');
+  await f.run('telegram',async text=>{messages.push(text);return 'receipt';});
+  assert.equal(messages.length,1);
+  assert.doesNotMatch(messages[0],/\/atlas|Ответ для копирования/);
+  assert.equal((messages[0].match(/Улучшить обработку запросов/g)||[]).length,1);
+});
+
+test('localTick combines plan steps and digest in one Telegram response',async t=>{
+  const f=tickFixture(t), messages=[];
+  f.add('a','review','Кандидат проверен\nТесты: пройдены','',{tree:'tree',verdict:'ok',answer:'ok'});
+  f.add('b','review','Нет подтверждения','Нет независимого ревью');
+  f.db.prepare('INSERT INTO local_plans VALUES(?,?,?,?,?,?)').run('plan','owner','Улучшить обработку запросов','atlas','rev',0);
+  f.db.prepare('INSERT INTO local_steps VALUES(?,?,?,?)').run('plan',1,'a','[]');
+  f.db.prepare('INSERT INTO local_steps VALUES(?,?,?,?)').run('plan',2,'b','[]');
+  f.db.prepare("INSERT INTO local_work(id,owner,scope,args,phase,delivery) VALUES('idle','owner','idle','{}','done','recorded')").run();
+  f.db.prepare("INSERT INTO idle_history(id,owner,project,kind,text,at) VALUES('idle','owner','atlas','IDEA','Дополнительная идея',?)").run(Date.now()-86400000);
+  await f.run('telegram',async text=>{messages.push(text);return 'receipt';});
+  assert.equal(messages.length,1);
+  assert.equal((messages[0].match(/Ответ для копирования/g)||[]).length,1);
+  assert.equal((messages[0].match(/Улучшить обработку запросов/g)||[]).length,1);
+  assert.match(messages[0],/Шаг 1/);
+  assert.match(messages[0],/Шаг 2/);
+  assert.match(messages[0],/Нет независимого ревью/);
+  assert.match(messages[0],/Дополнительная идея/);
+});
+
+test('localTick sends plain VK and does not repeat after a lost receipt',async t=>{
+  const f=tickFixture(t), messages=[];
+  f.add('a','completed','Первый итог');
+  f.add('b','failed','', 'Доступ отозван');
+  await f.run('vk',async text=>{messages.push(text);throw Error('lost receipt');});
+  await f.run('vk',async text=>{messages.push(text);return 'receipt';});
+  assert.equal(messages.length,1);
+  assert.doesNotMatch(messages[0],/[`*]/);
+  assert.match(messages[0],/Первый итог/);
+  assert.match(messages[0],/Доступ отозван/);
+  assert.deepEqual(f.db.prepare("SELECT delivery FROM local_work ORDER BY id").all().map(row=>row.delivery),['uncertain','uncertain']);
+});
+
+test('an already announced solitary digest item waits for a group',async t=>{
+  const f=tickFixture(t), messages=[];
+  f.db.prepare("INSERT INTO local_work(id,owner,scope,args,phase,delivery) VALUES('idle','owner','idle','{}','done','recorded')").run();
+  f.db.prepare("INSERT INTO idle_history(id,owner,project,kind,text,announced,at) VALUES('idle','owner','atlas','IDEA','Объявленная идея',1,?)").run(Date.now()-86400000);
+  await f.run('telegram',async text=>{messages.push(text);return 'receipt';});
+  assert.equal(messages.length,0);
+  assert.equal(f.db.prepare("SELECT delivery FROM local_work WHERE id='idle'").get().delivery,'recorded');
+  f.add('next','failed','','Нужна сверка');
+  await f.run('telegram',async text=>{messages.push(text);return 'receipt';});
+  assert.equal(messages.length,1);
+  assert.match(messages[0],/Объявленная идея/);
+  assert.match(messages[0],/Нужна сверка/);
 });
