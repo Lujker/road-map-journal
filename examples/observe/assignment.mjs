@@ -9,7 +9,44 @@ export const goalSchema = {
   evidence: { type: 'string', maxLength: 600 }
 };
 
-export const goalHelp = 'For every actionable owner assignment, including ordinary requests without a mode keyword, begin with the complete original outcome and constraints. For a reply to a blocker recover the same assignment via discoverAssignments and begin with ref. After begin ALWAYS use checklist criteria for all owner requirements. Update each checklist item immediately after verification. Mark done only with evidence for the entire criterion. Record partial evidence as pending; add missing scope to criteria. Do not stop at an intermediate result. Always compare the final review item to the original request, adding missing criteria. Never ask whether to continue. Call end and follow next: plan, continue, wait or inspect means continue in the same run. After an interim report, failure or empty patch, continue toward the goal or an owner question without duplicating work. Mark blocked only if nothing actionable remains; use evidence "Пробовал: <текст>; Нужен владелец: <вопрос>?".';
+// Initial intent only selects guidance. Tool permissions and completion always come from the live run.
+export function quickTopic(input) {
+  if (typeof input!=='string' || input.length>300) return;
+  const text=input.trim().toLowerCase().replace(/\s+/g,' ').replace(/[?!.]+$/,'');
+  if (/^(?:ну,? (?:и )?)?(?:какой |что за )?(?:сейчас |текущий )?(?:статус|прогресс)(?: сейчас| работы| задачи| поручения)?$/.test(text)) return 'progress';
+  if (text==='какая версия' || text==='какая сейчас версия') return;
+  const parts=text.split(/[?.!]+\s*/);
+  if (parts.every(p=>/^(?:(?:какая|твоя) (?:у тебя )?(?:сейчас )?версия(?: atlas| атласа)?|версия (?:atlas|атласа)|на какой ты (?:сейчас )?версии|включена ли автономность(?: и инициативность)?|когда будут запуски и отч[её]ты(?: самостоятельные)?|статус (?:atlas|атласа))$/.test(p))) return 'atlas';
+}
+
+export function initialMode(text) {
+  if (quickTopic(text)) return 'quick';
+  if (/^(?:поставь (?:очередь|автономность) на паузу|(?:приостанови|останови|возобнови) (?:очередь|автономность|инициативу)|pause|resume)[.!]?$/iu.test(text)) return 'action';
+  // Questions about how to do work and quoted commands are not instructions to execute.
+  if (/^(?:как (?:мне|можно|бы)|объясни|давай обсудим|что значит|what does|how (?:do|can))\s/iu.test(text)) return 'chat';
+  const words=text.toLowerCase().match(/[\p{L}]+/gu)??[];
+  if (words.some(w=>/^(?:исправь|исправим|исправить|доделай|доделывай|реализуй|реализуем|реализацию|опубликуй|публикуй|обнови|обновим|обновляй|выпусти|выпустим|внедри|почини|сделай|сделаем|разработай|продолжай|продолжи|запушь|засинхри|засинхрим|deploy|implement|fix)$/.test(w))) return 'persistent';
+  if (/(?:проведи (?:аудит|исследование)|доведи до|начни (?:новое )?поручение)/iu.test(text)) return 'persistent';
+  if (words.some(w=>/^(?:проверь|посмотри|покажи|статус|версия|инициативность|автономность|когда|сколько|проверить|status|check)$/.test(w))) return 'quick';
+  return 'chat';
+}
+
+export const guidance={
+  chat:'Chat. Answer from context when sufficient. Do not start work for a discussion.',
+  quick:'Quick. Use the narrowest relevant read. For Atlas use localStatus, for current work discoverAssignments. Avoid portfolio scans and source inspection unless requested or needed.',
+  action:'Action. Use the dedicated control once within existing permissions, verify its result and answer. Do not replay an uncertain operation.',
+  persistent:'Persistent. For a real multi-step assignment use begin, checklist and end. Resume an existing goal by ref. Respect stop and continue until verified or genuinely blocked.'
+};
+
+const durableActions=new Set(['begin','checklist','launch','persistentPlan','localGoal','revise','recheck','integrate','finish','merge','push','hostExec','batch','next']);
+const singleActions=new Set(['localPause','localAck','localResume','localPreference','setMode','halt','rollback','journalLog','fileCreate','fileCopy','serviceStart','serviceStop','serviceRestart','prepare','localPlan']);
+export function advanceMode(mode,action) {
+  if (mode==='persistent' || durableActions.has(action)) return 'persistent';
+  if (mode==='action' || singleActions.has(action)) return 'action';
+  return 'quick';
+}
+
+export const goalHelp = 'For Persistent assignments and protected operations (hostExec and development), begin with the complete original outcome and constraints. For a reply to a blocker recover the same assignment via discoverAssignments and begin with ref. Ordinary conversation, state reads and specialized single-step actions do not require goals. After begin ALWAYS use checklist criteria for all owner requirements. Update each checklist item immediately after verification. Mark done only with evidence for the entire criterion. Record partial evidence as pending; add missing scope to criteria. Do not stop at an intermediate result. Always compare the final review item to the original request, adding missing criteria. Never ask whether to continue. Call end and follow next: plan, continue, wait or inspect means continue in the same run. After an interim report, failure or empty patch, continue toward the goal or an owner question without duplicating work. Mark blocked only if nothing actionable remains; use evidence "Пробовал: <текст>; Нужен владелец: <вопрос>?".';
 
 function prepare(db) {
   db.exec(`CREATE TABLE IF NOT EXISTS assignments (
@@ -83,7 +120,7 @@ export function revokeOwner(db,owner) {
   });
 }
 
-export function registerConsent(api,openJobs,identify,isFull,blocked) {
+export function registerConsent(api,openJobs,identify,isFull,blocked,onEnd) {
   const withDb=fn=>{const db=openJobs();try{return fn(db)}finally{db.close()}};
   const switches=new Set();
   api.on?.('before_tool_call',(event,ctx)=>{
@@ -200,6 +237,7 @@ export function registerConsent(api,openJobs,identify,isFull,blocked) {
     }));
   });
   api.on?.('agent_end',(_event,ctx)=>{
+    onEnd?.(ctx);
     const anchor=ctx.completedTurn;
     if (!ctx.sessionKey || !ctx.runId || !anchor?.sessionId || !anchor.entryId) return;
     withDb(db=>{
@@ -329,12 +367,18 @@ export function ensureProgress(db,owner,key,goal) {
 
 export function recoveryStatus(db,owner) {
   prepareProgress(db);
-  return db.prepare(`SELECT r.assignment,r.state,r.receipt,r.answer,r.attempts,r.delay_reason AS delayReason,
+  const rows=db.prepare(`SELECT r.assignment,r.state,r.receipt,r.answer,r.attempts,r.delay_reason AS delayReason,
+      CASE WHEN a.state='closed' THEN 'verified' WHEN r.state='question' THEN 'question'
+        WHEN r.state IN ('inspect','sending','sent','uncertain') THEN 'unverified' ELSE 'pending' END AS resultStatus,
+      CASE WHEN r.receipt IS NOT NULL THEN 'confirmed' WHEN r.state IN ('sending','uncertain') THEN r.state ELSE 'pending' END AS deliveryStatus,
       CASE WHEN r.state='waiting' AND r.due>0 THEN r.due END AS nextCheck
     FROM assignment_runs r JOIN assignment_progress a ON r.assignment=a.id
     WHERE a.owner=? AND a.state<>'archived' AND (r.state IN ('uncertain','inspect','sending','sent','complete','question')
       OR (a.state='open' AND a.binding=r.binding AND r.state IN ('active','waiting','checking')))
     ORDER BY (a.binding IS NOT NULL AND a.binding=r.binding) DESC,a.created DESC LIMIT 10`).all(owner);
+  for (const row of rows)
+    if (row.resultStatus==='unverified' && asksOwner(db,row.assignment,row.answer)) row.resultStatus='question';
+  return rows;
 }
 
 function attach(db, owner, key, goal, id) {
@@ -486,7 +530,13 @@ export function ownerQuestion(text) {
     !/(?:^|[.!:\n]\s*)(?:(?:can|shall|should|may|do you want)\s+(?:i|me to)\s+)?continue\b/i.test(text.trim());
 }
 
-export function blockedQuestion(evidence) {
+export function asksOwner(db,id,answer) {
+  return answer ? ownerQuestion(answer) :
+    db.prepare("SELECT evidence FROM assignment_checklist WHERE assignment=? AND outcome='blocked'")
+      .all(id).some(item=>blockedQuestion(item.evidence));
+}
+
+function blockedQuestion(evidence) {
   const question=/^Пробовал:\s*\S[\s\S]*?;\s*Нужен владелец:\s*([\s\S]+)$/.exec(evidence??'')?.[1];
   return !!question && ownerQuestion(question);
 }

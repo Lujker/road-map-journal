@@ -8,7 +8,7 @@ import { openJobs } from './jobs.mjs';
 import { localControl, localTick } from './local-run.mjs';
 import { recordReport, localState } from './local-lease.mjs';
 import { revoke, resumeGoals } from './autonomy.mjs';
-import { request, decide, registerConsent, beginProgress, checklist, finishGoal, discoverProgress, recordWait } from './assignment.mjs';
+import { recoveryStatus, request, decide, registerConsent, beginProgress, checklist, finishGoal, discoverProgress, recordWait } from './assignment.mjs';
 
 function fixture(t) {
   const root=mkdtempSync(join(tmpdir(),'atlas-local-'));
@@ -490,6 +490,8 @@ test('a session-bound review asks once, then the exact reply resumes the same go
   await resumeGoals(db,'owner',()=>{},deliver,new AbortController().signal,{budget:async()=>({ready:true}),subagent,ask:assert.fail});
   assert.equal(messages.length,1);
   assert.match(messages[0],/репозиториев/);
+  assert.equal(recoveryStatus(db,'owner')[0].resultStatus,'question');
+  assert.equal(recoveryStatus(db,'owner')[0].deliveryStatus,'confirmed');
   const a=discoverProgress(db,'owner')[0];
   assert.equal(a.attached,false);
   assert.equal(beginProgress(db,'owner',JSON.stringify(['owner','s','next']),a.goal,undefined,true),id);
@@ -671,6 +673,9 @@ test('a direct goal cannot request continue, and its final receipt stays tied to
   assert.match(review.item.title,/two files/);
   checklist(db,owner,key,{item:review.item.item,outcome:'done',evidence:'one.txt and two.txt checked'});
   assert.equal(finishGoal(db,owner,key).closed,true);
+  const view=()=>recoveryStatus(db,owner)[0];
+  assert.equal(view().resultStatus,'verified');
+  assert.equal(view().deliveryStatus,'pending');
   const content='Результат 42';
   assert.equal(hooks.reply_payload_sending({kind:'final',payload:{text:content}},ctx),undefined);
   registerConsent({on:(n,fn)=>hooks[n]=fn},()=>openJobs(join(config.workspace,'state')));
@@ -681,6 +686,8 @@ test('a direct goal cannot request continue, and its final receipt stays tied to
   assert.equal(db.prepare('SELECT receipt FROM assignment_runs').get().receipt,null);
   hooks.message_sent({success:true,messageId:2,content},telegram);
   assert.equal(db.prepare('SELECT receipt FROM assignment_runs').get().receipt,'telegram:2');
+  assert.equal(view().deliveryStatus,'confirmed');
+  assert.equal(view().resultStatus,'verified');
 });
 
 test('identical answers need a run ID when the Telegram session alone is ambiguous',t=>{
@@ -716,6 +723,8 @@ test('a late receipt reconciles only the matching answer after recovery without 
   const confirm=change=>hooks.message_sent({to:'7',content,success:true,messageId:8,...change},telegram);
   for (const change of [{success:false},{to:'8'},{content:'other'},{messageId:'invalid'},{runId:'other'}]) confirm(change);
   assert.equal(db.prepare('SELECT state FROM assignment_runs').get().state,'uncertain');
+  assert.equal(recoveryStatus(db,'owner')[0].resultStatus,'verified');
+  assert.equal(recoveryStatus(db,'owner')[0].deliveryStatus,'uncertain');
   confirm({});confirm({messageId:9});
   await tick();
   assert.equal(db.prepare('SELECT receipt FROM assignment_runs').get().receipt,'telegram:8');

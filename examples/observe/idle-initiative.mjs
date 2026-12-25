@@ -38,7 +38,7 @@ export function preference(db, owner, args) {
   return idleStatus(db,owner);
 }
 // The status query and the scheduler share one rolling window. Reading it never reserves a turn.
-function idleWindow(db,owner,now) {
+export function idleWindow(db,owner,now) {
   const timing=db.prepare('SELECT first,attempt FROM idle_timing WHERE owner=?').get(owner);
   const last=db.prepare('SELECT MAX(updated) AS at FROM jobs WHERE owner=?').get(owner).at ?? 0;
   const {n,oldest}=db.prepare('SELECT count(*) n,min(at) oldest FROM idle_attempts WHERE owner=? AND at>?').get(owner,now-86400000);

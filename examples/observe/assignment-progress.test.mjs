@@ -295,3 +295,19 @@ test('revocation detaches only the owner and rolls back together inside transact
   }
   db.close();
 });
+
+test('routing preserves mixed requests, scoped controls and escalation',async()=>{
+  const {initialMode,quickTopic,advanceMode}=await import('./assignment.mjs');
+  for (const text of ['Покажи статус и исправь ошибки','Какой статус? Отмени задачу','Какая версия? Установи новую','Какой статус в проекте Atlas?', 'Объясни «какой статус?»'])
+    assert.equal(quickTopic(text),undefined);
+  assert.equal(quickTopic('Ну и какой статус?'),'progress');
+  assert.equal(initialMode('Как это устроено?'),'chat');
+  assert.equal(initialMode('Проверь последние отчёты'),'quick');
+  assert.equal(initialMode('Поставь очередь на паузу'),'action');
+  assert.equal(initialMode('Проверь, исправь и опубликуй'),'persistent');
+  assert.equal(advanceMode('chat','localStatus'),'quick');
+  assert.equal(advanceMode('quick','serviceRestart'),'action');
+  assert.equal(advanceMode('quick','begin'),'persistent');
+  assert.equal(advanceMode('action','launch'),'persistent');
+  assert.equal(advanceMode('persistent','status'),'persistent');
+});

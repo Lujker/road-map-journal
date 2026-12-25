@@ -1,9 +1,15 @@
+import { createHash } from 'node:crypto';
+
 const significant = "'review','blocked','failed','limit','interrupted','verify','merged','applied'";
 const retention = 7 * 86400000;
 
 // Capture real transitions atomically. Viewing a diff changes updated but is not a new event.
 export function eventSchema(db) {
-  db.exec(`CREATE TABLE IF NOT EXISTS events(
+  db.exec(`CREATE TABLE IF NOT EXISTS turn_metrics(
+      owner TEXT NOT NULL, binding_hash TEXT NOT NULL, initial TEXT NOT NULL, mode TEXT NOT NULL,
+      started INTEGER NOT NULL, finished INTEGER NOT NULL, calls INTEGER NOT NULL,
+      PRIMARY KEY(owner,binding_hash));
+    CREATE TABLE IF NOT EXISTS events(
       id TEXT PRIMARY KEY, owner TEXT, job_id TEXT UNIQUE, ref TEXT, project TEXT, state TEXT, gen INTEGER,
       at INTEGER, seen INTEGER DEFAULT 0, announced INTEGER DEFAULT 0);
     CREATE INDEX IF NOT EXISTS events_at ON events(owner, at);
@@ -57,4 +63,21 @@ export function claimNotice(db, owner) {
     ${pending}
     ORDER BY e.at,e.rowid LIMIT 20) RETURNING ref,state,at`).all(owner,Date.now()-retention)
     .sort((a,b) => a.at-b.at);
+}
+
+export function recordTurn(db, owner, key, {initial, mode, started, finished, calls}) {
+  const modes = ['chat','quick','action','persistent'];
+  if (!modes.includes(initial) || !modes.includes(mode) || !Number.isSafeInteger(started) ||
+      !Number.isSafeInteger(finished) || finished < started || !Number.isSafeInteger(calls) || calls < 0 ||
+      typeof key !== 'string' || typeof owner !== 'string') throw Error('Invalid turn metrics');
+  const hash = createHash('sha256').update(key).digest('hex');
+  db.prepare('INSERT OR IGNORE INTO turn_metrics VALUES(?,?,?,?,?,?,?)').run(owner,hash,initial,mode,started,finished,calls);
+  db.prepare(`DELETE FROM turn_metrics WHERE owner=? AND rowid IN
+    (SELECT rowid FROM turn_metrics WHERE owner=? ORDER BY finished DESC,rowid DESC LIMIT -1 OFFSET 1000)`).run(owner,owner);
+}
+
+export function turnStats(db, owner) {
+  return db.prepare(`SELECT mode, count(*) AS turns, avg(finished-started) AS avgMs,
+    avg(calls) AS avgCalls, sum(initial <> 'persistent' AND mode = 'persistent') AS promotions
+    FROM turn_metrics WHERE owner=? GROUP BY mode ORDER BY mode`).all(owner);
 }

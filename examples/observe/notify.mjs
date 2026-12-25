@@ -1,5 +1,5 @@
 import { copyHints } from './rmj.mjs';
-import { blockedQuestion, ownerQuestion } from './assignment.mjs';
+import { asksOwner } from './assignment.mjs';
 import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -55,10 +55,7 @@ export async function progressCard(db, owner, deliver, guard=() => true) {
     else if (a.state === 'archived' || a.run_state === 'stopped') stage = 'Остановлено';
     else if (a.run_state === 'question') stage = 'Нужен ответ';
     else if (a.state === 'open' && a.run_state === 'sent') {
-      const question = a.answer ? ownerQuestion(a.answer) :
-        db.prepare("SELECT evidence FROM assignment_checklist WHERE assignment=? AND outcome='blocked'")
-          .all(a.id).some(item=>blockedQuestion(item.evidence));
-      stage = question ? 'Нужен ответ' : 'Требует внимания';
+      stage = asksOwner(db,a.id,a.answer) ? 'Нужен ответ' : 'Требует внимания';
     }
     else if (a.state === 'open' && a.binding != null && a.binding !== '' && a.binding === a.run_binding) {
       stage = {active:'В работе', waiting:'Ожидание', checking:'Проверка'}[a.run_state];

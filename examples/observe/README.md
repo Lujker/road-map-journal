@@ -1188,7 +1188,10 @@ exec, Windows GUI control and connected MCP accounts. Full Access stays off.
 
 ### Conversational assignments (0.25)
 
-For a prepared owner installation, call atlas_task begin with a short task
+Use Chat for discussion, Quick for scoped reads and Action for a bounded control.
+In FULL_ACCESS the direct owner can use /atlas now for current progress and
+/atlas metrics for per-mode measurements. See [routing and recovery](persistent.md).
+A mode is never a grant. For Persistent work, call atlas_task begin with a short task
 including the repository and publication intent. FULL_ACCESS proceeds directly.
 TRUSTED uses the OpenClaw plugin approval prompt once. An accepted run can use
 the real account shell, RMJ task edits, journalLog, launch, wait and finish.

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import * as clock from '../../scripts/roadctl.mjs';
 import { allows } from './rmj.mjs';
 import { openJobs } from './jobs.mjs';
-import { syncEvents, listEvents, ackEvent, claimNotice, hasNotice } from './events.mjs';
+import { syncEvents, listEvents, ackEvent, claimNotice, hasNotice, recordTurn, turnStats } from './events.mjs';
 import { beginProgress } from './assignment.mjs';
 
 function fixture(t) {
@@ -404,4 +404,20 @@ test('concurrent ticks claim once and recheck consent and abort after async perm
   assert.equal(notices.length,1);
   await notify(()=>cfg,ownerKey,new AbortController().signal,async (_c,_t,text) => notices.push(text),root);
   assert.equal(notices.length,2);
+});
+
+
+test('turn metrics deduplicate bindings, isolate owners and retain no binding', t => {
+  const {d}=fixture(t);
+  const turn={initial:'chat',mode:'persistent',started:100,finished:300,calls:2};
+  recordTurn(d,'me','secret binding',turn);
+  recordTurn(d,'me','secret binding',{...turn,calls:8});
+  recordTurn(d,'other','secret binding',turn);
+  assert.deepEqual(turnStats(d,'me').map(x => ({...x})),
+    [{mode:'persistent',turns:1,avgMs:200,avgCalls:2,promotions:1}]);
+  assert.equal(turnStats(d,'other')[0].turns,1);
+  assert.doesNotMatch(JSON.stringify(d.prepare('SELECT * FROM turn_metrics').all()),/secret binding/);
+  assert.throws(() => recordTurn(d,'me','bad',{...turn,finished:99}));
+  for (let i=0;i<1001;i++) recordTurn(d,'me',String(i),{...turn,finished:301+i});
+  assert.equal(d.prepare('SELECT count(*) AS n FROM turn_metrics WHERE owner=?').get('me').n,1000);
 });
