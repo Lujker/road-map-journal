@@ -55,6 +55,46 @@ test('progress card claims once, edits stages and finalizes once', async t => {
   assert.equal(log.length,3);
 });
 
+test('progress card uses only linked owner jobs and edits when the role changes', async t => {
+  const {progressCard}=await import('./notify.mjs');
+  const {d,add}=fixture(t);
+  const id=beginProgress(d,'me',JSON.stringify(['me','s','r']),'secret',undefined,true);
+  d.prepare('UPDATE assignment_progress SET created=? WHERE id=?').run(Date.now()-31000,id);
+  const now=Date.now();
+  add('me','own','running',now);
+  add('other','foreign','applying',now+1);
+  d.prepare("INSERT INTO assignment_jobs VALUES(?,'ownownown','own','atlas')").run(id);
+  d.prepare("INSERT INTO assignment_jobs VALUES(?,'foreignforeignforeign','foreign','atlas')").run(id);
+  d.exec('CREATE TABLE IF NOT EXISTS calls (id INTEGER PRIMARY KEY, owner TEXT, job TEXT, duration INTEGER, role TEXT)');
+  d.prepare('INSERT INTO calls(owner,job,duration,role) VALUES(?,?,NULL,?)').run('me','ownownown','analysis');
+  const log=[];
+  const deliver=async (text,messageId) => { log.push([text,messageId]); return '123'; };
+  await progressCard(d,'me',deliver);
+  assert.match(log[0][0],/Анализ/);
+  assert.match(log[0][0],/меньше минуты/);
+  assert.doesNotMatch(log[0][0],/Применяю правки|foreign|own|running/);
+  d.prepare('INSERT INTO calls(owner,job,duration,role) VALUES(?,?,NULL,?)').run('me','ownownown','review');
+  await progressCard(d,'me',deliver);
+  assert.match(log[1][0],/Независимое ревью/);
+  assert.equal(log[1][1],'123');
+});
+
+test('progress card rechecks state after an asynchronous guard', async t => {
+  const {progressCard}=await import('./notify.mjs');
+  const {d}=fixture(t);
+  const id=beginProgress(d,'me',JSON.stringify(['me','s','r']),'secret',undefined,true);
+  d.exec('UPDATE assignment_progress SET created=0');
+  let release;
+  const gate=new Promise(resolve => { release=resolve; });
+  let calls=0;
+  const pending=progressCard(d,'me',async () => { calls++; return '123'; },() => gate);
+  d.prepare("UPDATE assignment_runs SET state='stopped' WHERE assignment=?").run(id);
+  release(true);
+  await pending;
+  assert.equal(calls,0);
+  assert.equal(d.prepare('SELECT count(*) AS n FROM progress_cards').get().n,0);
+});
+
 test('notify sends and edits Telegram progress without a watch and respects revoked permission', async t => {
   const {notify}=await import('./notify.mjs');
   const {ownerKey}=await import('./index.mjs');

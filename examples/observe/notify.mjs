@@ -51,16 +51,38 @@ export async function progressCard(db, owner, deliver, guard=() => true) {
     else if (a.run_state === 'question' || (a.state === 'open' && a.run_state === 'sent')) stage = 'Нужен ответ';
     else if (a.state === 'open' && a.binding != null && a.binding !== '' && a.binding === a.run_binding) {
       stage = {active:'В работе', waiting:'Ожидание', checking:'Проверка'}[a.run_state];
+      if (a.run_state === 'active' || a.run_state === 'waiting') {
+        const job = db.prepare(`SELECT j.id, j.state FROM assignment_jobs aj
+          JOIN jobs j ON j.id=aj.job
+          WHERE aj.assignment=? AND j.owner=? AND j.state IN ('starting','queued','running','applying')
+          ORDER BY j.updated DESC, j.id DESC LIMIT 1`).get(a.id,owner);
+        if (job) {
+          const jobStage = {starting:'Запуск', queued:'В очереди', applying:'Применяю правки'}[job.state];
+          if (jobStage) stage = jobStage;
+          else if (job.state === 'running' && table.get('calls')) {
+            const call = db.prepare('SELECT role FROM calls WHERE owner=? AND job=? AND duration IS NULL ORDER BY id DESC LIMIT 1').get(owner,job.id);
+            stage = {review:'Независимое ревью', implementation:'Готовлю правки', analysis:'Анализ'}[call?.role] ?? stage;
+          }
+        }
+      }
       final = false;
     }
     if (!stage || (!exists && (final || now-a.created <= 30000))) continue;
     const counts = db.prepare("SELECT count(*) AS total, coalesce(sum(outcome='done'),0) AS done FROM assignment_checklist WHERE assignment=?").get(a.id);
     const details = [stage];
     if (counts.total) details.push(`${counts.done}/${counts.total}`);
-    if (!final) details.push(`${Math.max(0,Math.floor((now-a.created)/60000))} мин.`);
+    if (!final) {
+      const minutes = Math.max(0,Math.floor((now-a.created)/60000));
+      details.push(minutes ? `${minutes} мин.` : 'меньше минуты');
+    }
     const text = `📋 **Ход поручения**\n${details.join(' · ')}`;
     if (exists && (a.rendered === text || a.attempted === text)) continue;
     if (!await guard(a.binding)) continue;
+    const current = db.prepare(`SELECT a.state, a.binding, r.state AS run_state, r.binding AS run_binding
+      FROM assignment_progress a LEFT JOIN assignment_runs r ON r.assignment=a.id
+      WHERE a.id=? AND a.owner=?`).get(a.id,owner);
+    if (!current || current.state !== a.state || current.binding !== a.binding ||
+        current.run_state !== a.run_state || current.run_binding !== a.run_binding) continue;
     const claimed = exists
       ? db.prepare('UPDATE progress_cards SET busy=1, attempted=? WHERE owner=? AND assignment=? AND busy=0 AND message_id=? AND rendered=? AND attempted=?').run(text,owner,a.id,a.message_id,a.rendered,a.attempted).changes
       : db.prepare("INSERT OR IGNORE INTO progress_cards(owner,assignment,rendered,attempted,busy) VALUES(?,?,'',?,1)").run(owner,a.id,text).changes;
