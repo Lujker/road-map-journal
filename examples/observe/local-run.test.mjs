@@ -226,6 +226,15 @@ test('two local plans remain linked to the goal after reopen',t=>{
     assert.equal(other.prepare('SELECT count(*) n FROM assignment_local_plans').get().n,2);
     assert.deepEqual(finishGoal(other,'owner',key),{closed:false,next:'wait',plan:second.id});
     other.prepare("UPDATE local_work SET phase='done' WHERE id IN (SELECT work FROM local_steps WHERE plan=?)").run(second.id);
+    const pending=finishGoal(other,'owner',key);
+    assert.equal(pending.closed,false);
+    assert.equal(pending.next,'continue');
+    assert.equal(pending.item.outcome,'pending');
+    assert.match(pending.item.title,/goal/);
+    const progress=discoverProgress(other,'owner')[0];
+    assert.deepEqual(finishGoal(other,'owner',key),pending);
+    assert.deepEqual(discoverProgress(other,'owner')[0],progress);
+    checklist(other,'owner',key,{item:pending.item.item,outcome:'done',evidence:'Сверено с исходной целью goal'});
     assert.deepEqual(finishGoal(other,'owner',key),{closed:true,next:'ready'});
   } finally { other.close(); }
 });
