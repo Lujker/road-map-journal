@@ -841,6 +841,32 @@ test('owner access and saved proposal recheck stay scoped and single-use', {skip
   await assert.rejects(run('recheck'));
 });
 
+test('a failed revision prevents rechecking the superseded input',async t=>{
+  const {db,cfg,request}=development(t);
+  cfg.directLaunch=true;
+  const candidate=JSON.stringify({summary:'ok',edits:[{file:'note.md',before:'before',after:'after'}]});
+  const guard=()=>{}, budget=async()=>true;
+  let starts=0;
+  const manage=async(action,id)=>{
+    if (action==='start') {
+      starts++;
+      db.prepare(`UPDATE jobs SET state='failed',edit=json_set(edit,'$.candidate',?,
+        '$.reviewErrors',json_array('REVIEW_SCHEMA')) WHERE id=?`).run(candidate,id);
+    }
+    return {state:'ended'};
+  };
+  const {ref}=await launch(db,cfg,'owner',{...request,create:[]},guard,manage,budget);
+  const args={project:'test',ref};
+  const run=action=>savedWork(db,cfg,'owner',{...args,action,feedback:'fix'},guard,manage,budget);
+  assert.equal(recoverJob(db,cfg,'owner',args).recheck,true);
+  assert.equal((await run('revise')).state,'failed');
+  assert.equal((await status(db,getJob(db,'owner',ref))).recheck,false);
+  assert.equal(recoverJob(db,cfg,'owner',args).recheck,false);
+  await assert.rejects(run('recheck'));
+  assert.equal(starts,2);
+  assert.equal(db.prepare('SELECT count(*) n FROM jobs').get().n,2);
+});
+
 test('draft cleanup keeps pending decisions and uncertain writes', async t=>{
   const {db,prepare}=fixture(t);
   for (const state of ['review','applying','verify','completed']) {

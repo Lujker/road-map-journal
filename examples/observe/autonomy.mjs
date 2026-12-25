@@ -236,7 +236,7 @@ function jobFacts(db,owner,jobs) {
   const records=[...seen.values()];
   for (let i=records.length-1;i>=0;i--) {
     const job=records[i], root=job.retryOf ?? job.ref;
-    if (job.retryOf && job.state==='merged') merged.set(root,job.ref);
+    if (job.retryOf && job.state==='merged' && !merged.has(root)) merged.set(root,job.ref);
     if (merged.has(root) && ['failed','blocked','superseded'].includes(job.state)) job.resolvedBy=merged.get(root);
   }
   return records;

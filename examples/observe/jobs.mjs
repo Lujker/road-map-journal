@@ -503,7 +503,7 @@ function savedStatus(db,job,edit) {
   const successor = db.prepare("SELECT ref,state FROM jobs WHERE parent=? AND owner=? AND project=? AND state<>'draft'").get(job.id,owner,project);
   const available = !!(edit?.candidate || edit?.answer || edit?.resume);
   const recheck = available && !successor && !job.parent && edit.tests?.length>0 &&
-    !db.prepare("SELECT 1 FROM revisions JOIN jobs ON child=jobs.id WHERE source=? AND state IN ('draft','starting','running','review','applying','verify','merged')").get(job.id) &&
+    !db.prepare('SELECT 1 FROM revisions WHERE source=?').get(job.id) &&
     ['failed','blocked','limit','interrupted'].includes(job.state) && !(job.result??'').startsWith('Ревью отклонило') &&
     ['terra','glm'].includes(job.agent) && !!db.prepare('SELECT 1 FROM direct_jobs WHERE id=?').get(job.id);
   return {available,successor,recheck};

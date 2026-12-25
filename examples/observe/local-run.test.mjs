@@ -555,17 +555,20 @@ test('recovery accepts a linked merged correction only for the same failed step'
       VALUES(?,?,'owner','demo',?,'terra','fix demo','["one.md"]','{"tests":["one.test.mjs"]}','same')`);
     add.run('a','first','failed');
     add.run('b','second','merged');
-    if (related) db.exec("INSERT INTO revisions VALUES('b','a','fix')");
+    if (related) {
+      add.run('c','third','merged');
+      db.exec("INSERT INTO revisions VALUES('b','a','fix'),('c','b','followup')");
+    }
     db.prepare('INSERT INTO assignment_jobs SELECT ?,id,ref,project FROM jobs ORDER BY rowid').run(id);
     db.exec("UPDATE assignment_runs SET gateway='previous'");
     let facts, sent=0;
     const ask=async(_,prompt)=>{
       facts=JSON.parse(prompt.split('\n').at(-1));
-      return {state:'completed',text:JSON.stringify({approve:true,reason:'demo corrected in second'})};
+      return {state:'completed',text:JSON.stringify({approve:true,reason:'demo corrected in followup'})};
     };
     await resumeGoals(db,'owner',()=>{},async()=>{sent++;return 'telegram:7'},new AbortController().signal,
       {ask,budget:async()=>({ready:true})});
-    assert.equal(facts.jobs[0].resolvedBy,related?'second':undefined);
+    assert.equal(facts.jobs[0].resolvedBy,related?'third':undefined);
     assert.equal(facts.jobs[1].retryOf,related?'first':undefined);
     assert.equal(sent,Number(related));
     assert.equal(discoverProgress(db,'owner').length,related?0:1);
