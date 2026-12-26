@@ -94,14 +94,24 @@ function progressText(db,owner,a,now,live=false) {
     else if (total && !done && !partial && !blocked) stage='План готов · в работе';
   }
   if (review && result==='verified') stage='Итог готов · цель проверена';
-  const details=[total && `Готово ${done}/${total}`,partial && 'Частично '+partial,blocked && 'Заблокировано '+blocked];
+  const details=[total && `Готово ${done}/${total} по плану`,partial && 'Частично '+partial,blocked && 'Заблокировано '+blocked];
   // Each mark stands for a criterion; partial and blocked never look complete.
   const meter=total>0 && total<=10
     ? '●'.repeat(done)+'◐'.repeat(partial)+'×'.repeat(blocked)+'○'.repeat(total-done-partial-blocked)+'  ' : '';
   const lines=[stage+(busy>1?' · активных заданий '+busy:'')];
   if (total) lines.push(meter+details.filter(Boolean).join(' · '));
+  // Show launches, not test cases or checklist items. Keep commands, project
+  // names and evidence out of channel previews, including on legacy databases.
+  if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='assignment_test_receipts'").get()) {
+    const {ok,failed,unknown}=db.prepare(`SELECT
+      count(*) FILTER (WHERE passed=1) AS ok, count(*) FILTER (WHERE passed=0) AS failed,
+      count(*) FILTER (WHERE passed IS NULL) AS unknown
+      FROM assignment_test_receipts WHERE assignment=?`).get(a.id);
+    if (ok || failed || unknown)
+      lines.push(['Запуски тестов',ok && 'успешно '+ok,failed && 'с ошибкой '+failed,unknown && 'без итога '+unknown].filter(Boolean).join(' · '));
+  }
   if (!final) {
-    const hint=waitHint(db,owner,a.id);
+    const hint=waitHint(db,owner,a.id,live);
     if (hint) lines.push(hint);
     if (live) {
       const minutes=Math.max(0,Math.floor((now-a.created)/60000));
@@ -119,13 +129,12 @@ function progressText(db,owner,a,now,live=false) {
   return {text:lines.join('\n'),final};
 }
 
-export function sessionProgress(db,owner,session) {
+export function sessionProgress(db,owner,session,now=Date.now()) {
   if (!session || !db.prepare("SELECT 1 FROM sqlite_master WHERE name='assignment_progress'").get()) return;
   const rows=db.prepare(`SELECT a.id,a.created,a.state,a.binding,r.binding AS run_binding,r.state AS run_state
     FROM assignment_progress a JOIN assignment_runs r ON r.assignment=a.id AND r.binding=a.binding
     WHERE a.owner=? AND a.state='open' AND json_valid(a.binding) AND json_extract(a.binding,'$[1]')=?
       AND r.state IN ('active','waiting','checking') ORDER BY a.created DESC LIMIT 4`).all(owner,session);
-  const now=Date.now();
   return rows.map(a=>progressText(db,owner,a,now,true)?.text).filter(Boolean).join('\n\n');
 }
 

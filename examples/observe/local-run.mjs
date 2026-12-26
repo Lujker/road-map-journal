@@ -71,14 +71,19 @@ function enqueuePlan(db,config,owner,project,goal,base,steps,initiative=false,ke
 
 // Optional checkpoint for unfinished analysis. Save paths and a revision,
 // never file contents, a command, credentials or a reusable access grant.
-export function inspectionCheckpoint(db,config,owner,{project,files,task}) {
+export function inspectionCheckpoint(db,config,owner,{project,files,task},optional=false) {
   if (!config.fullAccess || !config.directLaunch || !config.reviewedProjects.has(project) ||
       !Object.hasOwn(config.projects,project) || !Array.isArray(files) || !files.length ||
+      files.length>4 || new Set(files).size!==files.length || !files.every(validPath) ||
       (task!==undefined && (typeof task!=='string' || !task.trim() || task.length>750 || sensitive.test(task))))
     throw Error('Invalid read-only checkpoint');
   const settings=config.projects[project];
   const lease=localState(db,owner);
-  if (lease.state!=='active' || lease.expires<=Date.now()+1800000 || 'rmjProfile' in settings) throw Error('Inactive plan');
+  if (lease.state!=='active' || lease.expires<=Date.now()+1800000 || 'rmjProfile' in settings) {
+    // Lack of background time cannot revoke a separately authorized foreground turn.
+    if (optional) return;
+    throw Error('Inactive plan');
+  }
   const {revision,branch}=readBase(settings.root,files);
   if (branch!==settings.trustedBranch) throw Error('Branch changed');
   return JSON.stringify({project,files,task,revision,generation:lease.generation,scope:scopeDigest(scope(config,project))});

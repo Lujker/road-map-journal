@@ -451,6 +451,13 @@ test('two early finals, process loss after wait and duplicate wake produce one v
   for (const stopHookActive of [false,true]) assert.equal(hooks.before_agent_finalize({stopHookActive},ctx).action,'revise');
   assert.equal(hooks.reply_payload_sending({kind:'final'},ctx).cancel,true);
   assert.equal(hooks.reply_payload_sending({kind:'final'},{...ctx,runId:'other'}),undefined);
+  const empty={kind:'final',payload:{isError:true,isStatusNotice:true,text:'No answer was returned. Ask again if you still need one.'}};
+  const notice=hooks.reply_payload_sending(empty,ctx);
+  assert.equal(notice.payload.isError,true);
+  assert.match(notice.payload.text,/Поручение сохранено.*atlas now/);
+  assert.equal(hooks.reply_payload_sending(empty,{...ctx,runId:'other'}),undefined);
+  assert.equal(hooks.reply_payload_sending(empty,{sessionKey:ctx.sessionKey}),undefined);
+  assert.equal(hooks.reply_payload_sending({...empty,payload:{...empty.payload,text:'permission denied'}},ctx),undefined);
   await advance();
   assert.equal(finishGoal(db,'owner',key).next,'wait');
   db.exec("UPDATE assignment_runs SET gateway='previous'");
@@ -924,6 +931,24 @@ test('an interrupted signed-in read resumes from pinned files, even during quiet
   assert.equal(recoveryStatus(db,owner)[0].resultStatus,'verified');
   assert.equal(recoveryStatus(db,owner)[0].deliveryStatus,'confirmed');
   assert.equal(db.prepare('SELECT count(*) n FROM jobs').get().n,1);
+});
+
+test('optional analysis never grants background access or loses direct work',t=>{
+  const {config,db,action}=fixture(t),req={project:'demo',files:['one.md']};
+  const pin=()=>inspectionCheckpoint(db,config,'owner',req,true);
+  assert.equal(pin(),undefined);
+  assert.throws(()=>inspectionCheckpoint(db,config,'owner',req));
+  for (const files of [['../file.md'],['one.md','one.md'],['private_key.md']])
+    assert.throws(()=>inspectionCheckpoint(db,config,'owner',{...req,files},true));
+  action('localResume');
+  assert.equal(JSON.parse(pin()).project,'demo');
+  db.prepare('UPDATE local_leases SET expires=?').run(Date.now()+300000);
+  assert.equal(pin(),undefined);
+  action('localPause');
+  assert.equal(pin(),undefined);
+  config.reviewedProjects.clear();
+  assert.throws(pin);
+  assert.equal(db.prepare('SELECT count(*) n FROM local_work').get().n,0);
 });
 
 test('read-only recovery rejects a changed revision, missing scope, expired or changed lease and a blocked owner',async t=>{

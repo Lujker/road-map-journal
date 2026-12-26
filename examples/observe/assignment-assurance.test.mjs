@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openJobs } from './jobs.mjs';
 import { localSchema } from './local-run.mjs';
-import { beginProgress, checklist, finishGoal, linkLocalPlan, recoveryStatus } from './assignment.mjs';
+import { beginProgress, checklist, discoverProgress, finishGoal, linkLocalPlan, recoveryStatus } from './assignment.mjs';
 import { resumeGoals } from './autonomy.mjs';
 import { nonEmptyTestRun } from './host-terminal.mjs';
 import { grantPilot, pilotAction, testCommand, priorCommand } from './host-access.mjs';
@@ -120,11 +120,17 @@ test('hostTests records project, exact test input, revision and actual outcome',
   assert.throws(()=>checklist(db,owner,key,{item:1,outcome:'done',evidence:'Тест прошёл',testReceipt:failed.operation}));
   writeFileSync(join(root,'one.test.mjs'),"import test from 'node:test'; test('ok',()=>{});");
   git('add','.'); git('-c','user.name=Test','-c','user.email=test@example.org','commit','-qm','fix');
+  db.exec('ALTER TABLE assignment_test_receipts DROP COLUMN passed_count');
   const result=await run();
   assert.equal(result.passed,true); assert.ok(result.operation);
   const row=db.prepare('SELECT * FROM assignment_test_receipts WHERE id=?').get(result.operation);
   assert.equal(row.assignment,id); assert.equal(row.project,'demo'); assert.equal(row.inputs,JSON.stringify(['one.test.mjs']));
   assert.equal(row.revision,git('rev-parse','HEAD')); assert.equal(row.passed,1);
+  assert.equal(row.passed_count,1);
+  const [{testReceipts:[current,old]}]=discoverProgress(db,owner);
+  assert.equal(current.passedCount,1); assert.match(current.result,/тестов пройдено 1/);
+  assert.equal(old.operation,failed.operation); assert.equal(old.passedCount,undefined);
+  assert.equal(old.state,'failed');
   checklist(db,owner,key,{item:1,outcome:'done',evidence:'Тест прошёл',testReceipt:result.operation});
   review(db,owner,key);
   assert.equal(finishGoal(db,owner,key).closed,true);
@@ -148,7 +154,7 @@ test('a later failed run invalidates the previously linked successful execution'
     const {db,key,id,owner}=setup(t,'Прогони тесты, но не публикуй');
     const add=(name,ok)=>{
       if (kind==='hostTests')
-        db.prepare("INSERT INTO assignment_test_receipts VALUES(?,?,'hostTests','demo',?,'revision',?)").run(name,id,JSON.stringify(['one.test.mjs']),Number(ok));
+        db.prepare("INSERT INTO assignment_test_receipts(id,assignment,kind,project,inputs,revision,passed) VALUES(?,?,'hostTests','demo',?,'revision',?)").run(name,id,JSON.stringify(['one.test.mjs']),Number(ok));
       else {
         receipt(db,id,key,name,ok?0:1);
         db.prepare("UPDATE assignment_commands SET fingerprint='same' WHERE id=?").run(name);
@@ -187,7 +193,7 @@ test('test scope pins a project and suite, and HEAD changes invalidate a previou
   for (const name of ['a','b']) writeFileSync(join(root,name+'.test.mjs'),'// '+name);
   git('add','.');commit('test fixture');
   const config={projects:{demo:{root}}};
-  const pass=(op,p,file)=>db.prepare("INSERT INTO assignment_test_receipts VALUES(?,?,'hostTests',?,?,?,1)")
+  const pass=(op,p,file)=>db.prepare("INSERT INTO assignment_test_receipts(id,assignment,kind,project,inputs,revision,passed) VALUES(?,?,'hostTests',?,?,?,1)")
     .run(op,id,p,JSON.stringify([file]),git('rev-parse','HEAD'));
   checklist(db,owner,key,{criteria:['Запусти b.test.mjs'],item:1,outcome:'pending',project:'demo',tests:['b.test.mjs'],testRequired:true});
   pass('one','demo','a.test.mjs');pass('other','foreign','b.test.mjs');pass('same','demo','b.test.mjs');
@@ -203,6 +209,72 @@ test('test scope pins a project and suite, and HEAD changes invalidate a previou
   assert.equal(end().item.item,2);
   review(db,owner,key);
   assert.equal(end().closed,true);
+});
+
+test('a short test title matches only its exact registered path and operation',t=>{
+  const path='examples/observe/one.test.mjs';
+  const {db,key,owner,id}=setup(t,'Запусти '+path);
+  const mark=extra=>checklist(db,owner,key,{item:1,outcome:'done',evidence:'Проверка успешна',...extra});
+  checklist(db,owner,key,{criteria:['Проверить one.test.mjs'],item:1,outcome:'pending',testRequired:true,project:'demo',tests:[path]});
+  const add=(op,file=path,project='demo',passed=1,assignment=id)=>db.prepare("INSERT INTO assignment_test_receipts(id,assignment,kind,project,inputs,revision,passed) VALUES(?,?,'hostTests',?,?,?,?)")
+    .run(op,assignment,project,JSON.stringify([file]),'revision',passed);
+  add('base','one.test.mjs');add('different','other/one.test.mjs');add('foreign',path,'another');add('other',path,'demo',1,'another');
+  const absent=e=>e.code==='ATLAS_TEST_PROOF';
+  assert.throws(()=>mark(),absent);
+  add('ok');
+  for(const testReceipt of ['base','different','foreign','other','missing']) assert.throws(()=>mark({testReceipt}),absent);
+  assert.throws(()=>mark({project:'foreign'}),absent);
+  assert.throws(()=>mark({tests:['one.test.mjs']}),absent);
+  add('failed',path,'demo',0);
+  assert.throws(()=>mark(),absent);
+  assert.equal(checklist(db,owner,key).items[0].outcome,'pending');
+  add('green');
+  const item=mark({evidence:'undefined passed, undefined'}).items[0];
+  assert.equal(item.testReceipt,'green');
+  assert.match(item.evidence,/изолированный запуск/);
+  assert.doesNotMatch(item.evidence,/undefined/);
+  assert.equal(mark({testReceipt:'green'}).items[0].testReceipt,'green');
+  review(db,owner,key);
+  assert.equal(finishGoal(db,owner,key).closed,true);
+});
+
+test('legacy completed test without a link needs the exact current run and preserves unknown counts',t=>{
+  const {db,key,owner,id}=setup(t,'Запусти dir/one.test.mjs');
+  checklist(db,owner,key,{criteria:['Проверить one.test.mjs'],item:1,outcome:'pending',testRequired:true,project:'demo',tests:['dir/one.test.mjs']});
+  db.exec("UPDATE assignment_checklist SET outcome='done',evidence='legacy'");
+  db.exec('ALTER TABLE assignment_test_receipts DROP COLUMN passed_count');
+  const add=file=>db.prepare("INSERT INTO assignment_test_receipts(id,assignment,kind,project,inputs,revision,passed) VALUES(?,?,'hostTests','demo',?,'head',1)")
+    .run(file,id,JSON.stringify([file]));
+  add('one.test.mjs');
+  assert.equal(finishGoal(db,owner,key).item.item,1);
+  add('dir/one.test.mjs');
+  const [{testReceipts:[row]}]=discoverProgress(db,owner);
+  assert.equal(row.state,'completed'); assert.equal(row.passedCount,undefined);
+  assert.doesNotMatch(row.result,/тестов пройдено/);
+  review(db,owner,key);
+  db.exec("UPDATE assignment_test_proofs SET receipt='one.test.mjs' WHERE item=1");
+  assert.equal(finishGoal(db,owner,key).item.item,1);
+  db.exec("UPDATE assignment_test_proofs SET receipt=NULL WHERE item=1");
+  assert.equal(finishGoal(db,owner,key,undefined,false,undefined,{projects:{}}).item.item,1);
+  assert.equal(finishGoal(db,owner,key).closed,true);
+});
+
+test('a short title never aliases two paths, a rooted name, or an explicit owner requirement',t=>{
+  for (const [title,paths] of [['Запусти ./one.test.mjs',['dir/one.test.mjs']],
+    ['Запусти other/one.test.mjs',['dir/one.test.mjs']],
+    ['Запусти one.test.mjs',['dir/one.test.mjs','other/one.test.mjs']]]) {
+    const {db,key,owner,id}=setup(t,'Запусти тесты');
+    checklist(db,owner,key,{criteria:[title],item:1,outcome:'pending',testRequired:true,project:'demo',tests:paths});
+    db.prepare("INSERT INTO assignment_test_receipts(id,assignment,kind,project,inputs,revision,passed) VALUES('green',?,'hostTests','demo',?,'revision',1)").run(id,JSON.stringify(paths));
+    assert.throws(()=>checklist(db,owner,key,{item:1,outcome:'done',testReceipt:'green',evidence:'Проверка прошла'}));
+  }
+  const {db,key,owner,id}=setup(t,'Запусти one.test.mjs и dir/one.test.mjs');
+  checklist(db,owner,key,{criteria:['Проверить one.test.mjs'],item:1,outcome:'pending',testRequired:true,project:'demo',tests:['dir/one.test.mjs']});
+  db.prepare("INSERT INTO assignment_test_receipts(id,assignment,kind,project,inputs,revision,passed) VALUES('green',?,'hostTests','demo',?,'revision',1)").run(id,JSON.stringify(['dir/one.test.mjs']));
+  checklist(db,owner,key,{item:1,outcome:'done',evidence:'Вложенный файл проверен'});
+  const next=finishGoal(db,owner,key);
+  assert.equal(next.closed,false);
+  assert.deepEqual(next.scope.tests,['one.test.mjs']);
 });
 
 test('common direct invocations record actual test counts and never certify empty runners',()=>{
@@ -233,7 +305,7 @@ test('a process loss after a checked run recovers the exact pending test from it
   for (const [suite,expected] of [['one.test.mjs',true],['another.test.mjs',false]]) {
     const {db,key,owner,id}=setup(t,'Запусти тесты импорта');
     checklist(db,owner,key,{criteria:['Проверить импорт'],item:1,outcome:'pending',project:'demo',tests:['one.test.mjs'],testRequired:true});
-    db.prepare("INSERT INTO assignment_test_receipts VALUES('green',?,'hostTests','demo',?,'revision',1)").run(id,JSON.stringify([suite]));
+    db.prepare("INSERT INTO assignment_test_receipts(id,assignment,kind,project,inputs,revision,passed) VALUES('green',?,'hostTests','demo',?,'revision',1)").run(id,JSON.stringify([suite]));
     db.exec("UPDATE assignment_runs SET gateway='previous'");
     let checks=0,sent=0;
     const ask=async (_,prompt)=>{
@@ -255,7 +327,7 @@ test('a process loss after a checked run recovers the exact pending test from it
 });
 test('explicit filenames survive shortened criteria and may have separate verified receipts',t=>{
   const {db,key,owner,id}=setup(t,'Запусти ./src/CSV.test.mjs и src/b.test.mjs. Не запускай legacy.test.mjs');
-  const add=(op,file)=>db.prepare("INSERT INTO assignment_test_receipts VALUES(?,?,'hostTests','demo',?,'head',1)")
+  const add=(op,file)=>db.prepare("INSERT INTO assignment_test_receipts(id,assignment,kind,project,inputs,revision,passed) VALUES(?,?,'hostTests','demo',?,'head',1)")
     .run(op,id,JSON.stringify([file]));
   checklist(db,owner,key,{criteria:['Проверка импорта'],item:1,outcome:'done',evidence:'Импорт обработан'});
   assert.equal(finishGoal(db,owner,key).item.item,1);
@@ -270,7 +342,7 @@ test('explicit filenames survive shortened criteria and may have separate verifi
 
 test('a later red subset invalidates the combined green receipt in this project only',t=>{
   const {db,key,owner,id}=setup(t,'Запусти тесты');
-  const add=(op,project,files,passed)=>db.prepare("INSERT INTO assignment_test_receipts VALUES(?,?,'hostTests',?,?,'head',?)")
+  const add=(op,project,files,passed)=>db.prepare("INSERT INTO assignment_test_receipts(id,assignment,kind,project,inputs,revision,passed) VALUES(?,?,'hostTests',?,?,'head',?)")
     .run(op,id,project,JSON.stringify(files),passed);
   const a='one.test.mjs', b='two.test.mjs';
   add('first','demo',[a,b],1);
@@ -292,7 +364,7 @@ test('background keeps each criterion tied to its own job or receipt',async t=>{
   for (const [item,file] of [[1,'one.test.mjs'],[2,'two.test.mjs']])
     checklist(db,owner,key,{item,outcome:'pending',testRequired:true,project:'demo',tests:[file]});
   job(db,id,'candidate');
-  db.prepare("INSERT INTO assignment_test_receipts VALUES('green',?,'hostTests','demo',?,'revision',1)")
+  db.prepare("INSERT INTO assignment_test_receipts(id,assignment,kind,project,inputs,revision,passed) VALUES('green',?,'hostTests','demo',?,'revision',1)")
     .run(id,JSON.stringify(['two.test.mjs']));
   db.exec("UPDATE assignment_runs SET gateway='previous'");
   const ask=async (_,prompt)=>{
@@ -316,7 +388,7 @@ test('background does not close after a proof changes during verification',async
     const {db,key,owner,id}=setup(t,'Прогони one.test.mjs');
     checklist(db,owner,key,{criteria:['Прогони one.test.mjs'],item:1,outcome:'pending',testRequired:true,project:'demo',tests:['one.test.mjs']});
     if (type==='job') job(db,id,'candidate');
-    else db.prepare("INSERT INTO assignment_test_receipts VALUES('green',?,'hostTests','demo',?,'revision',1)")
+    else db.prepare("INSERT INTO assignment_test_receipts(id,assignment,kind,project,inputs,revision,passed) VALUES('green',?,'hostTests','demo',?,'revision',1)")
       .run(id,JSON.stringify(['one.test.mjs']));
     db.exec("UPDATE assignment_runs SET gateway='previous'");
     const ask=async (_,prompt)=>{

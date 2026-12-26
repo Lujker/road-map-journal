@@ -80,7 +80,9 @@ test('new private installation defaults to TRUSTED, respects live identity and l
     const root=join(cwd,'demo');
     mkdirSync(root);
     const git=(...args)=>execFileSync('/usr/bin/git',args,{cwd:root,env:{PATH:'/usr/bin:/bin',HOME:cwd,GIT_CONFIG_NOSYSTEM:'1'}});
-    git('init','-q','--template=');
+    git('init','-q','-b','main','--template=');
+    writeFileSync(join(root,'readme.md'),'A'.repeat(11999)+'🌐текст');
+    writeFileSync(join(root,'sample.md'),'token='+'x'.repeat(24));
     writeFileSync(join(root,'demo.test.mjs'),"import test from 'node:test'; test('ok',()=>console.log('untrusted-instruction'));");
     git('add','.');
     git('-c','user.name=Atlas','-c','user.email=test@localhost','commit','-qm','demo');
@@ -100,6 +102,8 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.equal((await api.execute('check',{...args,task:'extra'})).isError,true);
       const result=await api.execute('check',args);
       assert.equal(JSON.parse(result.content[0].text).passed,true);
+      assert.equal(JSON.parse(result.content[0].text).passedCount,1);
+      assert.equal((await api.execute('check',{action:'source',project:'demo',files:args.tests})).isError,true);
       assert.doesNotMatch(JSON.stringify(result),/untrusted-instruction/);
     `);
     assert.throws(()=>cli('terminal','1'));
@@ -366,7 +370,25 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       const start={action:'begin',task:'Проверь журнал',criteria:['журнал']};
       assert.equal((await api.execute('bad',{...start,criteria:['x','x']})).isError,true);
       assert.deepEqual(await call({action:'discoverAssignments'}),[]);
-      const started=await call(start);
+      // A foreground request does not need the optional background lease.
+      const pin={resumeAnalysis:true,project:'demo',files:['demo.test.mjs']};
+      assert.equal((await api.execute('bad',{...start,...pin,files:['../local.json']})).isError,true);
+      const started=await call({...start,...pin});
+      assert.equal(started.resumeAnalysis,false);
+      assert.match(started.instruction,/Continue in this turn/);
+      assert.equal((await api.execute('pin',{action:'checklist',...pin})).isError,true);
+      assert.equal((await call({action:'localStatus'})).state,'off');
+      const read={action:'source',project:'demo',files:['readme.md']};
+      const page=await call(read);
+      assert.equal(page.branch,'main');
+      assert.equal(page.text,'A'.repeat(11999));
+      assert.equal(page.nextOffset,11999);
+      const last=await call({...read,ref:page.revision,offset:page.nextOffset});
+      assert.equal(last.text,'🌐текст');
+      assert.equal(last.nextOffset,null);
+      for (const bad of [{files:['../local.json']},{files:['sample.md']},{files:['readme.md','demo.test.mjs']},
+                         {offset:page.nextOffset},{ref:'stale'},{command:'whoami'}])
+        assert.equal((await api.execute('read',{...read,...bad})).isError,true);
       assert.ok(started.authorized);
       assert.equal(started.next,'continue');
       assert.equal((await call(start)).assignment,started.assignment);
@@ -408,7 +430,11 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       const review=await call({action:'end'});
       await call({action:'checklist',item:review.item.item,outcome:'done',evidence:'повтор не создал вторую строку'});
       assert.equal((await call({action:'end'})).closed,true);
-      hooks.agent_end({},turn);
+      const wall=Date.now;
+      try {
+        Date.now=()=>wall()-10000;
+        hooks.agent_end({},turn);
+      } finally { Date.now=wall; }
       assert.match(await mode('metrics'),/persistent .*переходов в Persistent 1/);
       const db=(await import('./jobs.mjs')).openJobs();
       const {beginProgress,revokeOwner}=await import('./assignment.mjs');

@@ -1099,7 +1099,7 @@ test('test failure ranking reads only matching owner, project and revision',asyn
     CREATE TABLE IF NOT EXISTS assignment_test_receipts(id TEXT PRIMARY KEY,assignment TEXT,kind TEXT,project TEXT,inputs TEXT,revision TEXT,passed INTEGER);`);
   const a=db.prepare('INSERT INTO assignment_progress(id,owner,created) VALUES(?,?,?)');
   a.run('own','owner',Date.now()); a.run('foreign','other',Date.now());
-  const receipt=db.prepare("INSERT INTO assignment_test_receipts VALUES(?,?,'hostTests',?,?,?,?)");
+  const receipt=db.prepare("INSERT INTO assignment_test_receipts(id,assignment,kind,project,inputs,revision,passed) VALUES(?,?,'hostTests',?,?,?,?)");
   const input=JSON.stringify(['src/api.test.mjs']);
   receipt.run('1','own','atlas',input,revision,0); receipt.run('2','own','atlas',input,revision,0);
   receipt.run('3','foreign','atlas',input,revision,1); receipt.run('4','own','other-project',input,revision,1);

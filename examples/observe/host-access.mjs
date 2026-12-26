@@ -1,4 +1,4 @@
-import {approved,revokeOwner,digest,testSnapshot} from './assignment.mjs';
+import {approved,revokeOwner,digest,testSnapshot,recordHostTest} from './assignment.mjs';
 import { execFile, fork } from 'node:child_process';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -10,7 +10,7 @@ import { discoverProjects, sourceProject } from './projects.mjs';
 import { adapterDoctor, adapterStatus, installedIsolation } from './host-adapters.mjs';
 import { readBase, sensitive } from './checkout.mjs';
 import { developInWorktree } from './worktree.mjs';
-import { runChecks, validTest, dependencyWarnings } from './checks.mjs';
+import { countChecks, validTest, dependencyWarnings } from './checks.mjs';
 import { openJobs } from './jobs.mjs';
 import { ownerKey } from './rmj.mjs';
 
@@ -263,8 +263,8 @@ async function projectTests(check,signal,id,{settings,tests,expected}) {
     check();
     const result={revision:base.revision,warnings};
     try {
-      await runChecks(cwd,tests,settings.testProfile==='rmj'?60000:15000,signal,settings.testProfile);
-      return {...result,passed:true};
+      const passedCount=await countChecks(cwd,tests,settings.testProfile==='rmj'?60000:15000,signal,settings.testProfile);
+      return {...result,passed:true,passedCount};
     } catch (e) {
       if (!e.reason) throw e;
       return {...result,passed:false,reason:e.reason,line:e.line};
@@ -380,12 +380,7 @@ export async function pilotAction(db,owner,action,guard,signal,request) {
     }
     if (action==='hostTests' && request.progressKey && typeof result.passed==='boolean' &&
         !sensitive.test(JSON.stringify([request.project,request.tests])) && db.prepare("SELECT 1 FROM sqlite_master WHERE name='assignment_test_receipts'").get()) {
-      const goal=db.prepare("SELECT id FROM assignment_progress WHERE owner=? AND binding=? AND state='open'").get(owner,request.progressKey);
-      if (goal) {
-        db.prepare(`INSERT INTO assignment_test_receipts(id,assignment,kind,project,inputs,revision,passed)
-          VALUES(?,?,'hostTests',?,?,?,?)`).run(id,goal.id,request.project,JSON.stringify(request.tests),result.revision,Number(result.passed));
-        result.operation=id;
-      }
+      recordHostTest(db,owner,id,request,result);
     }
     log(db,owner,action,result.passed===false?'test_failed':['hostTerminal','hostExec'].includes(action)&&result.exitCode!==0?'command_failed':'ok');
     return action==='services'?{ran:true,services:result}:{ran:true,...result,...(request?.receipt?{operation:id}:{})};

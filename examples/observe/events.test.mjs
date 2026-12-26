@@ -89,11 +89,11 @@ test('progress card separates partial evidence from completed items and updates 
   const log=[];
   const deliver=async (text,messageId) => { log.push([text,messageId]); return '123'; };
   await progressCard(d,'me',deliver);
-  assert.match(log[0][0],/●◐×○  Готово 1\/4 · Частично 1 · Заблокировано 1/);
+  assert.match(log[0][0],/●◐×○  Готово 1\/4 по плану · Частично 1 · Заблокировано 1/);
   assert.doesNotMatch(log[0][0],/secret/);
   d.prepare("UPDATE assignment_checklist SET evidence='more secret' WHERE assignment=? AND item=3").run(id);
   await progressCard(d,'me',deliver);
-  assert.match(log[1][0],/Готово 1\/4 · Частично 2 · Заблокировано 1/);
+  assert.match(log[1][0],/Готово 1\/4 по плану · Частично 2 · Заблокировано 1/);
   assert.equal(log[1][1],'123');
   d.prepare("UPDATE assignment_checklist SET outcome='done' WHERE assignment=?").run(id);
   await progressCard(d,'me',deliver);
@@ -580,6 +580,42 @@ test('final verification is a stage and does not change the number of requested 
   await progressCard(d,'me',deliver);
   assert.match(cards[1],/Итог готов · цель проверена[\s\S]*Готово 1\/1/);
   assert.doesNotMatch(cards.join(' '),/1\/2|2\/2|hidden|secret/);
+});
+
+test('progress counts test runs without exposing paths, evidence or a different assignment',async t=>{
+  const {progressCard,sessionProgress}=await import('./notify.mjs');
+  const {d}=fixture(t),sent=[];
+  const id=beginProgress(d,'me',JSON.stringify(['me','chat','run']),'private',undefined,true,{criteria:['private']});
+  const insert=d.prepare("INSERT INTO assignment_test_receipts(id,assignment,kind,project,inputs,revision,passed) VALUES(?,?,'hostTests','demo','private-file','rev',?)");
+  d.exec('UPDATE assignment_progress SET created=0');
+  insert.run('other','unrelated',1);
+  assert.doesNotMatch(sessionProgress(d,'me','chat'),/Запуски тестов/);
+  insert.run('a',id,1);insert.run('b',id,0);insert.run('c',id,null);
+  const runs='Запуски тестов · успешно 1 · с ошибкой 1 · без итога 1';
+  const live=sessionProgress(d,'me','chat',59999);
+  assert.ok(live.includes(runs));
+  assert.match(live,/меньше минуты/);
+  assert.equal(sessionProgress(d,'other','chat'),'');
+  assert.equal(sessionProgress(d,'me','other'),'');
+  const send=async (text,prior)=>{sent.push({text,prior});return '9'};
+  await progressCard(d,'me',send);
+  assert.ok(sent[0].text.includes(runs));
+  await progressCard(d,'me',send);
+  assert.equal(sent.length,1);
+  d.exec("UPDATE assignment_test_receipts SET passed=1 WHERE id='c'");
+  await progressCard(d,'me',send);
+  assert.equal(sent[1].prior,'9');
+  assert.match(sent[1].text,/Запуски тестов · успешно 2 · с ошибкой 1/);
+  assert.doesNotMatch(sent[1].text,/без итога/);
+  assert.doesNotMatch(live+sent.map(v=>v.text).join(' '),/private|demo|unrelated/);
+  const retry=d.prepare("UPDATE assignment_runs SET state='waiting',delay_reason='unverified',due=?");
+  for (const delay of [60000,-1000,120000]) {
+    retry.run(Date.now()+delay);
+    await progressCard(d,'me',send);
+  }
+  assert.equal(sent.length,3);
+  assert.match(sent[2].text,/повторю проверку автоматически/);
+  assert.match(sessionProgress(d,'me','chat'),/проверка не раньше/);
 });
 
 test('a planned run shows one early private progress card and stays quiet without changes', async t=>{

@@ -90,7 +90,7 @@ export function advanceMode(mode,action) {
 export const goalHelp = [
   'For multi-step work, development or hostExec, begin once with task (<=400 chars in the owner language, project, result and publication limits) and checklist criteria covering ALL requirements. TRUSTED needs fresh native approval per run. Stop on denial.',
   'On interruption discoverAssignments, resume the same goal via begin with ref only. Honor amendments. For read-only work on 1-4 committed files under an active FULL_ACCESS local lease, include project, files and resumeAnalysis=true in begin. Refresh via checklist after changes. Skip a separate plan for this analysis.',
-  'Use checklist to add missing criteria or update item, outcome and evidence. Keep partial work pending. For each required test record a pending item with testRequired=true, project and tests:[file] before running it. resumeTest means the same isolated test can finish after interruption. Never assume a pass. Link testReceipt (successful hostTests or plain hostExec test operation) or testJob (linked checked job ref). See discoverAssignments.testReceipts. After fixes in a new binding repeatTest can refer to a completed test command.',
+  'Use checklist to add missing criteria or update item, outcome and evidence. Keep partial work pending. For each required test record a pending item with testRequired=true, project and tests:[file] before running it. resumeTest means the same isolated test can finish after interruption. Never assume a pass. Link testReceipt (successful hostTests or plain hostExec test operation) or testJob (linked checked job ref). An exact registered hostTests run can be linked automatically when marking done. Never invent a receipt. See discoverAssignments.testReceipts. After fixes in a new binding repeatTest can refer to a completed test command.',
   'ALWAYS compare the final review to the owner request. Submit the verified answer via end.content. For checklist and end omit ref or use the exact current assignment ID. Follow plan, continue, inspect or wait until resolved. Never ask whether to continue. Only when no work remains possible mark blocked with evidence "Пробовал: <попытка>; Нужен владелец: <вопрос>?".'
 ].join(' ');
 
@@ -292,7 +292,12 @@ export function registerConsent(api,openJobs,identify,isFull,blocked,onEnd,onSto
   // Telegram can omit runId. Match receipts by digest and the original binding.
   api.on?.('reply_payload_sending',(event,ctx)=>{
     const session=ctx.sessionKey??event.sessionKey, run=ctx.runId??event.runId;
-    if (event.payload?.isError || event.kind==='tool') return;
+    // The host's empty-turn notice asks for a duplicate request. A bound
+    // persistent run already owns that work. Preserve all other errors.
+    const empty=event.payload?.isError===true && event.payload.isStatusNotice===true &&
+      event.kind==='final' && session && run &&
+      event.payload.text==='No answer was returned. Ask again if you still need one.';
+    if ((event.payload?.isError && !empty) || event.kind==='tool') return;
     if (!session || !run) {
       // Durable dispatch can omit runId. Never guess a receipt across runs.
       // An ambiguous handoff disarms retries, but preserves the saved answer.
@@ -318,8 +323,12 @@ export function registerConsent(api,openJobs,identify,isFull,blocked,onEnd,onSto
       prepareProgress(db);
       if (db.prepare(`SELECT 1 FROM assignment_progress a JOIN assignment_runs r ON r.assignment=a.id AND r.binding=a.binding
           WHERE a.state='open' AND r.state IN ('active','waiting','checking')
-          AND json_extract(r.binding,'$[1]')=? AND json_extract(r.binding,'$[2]')=?`).get(session,run))
+          AND json_extract(r.binding,'$[1]')=? AND json_extract(r.binding,'$[2]')=?`).get(session,run)) {
+        if (empty) return {payload:{...event.payload,
+          text:'Ответ модели прервался. Поручение сохранено, итог ещё не подтверждён. Повторять запрос не нужно. Ход работы — /atlas now'}};
         return {cancel:true,reason:'Atlas is still working on this assignment'};
+      }
+      if (empty) return;
       // A streaming provider can deliver the entire accepted answer as a block.
       // Only arm its receipt for an exact, closed answer in this run.
       const block=event.kind==='block';
@@ -465,7 +474,7 @@ function prepareProgress(db) {
   CREATE TABLE IF NOT EXISTS assignment_goal_reviews (assignment TEXT PRIMARY KEY, item INTEGER NOT NULL);
   CREATE TABLE IF NOT EXISTS assignment_waits (assignment TEXT NOT NULL, ref TEXT NOT NULL, PRIMARY KEY(assignment,ref));
   CREATE TABLE IF NOT EXISTS assignment_test_receipts (
-    id TEXT PRIMARY KEY, assignment TEXT NOT NULL, kind TEXT NOT NULL, project TEXT, inputs TEXT, revision TEXT, passed INTEGER
+    id TEXT PRIMARY KEY, assignment TEXT NOT NULL, kind TEXT NOT NULL, project TEXT, inputs TEXT, revision TEXT, passed INTEGER, passed_count INTEGER
   );
   CREATE TABLE IF NOT EXISTS assignment_test_scope (
     assignment TEXT NOT NULL, item INTEGER NOT NULL, project TEXT NOT NULL, inputs TEXT NOT NULL, PRIMARY KEY(assignment,item)
@@ -478,6 +487,8 @@ function prepareProgress(db) {
     assignment TEXT NOT NULL, item INTEGER NOT NULL, title TEXT NOT NULL,
     outcome TEXT NOT NULL, evidence TEXT, PRIMARY KEY(assignment,item), UNIQUE(assignment,title)
   );`);
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('assignment_test_receipts') WHERE name='passed_count'").get())
+    db.exec('ALTER TABLE assignment_test_receipts ADD COLUMN passed_count INTEGER');
   const columns=new Set(db.prepare("SELECT name FROM pragma_table_info('assignment_runs')").all().map(row=>row.name));
   for (const [name,type] of Object.entries({inspection:'TEXT',pending_tests:'TEXT',direct_ready:'INTEGER',previous_receipt:'TEXT',delay_reason:'TEXT'}))
     if (!columns.has(name)) db.exec('ALTER TABLE assignment_runs ADD COLUMN '+name+' '+type);
@@ -558,7 +569,7 @@ export function resultStatus(db,id,goal,state,answer) {
 
 // Public progress cards use a fixed vocabulary. Never surface provider errors,
 // repository paths or user input from a retry record.
-export function waitHint(db,owner,id) {
+export function waitHint(db,owner,id,live=true) {
   const has=(table,columns)=>{
     const fields=new Set(db.prepare('SELECT name FROM pragma_table_info(?)').all(table).map(r=>r.name));
     return columns.every(field=>fields.has(field));
@@ -583,6 +594,8 @@ export function waitHint(db,owner,id) {
     due=work.next;
   }
   if (!reason || !Number.isSafeInteger(due) || due<=0 || due>8640000000000000) return;
+  // A transient probe retries frequently. Keep its automatic card quiet.
+  if (!live && row.reason==='unverified') return reason+' · повторю проверку автоматически · отвечать не нужно';
   const time=new Date(due).toLocaleString('ru-RU',{timeZone:'Europe/Moscow',day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'});
   return reason+(due>Date.now()?' · проверка не раньше '+time+' МСК':' · проверю при первой возможности')+' · отвечать не нужно';
 }
@@ -638,6 +651,10 @@ function checklistItems(db, id) {
 
 export const substantive = text => !!text?.trim() && !/^(проверено|готово|сделано|verified|reviewed|resolved|done|checked|ok)[.!\s]*$/i.test(text.trim());
 
+function missingTestProof() {
+  return Object.assign(new TypeError('successful assignment test receipt required'),{code:'ATLAS_TEST_PROOF'});
+}
+
 export function checklist(db, owner, key, args={}, inspection, goal, testCheckpoint) {
   if (!args || typeof args!=='object' || Array.isArray(args)) throw new TypeError('invalid arguments');
   return atomic(db,()=>{
@@ -665,6 +682,21 @@ export function checklist(db, owner, key, args={}, inspection, goal, testCheckpo
       if ((args.testRequired!==undefined && typeof args.testRequired!=='boolean') ||
           [args.testReceipt,args.testJob].some(v=>v!==undefined && (typeof v!=='string' || !v.trim() || v.length>200)) ||
           (args.testReceipt!==undefined && args.testJob!==undefined)) throw new TypeError('invalid test proof');
+      // A tool result can be lost when the model batches reads and tests.
+      // Recover only an exact, previously scoped isolated run from this assignment.
+      // Never replace an explicit receipt or infer success from the model's text.
+      if (args.outcome==='done' && args.testReceipt===undefined && args.testJob===undefined) {
+        const saved=db.prepare(`SELECT s.project,s.inputs,p.receipt,p.job
+          FROM assignment_test_scope s JOIN assignment_test_proofs p USING(assignment,item)
+          WHERE s.assignment=? AND s.item=? AND p.required=1`).get(id,args.item);
+        if (saved && !saved.job && !saved.receipt) {
+          const receipt=scopedRun(db,id,saved.project,saved.inputs);
+          if (!receipt || (args.project!==undefined && args.project!==saved.project) ||
+              (args.tests!==undefined && JSON.stringify(args.tests)!==saved.inputs)) throw missingTestProof();
+          args={...args,testReceipt:receipt.id,
+            evidence:'Подтверждён изолированный запуск · '+saved.project+' · '+JSON.parse(saved.inputs).join(', ')+' · '+receipt.revision?.slice(0,12)+' · '+passedSummary(receipt)};
+        }
+      }
       if (args.testReceipt!==undefined || args.testJob!==undefined || args.testRequired!==undefined) {
         if (args.testRequired && args.tests!==undefined) {
           if (typeof args.project!=='string' || !/^[\w.-]{1,140}$/.test(args.project) || !Array.isArray(args.tests) ||
@@ -679,7 +711,7 @@ export function checklist(db, owner, key, args={}, inspection, goal, testCheckpo
         const scope=testScope({...previous,...(saved?{project:saved.project,tests:JSON.parse(saved.inputs)}:{})});
         const receipt=args.testReceipt;
         if (receipt!==undefined && !successfulTestReceipt(db,id,receipt,scope))
-          throw new TypeError('successful assignment test receipt required');
+          throw missingTestProof();
         if (args.testJob!==undefined && !successfulTestJob(db,owner,id,args.testJob,scope))
           throw new TypeError('successful assignment test job required');
         db.prepare(`INSERT INTO assignment_test_proofs(assignment,item,required,receipt,job) VALUES(?,?,?,?,?)
@@ -755,8 +787,28 @@ export function jobFacts(db,owner,jobs) {
   return records;
 }
 
+// A resumed tool can run before the first checklist read after an upgrade.
+export function recordHostTest(db,owner,id,{project,tests,progressKey},result) {
+  prepareProgress(db);
+  const goal=db.prepare("SELECT id FROM assignment_progress WHERE owner=? AND binding=? AND state='open'").get(owner,progressKey);
+  if (!goal) return;
+  db.prepare(`INSERT INTO assignment_test_receipts(id,assignment,kind,project,inputs,revision,passed,passed_count)
+    VALUES(?,?,'hostTests',?,?,?,?,?)`).run(id,goal.id,project,JSON.stringify(tests),result.revision,Number(result.passed),result.passedCount??null);
+  result.operation=id;
+}
+
+function scopedRun(db,id,project,inputs) {
+  return db.prepare(`SELECT * FROM assignment_test_receipts
+    WHERE assignment=? AND kind='hostTests' AND project=? AND inputs=?
+    ORDER BY rowid DESC LIMIT 1`).get(id,project,inputs);
+}
+
+function passedSummary(row) {
+  return Number.isSafeInteger(row.passed_count) && row.passed_count>0 ? 'тестов пройдено '+row.passed_count : 'проверка пройдена';
+}
+
 function testEvidence(db,id) {
-  const rows=db.prepare(`SELECT id,kind,project,inputs,revision,passed FROM assignment_test_receipts
+  const rows=db.prepare(`SELECT * FROM assignment_test_receipts
     WHERE assignment=? ORDER BY rowid DESC LIMIT 40`).all(id);
   if (!rows.length) return {};
   return {testReceipts:rows.map(row=>{
@@ -764,8 +816,9 @@ function testEvidence(db,id) {
     // Keep host input private: only validated project aliases, test filenames
     // and revision IDs are recorded, never commands or runner output.
     const state=verified?'completed':row.passed===0?'failed':'unverified';
-    const result=[row.project,row.inputs,row.revision?.slice(0,12),verified?'проверка пройдена':'нет подтверждения'].filter(Boolean).join(' · ');
-    return {sourceId:'test:'+row.id,operation:row.id,kind:row.kind,project:row.project,state,result};
+    const result=[row.project,row.inputs,row.revision?.slice(0,12),verified?passedSummary(row):'нет подтверждения'].filter(Boolean).join(' · ');
+    return {sourceId:'test:'+row.id,operation:row.id,kind:row.kind,project:row.project,state,result,
+      ...(verified && row.passed_count>0 ? {passedCount:row.passed_count}:{})};
   })};
 }
 
@@ -860,11 +913,16 @@ export function testSnapshot(root) {
   } catch { return null; }
 }
 
-function namedTests(text) {
-  return (text.match(/(?<![\w./-])[\w./-]+\.(?:[cm]?js|py)\b/gu)??[]).map(t=>t.replace(/^\.\//u,'')).filter(validTest);
+function namedTests(text,declared=[]) {
+  // A short label may refer to a single already pinned path. Never reduce
+  // explicit relative paths, the owner's request, or a receipt to a basename.
+  return (text.match(/(?<![\w./-])[\w./-]+\.(?:[cm]?js|py)\b/gu)??[])
+    .filter(t=>t.includes('/') || declared.filter(f=>f.endsWith('/'+t)).length!==1)
+    .map(t=>t.replace(/^\.\//u,'')).filter(validTest);
 }
 function testScope(item) {
-  return {project:item.project,tests:[...new Set([...namedTests(item.title),...(item.tests??[])])]};
+  const tests=item.tests??[];
+  return {project:item.project,tests:[...new Set([...namedTests(item.title,tests),...tests])]};
 }
 function matchesScope(scope,project,tests) {
   return (!scope?.project || scope.project===project) &&
@@ -992,7 +1050,7 @@ export function completionAssurance(db,owner,id,progress,review,proof=new Map(),
   }
   const items=progress.items.filter(i=>i.item!==review);
   const requested=testInstructions(progress.goal);
-  const uncovered=new Set(requested.flatMap(namedTests));
+  const uncovered=new Set(requested.flatMap(text=>namedTests(text)));
   const required=items.filter(i=>testInstructions(i.title).length || i.testRequired);
   if (!required.length && requested.length) {
     if (!items.length) return {next:'plan'};
@@ -1001,9 +1059,13 @@ export function completionAssurance(db,owner,id,progress,review,proof=new Map(),
   for (const item of required) {
     const source=proof.get(item.item);
     const scope=testScope(item);
-    const operation=source?.testReceipt || item.testReceipt;
-    const receipt=operation && successfulTestReceipt(db,id,operation,scope,config);
     const job=source?.testJob || item.testJob;
+    // Older checklists can have a completed test item with no link. Only
+    // reconstruct that link for an exact, pinned scope. Revalidate it below.
+    const operation=source?.testReceipt || item.testReceipt ||
+      (!job && item.outcome==='done' && item.testRequired && item.project && item.tests?.length===1 &&
+        scopedRun(db,id,item.project,JSON.stringify(item.tests))?.id);
+    const receipt=operation && successfulTestReceipt(db,id,operation,scope,config);
     if (!receipt && !(job && successfulTestJob(db,owner,id,job,scope))) return {next:'continue',item,scope,
       instruction:'Запусти подходящий hostTests и укажи его operation в testReceipt; либо используй operation простой тестовой команды hostExec или testJob проверенного задания. Если проверка недоступна, укажи конкретный вопрос владельцу в blocked.'};
     // A shortened checklist cannot silently drop files from the original
