@@ -351,3 +351,24 @@ test('verify requires inspection and failure requires independent resolution',()
   assert.equal(end().next,'continue');
   db.close();
 });
+
+test('owner intent distinguishes research, execution and a question that precedes a real assignment',async()=>{
+  const {initialMode,quickTopic}=await import('./assignment.mjs');
+  for(const text of [
+    'Посмотри проекты Atlas и RMJ. Помоги провести анализ и критическую оценку автономности.',
+    'Посмотри два проекта в WSL, нужна критическая оценка того, как работает бот',
+    'Проведи подробный анализ долгих поручений без изменений в коде',
+    'Хочу, чтобы ты сделал хорошее исследование, а потом выпустил обновление',
+    'Прогони тесты', 'Запусти интеграционные тесты и подтверди результат',
+    'Как мне проверить сборку? Исправь сбой и прогони тесты.',
+    'Объясни причину, а затем исправь ошибку.'
+  ]) {
+    assert.equal(initialMode(text),'persistent',text);
+    assert.equal(quickTopic(text),undefined);
+  }
+  for(const text of ['Объясни, как запустить тесты','Можно ли провести аудит?','Что значит «прогони тесты»?',
+    'О чём был прошлый анализ?', 'Я сделал исследование вчера', 'Обсудим идею, чтобы ты не сделал лишнего'])
+    assert.equal(initialMode(text),'chat',text);
+  for(const text of ['Не запускай тесты, покажи статус','Не нужно проводить анализ, покажи статус'])
+    assert.equal(initialMode(text),'quick',text);
+});
