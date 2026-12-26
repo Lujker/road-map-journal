@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -70,7 +71,15 @@ export async function observeLimits(providers, { liveCodex = false, liveGlm = fa
     if (codex || (provider === 'z.ai' && liveGlm === true)) {
       try {
         const probe = await (codex ? probeCodex(home) : probeGlm(home));
-        const result = measurement(provider, codex ? 'codex' : 'glm-agent', probe, now ?? Date.now());
+        // A live provider may timestamp at request start. If wall time stepped
+        // back, wait once, never admit a future measurement or extend a window.
+        let at = now ?? Date.now();
+        const skew = Date.parse(probe?.measured_at) - at;
+        if (now == null && probe?.state === 'known' && skew > 0 && skew <= 2000) {
+          await delay(skew + 1);
+          at = Date.now();
+        }
+        const result = measurement(provider, codex ? 'codex' : 'glm-agent', probe, at);
         if (result.state === 'observed') return result;
       } catch { /* Missing client or failed lookup. Only the provider's cache may answer. */ }
     }

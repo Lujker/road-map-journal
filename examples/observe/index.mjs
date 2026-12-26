@@ -114,8 +114,13 @@ async function fastStatus(db,owner,topic,session) {
     'Автономность '+(enabled?'активна до '+date(s.expires)+' МСК':s.state==='paused'?'приостановлена':'выключена'),
     'Прямые локальные планы '+(enabled && plan?'разрешены':'сейчас недоступны'),
     'Инициатива '+(enabled && work?'разрешена':'сейчас недоступна')+' · попыток за 24 часа '+i.attempts24h+'/'+i.limit24h,
+    enabled && work && i.retry && [
+      i.retry.retryAt+1800000>=s.expires ? 'Для следующей проверки нужен новый допуск.'
+        : i.retry.retryAt>Date.now() ? 'Повторная проверка не раньше '+date(i.retry.retryAt)+' МСК.' : 'Повторная проверка ожидает свободного окна.',
+      i.retry.reason
+    ].filter(Boolean).join(' '),
     enabled && work && (windows.length
-      ? 'Ближайшие окна по лимитам (МСК) · '+windows.map(date).join(', ')+'. Нужны свободные ресурсы и подходящая задача.'
+      ? 'Ближайшие окна для новых инициатив (МСК) · '+windows.map(date).join(', ')+'. Нужны свободные ресурсы и подходящая задача.'
       : 'До истечения допуска нового окна запуска нет.'),
     i.focus ? 'Фокус · '+i.focus : 'Источники · RMJ, доступные проекты, окружение и инструменты.',
     routines && ('Личные расписания RMJ · '+routines.total+(routines.routinesEnabled?' · отдельный планировщик':' · запуски на доске выключены')),

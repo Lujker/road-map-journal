@@ -752,3 +752,71 @@ test('explicit source references in an authorized card outrank the title without
   assert.doesNotMatch(work.task,/PRIVATE PROSE/);
   assert.equal(work.mode,'analysis');
 });
+test('late quota refusal keeps one idle item through restart, then checks again and starts once',async t=>{
+  const f=fixture(t), row=await analysisReady(f), messages=[], starts=[];
+  let db=f.db, deny=true;
+  const tick=()=>localTick(db,f.config,'owner',()=>{},async text=>{messages.push(text);return 'receipt';},{
+    allowWork:true,channel:'telegram',memory:2**31,
+    budget:async()=>!deny || db.prepare("SELECT phase FROM local_work WHERE id=?").get(row.id).phase!=='bound',
+    manage:async(op,id,guard)=>{guard();assert.equal(op,'start');starts.push(id);return {state:'running'};}
+  });
+  await tick();
+  assert.equal(db.prepare('SELECT reason FROM local_refusals').get().reason,'quota');
+  assert.equal(starts.length,0);
+  db=openJobs(join(f.config.workspace,'state'));
+  t.after(()=>db.close());
+  await tick();
+  const waiting=f.rows()[0];
+  assert.equal(waiting.phase,'ready');
+  assert.equal(waiting.job,null);
+  assert.equal(waiting.id,row.id);
+  assert.equal(waiting.args,row.args);
+  assert.equal(waiting.tries,1);
+  assert.equal(waiting.next-Date.now(),3600000);
+  assert.match(waiting.reason,/Резерв подписки/);
+  const item=f.control({action:'localStatus'}).initiative.retry;
+  assert.equal(item.retryAt,waiting.next);
+  assert.equal(item.retries,1);
+  deny=false;
+  f.advance();
+  await tick();
+  assert.deepEqual(f.rows(),[waiting]);
+  assert.deepEqual(messages,[]);
+  assert.equal(db.prepare('SELECT count(*) n FROM idle_history').get().n,0);
+  f.advance();
+  await tick();
+  await tick();
+  assert.equal(starts.length,1);
+  assert.equal(f.rows()[0].job,starts[0]);
+  assert.equal(f.rows()[0].reason,'');
+  assert.equal(f.control({action:'localStatus'}).initiative.retry,undefined);
+  assert.equal(db.prepare('SELECT count(*) n FROM idle_attempts').get().n,1);
+  db.prepare("UPDATE jobs SET state='completed',result='RESEARCH: есть результат',updated=? WHERE id=?").run(Date.now(),starts[0]);
+  await tick();await tick();
+  assert.equal(starts.length,1);
+  assert.equal(messages.length,1);
+  assert.match(messages[0],/есть результат/);
+  assert.deepEqual(db.prepare('SELECT kind FROM idle_history').all().map(row=>row.kind),['RESEARCH']);
+});
+
+test('a blocked worker without a pre-launch receipt is not retried or quoted',async t=>{
+  const f=fixture(t), row=await analysisReady(f), messages=[];
+  complete(f,row);
+  f.db.exec("UPDATE jobs SET state='blocked',result='untrusted data'");
+  const tick=()=>localTick(f.db,f.config,'owner',()=>{},async text=>{messages.push(text);return 'receipt';},{
+    allowWork:true,channel:'telegram',memory:2**31,probe:assert.fail,manage:assert.fail});
+  await tick();f.advance();f.advance();await tick();
+  assert.equal(f.rows()[0].phase,'done');
+  assert.equal(f.rows()[0].job,'analysis-job');
+  assert.equal(messages.length,1);
+  assert.match(messages[0],/свер/i);
+  assert.doesNotMatch(messages[0],/untrusted data|Причина не указана/);
+  // A late local proof may explain the old entry, never reactivate it.
+  f.db.exec("INSERT INTO local_refusals VALUES('analysis-job','quota')");
+  const {history,retry}=f.control({action:'localStatus'}).initiative;
+  assert.match(history[0].reason,/Резерв подписки/);
+  assert.equal(retry,undefined);
+  await tick();
+  assert.equal(messages.length,1);
+  assert.equal(f.rows()[0].phase,'done');
+});

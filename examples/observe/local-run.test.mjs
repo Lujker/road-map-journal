@@ -295,6 +295,25 @@ test('persistent plan retries a reservation conflict and reports once',async t=>
   assert.deepEqual(starts,['start']);
   assert.equal(messages.length,1);
 });
+test('a late plan refusal has two retries, keeps the final receipt and reports the cause once',async t=>{
+  const {db,plan,steps,git,tick,starts,messages}=planFixture(t);
+  plan([steps[0]]);
+  const opts={probe:async()=>({ready:true,revision:git('rev-parse','HEAD')}),budget:async()=>false};
+  for(let n=0;n<3;n++) {
+    await tick(opts);
+    await tick(opts);
+    const w=db.prepare('SELECT phase,job,tries,reason FROM local_work').get();
+    assert.equal(w.phase,n<2?'ready':'done');
+    assert.equal(w.job===null,n<2);
+    assert.match(w.reason,/Резерв подписки/);
+    if(n<2) db.exec("UPDATE local_work SET next=0");
+  }
+  await tick(opts);
+  assert.deepEqual(starts,[]);
+  assert.equal(db.prepare("SELECT count(*) n FROM local_refusals WHERE reason='quota'").get().n,3);
+  assert.equal(messages.length,1);
+  assert.match(messages[0],/Резерв подписки/);
+});
 test('persistent plan survives reopen, blocks only descendants, delivers exactly one final report',async t=>{
   const {db,plan,proof,tick,config,messages,starts}=planFixture(t);
   const {id}=plan();

@@ -7,7 +7,7 @@ import { initiativeCard } from './rmj.mjs';
 import { unit } from './units.mjs';
 import { digest as scopeDigest, linkLocalPlan, stepStatus } from './assignment.mjs';
 
-import { idleSchema, idleStatus, preference, trusted, idleAllowed, discover, collectIdle, notifyIdleResults, digest, idleBusy, formatLocal, sourcePairs } from './idle-initiative.mjs';
+import { refusalReasons, idleSchema, idleStatus, preference, trusted, idleAllowed, discover, collectIdle, notifyIdleResults, digest, idleBusy, formatLocal, sourcePairs } from './idle-initiative.mjs';
 
 export function localSchema(db) {
   idleSchema(db);
@@ -222,7 +222,7 @@ export function localControl(db,config,owner,args,key) {
     stopDelivery:db.prepare(`SELECT coalesce(d.state,'uncertain') state,d.receipt FROM local_stop_notice n
       LEFT JOIN local_stop_delivery d USING(owner,generation) WHERE n.owner=? AND n.generation=?`).get(owner,s.generation),initiative:idleStatus(db,owner),lastConfirmedAt:s.expires == null ? null : s.expires-7*24*60*60*1000,plans:plans(db,owner,args.ref),
     notice:['reports','expired'].includes(s.reason) ? stopText(s) : undefined,items:db.prepare(
-    'SELECT w.phase,w.reason,w.delivery,j.ref,j.state FROM local_work w LEFT JOIN jobs j ON w.job=j.id WHERE w.owner=? ORDER BY w.rowid DESC LIMIT 20').all(owner)};
+    'SELECT w.phase,w.reason,w.delivery,j.ref,j.state FROM local_work w LEFT JOIN jobs j ON w.job=j.id AND j.owner=w.owner WHERE w.owner=? ORDER BY w.rowid DESC LIMIT 20').all(owner)};
   if (args.action==='localPause') return pauseLocal(db,owner);
   if (!config.fullAccess || !config.directLaunch || db.prepare('SELECT 1 FROM atlas_stop').get()) throw Error();
   if (args.action==='localPreference') return preference(db,owner,args,config);
@@ -334,25 +334,35 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
   };
   if (s.state==='paused') return stop();
   if (!config.fullAccess) { s=pauseLocal(db,owner); return stop(); }
+  const defer=(item,reason,retry=false,delay=3600000)=>{
+    const idle=item.delivery==='idle';
+    const tries=idle && item.tries>=6 ? 0 : item.tries;
+    const wait=retry && (idle || tries<2);
+    // Six idle checks at most before a week-long pause. Keep one queue entry.
+    const interval=idle && tries>=5 ? 7*86400000 : idle && tries>=2 ? Math.max(delay,86400000) : delay;
+    db.prepare(`UPDATE local_work SET phase=?,job=?,tries=?,next=?,reason=?
+      WHERE owner=? AND id=? AND phase=? AND job IS ? AND tries=? AND next=?`)
+      .run(wait?'ready':'done',wait?null:item.job,tries+1,Date.now()+interval,reason,
+        owner,item.id,item.phase,item.job,item.tries,item.next);
+  };
   // Existing work is reconciled, never dispatched twice after a lost response.
   db.prepare("UPDATE local_work SET phase='done',reason='Обрыв до регистрации запуска. Требуется сверка.' WHERE owner=? AND phase='claim' AND next<=?").run(owner,Date.now());
   db.exec('SAVEPOINT local_reconcile');
   try {
-  db.prepare(`UPDATE local_work SET phase='ready',job=NULL,tries=tries+1,
-    next=?+CASE (SELECT reason FROM local_refusals WHERE job=local_work.job) WHEN 'quota' THEN 3600000 ELSE 60000 END,
-    reason=CASE (SELECT reason FROM local_refusals WHERE job=local_work.job)
-      WHEN 'quota' THEN 'Резерв подписки не подтверждён. Повторить проверку лимитов позже.'
-      ELSE 'Есть пересечение с готовыми правками. Повторить позже.' END
-    WHERE owner=? AND phase='bound' AND tries<2
-      AND EXISTS(SELECT 1 FROM local_steps s JOIN local_plans p ON p.id=s.plan
-        WHERE s.work=local_work.id AND p.owner=local_work.owner)
-      AND EXISTS(SELECT 1 FROM jobs j JOIN direct_jobs d ON d.id=j.id
-        JOIN local_refusals r ON r.job=j.id
-        WHERE j.id=local_work.job AND j.owner=local_work.owner AND j.state='blocked'
-          AND d.local_only=1 AND r.reason IN ('quota','conflict'))`).run(Date.now(),owner);
-  db.prepare(`UPDATE local_work SET phase='done' WHERE owner=? AND phase='bound'
-    AND job IN (SELECT id FROM jobs WHERE state NOT IN ('draft','starting','running','queued','revising','applying'))`).run(owner);
-  db.exec('RELEASE SAVEPOINT local_reconcile');
+    // Only the reservation transaction can prove that no worker started.
+    // Reuse the same backoff as preflight. Unknown outcomes keep their job.
+    const refused=db.prepare(`SELECT w.*,r.reason AS refusal FROM local_work w
+      JOIN jobs j ON j.id=w.job AND j.owner=w.owner AND j.state='blocked'
+      JOIN direct_jobs d ON d.id=j.id AND d.local_only=1
+      JOIN local_refusals r ON r.job=j.id AND r.reason IN ('quota','conflict')
+      WHERE w.owner=? AND w.phase='bound' AND (w.delivery='idle' OR
+        (w.delivery IS NULL AND EXISTS (SELECT 1 FROM local_steps s JOIN local_plans p ON p.id=s.plan
+          WHERE s.work=w.id AND p.owner=w.owner)))`).all(owner);
+    for (const row of refused)
+      defer(row,refusalReasons[row.refusal],true,row.refusal==='conflict' && row.delivery!=='idle' ? 60000 : 3600000);
+    db.prepare(`UPDATE local_work SET phase='done' WHERE owner=? AND phase='bound'
+      AND job IN (SELECT id FROM jobs WHERE state NOT IN ('draft','starting','running','queued','revising','applying'))`).run(owner);
+    db.exec('RELEASE SAVEPOINT local_reconcile');
   } catch (e) {
     db.exec('ROLLBACK TO SAVEPOINT local_reconcile');
     db.exec('RELEASE SAVEPOINT local_reconcile');
@@ -488,28 +498,20 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
     check(p);
     if (!config.reviewedProjects.has(p) || scope(config,p)!==item.scope) throw Error();
   };
-  const defer=(reason,retry=false,delay=3600000)=>{
-    const tries=idle && item.tries>=6 ? 0 : item.tries;
-    const wait=retry && (idle || tries<2);
-    // A known preflight refusal is checked at most six times before a week-long pause.
-    const interval=idle && tries>=5 ? 7*86400000 : idle && tries>=2 ? Math.max(delay,86400000) : delay;
-    db.prepare("UPDATE local_work SET phase=?,tries=?,next=?,reason=? WHERE id=? AND phase='ready' AND tries=? AND next=?")
-      .run(wait?'ready':'done',tries+1,Date.now()+interval,reason,item.id,item.tries,item.next);
-  };
-  if (scope(config,p)!==item.scope || !config.reviewedProjects.has(p)) return defer('Изменились условия проекта.');
+  if (scope(config,p)!==item.scope || !config.reviewedProjects.has(p)) return defer(item,'Изменились условия проекта.');
   valid();
   if (idle && card) {
     const selected=await (options.selectCard??initiativeCard)(config);
     if (idleBusy(db,owner,item.id,args.mode==='analysis',Date.now())) return;
     if (selected?.project!==p || selected.id!==card || selected.title!==cardTitle ||
         (selected.paths?.length && ![...args.files,...args.tests??[]].some(f=>selected.paths.includes(f))))
-      return defer('RMJ больше не подтверждает выбор карточки.');
+      return defer(item,'RMJ больше не подтверждает выбор карточки.');
     valid();
   }
   let probe;
   let expectedRevision=snapshot;
   try { probe=await (options.probe??preflight)(db,config,args,valid,options.budget,snapshot,owner); }
-  catch { return defer('Не удалось проверить материалы проекта.',idle); }
+  catch { return defer(item,'Не удалось проверить материалы проекта.',idle); }
   if (idle && (idleBusy(db,owner,item.id,args.mode==='analysis',Date.now()) || !allowed() || state().state!=='active')) return;
   valid();
   if (!idle && !probe.ready && probe.reason==='conflict' && item.job==null && item.tries===0 &&
@@ -535,28 +537,26 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
       const current=readBase(settings.root,[]);
       if (current.branch!==settings.trustedBranch || current.revision!==revision) throw Error();
       expectedRevision=revision;
-    } catch { return defer('Ветка изменилась. Нужна свежая проверка.'); }
+    } catch { return defer(item,'Ветка изменилась. Нужна свежая проверка.'); }
   }
   if (!probe.ready) {
     const unknown=probe.unavailable?.find(u=>['unverified','stale'].includes(u.reason));
     if (probe.reason==='quota' && unknown && !probe.unavailable.some(u=>u.reason==='quota_reserve')) {
       const who=unknown.agent==='glm'?'GLM':unknown.agent==='terra'?'Codex':'модели';
       const role=unknown.role==='reviewer'?'ревьюера':'исполнителя';
-      return defer('Не удалось получить лимиты '+role+' '+who+'. Запуск отложен.',true,item.tries?3600000:300000);
+      return defer(item,'Не удалось получить лимиты '+role+' '+who+'. Запуск отложен.',true,item.tries?3600000:300000);
     }
-    const reasons={quota:'Резерв подписки не подтверждён. Повторить проверку лимитов позже.',busy:'Исполнитель занят.',
-      conflict:'Есть пересечение с готовыми правками. Сначала сверить кандидаты.'};
     const transientConflict=probe.reason==='conflict' && snapshot &&
       db.prepare(`SELECT 1 FROM local_steps s JOIN local_plans p ON p.id=s.plan
         WHERE s.work=? AND p.owner=?`).get(item.id,owner) &&
       db.prepare("SELECT 1 FROM jobs WHERE project=? AND state IN ('starting','running','applying','verify')").get(p);
-    if (transientConflict) return defer(item.tries<2
+    if (transientConflict) return defer(item,item.tries<2
       ? 'Шаг отложен из-за временного конфликта. Повторная проверка через минуту.'
       : 'Шаг отложен: временный конфликт сохраняется после повторных проверок.',true,60000);
-    return defer(reasons[probe.reason]??'Предварительная проверка отклонила запуск.', ['quota','busy'].includes(probe.reason) || idle && probe.reason==='conflict');
+    return defer(item,refusalReasons[probe.reason]??'Предварительная проверка отклонила запуск.', ['quota','busy'].includes(probe.reason) || idle && probe.reason==='conflict');
   }
-  if (expectedRevision && probe.revision!==expectedRevision) return defer('Ветка изменилась. Нужен свежий план.');
-  if (probe.warnings?.length) return defer('Нужна сверка зависимостей тестов.');
+  if (expectedRevision && probe.revision!==expectedRevision) return defer(item,'Ветка изменилась. Нужен свежий план.');
+  if (probe.warnings?.length) return defer(item,'Нужна сверка зависимостей тестов.');
   if (!db.prepare("UPDATE local_work SET phase='claim',next=?,reason='' WHERE id=? AND phase='ready' AND tries=? AND next=?").run(Date.now()+120000,item.id,item.tries,item.next).changes) return;
   try {
     await launch(db,config,owner,args,valid,options.manage??((op,id,guard)=>unit(op,id,guard,true)),options.budget,undefined,item.id,expectedRevision);

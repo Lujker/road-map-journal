@@ -142,3 +142,22 @@ test('GLM only reports fresh model windows, excluding unrelated tool quotas', as
   const [old] = await observeLimits(['z.ai'], { home, now: now + 6 * MIN, liveGlm: true });
   assert.equal(old.state, 'unknown');
 });
+
+test('a live probe crossing a small backward clock step waits once and still applies the time checks', async t=>{
+  let first=now-5, stamp=now, reads=0;
+  t.mock.method(Date,'now',()=>++reads===1?first:stamp);
+  const home=fixture(t,null,()=>`
+    export function probeProvider() {return {provider:'codex',state:'known',measured_at:${JSON.stringify(at(now))},
+      windows:[{name:'five_hour',used_percent:25,resets_at:${JSON.stringify(at(now+10))}}]};}
+  `);
+  const query=async options=>(await observeLimits(['codex'],{home,liveCodex:true,...options}))[0];
+  assert.equal((await query()).source,'codex');
+  assert.equal(reads,2);
+  // A second backward step, a large correction, an explicit observation time and an expired window must all fail closed.
+  for(const ms of [-1,-4000,10]) {
+    stamp=now+ms;first=ms===-4000 ? stamp : now-5;reads=0;
+    assert.notEqual((await query()).state,'observed');
+    assert.equal(reads,ms===-4000 ? 2 : 3);
+  }
+  assert.notEqual((await query({now:now-1})).state,'observed');
+});

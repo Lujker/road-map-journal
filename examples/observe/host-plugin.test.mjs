@@ -335,6 +335,16 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       const leaseDb=(await import('./jobs.mjs')).openJobs();
       const {recordReport}=await import('./local-lease.mjs');
       const {owner,generation}=leaseDb.prepare("SELECT owner,generation FROM local_leases WHERE state='active'").get();
+      const due=Date.now()+3600000;
+      leaseDb.prepare("INSERT INTO local_work(id,owner,scope,args,phase,delivery,next,tries,reason) VALUES('pending',?,'scope','{}','ready','idle',?,1,'Резерв подписки не подтверждён.')").run(owner,due);
+      const pending=(await call({action:'localStatus'})).initiative;
+      assert.equal(pending.retry.retryAt,due);
+      assert.equal(pending.enabled,true);
+      const waiting=await mode('now');
+      assert.match(waiting,/Повторная проверка не раньше .*МСК.*Резерв подписки/);
+      assert.match(waiting,/окна для новых инициатив/);
+      leaseDb.exec("DELETE FROM local_work WHERE id='pending'");
+      assert.doesNotMatch(await mode('now'),/Повторная проверка не раньше/);
       recordReport(leaseDb,owner,generation,'telegram:42');
       leaseDb.close();
       const answer=()=>hooks.message_received({senderId:'7',from:'telegram:7',messageId:'43',replyToId:'42'},

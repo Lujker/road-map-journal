@@ -56,9 +56,24 @@ export function idleWindow(db,owner,now) {
   }
   return {attempts24h,limit24h,idleMinutes,spacingHours,earliestAttempt:windows[0],windows};
 }
+export const refusalReasons=Object.freeze({
+  quota:'Резерв подписки не подтверждён.',
+  busy:'Исполнитель занят.',
+  conflict:'Возможно пересечение с другой работой. Нужна сверка условий запуска.'
+});
 export function idleStatus(db, owner) {
   idleSchema(db);
-  return {...settings(db,owner),...idleWindow(db,owner,Date.now()), history:db.prepare('SELECT h.id,h.project,h.kind,h.text,h.at,h.announced,w.delivery,w.reason,j.ref FROM idle_history h JOIN local_work w ON w.id=h.id LEFT JOIN jobs j ON j.id=w.job WHERE h.owner=? ORDER BY h.at DESC LIMIT 10').all(owner)};
+  const retry=db.prepare(`SELECT next AS retryAt,tries AS retries,reason FROM local_work
+    WHERE owner=? AND phase='ready' AND delivery='idle' AND tries>0 ORDER BY next,rowid LIMIT 1`).get(owner);
+  if (retry) retry.reason=localSafe(retry.reason,180);
+  // Older recorded refusals can still be explained without changing or replaying them.
+  const history=db.prepare(`SELECT h.id,h.project,h.kind,h.text,h.at,h.announced,w.delivery,j.ref,
+    coalesce(nullif(w.reason,''),CASE r.reason WHEN 'quota' THEN ? WHEN 'conflict' THEN ? ELSE w.reason END) AS reason
+    FROM idle_history h JOIN local_work w ON w.id=h.id AND w.owner=h.owner
+    LEFT JOIN jobs j ON j.id=w.job AND j.owner=w.owner
+    LEFT JOIN local_refusals r ON r.job=j.id AND j.state='blocked' AND h.kind='BLOCKED'
+    WHERE h.owner=? ORDER BY h.at DESC LIMIT 10`).all(refusalReasons.quota,refusalReasons.conflict,owner);
+  return {...settings(db,owner),...idleWindow(db,owner,Date.now()),retry,history};
 }
 export function idleAllowed(db, owner, args) {
   idleSchema(db);
@@ -344,7 +359,7 @@ export function formatLocal(items,{title,telegram=true,summary=true}={}) {
   const focus=blocker ?? safe.find(item=>item.kind==='REVIEW') ?? safe.find(item=>item.kind==='FIX') ?? safe[0];
   const bold=text=>telegram?'**'+text+'**':text;
   const name=item=>item.project==='atlas-control'?'Atlas Control':item.project==='atlas'?'Atlas':item.project || 'Окружение';
-  const detail=item=>item.kind==='BLOCKED'?(item.reason || 'Причина не указана'):item.text;
+  const detail=item=>item.kind==='BLOCKED'?(item.reason || 'Нет проверенного результата. Нужно сверить состояние задания.'):item.text;
   if (!summary) {
     if (!focus) return '🌙 Нет локальных инициатив';
     const prefix='🌙 '+bold(localLabels[focus.kind]+' · '+name(focus));
