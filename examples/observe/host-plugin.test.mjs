@@ -128,7 +128,31 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.match(await mode('vk','mode full'),/ATLAS_FULL/);
       assert.match(await mode('vk','mode full'),/ATLAS_FULL/);
       assert.match(await mode('telegram','mode trusted'),/TRUSTED/);
-      assert.match(await mode('vk','mode status'),/ATLAS_FULL/);
+      const clock=(await import('./jobs.mjs')).openJobs();
+      const issued=clock.prepare("SELECT issued FROM host_pilot WHERE boot='atlas-projects-v1'").get().issued;
+      const actual=Date.now;
+      let now=issued-10;
+      Date.now=()=>now;
+      const snapshot=mode('vk','mode status');
+      now=issued;
+      assert.match(await snapshot,/ATLAS_FULL/);
+      Date.now=actual;
+      for(const level of ['trusted','restricted']) {
+        const base=clock.prepare("SELECT issued FROM host_pilot WHERE boot='atlas-pending-v1'").get().issued;
+        now=base-15;
+        Date.now=()=>now;
+        const earlier=mode('telegram','mode full');
+        assert.equal(clock.prepare("SELECT count(*) n FROM host_pilot WHERE boot='atlas-pending-v1'").get().n,1);
+        const later=mode('telegram','mode '+level);
+        now=base;
+        assert.ok((await later).startsWith('telegram · '+level.toUpperCase()));
+        await earlier;
+        assert.ok((await mode('telegram','mode')).startsWith('telegram · '+level.toUpperCase()),'late '+level+' must win');
+        assert.equal(clock.prepare("SELECT count(*) n FROM host_pilot WHERE boot='atlas-pending-v1'").get().n,1);
+        Date.now=actual;
+        await mode('telegram','mode trusted');
+      }
+      clock.close();
       const vk=tool.create({config,messageChannel:'vk',requesterSenderId:'7',senderIsOwner:true,assertInvocationCurrent(){}});
       const run=async()=>JSON.parse((await vk.execute('vk',args)).content[0].text);
       assert.equal((await run()).exitCode,0);

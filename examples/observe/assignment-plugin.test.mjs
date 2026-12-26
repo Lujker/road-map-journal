@@ -80,7 +80,18 @@ test('plugin discovers and reauthorizes progress after a lost run', () => {
       assert.equal((await call(runId,resumed)).isError,true);
       const nextRunId='after-blocker';
       ask(nextRunId,resumed).requireApproval.onResolution('allow-once');
-      assert.equal((await call(nextRunId,resumed)).assignment,started.assignment);
+      // The new run has consent but time can briefly move back before the
+      // local grant. It may attach only after the actual grant time.
+      const clock=openJobs(),issued=clock.prepare('SELECT issued FROM host_pilot').get().issued;
+      const actual=Date.now;
+      let now=issued-10;
+      Date.now=()=>now;
+      const resumeAttempt=call(nextRunId,resumed);
+      assert.equal(clock.prepare('SELECT binding FROM assignment_progress WHERE id=?').get(started.assignment).binding,null);
+      now=issued;
+      assert.equal((await resumeAttempt).assignment,started.assignment);
+      Date.now=actual;
+      clock.close();
       await call(nextRunId,{action:'checklist',item:2,outcome:'done',evidence:'LTSC проверен'});
       const review=await call(nextRunId,{action:'end'});
       assert.equal(review.next,'continue');

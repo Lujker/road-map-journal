@@ -11,7 +11,7 @@ import { waitHint, runLabels, quickTopic, initialMode, sourceAnalysis, advanceMo
 import { previewLog, recordLog } from './journal.mjs';
 import { publish, requestRollback, updateStatus } from './release.mjs';
 import { createHash } from 'node:crypto';
-import { globalAccess, localPath, restricted, systemActions, activateProjects, hostStatus, pilotAction, pilotOwner, revokePilot, useTrusted } from './host-access.mjs';
+import { globalAccess, grantClockWait, localPath, restricted, systemActions, activateProjects, hostStatus, pilotAction, pilotOwner, revokePilot, useTrusted } from './host-access.mjs';
 import { boardRead } from './board-read.mjs';
 import { ownerConfig, setAccess, maintain, planBatch, stopped, revoke } from './autonomy.mjs';
 import { discoverProjects } from './projects.mjs';
@@ -343,7 +343,14 @@ export default {
                 activateProjects(db,owner,config,cfg);
               }
             }
-            const state=hostStatus(db,owner,api.runtime.config.current(),config.directLaunch===true,config);
+            // Never delay an access change. Only the subsequent status read
+            // may wait, so a later restriction cannot be undone by this turn.
+            if (!['off','trusted','restricted'].includes(target)) {
+              const pending=grantClockWait(db,owner,ctx.abortSignal);
+              if (pending) { await pending; guard(); }
+            }
+            const current=local();
+            const state=hostStatus(db,owner,api.runtime.config.current(),current.directLaunch===true,current);
             const lines=[channel+' · '+state.profile,resourceText(resources())];
             if (state.fullAccess) lines.push('Bash · команды от имени пользователя, доступ к файлам и сети без sudo.','Новые проекты наследуют доступ. Локальное слияние после тестов и независимого ревью. Ветки указаны в /atlas policy.');
             if (state.mode==='projects') lines.push('Проектов · '+state.projectCount+' · без повышения прав','/atlas mode trusted — вернуться к TRUSTED');
@@ -487,6 +494,10 @@ export default {
             const observed=turns.get(turnId(ctx));
             const turn=observed?.key===key ? observed : null;
             if (turn && _id) turn.ids.add(_id);
+            if (direct && ['begin','checklist','end','discoverAssignments','hostStatus'].includes(args.action)) {
+              const pending=grantClockWait(db,owner,signal);
+              if (pending) { await pending; ctx.assertInvocationCurrent(); }
+            }
             const assignmentKey=approved(db,key) && !globalAccess(db,owner)?key:undefined;
             const access=()=>ownerConfig(db,local(),owner,assignmentKey);
             if (restricted(db,owner) && !['hostStatus','policy','halt'].includes(args.action)) throw Error();

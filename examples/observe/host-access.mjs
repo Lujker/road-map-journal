@@ -1,6 +1,7 @@
 import {approved,revokeOwner,digest,testSnapshot} from './assignment.mjs';
 import { execFile, fork } from 'node:child_process';
 import { promisify } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { statfsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
@@ -73,9 +74,10 @@ export function activateProjects(db,owner,config,cfg) {
   if (config.directLaunch!==true || !configuredOwner(cfg,owner) || cfg.tools?.elevated?.enabled!==false ||
       process.platform!=='linux' || process.getuid()===0 || process.geteuid()===0) throw Error();
   if (lease(db,owner)?.projects) return;
+  const now=Date.now();
   const result=db.prepare(`UPDATE host_pilot SET boot=?,token=?,issued=?
-    WHERE owner=? AND instance=? AND boot=? AND NOT EXISTS(SELECT 1 FROM atlas_stop)`)
-    .run(projectGrant,randomUUID(),Date.now(),owner,instance,pendingGrant);
+    WHERE owner=? AND instance=? AND boot=? AND issued<=? AND NOT EXISTS(SELECT 1 FROM atlas_stop)`)
+    .run(projectGrant,randomUUID(),now,owner,instance,pendingGrant,now);
   if (!result.changes) throw Error();
   db.prepare('DELETE FROM restricted_owners WHERE owner=?').run(owner);
   log(db,owner,'projects','activated');
@@ -141,6 +143,23 @@ export function revokePilot(db,owner) {
   if (globalAccess(db,owner)) cancelPendingMerges(db,owner);
   db.prepare('DELETE FROM host_pilot WHERE owner=?').run(owner);
   log(db,owner,'pilot','revoked');
+}
+
+// A newly issued project grant can land just ahead of wall time after
+// a clock correction. Never use it early, renew it or trust a replacement.
+// Callers run all normal permission checks after this bounded wait.
+export function grantClockWait(db,owner,signal) {
+  const grant=db.prepare(`SELECT boot,issued,token,scope FROM host_pilot
+    WHERE owner=? AND instance=? AND boot IN (?,?) AND issued>?`)
+    .get(owner,instance,projectGrant,pendingGrant,Date.now());
+  if (!grant) return null;
+  const wait=grant.issued-Date.now();
+  if (wait>2000 || db.isTransaction || blocked(db)) throw Error('Grant time unavailable');
+  return delay(Math.max(0,wait)+1,undefined,{signal}).then(()=>{
+    if (signal?.aborted || blocked(db) || Date.now()<grant.issued || !db.prepare(
+      'SELECT 1 FROM host_pilot WHERE owner=? AND instance=? AND boot=? AND issued=? AND token IS ? AND scope IS ?'
+    ).get(owner,instance,grant.boot,grant.issued,grant.token,grant.scope)) throw Error('Grant or clock changed');
+  });
 }
 
 function lease(db,owner,key) {

@@ -94,3 +94,48 @@ test('subscription status distinguishes stale data from reserve and excludes met
   assert.equal((await subscriptionStatus('glm',read('observed',99))).reason,'unverified');
   await assert.rejects(subscriptionStatus('deepseek',read('observed',100)));
 });
+
+test('short clock rollback waits only for the existing grant and never changes its validity',{skip},async t=>{
+  const {grantClockWait}=await import('./host-access.mjs');
+  const db=fixture(t);
+  const issued=Date.now();
+  let now=issued;
+  t.mock.method(Date,'now',()=>now);
+  const issue=()=>{
+    now=issued;
+    grantPilot(db,'owner',2);
+    db.prepare("UPDATE host_pilot SET boot='atlas-projects-v1',scope=?").run(JSON.stringify(['a'.repeat(64)]));
+    now=issued-10;
+  };
+  issue();
+  assert.equal(hostStatus(db,'owner').mode,'off');
+  const before=db.prepare('SELECT * FROM host_pilot').get();
+  const first=grantClockWait(db,'owner');
+  assert.ok(first);
+  assert.equal(grantClockWait(db,'other'),null);
+  assert.equal(hostStatus(db,'owner').mode,'off');
+  now=issued;
+  await first;
+  assert.equal(hostStatus(db,'owner').mode,'projects');
+  assert.deepEqual(db.prepare('SELECT * FROM host_pilot').get(),before);
+  assert.equal(grantClockWait(db,'owner'),null);
+  now=issued-2100;
+  assert.throws(()=>grantClockWait(db,'owner'));
+  now=issued-10;
+  await assert.rejects(grantClockWait(db,'owner'));
+  const signal=AbortSignal.abort();
+  await assert.rejects(grantClockWait(db,'owner',signal));
+  for (const change of ["UPDATE host_pilot SET token='new'", "UPDATE host_pilot SET scope=NULL", 'DELETE FROM host_pilot']) {
+    issue();
+    const waiting=grantClockWait(db,'owner');
+    db.exec(change);
+    now=issued;
+    await assert.rejects(waiting);
+  }
+  issue();
+  const waiting=grantClockWait(db,'owner');
+  revoke(db);
+  now=issued;
+  await assert.rejects(waiting);
+  assert.equal(hostStatus(db,'owner').mode,'off');
+});
