@@ -90,7 +90,7 @@ export function gatewayIsolation(pid = process.pid, read = readFileSync) {
     const relative = /^0::(.+)$/m.exec(read(`/proc/${pid}/cgroup`, 'utf8'))?.[1];
     if (!relative || relative.split('/').includes('..')) return unknown;
     const match = /^(\/.*\.service)(\/gateway)?$/.exec(relative);
-    if (!match) return {level:'shared', missing:[]};
+    if (!match) return unknown;
     const root = `/sys/fs/cgroup${match[1]}`;
     const controllers = ['cpu','io','memory'];
     const words = path => new Set(read(path, 'utf8').trim().split(/\s+/));

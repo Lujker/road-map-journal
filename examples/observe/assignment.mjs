@@ -122,7 +122,7 @@ export function revokeOwner(db,owner) {
   });
 }
 
-export function registerConsent(api,openJobs,identify,isFull,blocked,onEnd) {
+export function registerConsent(api,openJobs,identify,isFull,blocked,onEnd,onStop) {
   const withDb=fn=>{const db=openJobs();try{return fn(db)}finally{db.close()}};
   const switches=new Set();
   api.on?.('before_tool_call',(event,ctx)=>{
@@ -263,6 +263,7 @@ export function registerConsent(api,openJobs,identify,isFull,blocked,onEnd) {
   });
   api.on?.('session_end',({sessionKey,reason})=>{
     if (!sessionKey || !['new','reset','deleted'].includes(reason)) return;
+    onStop?.([],[{sessionKey}]);
     withDb(db=>{
       prepareProgress(db);
       const runs=db.prepare("SELECT json_extract(binding,'$[2]') run FROM assignment_runs WHERE json_extract(binding,'$[1]')=?").all(sessionKey);
@@ -290,6 +291,7 @@ export function registerConsent(api,openJobs,identify,isFull,blocked,onEnd) {
   }
   api.on?.('run_stopped',({runIds=[],sessions=[]})=>{
     if (!runIds.length && !sessions.length) return;
+    onStop?.(runIds,sessions);
     withDb(db=>atomic(db,()=>{
       prepareProgress(db);
       const waiting=db.prepare(`SELECT json_extract(binding,'$[2]') run FROM assignment_runs

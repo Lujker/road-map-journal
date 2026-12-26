@@ -891,7 +891,9 @@ test('draft cleanup preserves evidence linked to open goals across owners', asyn
   db.exec("INSERT INTO assignment_progress VALUES('a','open'); INSERT INTO assignment_local_plans VALUES('a','p'); INSERT INTO local_plans VALUES('p'); INSERT INTO local_steps VALUES('p','w')");
   db.prepare("INSERT INTO assignment_jobs VALUES('a',?)").run(ids[0]);
   db.prepare("INSERT INTO local_work VALUES('w',?)").run(ids[1]);
+  for (const id of [...ids,'orphan']) db.prepare("INSERT INTO local_refusals VALUES(?,'deferred')").run(id);
   await prepare();
+  assert.deepEqual(db.prepare('SELECT job FROM local_refusals ORDER BY rowid').all().map(row=>row.job),ids.slice(0,2));
   assert.deepEqual(refs.map(ref=>!!db.prepare('SELECT 1 FROM jobs WHERE ref=?').get(ref)),[true,true,false]);
 });
 

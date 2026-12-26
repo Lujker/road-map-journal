@@ -22,10 +22,13 @@ test('isolated transient unit lifecycle', { skip }, async t => {
   assert.deepEqual(await unit('start', '../bad'), { state: 'unknown' });
   assert.deepEqual(await unit('start', id.toUpperCase()), { state: 'unknown' });
   assert.deepEqual(await unit('status', id), { state: 'absent' });
-  const nice = key => execFileSync('/usr/bin/systemctl',['--user','show','rmj-atlas-'+key+'.service','-p','Nice','--value'],{encoding:'utf8'}).trim();
-  assert.equal(nice(other),'5');
+  const property = (key,name) => execFileSync('/usr/bin/systemctl',['--user','show','rmj-atlas-'+key+'.service','-p',name,'--value'],{encoding:'utf8'}).trim();
+  assert.equal(property(other,'Nice'),'5');
+  assert.equal(property(other,'IOSchedulingClass'),'2');
+  assert.equal(property(other,'IOSchedulingPriority'),'6');
   assert.deepEqual(await unit('start', id, undefined, true), { state: 'running' });
-  assert.equal(nice(id),'15');
+  assert.equal(property(id,'Nice'),'15');
+  assert.equal(property(id,'IOSchedulingClass'),'3');
   assert.deepEqual(await unit('start', id), { state: 'running' });
   assert.deepEqual(await unit('pause', id), { state: 'paused' });
   assert.deepEqual(await unit('resume', id), { state: 'running' });

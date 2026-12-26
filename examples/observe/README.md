@@ -613,8 +613,9 @@ Control staging, host initialization and `host-access.mjs doctor` inspect the
 running user Gateway. `/atlas policy` and `localStatus` report the observed
 resource groups and current worker limit. `isolated` means the Gateway and
 agent-exec subgroups have the expected CPU, I/O and memory configuration.
-`partial` means setup is incomplete, `shared` means there is no separate
-Gateway subgroup, and `unknown` means evidence was unavailable. These checks
+`partial` means the observed configuration differs from OpenClaw's expected
+policy. `shared` means the process is at the service root. `unknown` covers
+unrecognized layouts and missing evidence. These checks
 cannot verify where a future child will run or constrain file or network access.
 
 Before activation, review the diff locally without posting private settings. Check the dedicated worktree, current board, worker limits and permission scope. Confirm the worker is available on the restricted launch PATH, including its quota command. Check the old writer has stopped and the configuration is still current. The local job check cannot see external writers. Keep one trigger per duty. Resolve existing scheduling before staging. No new scheduled work is required for an explicit start.
@@ -909,7 +910,7 @@ worktree registered. Inspect `git worktree list` before cleaning up.
 Atlas workers run in separate user services with lower CPU and I/O priority
 even when OpenClaw cannot delegate controllers. Local plans and initiatives
 retain their stricter limits. The Gateway admits up to two workers, or one
-on a single CPU, below 2 GiB available memory, at a one-minute load average
+on a single CPU, below 2 GiB available memory, at a system-wide one-minute load average
 at least equal to available CPU count, or for 60 seconds after a timer runs
 at least 250 ms late. Memory, load or timer pressure and active owner turns
 defer new initiatives. Running jobs, result delivery and explicit schedules

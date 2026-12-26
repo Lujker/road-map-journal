@@ -64,8 +64,8 @@ function resources() {
 }
 
 function resourceText({gateway,parallel,defer}) {
-  const levels={isolated:'раздельные группы',partial:'частичная изоляция',shared:'общая группа',unknown:'изоляция не проверена'};
-  const reasons={owner:'запрос владельца',gateway:'задержка Gateway',memory:'мало памяти',cpu:'занят процессор'};
+  const levels={isolated:'раздельные группы',partial:'частичная изоляция',shared:'Gateway в корне службы',unknown:'изоляция не определена'};
+  const reasons={owner:'запрос владельца',gateway:'задержка Gateway',memory:'мало памяти',cpu:'высокая нагрузка на систему'};
   return 'Ресурсы Gateway · '+levels[gateway.level]+(gateway.missing.length?' · без '+gateway.missing.join(', '):'')+
     ' · исполнителей до '+parallel+(defer?' · новые инициативы отложены ('+reasons[defer]+')':'');
 }
@@ -213,7 +213,14 @@ export default {
         if (!stopped(db) && globalAccess(db,owner)) replyToReport(db,owner,event,ctx);
       } finally { db.close(); }
     });
-    const consumeSwitch=registerConsent(api,openJobs,ownerKey,globalAccess,(db,owner)=>stopped(db)||restricted(db,owner),finishTurn);
+    function finishStopped(runIds,sessions) {
+      for (const id of turns.keys()) {
+        const [sessionKey,runId]=JSON.parse(id);
+        if (runIds.length ? runIds.includes(runId) : sessions.some(s=>s.sessionKey===sessionKey))
+          finishTurn({sessionKey,runId});
+      }
+    }
+    const consumeSwitch=registerConsent(api,openJobs,ownerKey,globalAccess,(db,owner)=>stopped(db)||restricted(db,owner),finishTurn,finishStopped);
     registerTasks(api,(owner,ctx)=>{
       if (!owner || !ctx.runId || !ctx.sessionKey) return false;
       const db=openJobs();

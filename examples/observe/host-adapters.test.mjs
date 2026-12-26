@@ -53,6 +53,10 @@ test('gateway isolation requires observed delegated controllers and exec policy'
   files['/sys/fs/cgroup/user.slice/openclaw.service/cgroup.controllers']='memory pids';
   files['/proc/42/cgroup']='0::/user.slice/openclaw.service';
   assert.deepEqual(gatewayIsolation(42, read), {level:'shared',missing:['cpu','io']});
+  for (const path of ['0::/docker/123','0::/user.slice/openclaw.service/custom','3:memory:/']) {
+    files['/proc/42/cgroup']=path;
+    assert.equal(gatewayIsolation(42,read).level,'unknown');
+  }
   assert.equal(gatewayIsolation(null, read).level, 'unknown');
   assert.equal(gatewayIsolation(41, read).level, 'unknown');
 });

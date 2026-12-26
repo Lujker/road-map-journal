@@ -191,6 +191,15 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.match(await mode('metrics'),/chat .*ходов 1/);
       hooks.agent_end({},chat);
       assert.match(await mode('metrics'),/chat .*ходов 1/);
+      const interrupted={...chat,runId:'cancelled'}, reset={...chat,sessionKey:'other',runId:'reset'};
+      for (const ctx of [interrupted,reset]) hooks.before_prompt_build({currentUserMessage:'Объясни, зачем это нужно'},ctx);
+      hooks.run_stopped({runIds:['cancelled'],sessions:[{sessionKey:'other'}]});
+      assert.match(await mode('metrics'),/chat .*ходов 2/);
+      hooks.session_end({sessionKey:'other',reason:'reset'});
+      assert.match(await mode('metrics'),/chat .*ходов 3/);
+      hooks.agent_end({},interrupted);
+      hooks.agent_end({},reset);
+      assert.match(await mode('metrics'),/chat .*ходов 3/);
       assert.equal(await dispatch(query,{conversationId:'8'}),undefined);
       assert.equal(await dispatch(query,{senderId:'8'}),undefined);
       assert.equal(await dispatch(query,{replyToId:'99'}),undefined);

@@ -149,6 +149,7 @@ function insertDraft(db,owner,details,parent) {
     protections.push("NOT EXISTS (SELECT 1 FROM assignment_local_plans l JOIN assignment_progress a ON a.id=l.assignment JOIN local_plans p ON p.id=l.plan JOIN local_steps s ON s.plan=p.id JOIN local_work w ON w.id=s.work WHERE a.state='open' AND w.job=jobs.id)");
   db.prepare(`DELETE FROM jobs WHERE ((state='draft' AND created<?) OR (state NOT IN ('starting','running','review','revising','applying','verify') AND updated<?)) ${protections.map(p => 'AND ' + p).join(' ')}`)
     .run(now - ttl, now - 7 * 86400000);
+  db.exec('DELETE FROM local_refusals WHERE NOT EXISTS (SELECT 1 FROM jobs WHERE jobs.id=local_refusals.job)');
   if (db.prepare("SELECT count(*) AS n FROM jobs WHERE state='draft' AND owner=?").get(owner).n >= 10) throw Error();
   const id = random(16);
   const ref = id.slice(0, 10);
