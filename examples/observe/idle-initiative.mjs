@@ -337,6 +337,9 @@ const graphemes=new Intl.Segmenter('ru',{granularity:'grapheme'});
 function shorten(value,max) {
   if (value.length<=max) return value;
   if (max<=0) return '';
+  // Prefer complete sentences, but don't lose the finding after a short lead-in.
+  const complete=value.slice(0,max+1).match(/^(.+[.!?])\s/u)?.[1];
+  if (complete && complete.length>=max/2) return complete;
   let prefix='';
   for (const {segment} of graphemes.segment(value)) {
     if (prefix.length+segment.length>max-1) break;

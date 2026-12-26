@@ -14,7 +14,7 @@ class Engine:
         self.calls = []
 
     def handle(self, *args, **kwargs):
-        self.calls.append(args)
+        self.calls.append((args, kwargs))
         return 'handled'
 
 
@@ -24,6 +24,20 @@ class DispatchTest(unittest.TestCase):
             engine = ConversationEngine(Path(directory) / 'chat.db', directory, None)
             for name, expected in [('/who', 'effort'), ('/usage', 'пока нет'), ('/help', '/activity'), ('/typo', '/help')]:
                 self.assertIn(expected, dispatch(engine, 'tui', 'owner', '1', name, 'source'))
+
+    def test_only_exact_confirmations_request_command_format(self):
+        for text, options in [
+            (' Подтверждаю 1a2b3c4d ', {'commands': True}),
+            ('CONFIRM ABCDEF01', {'commands': True}),
+            ('confirm abcdef0', {}),
+            ('confirm abcdef01 later', {}),
+            ('обычное сообщение', {}),
+        ]:
+            with self.subTest(text=text):
+                engine = Engine(None)
+                args = ('telegram', 'owner', '1', text, 'source')
+                self.assertEqual(dispatch(engine, *args), 'handled')
+                self.assertEqual(engine.calls, [(args, options)])
 
     def test_removed_commands_are_not_dispatched(self):
         with tempfile.TemporaryDirectory() as directory:

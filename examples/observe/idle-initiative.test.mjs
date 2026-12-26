@@ -851,3 +851,17 @@ test('a trailing command never erases a standalone fact or escapes into chat',()
     assert.doesNotMatch(value,/Запусти|node|private|скрыт/);
   }
 });
+
+test('short notifications end at a complete finding before a clipped sentence in both channels',()=>{
+  const fact='Для подтверждения нет проверки передачи признака команды. Ошибка может остаться незамеченной.';
+  const item={kind:'IDEA',project:'atlas-control',text:fact+' В текущих тестах проверены только справка и удалённые команды.',ref:'1234abc567'};
+  for (const telegram of [true,false]) {
+    const render=text=>formatLocal([{...item,text}],{summary:false,telegram});
+    const notice=render(item.text);
+    assert.equal(notice.split('\n')[1],fact);
+    assert.match(notice,/Подробнее .*\/atlas status 1234abc567/);
+    assert.ok(notice.length<=180);
+    assert.equal(render('Готово. Всё проверено.').split('\n')[1],'Готово. Всё проверено.');
+    assert.match(render('Да. '+'результат '.repeat(24)),/Да\. результат .+…/);
+  }
+});
