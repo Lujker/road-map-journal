@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { beginProgress, checklist, finishGoal, linkLocalPlan, goalSchema, goalHelp } from './assignment.mjs';
 
 test('checklist schema, help and validation cover bounds and normalized duplicates', () => {
-  assert.deepEqual(Object.keys(goalSchema),['criteria','item','outcome','evidence']);
+  assert.deepEqual(Object.keys(goalSchema),['criteria','item','outcome','evidence','testRequired','repeatTest','testReceipt','testJob']);
   assert.equal(goalSchema.criteria.minItems,1);
   assert.equal(goalSchema.criteria.maxItems,40);
   assert.equal(goalSchema.criteria.uniqueItems,true);

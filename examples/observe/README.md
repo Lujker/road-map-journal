@@ -1205,7 +1205,7 @@ has the gateway's OS identity, so it cannot protect against a compromised
 gateway. The terminal and offline renderer are separate from native OpenClaw
 exec, Windows GUI control and connected MCP accounts. Full Access stays off.
 
-### Conversational assignments (0.25)
+### Conversational assignments (0.35)
 
 Use Chat for discussion, Quick for scoped reads and Action for a bounded control.
 In FULL_ACCESS the direct owner can use /atlas now for current progress and
@@ -1220,6 +1220,26 @@ change does not inherit consent. Denial ends the request. The agent calls end be
 and emergency stop close the grant. Stale records expire after one day.
 After a restart inspect persisted jobs and remote state before resuming.
 A new run needs fresh permission in TRUSTED. Never repeat an uncertain push.
+
+On a follow-up use discoverAssignments, then begin with the existing ref and
+omit task. Compare the returned goal with the owner's corrections. Keep the
+original scope, publication intent and acceptance criteria. For a required test,
+record testRequired, project and tests on the pending item. Link testReceipt
+to a successful hostTests operation or a plain project test command with
+testsPassed, or use testJob for the corresponding checked worker result.
+An unknown operation must never be resubmitted. Supply the verified answer
+as end.content. After an interrupted reply, /atlas result ID retrieves the
+stored text for that owner without executing or sending the task again.
+
+For analysis of 1–4 committed files a checklist may set resumeAnalysis=true,
+project and files under an active FULL_ACCESS local lease. If the owner turn
+is interrupted with work left, the controller can enqueue that read once.
+A new branch, revision, lease or permission invalidates the checkpoint.
+Use a bounded persistentPlan for development. Neither route restores a shell
+or authorizes publishing changes. The optional Linux pilot
+`node scripts/testkit/atlas-persistence-pilot.mjs --live` (from the repository
+root) uses the Codex subscription, synthetic CSVs, a temporary database and an
+intercepted report. See [Persistent Mode](persistent.md) for the controls.
 
 Only use setMode when explicitly requested. Persistent changes use a separate
 native confirmation. Channel permissions, MCP provider scopes and configured

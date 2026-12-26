@@ -4,11 +4,12 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
+import { readAnalysisFile } from './analysis-context.mjs';
 import { openJobs } from './jobs.mjs';
-import { localControl, localTick } from './local-run.mjs';
+import { inspectionCheckpoint, localControl, localTick } from './local-run.mjs';
 import { recordReport, localState } from './local-lease.mjs';
 import { revoke, resumeGoals } from './autonomy.mjs';
-import { recoveryStatus, request, decide, registerConsent, beginProgress, checklist, finishGoal, discoverProgress, recordWait } from './assignment.mjs';
+import { savedAnswer, recoveryStatus, request, decide, registerConsent, beginProgress, checklist, finishGoal, discoverProgress, recordWait } from './assignment.mjs';
 
 function fixture(t) {
   const root=mkdtempSync(join(tmpdir(),'atlas-local-'));
@@ -226,6 +227,13 @@ test('two local plans remain linked to the goal after reopen',t=>{
     assert.equal(other.prepare('SELECT count(*) n FROM assignment_local_plans').get().n,2);
     assert.deepEqual(finishGoal(other,'owner',key),{closed:false,next:'wait',plan:second.id});
     other.prepare("UPDATE local_work SET phase='done' WHERE id IN (SELECT work FROM local_steps WHERE plan=?)").run(second.id);
+    const problem=finishGoal(other,'owner',key);
+    assert.equal(problem.next,'inspect');
+    assert.ok([first.id,second.id].includes(problem.plan));
+    assert.deepEqual(problem.repair.tests,['one.test.mjs']);
+    other.exec(`INSERT INTO jobs(id,owner,project,state,ref,edit)
+      SELECT id,owner,'demo','review',substr(id,1,16),'{"tree":"checked","verdict":"reviewed","answer":"diff"}' FROM local_work;
+      UPDATE local_work SET job=id`);
     const pending=finishGoal(other,'owner',key);
     assert.equal(pending.closed,false);
     assert.equal(pending.next,'continue');
@@ -707,6 +715,118 @@ test('identical answers need a run ID when the Telegram session alone is ambiguo
   assert.equal(db.prepare('SELECT count(receipt) n FROM assignment_runs').get().n,1);
 });
 
+test('an interrupted signed-in read resumes from pinned files, even during quiet hours, and reports once',async t=>{
+  const {config,git,db,action,tick,starts}=fixture(t), owner='owner', key=JSON.stringify([owner,'s','r']);
+  const root=config.workspace;
+  const files=['before.csv','after.csv'];
+  writeFileSync(join(root,files[0]),'name\nred\nblue\n');
+  writeFileSync(join(root,files[1]),'name\nred\nblue\ngreen\n');
+  git('add',...files);
+  git('-c','user.name=Test','-c','user.email=test@example.org','commit','-qm','counts');
+  action('localResume');
+  const initial=`
+    import {openJobs} from './jobs.mjs';
+    import {beginProgress,checklist} from './assignment.mjs';
+    import {inspectionCheckpoint} from './local-run.mjs';
+    import {resumeGoals} from './autonomy.mjs';
+    const {config,owner,key,files}=JSON.parse(process.argv[1]);
+    config.reviewedProjects=new Set(['demo']);
+    const db=openJobs(config.workspace+'/state');
+    beginProgress(db,owner,key,'Сравнить две выгрузки и посчитать прирост.',undefined,true);
+    const checkpoint=inspectionCheckpoint(db,config,owner,{project:'demo',files});
+    checklist(db,owner,key,{criteria:['Проверить выгрузки','Сравнить размеры','Посчитать прирост'],
+      item:1,outcome:'done',evidence:'Два файла в текущей ревизии'},checkpoint);
+    await resumeGoals(db,owner,()=>true,null,new AbortController().signal,{config,allowPlan:true});
+    process.exit(0);
+  `;
+  execFileSync(process.execPath,['--input-type=module','-e',initial,JSON.stringify({config,owner,key,files})],{cwd:new URL('.',import.meta.url)});
+  const {assignment:id,inspection}=db.prepare('SELECT assignment,inspection FROM assignment_runs').get();
+  assert.equal(inspection.includes('blue'),false);
+  // A new Node process reads the journal after the first turn was lost.
+  const resume=`
+    import {openJobs} from './jobs.mjs';
+    import {resumeGoals} from './autonomy.mjs';
+    const config=JSON.parse(process.argv[1]);
+    config.reviewedProjects=new Set(['demo']);
+    const db=openJobs(config.workspace+'/state');
+    try {
+      await resumeGoals(db,'owner',()=>true,null,new AbortController().signal,{config,allowPlan:true});
+    } finally { db.close(); }
+  `;
+  const wake=()=>execFileSync(process.execPath,['--input-type=module','-e',resume,JSON.stringify(config)],{cwd:new URL('.',import.meta.url)});
+  assert.equal(db.prepare('SELECT count(*) n FROM local_work').get().n,0);
+  wake(); wake();
+  assert.equal(db.prepare('SELECT count(*) n FROM local_work').get().n,1);
+  assert.equal(db.prepare('SELECT inspection FROM assignment_runs').get().inspection,null);
+  assert.equal(db.prepare('SELECT assignment FROM assignment_local_plans').get().assignment,id);
+  const options={allowWork:false,allowPlan:true,probe:undefined};
+  await tick(options,null);
+  await tick(options,null);
+  assert.deepEqual(starts,['start'],JSON.stringify(db.prepare('SELECT phase,reason FROM local_work').all()));
+  const job=db.prepare('SELECT * FROM jobs').get();
+  assert.equal(job.revision,git('rev-parse','HEAD'));
+  assert.equal(job.edit,null);
+  assert.equal(db.prepare('SELECT merge_allowed FROM direct_jobs').get().merge_allowed,0);
+  assert.deepEqual(JSON.parse(job.files),files);
+  assert.match(job.task,/Посчитать прирост/);
+  const rows=files.map(f=>readAnalysisFile(root,job.revision,f).trim().split('\n').length-1);
+  const result='Было '+rows[0]+', стало '+rows[1]+'. Прирост '+(rows[1]-rows[0])+' строка.';
+  db.prepare("UPDATE jobs SET state='completed',result=? WHERE id=?").run(result,job.id);
+  await tick(options,null);
+  const sent=[];
+  const ask=async (_,prompt)=>{
+    const facts=JSON.parse(prompt.split('\n').at(-1));
+    assert.equal(facts.steps[0].state,'inspected');
+    assert.equal(facts.steps[0].result,result);
+    return {state:'completed',text:JSON.stringify({approve:true,reason:result,
+      proof:[[2,'step:1','Было 2, стало 3'],[3,'step:1','Прирост 1 строка']]})};
+  };
+  const recover=()=>resumeGoals(db,owner,()=>true,async msg=>{sent.push(msg);return 'telegram:7'},new AbortController().signal,
+    {config,allowPlan:true,budget:async()=>({ready:true}),ask});
+  await Promise.all([recover(),recover()]);wake();await recover();
+  assert.deepEqual(sent,['Атлас · '+id+'\n'+result]);
+  assert.equal(recoveryStatus(db,owner)[0].resultStatus,'verified');
+  assert.equal(recoveryStatus(db,owner)[0].deliveryStatus,'confirmed');
+  assert.equal(db.prepare('SELECT count(*) n FROM jobs').get().n,1);
+});
+
+test('read-only recovery rejects a changed revision, missing scope, expired or changed lease and a blocked owner',async t=>{
+  for (const change of ['revision','dirty','access','lease','pause','block','disabled','stop']) {
+    const {config,git,db,action}=fixture(t), key=JSON.stringify(['owner','s','r']);
+    const req={project:'demo',files:['one.md']};
+    assert.throws(()=>inspectionCheckpoint(db,config,'owner',req));
+    action('localResume');
+    for (const path of ['../oops.md','private_key.md','not-found.md'])
+      assert.throws(()=>inspectionCheckpoint(db,config,'owner',{...req,files:[path]}));
+    beginProgress(db,'owner',key,'Сравни две строки',undefined,true);
+    const checkpoint=inspectionCheckpoint(db,config,'owner',req);
+    checklist(db,'owner',key,{criteria:['Сравни строки']},checkpoint);
+    db.exec("UPDATE assignment_runs SET gateway='prior'");
+    if (['revision','dirty'].includes(change)) {
+      writeFileSync(join(config.workspace,'one.md'),'changed');
+      if (change==='revision') git('-c','user.name=Test','-c','user.email=test@example.org','commit','-qam','update');
+    }
+    if (change==='access') config.reviewedProjects.clear();
+    if (change==='lease') db.exec('UPDATE local_leases SET expires=1');
+    if (change==='pause') action('localPause');
+    if (change==='block') checklist(db,'owner',key,{item:1,outcome:'blocked',evidence:'Пробовал: открыть; Нужен владелец: Какой проект нужен?'});
+    if (change==='stop') revoke(db,'owner');
+    await resumeGoals(db,'owner',()=>true,null,new AbortController().signal,
+      {config,allowPlan:change!=='disabled',ask:assert.fail});
+    assert.equal(db.prepare('SELECT count(*) n FROM local_work').get().n,0,change);
+  }
+});
+
+test('read-only dependencies allow a shared file but never an edit or a synthetic test',t=>{
+  const {plan,steps,db}=planFixture(t);
+  const read={...steps[0],mode:'analysis',tests:undefined};
+  assert.throws(()=>plan([{...read,create:['more.md']}]));
+  assert.throws(()=>plan([{...read,tests:steps[0].tests}]));
+  assert.throws(()=>plan([{...read,mode:'shell'}]));
+  assert.equal(plan([read,{...read,task:'Summarize',after:[1]}]).queued,true);
+  assert.deepEqual(db.prepare('SELECT phase FROM local_work ORDER BY rowid').all().map(r=>r.phase),['ready','waiting']);
+});
+
 test('a late receipt reconciles only the matching answer after recovery without replay',async t=>{
   const {db,config}=fixture(t), key=JSON.stringify(['owner','s','r']);
   beginProgress(db,'owner',key,'Check size',undefined,true);
@@ -867,4 +987,93 @@ test('two distinct facts from one result can prove two pending criteria',async t
   const ask=async()=>({state:'completed',text:JSON.stringify({approve:true,reason:'A and B verified',proof})});
   await resumeGoals(db,'owner',()=>{},async()=>'telegram:1',new AbortController().signal,{ask,budget:async()=>({ready:true})});
   assert.equal(recoveryStatus(db,'owner')[0].resultStatus,'verified');
+});
+
+test('direct result is durably armed until handoff, replayed once only on restart and attributed to the owner',async t=>{
+  for (const kind of ['complete','question','lost','stop','reset','revoke','historical','uncertain','media','confirmed','no-run','no-run-media','settled','trusted','sibling']) {
+    const {db,config}=fixture(t), owner='owner', key=JSON.stringify([owner,'s','r']), hooks={};
+    const ctx={sessionKey:'s',runId:'r',channelId:'telegram'};
+    registerConsent({on:(n,fn)=>hooks[n]=fn,agent:{events:{registerAgentEventSubscription:s=>{hooks.settled=s.handle}}}},()=>openJobs(join(config.workspace,'state')));
+    if (kind==='trusted') decide(db,key,request(db,key,'Проверить размер').id,true);
+    const id=beginProgress(db,owner,key,'Проверить размер',undefined,kind!=='trusted');
+    const question='Какой из двух файлов считать исходным?';
+    const blocked=kind==='question';
+    const answer=blocked?question:'Проверено содержимое, общий размер 42 байта.';
+    checklist(db,owner,key,{criteria:['Проверить размер'],item:1,outcome:blocked?'blocked':'done',
+      evidence:blocked?'Пробовал: сопоставить версии; Нужен владелец: '+question:'Размер 42 байта'});
+    if (!blocked) {
+      const review=finishGoal(db,owner,key);
+      checklist(db,owner,key,{item:review.item.item,outcome:'done',evidence:'Размер совпадает с заданием'});
+    }
+    assert.equal(finishGoal(db,owner,key,undefined,false,answer).closed,!blocked);
+    assert.equal(savedAnswer(db,'other',id),undefined);
+    assert.equal(savedAnswer(db,owner,id).answer,answer);
+    const send=[];
+    const recover=async (who=owner)=>resumeGoals(db,who,()=>true,async text=>{
+      send.push(text);
+      if (kind==='lost') throw Error('timeout after sending');
+      return 'telegram:7';
+    },new AbortController().signal,{ask:assert.fail,budget:assert.fail});
+    await recover();
+    assert.equal(send.length,0);
+    if (kind==='no-run' || kind==='no-run-media') {
+      const session={sessionKey:'s',channelId:'telegram'};
+      hooks.reply_payload_sending({kind:'final',payload:kind==='no-run'?{text:answer}:{mediaUrl:'photo'}},session);
+      if (kind==='no-run') hooks.message_sent({success:true,messageId:8,content:answer},session);
+    }
+    if (kind==='settled') {
+      hooks.settled({...ctx,data:{executionSettled:true}});
+      assert.ok(db.prepare('SELECT due FROM assignment_runs').get().due>Date.now());
+      db.exec('UPDATE assignment_runs SET due=1');
+      await recover();
+    }
+    if (kind==='sibling') {
+      // A second live worker can see the same journal before handoff.
+      const source=`import {openJobs} from './jobs.mjs';import {claimUnsent} from './assignment.mjs';
+        const db=openJobs(process.argv[1]); if(claimUnsent(db,'owner')) process.exit(1); db.close();`;
+      execFileSync(process.execPath,['--input-type=module','-e',source,join(config.workspace,'state')],{cwd:new URL('.',import.meta.url)});
+      assert.equal(db.prepare('SELECT direct_ready FROM assignment_runs').get().direct_ready,1);
+      return;
+    }
+    if (kind==='historical') db.exec("UPDATE assignment_runs SET direct_ready=NULL");
+    if (kind==='stop') hooks.run_stopped({runIds:['r']});
+    if (kind==='reset') hooks.session_end({sessionKey:'s',reason:'reset'});
+    if (kind==='revoke') revoke(db,owner);
+    if (['confirmed','uncertain','media'].includes(kind)) {
+      hooks.reply_payload_sending({kind:'final',payload:kind==='media'?{mediaUrl:'photo'}:{text:answer}},ctx);
+      if (kind==='confirmed') hooks.message_sent({success:true,messageId:8,content:answer},ctx);
+    }
+    db.exec("UPDATE assignment_runs SET gateway='prior'");
+    await recover('other');
+    assert.equal(send.length,0);
+    await Promise.all([recover(),recover()]);
+    db.exec("UPDATE assignment_runs SET gateway='prior'");
+    await recover();
+    const needed=['complete','question','lost'].includes(kind);
+    assert.deepEqual(send,needed?['Атлас · '+id+'\n'+answer]:[],kind);
+    const view=recoveryStatus(db,owner)[0];
+    if (['media','uncertain','lost','no-run-media','settled'].includes(kind)) assert.equal(view.deliveryStatus,'uncertain');
+    if (['complete','question','confirmed'].includes(kind)) assert.equal(view.deliveryStatus,'confirmed');
+    if (blocked) assert.equal(view.resultStatus,'question');
+    if (kind==='confirmed' || kind==='no-run') assert.equal(view.receipt,'telegram:8');
+  }
+});
+test('unavailable reviewer quota gets an earlier bounded retry without occupying the execution slot',async t=>{
+  const {db,tick,plan,steps,starts}=planFixture(t);
+  plan([steps[0]]);
+  const now=Date.now();
+  const blocked={probe:async()=>({ready:false,reason:'quota',unavailable:[{agent:'glm',role:'reviewer',reason:'unverified'}]})};
+  await tick(blocked);
+  const state=()=>db.prepare('SELECT phase,next,tries,reason FROM local_work').get();
+  const first=state();
+  assert.equal(first.phase,'ready');assert.equal(first.tries,1);
+  assert.match(first.reason,/лимиты ревьюера GLM/);
+  assert.ok(first.next>=now+300000 && first.next<=Date.now()+300000);
+  await tick(blocked);
+  assert.deepEqual(state(),first);
+  db.exec('UPDATE local_work SET next=0');await tick(blocked);
+  assert.ok(state().next>=now+3600000);
+  db.exec('UPDATE local_work SET next=0');await tick(blocked);
+  assert.equal(state().phase,'done');
+  assert.deepEqual(starts,[]);
 });

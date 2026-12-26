@@ -105,7 +105,7 @@ test('localTick sends plain VK and does not repeat after a lost receipt',async t
   assert.deepEqual(f.db.prepare("SELECT delivery FROM local_work ORDER BY id").all().map(row=>row.delivery),['uncertain','uncertain']);
 });
 
-test('an already announced solitary digest item waits for a group',async t=>{
+test('an announced idea is not repeated even when a fresh digest item arrives',async t=>{
   const f=tickFixture(t), messages=[];
   f.db.prepare("INSERT INTO local_work(id,owner,scope,args,phase,delivery) VALUES('idle','owner','idle','{}','done','recorded')").run();
   f.db.prepare("INSERT INTO idle_history(id,owner,project,kind,text,announced,at) VALUES('idle','owner','atlas','IDEA','Объявленная идея',1,?)").run(Date.now()-86400000);
@@ -115,6 +115,6 @@ test('an already announced solitary digest item waits for a group',async t=>{
   f.add('next','failed','','Нужна сверка');
   await f.run('telegram',async text=>{messages.push(text);return 'receipt';});
   assert.equal(messages.length,1);
-  assert.match(messages[0],/Объявленная идея/);
+  assert.doesNotMatch(messages[0],/Объявленная идея/);
   assert.match(messages[0],/Нужна сверка/);
 });

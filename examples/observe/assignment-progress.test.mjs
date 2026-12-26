@@ -118,7 +118,7 @@ test('finalize revises only an authorized run with exactly bound progress', () =
   } finally { rmSync(dir,{recursive:true,force:true}); }
 });
 
-test('finishGoal recognizes terminal job states and scopes grant closure', () => {
+test('finishGoal requires a successful terminal job or a verified successor and scopes grant closure', () => {
   for (const state of ['merged','completed','review','discarded','stopped','superseded','limit','expired']) {
     const db=new DatabaseSync(':memory:');
     db.exec('CREATE TABLE jobs(id TEXT PRIMARY KEY, ref TEXT, project TEXT, owner TEXT, state TEXT)');
@@ -128,6 +128,14 @@ test('finishGoal recognizes terminal job states and scopes grant closure', () =>
     checklist(db,'owner',key,{criteria:['one'],item:1,outcome:'done',evidence:'commit abc1234'});
     db.prepare('INSERT INTO jobs VALUES(?,?,?,?,?)').run('j','r','p','owner',state);
     db.prepare('INSERT INTO assignment_jobs VALUES(?,?,?,?)').run(id,'j','r','p');
+    if (!['merged','completed','review'].includes(state)) {
+      const problem=finishGoal(db,'owner',key);
+      assert.equal(problem.next,'inspect');
+      assert.equal(problem.ref,'r');
+      assert.equal(approved(db,key),true);
+      assert.equal(discoverProgress(db,'owner')[0].attached,true);
+      db.exec("UPDATE jobs SET state='completed'");
+    }
     const review=finishGoal(db,'owner',key);
     checklist(db,'owner',key,{item:review.item.item,outcome:'done',evidence:'commit abc1234'});
     assert.deepEqual(finishGoal(db,'owner',key),{closed:true,next:'ready'});
@@ -337,6 +345,9 @@ test('verify requires inspection and failure requires independent resolution',()
   db.exec("UPDATE jobs SET state='failed'");
   assert.equal(end().ref,'abc123');
   checklist(db,'owner','run',{item:1,outcome:'done',evidence:'abc123 replaced by verified commit xyz'});
+  assert.equal(end().next,'inspect');
+  assert.equal(end().ref,'abc123');
+  db.exec("UPDATE jobs SET state='merged'");
   assert.equal(end().next,'continue');
   db.close();
 });

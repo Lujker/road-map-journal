@@ -107,9 +107,15 @@ export async function preflight(db,config,args,guard,budget=quota,localSnapshot=
   if (db.prepare('SELECT 1 FROM atlas_stop').get()) return {ready:false,reason:'stopped'};
   if (args.mode && args.mode!=='analysis' && config.projects[args.project]?.rmjProfile)
     return {ready:false,reason:'rmj_assignment_required'};
-  const available = new Map();
+  const available = new Map(), reasons=new Map();
   const check = async agent => {
-    if (!available.has(agent)) available.set(agent,await budget(agent));
+    if (!available.has(agent)) {
+      if (budget===quota) {
+        const status=await subscriptionStatus(agent);
+        available.set(agent,status.ready);
+        if (!status.ready) reasons.set(agent,status.reason);
+      } else available.set(agent,await budget(agent));
+    }
     guard();
     return available.get(agent)===true;
   };
@@ -118,7 +124,7 @@ export async function preflight(db,config,args,guard,budget=quota,localSnapshot=
   guard();
   const unavailable=[];
   for (const name of [agent,reviewer].filter(Boolean)) {
-    if (!await check(name)) unavailable.push({agent:name,model:models[name],role:name===agent?'worker':'reviewer'});
+    if (!await check(name)) unavailable.push({agent:name,model:models[name],role:name===agent?'worker':'reviewer',...(reasons.has(name)?{reason:reasons.get(name)}:{})});
   }
   const enough=unavailable.length===0;
   const reason = enough ? capacityReason(db,{project,task,files:JSON.stringify(files),edit,revision,...(localSnapshot===revision ? {owner:localOwner} : {})},config.projects,Boolean(revision && localSnapshot===revision)) : 'quota';
@@ -280,6 +286,20 @@ export async function waitForJob(db,owner,ref,guard,signal,fullAccess,manage=uni
   }
 }
 
+// A small backward wall-clock correction can put a just-created draft
+// in the future. Wait once for actual time to catch up, outside SQLite.
+// Never change creation time, round up the claim time or extend a nonce.
+const clockTolerance = 2000;
+async function awaitDraftTime(db, job, now, guard) {
+  const skew = job.created - now;
+  if (skew > clockTolerance) throw Error('Draft time is in the future');
+  await delay(skew + 1);
+  guard();
+  if (Date.now() < job.created || !db.prepare(
+      "SELECT 1 FROM jobs WHERE id=? AND owner=? AND nonce IS ? AND created=? AND state='draft'"
+      ).get(job.id,job.owner,job.nonce,job.created)) throw Error('Draft changed or clock did not recover');
+}
+
 export async function command(db, config, owner, args, guard, manage = unit, budget = quota, direct = false) {
   const [action, key, target, ...extra] = args.trim().split(/\s+/);
   if (action === 'start' && !extra.length) {
@@ -372,6 +392,8 @@ export async function command(db, config, owner, args, guard, manage = unit, bud
   if (action === 'show' || action === 'run') {
     const paid = !edit?.recheck && Object.hasOwn(deepseekModels, agent);
     if (paid && config.allowDsh !== true) throw Error();
+    const seen = Date.now();
+    if (job.state==='draft' && seen < job.created) await awaitDraftTime(db,job,seen,guard);
     const age = Date.now() - job.created;
     if (job.state !== 'draft' || age < 0 || age >= Math.min(ttl, uptime() * 1000)) throw Error();
     if (action === 'show') {
@@ -425,10 +447,17 @@ export async function command(db, config, owner, args, guard, manage = unit, bud
       return 'Нет свежего остатка выше резерва 30%. Запуска не было. ' + (edit?.tests
         ? 'Для разработки нужны обе подписки.' : '/atlas handoff ' + ref + ' ' + other(agent));
     }
-    if (edit) await readEditBase(config.projects[project], files, edit.create, { ...edit, revision: job.revision });
-    else await readAnalysis(config.projects[project].root, files, job.revision, task);
+    const validate = () => edit ? readEditBase(config.projects[project], files, edit.create, { ...edit, revision: job.revision })
+      : readAnalysis(config.projects[project].root, files, job.revision, task);
+    await validate();
     guard();
-    const now = Date.now();
+    let now = Date.now();
+    if (now < job.created) {
+      await awaitDraftTime(db,job,now,guard);
+      await validate();
+      guard();
+      now = Date.now();
+    }
     const claim = direct ? reserveOrQueue : reserve;
     const outcome = claim(db, job, key, now, Math.min(ttl, uptime()*1000), config.projects);
     if (outcome === 'conflict' && direct) {
@@ -489,7 +518,9 @@ export async function resumeQueued(db,config,owner,guard,manage=unit,budget=quot
       scopeOf(config,settings)!==job.scope) return block('Изменились права или проект.');
   guard(job.project);
   const lifetime = () => Math.min(ttl,uptime()*1000);
-  if (Date.now()-job.created >= lifetime() || Date.now()<job.created) return block('Истёк срок ожидания.');
+  const seen=Date.now();
+  if (seen<job.created && job.created-seen<=clockTolerance) continue;
+  if (seen-job.created >= lifetime() || seen<job.created) return block('Истёк срок ожидания.');
   const reason = capacityReason(db,job,config.projects);
   if (reason==='busy') return;
   if (reason==='conflict') return block('Пересечение с другой задачей.');
@@ -499,7 +530,9 @@ export async function resumeQueued(db,config,owner,guard,manage=unit,budget=quot
   try { await readAnalysis(settings.root,JSON.parse(job.files),job.revision,job.task); }
   catch { return block('Изменилась ревизия или недоступны файлы.'); }
   guard(job.project);
-  const state = reserveOrQueue(db,job,null,Date.now(),lifetime(),config.projects);
+  const now=Date.now();
+  if (now<job.created && job.created-now<=clockTolerance) continue;
+  const state = reserveOrQueue(db,job,null,now,lifetime(),config.projects);
   if (state==='starting') await manage('start',job.id,()=>guard(job.project));
   else if (state!=='queued') block('Истёк срок или пересекаются файлы.');
   return;

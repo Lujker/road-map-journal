@@ -5,7 +5,7 @@ import { validTest } from './checks.mjs';
 import { sensitive, validPath, gitFor, readBase } from './checkout.mjs';
 import { initiativeCard } from './rmj.mjs';
 import { unit } from './units.mjs';
-import { linkLocalPlan } from './assignment.mjs';
+import { digest as scopeDigest, linkLocalPlan } from './assignment.mjs';
 
 import { idleSchema, idleStatus, preference, trusted, idleAllowed, discover, collectIdle, notifyIdleResults, digest, idleBusy, formatLocal } from './idle-initiative.mjs';
 
@@ -34,11 +34,22 @@ const scope = (config,p) => JSON.stringify([config.workspace,config.projects[p]]
 // The durable identity belongs to the plan, never to the chat turn or its permissions.
 // Only local_work owns dispatch, retries and delivery. A prerequisite gates execution;
 // it does not apply the predecessor's patch to the checkout.
-function enqueuePlan(db,config,owner,project,goal,base,steps,initiative=false,key) {
+function enqueuePlan(db,config,owner,project,goal,base,steps,initiative=false,key,recovery) {
   const identity=JSON.stringify([owner,scope(config,project),project,base.revision,goal,steps,initiative]);
   const id=createHash('sha256').update(identity).digest('hex').slice(0,24);
   db.exec('BEGIN IMMEDIATE');
   try {
+    // Atomically consume the single-use instruction with the queue insertion.
+    if (recovery && !db.prepare(`UPDATE assignment_runs SET inspection=NULL,state='waiting',due=0
+        WHERE assignment=? AND binding=? AND state=? AND gateway=? AND inspection=? AND attempts=? AND due=?
+        AND EXISTS(SELECT 1 FROM assignment_progress a WHERE a.id=assignment_runs.assignment AND a.owner=? AND a.state='open' AND a.binding=assignment_runs.binding)
+        AND EXISTS(SELECT 1 FROM local_leases WHERE owner=? AND state='active' AND generation=? AND expires>?)
+        AND NOT EXISTS(SELECT 1 FROM atlas_stop)`)
+        .run(recovery.assignment,key,recovery.state,recovery.gateway,recovery.inspection,recovery.attempts,recovery.due,
+          owner,owner,JSON.parse(recovery.inspection).generation,Date.now()+1800000).changes) {
+      db.exec('ROLLBACK');
+      return;
+    }
     const fresh=db.prepare('INSERT OR IGNORE INTO local_plans(id,owner,goal,project,revision,initiative) VALUES(?,?,?,?,?,?)')
       .run(id,owner,goal,project,base.revision,Number(initiative)).changes;
     if (fresh) for (const [index,step] of steps.entries()) {
@@ -58,6 +69,44 @@ function enqueuePlan(db,config,owner,project,goal,base,steps,initiative=false,ke
   } catch(e) { db.exec('ROLLBACK'); throw e; }
 }
 
+// Optional checkpoint for unfinished analysis. Save paths and a revision,
+// never file contents, a command, credentials or a reusable access grant.
+export function inspectionCheckpoint(db,config,owner,{project,files,task}) {
+  if (!config.fullAccess || !config.directLaunch || !config.reviewedProjects.has(project) ||
+      !Object.hasOwn(config.projects,project) || !Array.isArray(files) || !files.length ||
+      (task!==undefined && (typeof task!=='string' || !task.trim() || task.length>750 || sensitive.test(task))))
+    throw Error('Invalid read-only checkpoint');
+  const settings=config.projects[project];
+  const lease=localState(db,owner);
+  if (lease.state!=='active' || lease.expires<=Date.now()+1800000 || 'rmjProfile' in settings) throw Error('Inactive plan');
+  const {revision,branch}=readBase(settings.root,files);
+  if (branch!==settings.trustedBranch) throw Error('Branch changed');
+  return JSON.stringify({project,files,task,revision,generation:lease.generation,scope:scopeDigest(scope(config,project))});
+}
+
+export function resumeInspection(db,config,owner,row,guard,goal,items,allowPlan) {
+  const request=JSON.parse(row.inspection);
+  const {project,files,revision,generation}=request;
+  if (!config || !allowPlan) return {deferred:true};
+  if (!config.fullAccess || !config.directLaunch || !config.reviewedProjects.has(project) ||
+      guard(project)===false || scopeDigest(scope(config,project))!==request.scope)
+    return {reason:'изменились права или настройки сохранённого анализа'};
+  const lease=localState(db,owner);
+  if (lease.state==='paused' && lease.reason==='paused') return {deferred:true};
+  if (lease.state!=='active' || lease.generation!==generation || lease.expires<=Date.now()+1800000)
+    return {reason:'истёк допуск к сохранённому анализу'};
+  const settings=config.projects[project];
+  const base=readBase(settings.root,files,[],{revision,branch:settings.trustedBranch});
+  const task=(request.task || goal).replace(/\s+/gu,' ').trim();
+  const remaining=items.map(i=>i.title.replace(/\s+/gu,' ').trim()).join(' · ');
+  const instruction=task+' · Проверить по файлам и привести конкретные результаты по каждому пункту: '+remaining;
+  if (instruction.length>1000 || sensitive.test(instruction)) return {reason:'нельзя безопасно передать все критерии анализа'};
+  localSchema(db);
+  const plan=enqueuePlan(db,config,owner,project,'Проверка материалов · '+task.slice(0,180),base,
+    [{project,files,task:instruction,mode:'analysis',agent:'auto',snapshot:revision}],false,row.binding,row);
+  return {deferred:true,plan:plan?.id};
+}
+
 function persistentPlan(db,config,owner,{project,task,steps},key) {
   const settings=config.projects[project];
   const clean=(v,max)=>typeof v==='string' && v.trim() && v.length<=max && !sensitive.test(v) && !/[\p{Cc}\p{Cf}]/u.test(v);
@@ -67,10 +116,15 @@ function persistentPlan(db,config,owner,{project,task,steps},key) {
   if (base.branch!==settings.trustedBranch) throw Error('Branch changed');
   const paths=(v,check,min=1)=>Array.isArray(v) && v.length>=min && v.length<=4 && v.every(check);
   const used=new Set();
-  const specs=steps.map(({task:step,acceptance,files,tests,after=[],create=[],context=[]},i)=>{
-    if (!clean(step,320) || !clean(acceptance,260) || !paths(files,validPath) || !paths(tests,validTest) ||
+  const specs=steps.map(({task:step,acceptance,files,tests,after=[],create=[],context=[],mode='develop'},i)=>{
+    if (!clean(step,320) || !clean(acceptance,260) || !paths(files,validPath) ||
+        (mode==='analysis' ? tests!==undefined || create.length || context.length : mode!=='develop' || !paths(tests,validTest)) ||
         !paths(create,validPath,0) || !paths(context,validPath,0) || !Array.isArray(after) ||
         after.length>i || !after.every(n=>Number.isInteger(n) && n>0 && n<=i)) throw Error('Invalid step');
+    if (mode==='analysis') {
+      if (new Set(files).size!==files.length) throw Error('Duplicate source');
+      return {project,task:step.trim()+' · Критерий: '+acceptance.trim(),files,mode,agent:'auto',snapshot:base.revision,after};
+    }
     for (const path of [...files,...create]) {
       if (used.has(path)) throw Error('Overlapping steps');
       used.add(path);
@@ -88,7 +142,7 @@ function planRows(db,owner,id) {
 }
 function outcome(row,initiative) {
   if (row.phase!=='done') return row.phase;
-  if (row.state==='completed' && initiative) return 'inspected';
+  if (row.state==='completed' && (initiative || (row.result?.trim() && JSON.parse(row.args).mode==='analysis'))) return 'inspected';
   const edit=row.edit && JSON.parse(row.edit);
   return row.state==='review' && edit?.tree && edit.verdict && edit.answer && !edit.reviewErrors?.length
     ? 'reviewed' : 'blocked';
@@ -115,7 +169,9 @@ export function plans(db,owner,ref) {
   return list.map(p=>progressOf(p,planRows(db,owner,p.id)));
 }
 export function advancePlans(db,owner) {
-  const assignmentTables=db.prepare("SELECT count(*) n FROM sqlite_master WHERE type='table' AND name IN ('assignment_local_plans','assignment_progress','assignment_runs')").get().n===3;
+  const table=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?");
+  const assignmentTables=table.get('assignment_local_plans') && table.get('assignment_progress');
+  const hasRuns=assignmentTables && table.get('assignment_runs');
   const pending=db.prepare(`SELECT DISTINCT p.* FROM local_plans p JOIN local_steps s ON p.id=s.plan
     JOIN local_work w ON s.work=w.id WHERE p.owner=? AND w.delivery IS NULL ORDER BY p.rowid`).all(owner);
   let final;
@@ -131,11 +187,12 @@ export function advancePlans(db,owner) {
       db.prepare("UPDATE local_work SET phase=?,reason=? WHERE id=? AND phase='waiting'").run(row.phase,row.reason,row.id);
     }
     if (rows.every(r=>r.phase==='done')) {
-      if (assignmentTables && db.prepare(`SELECT 1 FROM assignment_local_plans l JOIN assignment_runs r ON r.assignment=l.assignment
+      if (hasRuns && db.prepare(`SELECT 1 FROM assignment_local_plans l JOIN assignment_runs r ON r.assignment=l.assignment
         WHERE l.plan=? AND r.state='paused'`).get(plan.id)) continue;
       const linked=assignmentTables && db.prepare(`SELECT 1 FROM assignment_local_plans l
-        JOIN assignment_progress a ON a.id=l.assignment LEFT JOIN assignment_runs r ON r.assignment=a.id
-        WHERE l.plan=? AND a.owner=? AND (a.binding IS NOT NULL OR r.state IS NOT 'local_resumed')`).get(plan.id,owner);
+        JOIN assignment_progress a ON a.id=l.assignment
+        ${hasRuns?'LEFT JOIN assignment_runs r ON r.assignment=a.id':''}
+        WHERE l.plan=? AND a.owner=? ${hasRuns?"AND (a.binding IS NOT NULL OR r.state IS NOT 'local_resumed')":''}`).get(plan.id,owner);
       if (linked) {
         db.prepare(`UPDATE local_work SET delivery='assignment' WHERE owner=? AND delivery IS NULL
           AND id IN (SELECT work FROM local_steps WHERE plan=?)
@@ -431,7 +488,7 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
   if (!canStart) return;
   const item=db.prepare("SELECT * FROM local_work WHERE owner=? AND phase='ready' AND next<=? ORDER BY CASE WHEN delivery='idle' THEN 1 ELSE 0 END,rowid LIMIT 1").get(owner,Date.now());
   if (!item) {
-    if (enabled && !db.prepare("SELECT 1 FROM local_work WHERE owner=? AND phase!='done'").get(owner)) {
+    if (enabled && !db.prepare("SELECT 1 FROM local_work WHERE owner=? AND phase!='done' AND NOT (delivery IS 'idle' AND phase='ready' AND next>?)").get(owner,Date.now())) {
       const id=await discover(db,config,owner,check,scope,options);
       if (id) await notifyIdleResults(db,config,owner,[id],check,scope,options.channel,deliver);
     }
@@ -455,22 +512,27 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
     if (!config.reviewedProjects.has(p) || scope(config,p)!==item.scope) throw Error();
   };
   const defer=(reason,retry=false,delay=3600000)=>{
-    const wait=retry && item.tries<2;
-    db.prepare("UPDATE local_work SET phase=?,tries=tries+1,next=?,reason=? WHERE id=? AND phase='ready' AND tries=? AND next=?")
-      .run(wait?'ready':'done',Date.now()+delay,reason,item.id,item.tries,item.next);
+    const tries=idle && item.tries>=6 ? 0 : item.tries;
+    const wait=retry && (idle || tries<2);
+    // A known preflight refusal is checked at most six times before a week-long pause.
+    const interval=idle && tries>=5 ? 7*86400000 : idle && tries>=2 ? Math.max(delay,86400000) : delay;
+    db.prepare("UPDATE local_work SET phase=?,tries=?,next=?,reason=? WHERE id=? AND phase='ready' AND tries=? AND next=?")
+      .run(wait?'ready':'done',tries+1,Date.now()+interval,reason,item.id,item.tries,item.next);
   };
   if (scope(config,p)!==item.scope || !config.reviewedProjects.has(p)) return defer('Изменились условия проекта.');
   valid();
   if (idle && card) {
     const selected=await (options.selectCard??initiativeCard)(config);
     if (idleBusy(db,owner,item.id,args.mode==='analysis',Date.now())) return;
-    if (selected?.project!==p || selected.id!==card || selected.title!==cardTitle) return defer('RMJ больше не подтверждает выбор карточки.');
+    if (selected?.project!==p || selected.id!==card || selected.title!==cardTitle ||
+        (selected.paths?.length && ![...args.files,...args.tests??[]].some(f=>selected.paths.includes(f))))
+      return defer('RMJ больше не подтверждает выбор карточки.');
     valid();
   }
   let probe;
   let expectedRevision=snapshot;
   try { probe=await (options.probe??preflight)(db,config,args,valid,options.budget,snapshot,owner); }
-  catch { return defer('Не удалось проверить материалы проекта.'); }
+  catch { return defer('Не удалось проверить материалы проекта.',idle); }
   if (idle && (idleBusy(db,owner,item.id,args.mode==='analysis',Date.now()) || !allowed() || state().state!=='active')) return;
   valid();
   if (!idle && !probe.ready && probe.reason==='conflict' && item.job==null && item.tries===0 &&
@@ -499,6 +561,12 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
     } catch { return defer('Ветка изменилась. Нужна свежая проверка.'); }
   }
   if (!probe.ready) {
+    const unknown=probe.unavailable?.find(u=>['unverified','stale'].includes(u.reason));
+    if (probe.reason==='quota' && unknown && !probe.unavailable.some(u=>u.reason==='quota_reserve')) {
+      const who=unknown.agent==='glm'?'GLM':unknown.agent==='terra'?'Codex':'модели';
+      const role=unknown.role==='reviewer'?'ревьюера':'исполнителя';
+      return defer('Не удалось получить лимиты '+role+' '+who+'. Запуск отложен.',true,item.tries?3600000:300000);
+    }
     const reasons={quota:'Резерв подписки не подтверждён. Повторить проверку лимитов позже.',busy:'Исполнитель занят.',
       conflict:'Есть пересечение с готовыми правками. Сначала сверить кандидаты.'};
     const transientConflict=probe.reason==='conflict' && snapshot &&
@@ -508,7 +576,7 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
     if (transientConflict) return defer(item.tries<2
       ? 'Шаг отложен из-за временного конфликта. Повторная проверка через минуту.'
       : 'Шаг отложен: временный конфликт сохраняется после повторных проверок.',true,60000);
-    return defer(reasons[probe.reason]??'Предварительная проверка отклонила запуск.', ['quota','busy'].includes(probe.reason));
+    return defer(reasons[probe.reason]??'Предварительная проверка отклонила запуск.', ['quota','busy'].includes(probe.reason) || idle && probe.reason==='conflict');
   }
   if (expectedRevision && probe.revision!==expectedRevision) return defer('Ветка изменилась. Нужен свежий план.');
   if (probe.warnings?.length) return defer('Нужна сверка зависимостей тестов.');

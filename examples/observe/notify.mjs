@@ -1,5 +1,5 @@
 import { copyHints } from './rmj.mjs';
-import { resultStatus, runLabels } from './assignment.mjs';
+import { resultStatus, runLabels, waitHint } from './assignment.mjs';
 import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -82,6 +82,8 @@ export async function progressCard(db, owner, deliver, guard=() => true) {
       count(*) FILTER (WHERE outcome='blocked') AS blocked
       FROM assignment_checklist WHERE assignment=?`).get(a.id);
     const details = [stage];
+    const hint=!final && waitHint(db,owner,a.id);
+    if (hint) details.push(hint);
     if (counts.total) details.push(`Готово ${counts.done}/${counts.total}`);
     if (counts.partial) details.push(`Частично ${counts.partial}`);
     if (counts.blocked) details.push(`Заблокировано ${counts.blocked}`);

@@ -1,9 +1,9 @@
 import { InitiativeDeferred } from './idle-initiative.mjs';
 import { unit } from './units.mjs';
-import { localTick, plans } from './local-run.mjs';
+import { localTick, plans, resumeInspection } from './local-run.mjs';
 import { send, deliveryId } from './notify.mjs';
 import { initiativeCard, workPolicy } from './rmj.mjs';
-import { unresolved, jobFacts, revokeAll, gateway, discoverProgress, checklist, finishGoal, ownerQuestion, substantive, pendingDelivery } from './assignment.mjs';
+import { ownsRun, claimUnsent, completionAssurance, successfulTestJob, jobFacts, revokeAll, gateway, discoverProgress, checklist, finishGoal, ownerQuestion, substantive, pendingDelivery } from './assignment.mjs';
 import { sourceProject } from './projects.mjs';
 import { active, globalAccess, restricted, useTrusted } from './host-access.mjs';
 import { eligibleIds, queueControl } from './queue-control.mjs';
@@ -164,11 +164,11 @@ export async function maintain(load, current, signal, dir, subagent) {
           if (!globalAccess(db,owner)) throw Error();
         },deliver,{eligibleIds,runCard:(card,check)=>runCard(db,config,owner,card,check),runtime:current(),allowWork:policy.work,allowPlan:policy.plan,channel:match[1]});
       }
-      if (deliver && globalAccess(db,owner)) await resumeGoals(db,owner,project=>{
+      if ((deliver || policy.plan) && globalAccess(db,owner)) await resumeGoals(db,owner,project=>{
         guard(project);
         if (!globalAccess(db,owner)) throw Error();
         return !project || config.reviewedProjects.has(project);
-      },deliver,signal,{subagent});
+      },deliver,signal,{subagent,config,allowPlan:policy.plan});
     }
   } finally { db.close(); }
 }
@@ -251,31 +251,53 @@ function recoveryDecision(text,verdict,facts) {
   if (!decision.approve) return decision;
   const pending=facts.items.filter(i=>i.item!==facts.review && i.outcome==='pending');
   if (!Array.isArray(proof) || proof.length!==pending.length) throw Error();
-  const evidence=new Map();
+  const evidence=new Map(), proofJobs=new Map(), proofReceipts=new Map();
   const used=new Set(facts.items.filter(i=>i.outcome==='done').map(i=>normalized(i.evidence??'')));
   for (const entry of proof) {
     if (!Array.isArray(entry) || entry.length!==3) throw Error();
     const [item,source,quote]=entry;
-    const record=[...facts.jobs,...facts.steps].find(r=>r.sourceId===source);
-    if (!record || !pending.some(i=>i.item===item) || evidence.has(item) ||
+    const record=[...facts.jobs,...facts.steps,...facts.testReceipts].find(r=>r.sourceId===source);
+    if (!record || !['reviewed','review','inspected','merged','completed','done'].includes(record.state) || !pending.some(i=>i.item===item) || evidence.has(item) ||
         typeof quote!=='string' || quote.length>300 || quote.trim().length<4 || !substantive(quote) || used.has(normalized(quote)) ||
-        ![record.result, ...(['reviewed','merged'].includes(record.state)?[record.task]:[])]
+        ![record.result, ...(['reviewed','review','merged'].includes(record.state)?[record.task]:[])]
           .some(value=>typeof value==='string' && normalized(value).includes(normalized(quote)))) throw Error();
     used.add(normalized(quote));
     evidence.set(item,source+' · '+record.state+' · '+quote);
+    if (record.ref) proofJobs.set(item,record.ref);
+    if (record.operation) proofReceipts.set(item,record.operation);
   }
-  return {...decision,evidence};
+  return {...decision,evidence,proofJobs,proofReceipts};
 }
 
-// Background verification gets only recorded facts, never the owner's shell or a new launch.
-export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subscriptionStatus,subagent}={}) {
-  if (!deliver || !db.prepare("SELECT 1 FROM sqlite_master WHERE name='assignment_runs'").get()) return;
-  db.prepare("UPDATE assignment_runs SET state='uncertain' WHERE state='sending' AND gateway<>?").run(gateway);
+// Called only after committing the dispatch claim. Neither a timeout nor a
+// crash is proof that Telegram rejected the send.
+async function sendClaim(db,guard,deliver,signal,{id,key,text}) {
+  try {
+    if (guard()===false || signal.aborted || stopped(db)) throw Error();
+    const receipt=await deliver(text);
+    if (typeof receipt!=='string' || !receipt) throw Error();
+    db.prepare("UPDATE assignment_runs SET state='sent',receipt=?,due=0 WHERE assignment=? AND binding=? AND state='sending'").run(receipt,id,key);
+  } catch {
+    db.prepare("UPDATE assignment_runs SET state='uncertain' WHERE assignment=? AND binding=? AND state='sending'").run(id,key);
+  }
+}
+
+export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subscriptionStatus,subagent,config,allowPlan=false}={}) {
+  if ((!deliver && !allowPlan) || !db.prepare("SELECT 1 FROM sqlite_master WHERE name='assignment_runs'").get()) return;
+  if (signal.aborted || stopped(db)) return;
+  db.prepare("UPDATE assignment_runs SET state='uncertain' WHERE state='sending' AND (gateway<>? OR (due>0 AND due<=?))").run(gateway,Date.now());
+  // No dispatch receipt after settlement in a still-live process is ambiguous.
+  if (db.prepare("SELECT 1 FROM pragma_table_info('assignment_runs') WHERE name='direct_ready'").get())
+    db.prepare(`UPDATE assignment_runs SET state='uncertain',direct_ready=NULL,due=0
+      WHERE direct_ready=1 AND due>0 AND due<=? AND gateway=? AND receipt IS NULL`).run(Date.now(),gateway);
+  const pending=deliver && guard()!==false && claimUnsent(db,owner);
+  if (pending) return sendClaim(db,guard,deliver,signal,pending);
   const rows=db.prepare(`SELECT r.* FROM assignment_runs r JOIN assignment_progress a
     ON a.id=r.assignment AND a.binding=r.binding WHERE a.owner=? AND a.state='open'
     AND ((r.state='active' AND r.gateway<>?) OR (r.state IN ('waiting','checking') AND r.due<=?))
     ORDER BY r.due,a.created`).all(owner,gateway,Date.now());
   for (const row of rows) {
+    if ((!deliver && !row.inspection) || (row.state==='active' && ownsRun(row.gateway))) continue;
     const {assignment:id,binding:key}=row;
     const readFacts=()=>{
       if (signal.aborted || stopped(db)) return;
@@ -301,7 +323,7 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subs
       steps.forEach((step,i)=>step.sourceId='step:'+(i+1));
       const review=db.prepare('SELECT item FROM assignment_goal_reviews WHERE assignment=?').get(id)?.item;
       const waits=db.prepare('SELECT ref FROM assignment_waits WHERE assignment=? ORDER BY ref').all(id).map(w=>w.ref);
-      return {goal:a.goal,items:a.items,review,jobs,steps,commands:a.commands,uncertain:a.uncertain,endReturnedWait:waits.includes(''),waitRefs:waits.filter(Boolean)};
+      return {goal:a.goal,items:a.items,review,jobs,steps,testReceipts:a.testReceipts??[],commands:a.commands,uncertain:a.uncertain,endReturnedWait:waits.includes(''),waitRefs:waits.filter(Boolean)};
     };
     const snapshot=()=>{
       try { return readFacts(); }
@@ -315,10 +337,22 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subs
     const input=JSON.stringify(facts);
     const unknown=facts?.commands.find(c=>c.exitCode===null);
     const checkGit=facts?.jobs.find(j=>j.state==='verify');
-    const problem=checkGit ? 'необходимо сверить Git для '+checkGit.ref+'. Запись не повторялась'
+    let problem=checkGit ? 'необходимо сверить Git для '+checkGit.ref+'. Запись не повторялась'
       : unknown ? 'неизвестен исход команды '+unknown.id+'. Повторный запуск исключён'
       : !facts ? 'повреждена запись плана' : input.length>40000 ? 'объём записей превышает 40 000 символов'
       : sensitive.test(input) ? 'в записях возможны секретные данные' : null;
+    const pendingItems=facts?.items.filter(i=>i.outcome==='pending' && i.item!==facts.review);
+    if (!problem && row.inspection && pendingItems?.length && !facts.uncertain && !facts.steps.length &&
+        !facts.items.some(i=>i.outcome==='blocked') && !facts.jobs.length) {
+      try {
+        const queued=resumeInspection(db,config,owner,row,guard,facts.goal,pendingItems,allowPlan);
+        if (queued.deferred) continue;
+        problem=queued.reason;
+      } catch {
+        problem='изменились или недоступны файлы сохранённой версии. Повторный запуск исключён';
+      }
+    }
+    if (!deliver) continue;
     const claim=db.prepare(`UPDATE assignment_runs SET state='checking',gateway=?,due=?,attempts=attempts+1,delay_reason=NULL
       WHERE assignment=? AND binding=? AND state=? AND due=? AND attempts=?
       AND EXISTS(SELECT 1 FROM assignment_progress WHERE id=? AND binding=? AND state='open')`);
@@ -357,11 +391,11 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subs
         'При одобрении Atlas сам завершит сверку и отправит reason владельцу. Включи все запрошенные выводы и метки. '+
         'В commands указан только код выхода, он сам по себе не доказывает результат. Конкретный результат чтения, команды или теста в evidence — уже выполненная проверка исполнителя. '+
         'Не требуй повторного чтения или доступа для себя. Не выдавай её за собственное наблюдение. '+
-        'Обещание, имя файла, черновик или голый статус недостаточны. Для pending требуется подтверждение в jobs или steps. reviewed — локальный кандидат без слияния и публикации. В ответе владельцу опусти служебные поля и статусы сверки. '+
+        'Обещание, имя файла, черновик или голый статус недостаточны. Для pending требуется подтверждение в jobs, steps или testReceipts. Для теста используй только успешный testReceipts (state=completed) нужного проекта и набора либо связанный проверенный кандидат. Не выдавай тест за проверку другого требования. inspected означает результат чтения и анализа на сохранённой ревизии без правок. reviewed — локальный кандидат без слияния и публикации. В ответе владельцу опусти служебные поля и статусы сверки. '+
         'Верни только JSON {"approve":true,"reason":"итог с конкретными доказательствами до 400 символов"} при полном выполнении. '+
         'Если есть pending, при approve=true добавь поле proof с массивом троек [номер пункта, sourceId, точная цитата результата от 4 до 300 символов] для каждого pending. '+
         (row.attempts ? 'Проверь формат proof и sourceId. Скопируй текст из записи буквально, без пересказа. ' : '')+
-        'Не повторяй одно доказательство для разных пунктов. Для reviewed или merged допустима точная цитата из task лишь для фактически реализованного изменения. Не подставляй цель вместо результата. Если подтверждения нет, отклони. '+
+        'Не повторяй одно доказательство для разных пунктов. Для review, reviewed или merged допустима точная цитата из task лишь для фактически реализованного изменения. Не подставляй цель вместо результата. Если подтверждения нет, отклони. '+
         'Иначе approve=false. Если нужен выбор владельца или его доступ, задай один точный вопрос. Если после обрыва неизвестен исход действия, только назови это действие и причину остановки без вопроса. Никогда не проси продолжить, найти доказательства или проверить работу агента.\n'+
         JSON.stringify({...records,items:items.filter(i=>i.item!==review || i.outcome!=='pending')});
       const timeout=AbortSignal.any([signal,AbortSignal.timeout(120000)]);
@@ -386,10 +420,8 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subs
       if (!substantive(decision.reason) || (decision.reason.includes('?') && (decision.approve || !ownerQuestion(decision.reason)))) throw Error();
       if (!decision.approve && /продолж(ать|ить|аем)|continue\s*\?|(?:где|предоставьте|можете).*?(?:подтверждени|доказательств)/i.test(decision.reason)) throw Error();
     } catch { retry(); return; }
-    const verified=!problem && !facts.uncertain && facts.steps.every(s=>['reviewed','inspected'].includes(s.state)) &&
-      facts.jobs.every(j=>j.resolvedBy || ['done','merged','completed','review'].includes(j.state) ||
-        (['applied','interrupted','failed'].includes(j.state) && !unresolved(j,facts.items,facts.review))) &&
-      (facts.steps.length || facts.jobs.length || (facts.items.length && facts.items.every(i=>i.item===facts.review || i.outcome==='done')));
+    const verified=!problem && !completionAssurance(db,owner,id,{...facts,plans:[]},facts.review,decision?.proofJobs,config,decision?.proofReceipts) && !facts.uncertain &&
+      (facts.steps.length || facts.jobs.length || decision?.proofReceipts?.size || (facts.items.length && facts.items.every(i=>i.item===facts.review || i.outcome==='done')));
     const done=decision?.approve && verified && !facts.items.some(i=>i.outcome==='blocked');
     if (decision.approve && !done) { retry(); return; }
     // Recheck a rejection against successful records once, without repeating the work.
@@ -404,28 +436,21 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subs
       if (done) {
         for (const item of items) if (item.outcome==='pending')
           checklist(db,owner,key,{item:item.item,outcome:'done',
-            evidence:item.item===facts.review || !facts.items.length ? reason : decision.evidence.get(item.item)});
-        const next=finishGoal(db,owner,key);
+            evidence:item.item===facts.review || !facts.items.length ? reason : decision.evidence.get(item.item),
+            ...(decision.proofReceipts?.has(item.item)?{testReceipt:decision.proofReceipts.get(item.item)}:{}),
+            ...(decision.proofJobs?.has(item.item) && successfulTestJob(db,owner,id,decision.proofJobs.get(item.item)) ? {testJob:decision.proofJobs.get(item.item)} : {})});
+        const next=finishGoal(db,owner,key,undefined,false,undefined,config);
         if (next.next==='continue' && next.item.item===db.prepare('SELECT item FROM assignment_goal_reviews WHERE assignment=?').get(id)?.item) checklist(db,owner,key,{item:next.item.item,outcome:'done',evidence:reason});
-        if (!next.closed && !finishGoal(db,owner,key).closed) throw Error();
+        if (!next.closed && !finishGoal(db,owner,key,undefined,false,undefined,config).closed) throw Error();
       } else {
         const item=items.find(i=>i.outcome!=='done');
         if (item && reason.trim().endsWith('?')) checklist(db,owner,key,{item:item.item,outcome:'blocked',evidence:'Пробовал: сверить результаты; Нужен владелец: '+reason});
         db.prepare("UPDATE assignment_progress SET binding=NULL WHERE id=? AND binding=?").run(id,key);
       }
-      db.prepare("UPDATE assignment_runs SET state='sending',answer=? WHERE assignment=? AND binding=?").run(reason,id,key);
+      db.prepare("UPDATE assignment_runs SET state='sending',answer=?,due=? WHERE assignment=? AND binding=?").run(reason,Date.now()+180000,id,key);
       pendingDelivery(db,key,'Атлас · '+id+'\n'+reason);
       db.exec('COMMIT');
     } catch (e) { db.exec('ROLLBACK'); retry(); throw e; }
-    // Never replay an ambiguous delivery, including a process loss after sending.
-    try {
-      if (guard()===false || signal.aborted) throw Error();
-      const receipt=await deliver('Атлас · '+id+'\n'+reason);
-      if (typeof receipt!=='string' || !receipt) throw Error();
-      db.prepare("UPDATE assignment_runs SET state='sent',receipt=? WHERE assignment=? AND binding=? AND state='sending'").run(receipt,id,key);
-    } catch {
-      db.prepare("UPDATE assignment_runs SET state='uncertain' WHERE assignment=? AND binding=? AND state='sending'").run(id,key);
-    }
-    return;
+    return sendClaim(db,guard,deliver,signal,{id,key,text:'Атлас · '+id+'\n'+reason});
   }
 }

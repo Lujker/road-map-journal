@@ -1,0 +1,287 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { openJobs } from './jobs.mjs';
+import { localSchema } from './local-run.mjs';
+import { beginProgress, checklist, finishGoal, linkLocalPlan, recoveryStatus } from './assignment.mjs';
+import { resumeGoals } from './autonomy.mjs';
+import { nonEmptyTestRun } from './host-terminal.mjs';
+import { grantPilot, pilotAction, testCommand, priorCommand } from './host-access.mjs';
+
+function setup(t,goal='Исправить импорт и пройти интеграционные тесты') {
+  const dir=mkdtempSync(join(tmpdir(),'assurance-')), db=openJobs(dir), owner='owner', key=JSON.stringify([owner,'session','run']);
+  t.after(()=>{db.close();rmSync(dir,{recursive:true,force:true});});
+  const id=beginProgress(db,owner,key,goal,undefined,true);
+  return {db,owner,key,id};
+}
+function review(db,owner,key) {
+  const pending=finishGoal(db,owner,key);
+  assert.equal(pending.next,'continue');
+  checklist(db,owner,key,{item:pending.item.item,outcome:'done',evidence:'Результат цели сопоставлен с записями'});
+}
+function receipt(db,id,key,ref,exit) {
+  db.prepare('INSERT INTO assignment_commands VALUES(?,?,?,?,?,?)').run(ref,id,key,ref,'hash-'+ref,exit);
+  db.prepare("INSERT INTO assignment_test_receipts(id,assignment,kind,passed) VALUES(?,?,'hostExec',?)").run(ref,id,Number(exit===0));
+}
+function job(db,id,ref,state='review',task='Исправить импорт',files=['one.mjs'],tests=['one.test.mjs']) {
+  const edit=JSON.stringify({tests,tree:'tree',verdict:'Проверено',answer:'patch'});
+  db.prepare('INSERT INTO jobs(id,ref,owner,project,state,task,files,edit,result) VALUES(?,?,?,?,?,?,?,?,?)')
+    .run(ref,ref,'owner','demo',state,task,JSON.stringify(files),edit,'Проверки прошли · '+tests.join(', '));
+  db.prepare('INSERT INTO assignment_jobs VALUES(?,?,?,?)').run(id,ref,ref,'demo');
+}
+test('mandatory test refuses missing, failed, unknown and foreign receipts, accepts later success',t=>{
+  const {db,owner,key,id}=setup(t);
+  checklist(db,owner,key,{criteria:['Интеграционные тесты прошли']});
+  receipt(db,id,key,'failed',1); receipt(db,id,key,'unknown',null);
+  const other=beginProgress(db,'other','other','other goal'); receipt(db,other,'other','foreign',0);
+  for (const testReceipt of ['failed','unknown','foreign','absent'])
+    assert.throws(()=>checklist(db,owner,key,{item:1,outcome:'done',evidence:'Проверка выполнена',testReceipt}));
+  db.prepare('DELETE FROM assignment_commands WHERE id=?').run('unknown');
+  checklist(db,owner,key,{item:1,outcome:'done',evidence:'Тесты ещё не запускались'});
+  assert.equal(finishGoal(db,owner,key).closed,false);
+  receipt(db,id,key,'passed',0);
+  checklist(db,owner,key,{item:1,outcome:'done',evidence:'Интеграционные тесты пройдены',testReceipt:'passed'});
+  review(db,owner,key);
+  assert.equal(finishGoal(db,owner,key).closed,true);
+});
+test('explicit goal survives a shortened criterion; informational goal stays usable',t=>{
+  const a=setup(t,'Запусти тесты импорта');
+  checklist(a.db,a.owner,a.key,{criteria:['Импорт готов'],item:1,outcome:'done',evidence:'Изменён обработчик импорта'});
+  assert.equal(finishGoal(a.db,a.owner,a.key).next,'continue');
+  const c=setup(t,'Исправить импорт');
+  checklist(c.db,c.owner,c.key,{criteria:['Интеграционные тесты прошли'],item:1,outcome:'done',evidence:'Тесты ещё не запускались'});
+  assert.equal(finishGoal(c.db,c.owner,c.key).next,'continue');
+  const b=setup(t,'Опиши существующие тесты импорта');
+  checklist(b.db,b.owner,b.key,{criteria:['Описание тестов'],item:1,outcome:'done',evidence:'Найдено три файла тестов'});
+  review(b.db,b.owner,b.key);
+  assert.equal(finishGoal(b.db,b.owner,b.key).closed,true);
+});
+test('a linked reviewed candidate can certify its tests, an unrelated job cannot',t=>{
+  const {db,owner,key,id}=setup(t);
+  checklist(db,owner,key,{criteria:['Интеграционные тесты прошли']});
+  job(db,id,'candidate');
+  assert.throws(()=>checklist(db,owner,key,{item:1,outcome:'done',evidence:'Кандидат проверен',testJob:'other'}));
+  checklist(db,owner,key,{item:1,outcome:'done',evidence:'Кандидат проверен',testJob:'candidate'});
+  review(db,owner,key);
+  assert.equal(finishGoal(db,owner,key).closed,true);
+});
+test('a blocked plan cannot close from self-attestation and a matching checked job repairs it',t=>{
+  const {db,owner,key,id}=setup(t,'Исправить модуль');
+  localSchema(db);
+  db.prepare("INSERT INTO local_plans VALUES('plan',?,'goal','demo','revision',0)").run(owner);
+  const task='Исправить модуль',files=['one.mjs'],tests=['one.test.mjs'];
+  db.prepare("INSERT INTO local_work(id,owner,scope,args,phase,reason) VALUES('work',?,'scope',?,'done','blocked')").run(owner,JSON.stringify({task,files,tests}));
+  db.exec("INSERT INTO local_steps VALUES('plan',1,'work','[]')");
+  linkLocalPlan(db,owner,key,'plan');
+  checklist(db,owner,key,{criteria:['Модуль исправлен'],item:1,outcome:'done',evidence:'Предварительная проверка выполнена'});
+  const blocked=finishGoal(db,owner,key);
+  assert.equal(blocked.next,'inspect');
+  assert.equal(blocked.repair.task,task);
+  assert.deepEqual(blocked.repair.tests,tests);
+  job(db,id,'repair','review',task,files,tests);
+  review(db,owner,key);
+  assert.equal(finishGoal(db,owner,key).closed,true);
+});
+test('background positive verdict cannot certify an unrun required test',async t=>{
+  const {db,owner,key}=setup(t);
+  checklist(db,owner,key,{criteria:['Интеграционные тесты прошли'],item:1,outcome:'done',evidence:'Тесты ещё не запускались'});
+  db.exec("UPDATE assignment_runs SET gateway='previous'");
+  let sent=0;
+  await resumeGoals(db,owner,()=>{},async()=>{sent++;return 'telegram:1';},new AbortController().signal,{
+    budget:async()=>({ready:true}),ask:async()=>({state:'completed',text:JSON.stringify({approve:true,reason:'Интеграционные тесты проверены'})})});
+  assert.equal(sent,0);
+  assert.notEqual(recoveryStatus(db,owner)[0].resultStatus,'verified');
+});
+
+test('plain commands are not test receipts; simple test runners are recognized',()=>{
+  for (const command of ['echo ok','node --test x.test.mjs && echo ok','pytest; echo ok','node --test','node --test secrets.txt'])
+    assert.equal(testCommand(command),false,command);
+  for (const command of ['node --test example.test.mjs','pytest test_demo.py','python3 -m pytest test_demo.py','cargo test','go test ./...'])
+    assert.equal(testCommand(command),true,command);
+});
+test('hostTests records project, exact test input, revision and actual outcome', {skip:process.platform!=='linux'||process.getuid()===0}, async t=>{
+  const {db,owner,key,id}=setup(t,'Запусти тесты');
+  const root=mkdtempSync(join(tmpdir(),'assurance-repo-'));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const git=(...args)=>execFileSync('/usr/bin/git',args,{cwd:root,env:{PATH:'/usr/bin:/bin',HOME:root,GIT_CONFIG_NOSYSTEM:'1'}}).toString().trim();
+  git('init','-q','--template=');
+  writeFileSync(join(root,'one.test.mjs'),"import test from 'node:test'; test('fail',()=>{throw Error('failed')});");
+  git('add','.'); git('-c','user.name=Test','-c','user.email=test@example.org','commit','-qm','fixture');
+  const settings={root,allowDevelop:true,allowEdits:true};
+  grantPilot(db,owner,2,{project:'demo',settings});
+  const run=()=>pilotAction(db,owner,'hostTests',()=>{},undefined,{project:'demo',settings,tests:['one.test.mjs'],progressKey:key});
+  const failed=await run();
+  assert.equal(failed.passed,false);
+  assert.equal(db.prepare('SELECT passed FROM assignment_test_receipts WHERE id=?').get(failed.operation).passed,0);
+  checklist(db,owner,key,{criteria:['Тесты должны пройти']});
+  assert.throws(()=>checklist(db,owner,key,{item:1,outcome:'done',evidence:'Тест прошёл',testReceipt:failed.operation}));
+  writeFileSync(join(root,'one.test.mjs'),"import test from 'node:test'; test('ok',()=>{});");
+  git('add','.'); git('-c','user.name=Test','-c','user.email=test@example.org','commit','-qm','fix');
+  const result=await run();
+  assert.equal(result.passed,true); assert.ok(result.operation);
+  const row=db.prepare('SELECT * FROM assignment_test_receipts WHERE id=?').get(result.operation);
+  assert.equal(row.assignment,id); assert.equal(row.project,'demo'); assert.equal(row.inputs,JSON.stringify(['one.test.mjs']));
+  assert.equal(row.revision,git('rev-parse','HEAD')); assert.equal(row.passed,1);
+  checklist(db,owner,key,{item:1,outcome:'done',evidence:'Тест прошёл',testReceipt:result.operation});
+  review(db,owner,key);
+  assert.equal(finishGoal(db,owner,key).closed,true);
+});
+
+test('background recovery can certify a specifically linked checked test job',async t=>{
+  const {db,owner,key,id}=setup(t);
+  checklist(db,owner,key,{criteria:['Интеграционные тесты прошли']});
+  job(db,id,'candidate');
+  db.exec("UPDATE assignment_runs SET gateway='previous'");
+  let sent=0;
+  const ask=async()=>({state:'completed',text:JSON.stringify({approve:true,reason:'Интеграционный тест прошёл',
+    proof:[[1,'job:candidate','Проверки прошли · one.test.mjs']]})});
+  await resumeGoals(db,owner,()=>{},async()=>{sent++;return 'telegram:1';},new AbortController().signal,{ask,budget:async()=>({ready:true})});
+  assert.equal(sent,1);
+  assert.equal(recoveryStatus(db,owner)[0].resultStatus,'verified');
+});
+
+test('a later failed run invalidates the previously linked successful execution',t=>{
+  for (const kind of ['hostTests','hostExec']) {
+    const {db,key,id,owner}=setup(t,'Прогони тесты, но не публикуй');
+    const add=(name,ok)=>{
+      if (kind==='hostTests')
+        db.prepare("INSERT INTO assignment_test_receipts VALUES(?,?,'hostTests','demo',?,'revision',?)").run(name,id,JSON.stringify(['one.test.mjs']),Number(ok));
+      else {
+        receipt(db,id,key,name,ok?0:1);
+        db.prepare("UPDATE assignment_commands SET fingerprint='same' WHERE id=?").run(name);
+      }
+    };
+    add('a',true);
+    checklist(db,owner,key,{criteria:['Исправить импорт'],item:1,outcome:'done',evidence:'Проверено исправление',testReceipt:'a'});
+    review(db,owner,key);
+    add('b',false);
+    assert.equal(finishGoal(db,owner,key).item.item,1);
+    add('c',true);
+    assert.throws(()=>checklist(db,owner,key,{item:1,outcome:'done',evidence:'Повторно проверен импорт',testReceipt:'a'}));
+    checklist(db,owner,key,{item:1,outcome:'done',evidence:'Повторно проверен импорт',testReceipt:'c'});
+    review(db,owner,key);
+    assert.equal(finishGoal(db,owner,key).closed,true);
+  }
+});
+test('test requirements in the owner goal survive paraphrase and negative instructions',t=>{
+  for (const [goal,needed] of [['Прогони тесты',true],['Выполни тесты',true],['Запусти тесты',true],
+    ['Тесты прошли',true],['Прогнать тесты',true],['Не запускай тесты',false],['Проанализируй тесты без запуска',false],
+    ['Исправь импорт и проверь интеграционные тесты',true],['Проверь тесты без запуска',false],
+    ['Расскажи как запустить тесты',false],['Проверь статус тестов',false],['Как прошли тесты?',false],
+    ['Do not run tests',false],['Без запуска приложения, но прогони тесты',true],['Run the tests',true]]) {
+    const {db,key,owner}=setup(t,goal);
+    checklist(db,owner,key,{criteria:['Работа'],item:1,outcome:'done',evidence:'Было две ошибки, исправлены обе'});
+    assert.equal(finishGoal(db,owner,key).item.item,needed?1:2,goal);
+  }
+});
+test('test scope pins a project and suite, and HEAD changes invalidate a previously green result',t=>{
+  const {db,key,owner,id}=setup(t,'Запусти тесты импорта');
+  const root=mkdtempSync(join(tmpdir(),'atlas-proof-'));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const git=(...args)=>execFileSync('git',args,{cwd:root}).toString().trim();
+  const commit=message=>git('-c','user.name=Test','-c','user.email=test@example.org','commit','-qm',message);
+  git('init','-q','-b','main');
+  for (const name of ['a','b']) writeFileSync(join(root,name+'.test.mjs'),'// '+name);
+  git('add','.');commit('test fixture');
+  const config={projects:{demo:{root}}};
+  const pass=(op,p,file)=>db.prepare("INSERT INTO assignment_test_receipts VALUES(?,?,'hostTests',?,?,?,1)")
+    .run(op,id,p,JSON.stringify([file]),git('rev-parse','HEAD'));
+  checklist(db,owner,key,{criteria:['Запусти b.test.mjs'],item:1,outcome:'pending',project:'demo',tests:['b.test.mjs'],testRequired:true});
+  pass('one','demo','a.test.mjs');pass('other','foreign','b.test.mjs');pass('same','demo','b.test.mjs');
+  const mark=testReceipt=>checklist(db,owner,key,{item:1,outcome:'done',evidence:'Тесты импорта прошли',testReceipt});
+  for (const invalid of ['one','other']) assert.throws(()=>mark(invalid));
+  assert.throws(()=>checklist(db,owner,key,{item:1,outcome:'pending',testRequired:true,project:'demo',tests:['a.test.mjs']}));
+  mark('same');
+  review(db,owner,key);
+  writeFileSync(join(root,'b.test.mjs'),'// new test');git('add','.');commit('second');
+  const end=()=>finishGoal(db,owner,key,undefined,false,undefined,config);
+  assert.equal(end().item.item,1);
+  pass('fresh','demo','b.test.mjs');mark('fresh');
+  assert.equal(end().item.item,2);
+  review(db,owner,key);
+  assert.equal(end().closed,true);
+});
+
+test('common direct invocations record actual test counts and never certify empty runners',()=>{
+  for (const command of ['node --test --test-concurrency=2 one.test.mjs',
+    'roadctl lock --board /tmp/board --wait 120s -- env -i HOME=/tmp/user PATH=/usr/bin LANG=C.UTF-8 node --test --test-reporter=tap --test-concurrency=2 a.test.mjs b.test.mjs',
+    'pytest -q test_job.py','go test -v ./...']) assert.ok(testCommand(command),command);
+  for (const command of ['node --test --test-only a.test.mjs','env -i HOME=/tmp echo node --test a.test.mjs','node --test bad_file.py','pytest -k nothing test_job.py'])
+    assert.equal(testCommand(command),false);
+  for (const [runner,no,yes] of [['node','# pass 0\n# fail 0','# pass 2\n# fail 0'],['pytest','no tests ran','3 passed in 1.5s'],
+    ['cargo','test result: ok. 0 passed; 0 failed;','test result: ok. 1 passed; 0 failed;'],
+    ['go','? demo [no test files]','--- PASS: TestCase (0.0s)\nok demo 0.1s']]) {
+    assert.equal(nonEmptyTestRun(runner,no),false);assert.equal(nonEmptyTestRun(runner,yes),true);
+  }
+});
+test('a completed test can be intentionally rerun after reattachment while an unresolved operation stays locked',t=>{
+  const {db,key,id}=setup(t);
+  receipt(db,id,key,'old',1);
+  const prior=(repeat,runner=true)=>priorCommand(db,id,'fresh','run','hash-old',repeat,runner);
+  assert.equal(prior().id,'old');
+  assert.throws(()=>prior('missing'));
+  assert.throws(()=>prior('old',false));
+  assert.equal(prior('old'),undefined);
+  db.exec("UPDATE assignment_commands SET exit_code=NULL");
+  assert.equal(prior().exitCode,null);
+  assert.throws(()=>prior('old'));
+});
+test('a process loss after a checked run recovers the exact pending test from its receipt',async t=>{
+  for (const [suite,expected] of [['one.test.mjs',true],['another.test.mjs',false]]) {
+    const {db,key,owner,id}=setup(t,'Запусти тесты импорта');
+    checklist(db,owner,key,{criteria:['Проверить импорт'],item:1,outcome:'pending',project:'demo',tests:['one.test.mjs'],testRequired:true});
+    db.prepare("INSERT INTO assignment_test_receipts VALUES('green',?,'hostTests','demo',?,'revision',1)").run(id,JSON.stringify([suite]));
+    db.exec("UPDATE assignment_runs SET gateway='previous'");
+    let checks=0,sent=0;
+    const ask=async (_,prompt)=>{
+      checks++;
+      const facts=JSON.parse(prompt.split('\n').at(-1));
+      const [row]=facts.testReceipts;
+      assert.equal(row.operation,'green');
+      assert.deepEqual(facts.items[0].tests,['one.test.mjs']);
+      return {state:'completed',text:JSON.stringify({approve:true,reason:'Проверка импорта пройдена',
+        proof:[[1,row.sourceId,row.result]]})};
+    };
+    await resumeGoals(db,owner,()=>true,async()=>{sent++;return 'telegram:7'},new AbortController().signal,
+      {ask,budget:async()=>({ready:true})});
+    assert.equal(checks,1);
+    assert.equal(sent,Number(expected));
+    assert.equal(recoveryStatus(db,owner)[0].resultStatus==='verified',expected);
+    assert.equal(db.prepare('SELECT receipt FROM assignment_test_proofs WHERE item=1').get().receipt,expected?'green':null);
+  }
+});
+test('explicit filenames survive shortened criteria and may have separate verified receipts',t=>{
+  const {db,key,owner,id}=setup(t,'Запусти ./src/CSV.test.mjs и src/b.test.mjs. Не запускай legacy.test.mjs');
+  const add=(op,file)=>db.prepare("INSERT INTO assignment_test_receipts VALUES(?,?,'hostTests','demo',?,'head',1)")
+    .run(op,id,JSON.stringify([file]));
+  checklist(db,owner,key,{criteria:['Проверка импорта'],item:1,outcome:'done',evidence:'Импорт обработан'});
+  assert.equal(finishGoal(db,owner,key).item.item,1);
+  add('first','src/CSV.test.mjs');
+  checklist(db,owner,key,{item:1,outcome:'done',evidence:'Импорт проверен',testReceipt:'first'});
+  assert.deepEqual(finishGoal(db,owner,key).scope.tests,['src/b.test.mjs']);
+  add('second','src/b.test.mjs');
+  checklist(db,owner,key,{criteria:['Проверить второй импорт'],item:2,outcome:'done',evidence:'Второй импорт также проверен',testReceipt:'second'});
+  review(db,owner,key);
+  assert.equal(finishGoal(db,owner,key).closed,true);
+});
+
+test('a later red subset invalidates the combined green receipt in this project only',t=>{
+  const {db,key,owner,id}=setup(t,'Запусти тесты');
+  const add=(op,project,files,passed)=>db.prepare("INSERT INTO assignment_test_receipts VALUES(?,?,'hostTests',?,?,'head',?)")
+    .run(op,id,project,JSON.stringify(files),passed);
+  const a='one.test.mjs', b='two.test.mjs';
+  add('first','demo',[a,b],1);
+  add('foreign','other',[a],0);
+  add('irrelevant','demo',['another.test.mjs'],0);
+  checklist(db,owner,key,{criteria:['Проверить импорт'],item:1,outcome:'done',evidence:'Оба теста прошли',testReceipt:'first'});
+  review(db,owner,key);
+  add('failed','demo',[b],0);
+  assert.equal(finishGoal(db,owner,key).item.item,1);
+  add('fresh','demo',[b,a],1);
+  checklist(db,owner,key,{item:1,outcome:'done',evidence:'Оба теста перепроверены',testReceipt:'fresh'});
+  review(db,owner,key);
+  assert.equal(finishGoal(db,owner,key).closed,true);
+});

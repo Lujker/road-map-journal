@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { watchGateway } from './host-adapters.mjs';
@@ -604,4 +605,150 @@ test('deferred managed initiative can be selected again only before dispatch',as
   assert.equal(starts,1);
   assert.equal(db.prepare('SELECT state FROM atlas_batches').get().state,'verify');
   assert.equal(db.prepare('SELECT count(*) n FROM idle_pairs').get().n,1);
+});
+
+test('selected card beyond the snapshot page is checked with the installed CLI views', async t=>{
+  const f=fixture(t), agent='worker@test';
+  const c={...f.config,executors:{codex:agent},projects:{demo:{root:f.config.workspace}}};
+  const selected={project:'demo',card:'C11',projects:[{project:'demo',card:'C11',agent,eligible:true}]};
+  const row={id:'C11',title:'API work',status:'ready',blocked:null};
+  let claim=false, change=false;
+  const run=async(_config,_project,args)=>{
+    if (args[0]==='next') return JSON.stringify([{project:'demo',available:[row]}]);
+    if (args[0]==='show') return JSON.stringify({header:{id:'C11',title:row.title,...(claim?{claim:'someone'}:{})}});
+    return JSON.stringify({project:'demo',selection:change?{...selected,card:'C10'}:selected,next:[]});
+  };
+  assert.deepEqual(await initiativeCard(c,run),{project:'demo',id:'C11',title:'API work',agent});
+  claim=true;
+  assert.equal(await initiativeCard(c,run),null);
+  claim=false; row.blocked='waiting';
+  assert.equal(await initiativeCard(c,run),null);
+  row.blocked=null; change=true;
+  assert.equal(await initiativeCard(c,run),null);
+});
+
+test('a card without a path match does not spend a model run on unrelated files',async t=>{
+  const f=fixture(t), selection={project:'atlas',id:'C11',title:'Unrelated subsystem'};
+  const tick=()=>localTick(f.db,f.config,'owner',()=>{},null,{allowWork:true,memory:2**31,selectCard:async()=>selection});
+  await tick(); f.advance(); await tick();
+  assert.equal(f.rows().length,0);
+  assert.equal(f.db.prepare('SELECT count(*) n FROM jobs').get().n,0);
+});
+
+test('SKIP is retained for status without a notification',async t=>{
+  const f=fixture(t), row=await analysisReady(f);
+  complete(f,row);
+  f.db.prepare("UPDATE jobs SET result='SKIP'").run();
+  f.db.prepare("UPDATE local_work SET phase='done' WHERE id=?").run(row.id);
+  const ids=collectIdle(f.db,f.config,'owner',()=>{},()=>row.scope);
+  let sends=0;
+  await notifyIdleResults(f.db,f.config,'owner',ids,()=>{},()=>row.scope,'telegram',async()=>{sends++;return 'receipt';});
+  assert.equal(sends,0);
+  assert.equal(f.db.prepare('SELECT kind FROM idle_history WHERE id=?').get(row.id).kind,'SKIP');
+});
+
+test('idle preflight refusals have bounded delayed retries without a launch',async t=>{
+  const f=fixture(t), row=await analysisReady(f);
+  let probes=0,starts=0;
+  const tick=()=>localTick(f.db,f.config,'owner',()=>{},null,{allowWork:true,memory:2**31,
+    probe:async()=>{probes++;return {ready:false,reason:'busy'};},manage:async()=>{starts++;}});
+  for(let i=0;i<6;i++) {
+    await tick();
+    for(let n=0;n<49;n++) f.advance();
+  }
+  assert.equal(probes,6);
+  assert.equal(starts,0);
+  const delayed=f.rows().find(r=>r.id===row.id);
+  assert.equal(delayed.phase,'ready');
+  assert.equal(delayed.tries,6);
+  assert.ok(delayed.next>Date.now()+5*86400000);
+  await tick();
+  assert.equal(probes,6);
+  for(let n=0;n<7*48;n++) f.advance();
+  f.control({action:'localResume'});
+  await tick();
+  assert.equal(probes,7);
+});
+
+test('real roadctl selects an eligible eleventh card outside snapshot.next', async t=>{
+  const f=fixture(t), home=f.config.workspace, ws=join(home,'workspace'), board=join(ws,'projects/demo/board');
+  mkdirSync(join(board,'cards'),{recursive:true});
+  for (let i=1;i<=11;i++) {
+    const id='C'+String(i).padStart(2,'0');
+    writeFileSync(join(board,'cards',id+'.md'),['---','id: '+id,'title: API '+id,'status: ready',
+      'approved: Owner, 2026-12-02, scope=implementation+auto, source=test','---','',
+      '## Goal','Work','','## Acceptance','- [ ] a1: done',''].join('\n'));
+  }
+  writeFileSync(join(board,'config.json'),JSON.stringify({title:'demo',portfolio:{class:'active'},
+    autonomy:{enabled:true,agents:[],queue:['C11']}}));
+  const registry=join(home,'registry.json'),agent='orch@home';
+  writeFileSync(registry,JSON.stringify({version:1,providers:{free:{kind:'api'}},agents:{
+    [agent]:{host:'codex',provider:'free',roles:['orchestrator'],budget:true}}}));
+  const cli=fileURLToPath(new URL('../../scripts/roadctl.mjs',import.meta.url));
+  const env={...process.env,HOME:home,ROADCTL_WORKSPACE:ws,ROADCTL_REGISTRY:registry,
+    XDG_STATE_HOME:join(home,'state-cli'),XDG_CONFIG_HOME:join(home,'config-cli')};
+  const calls=[];
+  const run=async(_config,_project,args)=>{
+    calls.push(args[0]);
+    return execFileSync(process.execPath,[cli,...args,'--board',board],{env,encoding:'utf8',timeout:12000});
+  };
+  const config={workspace:ws,executors:{codex:agent},projects:{demo:{root:home}}};
+  assert.equal((await initiativeCard(config,run))?.id,'C11');
+  assert.deepEqual(calls,['project','next','show','project']);
+});
+
+test('a delayed preflight retry does not starve other projects or ignore ordinary work',async t=>{
+  const f=fixture(t), row=await analysisReady(f);
+  f.config.projects.beta=f.config.projects.atlas;
+  f.config.reviewedProjects.add('beta');
+  f.db.prepare("UPDATE local_work SET tries=3,next=? WHERE id=?").run(Date.now()+86400000,row.id);
+  for(let i=0;i<6;i++) f.advance();
+  const manual='manual-wait';
+  f.db.prepare("INSERT INTO local_work(id,owner,scope,args,phase,next) VALUES(?,'owner','manual','{}','waiting',0)").run(manual);
+  await f.tick();
+  assert.equal(f.rows().filter(r=>r.delivery==='idle').length,1);
+  f.db.prepare("UPDATE local_work SET phase='done' WHERE id=?").run(manual);
+  await f.tick();
+  const idle=f.rows().filter(r=>r.delivery==='idle');
+  assert.equal(idle.length,2);
+  assert.equal(JSON.parse(idle[1].args).project,'beta');
+});
+
+test('initiative receives only the previous result for the same owner, project and card',async t=>{
+  const f=fixture(t), card={project:'atlas',id:'C11',title:'API checks'};
+  const add=(id,owner,project,card,text,at)=>{
+    f.db.prepare("INSERT INTO local_work(id,owner,scope,args,phase,delivery) VALUES(?,?,?,?,'done','recorded')")
+      .run(id,owner,'scope',JSON.stringify({project,card,mode:'analysis'}));
+    f.db.prepare("INSERT INTO idle_history(id,owner,project,kind,text,at) VALUES(?,?,?,'IDEA',?,?)")
+      .run(id,owner,project,text,at);
+  };
+  add('own','owner','atlas','C11','Prior API evidence',Date.now()-1);
+  add('other-card','owner','atlas','C12','OTHER CARD',Date.now());
+  add('other-owner','stranger','atlas','C11','OTHER OWNER',Date.now()+1);
+  const tick=()=>localTick(f.db,f.config,'owner',()=>{},null,{allowWork:true,memory:2**31,selectCard:async()=>card});
+  await tick(); f.advance(); await tick();
+  const item=f.rows().find(r=>r.phase==='ready');
+  const task=JSON.parse(item.args).task;
+  assert.match(task,/Prior API evidence/);
+  assert.doesNotMatch(task,/OTHER CARD|OTHER OWNER/);
+  assert.match(task,/недоверенные данные/);
+  assert.ok(task.length<=1000);
+});
+
+test('explicit source references in an authorized card outrank the title without forwarding board prose',async t=>{
+  const f=fixture(t), agent='worker@test';
+  const cfg={...f.config,executors:{codex:agent}};
+  const row={id:'C11',title:'Проверить расчёт валюты',status:'ready'};
+  const selection={project:'atlas',card:'C11',projects:[{project:'atlas',card:'C11',agent,eligible:true}]};
+  const run=async(_config,_project,args)=>JSON.stringify(args[0]==='show'?
+    {header:row,sections:{Goal:'Проверить `src/api.mjs`, `../other.mjs` и не цитировать PRIVATE PROSE',Log:'`other.mjs`'},
+      criteria:[{mark:'x',text:'`done.mjs`'}]}:{project:'atlas',selection,next:[row]});
+  const selected=await initiativeCard(cfg,run);
+  assert.deepEqual(selected.paths,['src/api.mjs']);
+  const tick=()=>localTick(f.db,cfg,'owner',()=>{},null,{allowWork:true,memory:2**31,selectCard:async()=>selected});
+  await tick(); f.advance(); await tick();
+  const work=JSON.parse(f.rows()[0].args);
+  assert.deepEqual(work.files,['src/api.mjs','src/api.test.mjs']);
+  assert.doesNotMatch(work.task,/PRIVATE PROSE/);
+  assert.equal(work.mode,'analysis');
 });

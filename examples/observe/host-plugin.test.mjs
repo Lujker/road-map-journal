@@ -336,8 +336,14 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.equal(started.mode,'TRUSTED');
       const archive={action:'end',ref:started.assignment,archive:true};
       assert.equal(ask(),undefined);
-      assert.equal((await call(shell)).exitCode,0);
-      assert.equal((await call(shell)).exitCode,0);
+      // The old FULL_ACCESS call ID is already spent, even in this same
+      // run. A new approved call has its own ID and a stable receipt.
+      assert.equal((await api.execute('check',shell)).isError,true);
+      const approvedShell=await call(shell,'trusted-check');
+      assert.equal(approvedShell.exitCode,0);
+      const replay=await call(shell,'trusted-check');
+      assert.equal(replay.replayed,true);
+      assert.equal(replay.operation,approvedShell.operation);
       const other=tool.create({...turn,runId:'other',config,messageChannel:'telegram',requesterSenderId:'7',senderIsOwner:true,assertInvocationCurrent(){}});
       assert.equal((await other.execute('denied',shell)).isError,true);
       const gitFlow={action:'hostExec',command:[
@@ -347,7 +353,8 @@ test('new private installation defaults to TRUSTED, respects live identity and l
         'git add result','git commit -qm implementation','git switch -q main','git merge -q --ff-only feature',
         'git push -q origin main','test "$(git rev-parse HEAD)" = "$(git ls-remote origin refs/heads/main | cut -f1)"'
       ].join('; ')};
-      assert.equal((await call(gitFlow)).exitCode,0);
+      assert.equal((await api.execute('trusted-check',gitFlow)).isError,true);
+      assert.equal((await call(gitFlow,'trusted-git')).exitCode,0);
       ask('other').requireApproval.onResolution('allow-once');
       const ended=await other.execute('end',{action:'end'});
       assert.equal(JSON.parse(ended.content[0].text).closed,true);

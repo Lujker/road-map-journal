@@ -423,3 +423,30 @@ test('turn metrics deduplicate bindings, isolate owners and retain no binding', 
   for (let i=0;i<1001;i++) recordTurn(d,'me',String(i),{...turn,finished:301+i});
   assert.equal(d.prepare('SELECT count(*) AS n FROM turn_metrics WHERE owner=?').get('me').n,1000);
 });
+
+test('the progress card explains a delayed check and removes the hint on recovery',async t=>{
+  const {progressCard}=await import('./notify.mjs');
+  const {d}=fixture(t),sent=[];
+  const id=beginProgress(d,'me',JSON.stringify(['me','private','run']),'private',undefined,true);
+  const wake=()=>progressCard(d,'me',async (text,msg)=>{sent.push({text,msg});return '9'});
+  d.exec('UPDATE assignment_progress SET created=0');
+  d.prepare("UPDATE assignment_runs SET state='waiting',delay_reason='quota_reserve',due=?").run(Date.now()+3600000);
+  await wake(); await wake();
+  assert.equal(sent.length,1);
+  assert.match(sent[0].text,/резерв подписки.*не раньше.*МСК.*отвечать не нужно/);
+  assert.doesNotMatch(sent[0].text,/private/);
+  d.exec("UPDATE assignment_runs SET delay_reason='private'");
+  await wake();
+  assert.equal(sent[1].msg,'9');
+  assert.doesNotMatch(sent[1].text,/не раньше|private/);
+  d.exec(`CREATE TABLE local_work(id,phase,tries,next,reason,owner);
+    CREATE TABLE local_steps(plan,work); INSERT INTO local_steps VALUES('plan','w');`);
+  d.prepare("INSERT INTO assignment_local_plans VALUES(?,'plan')").run(id);
+  d.prepare("INSERT INTO local_work VALUES('w','ready',1,?,'Исполнитель занят. private','me')").run(Date.now()+60000);
+  await wake();
+  assert.match(sent[2].text,/Жду исполнителя/);
+  assert.doesNotMatch(sent[2].text,/private/);
+  d.exec("UPDATE local_work SET phase='bound'");
+  await wake();
+  assert.doesNotMatch(sent[3].text,/Жду исполнителя/);
+});

@@ -637,11 +637,14 @@ test('control stages one existing project privately without enabling a scheduler
   delete updated.projects.demo.rmjProfile;
   assert.deepEqual(updated, config);
   const { default: plugin } = await import(pathToFileURL(join(candidate, 'index.mjs')));
-  const schedules = [];
+  const schedules = [], controller = new AbortController();
+  t.after(() => controller.abort());
   plugin.register({ registerTool() {}, registerCommand() {}, registerService(s) {
-    s.start({ scheduler: { schedule: job => schedules.push(job.id) } });
+    s.start({ scheduler: { signal: controller.signal, schedule: job => schedules.push(job.id) } });
   } });
-  assert.deepEqual(schedules, ['notify']);
+  // The Gateway maintains authorized work and notifications. Staging alone
+  // must not register the separate RMJ schedule or authorize any work.
+  assert.deepEqual(schedules, ['authorized-work', 'notify']);
   // A lost receipt must not launch a second writer or a legacy fallback.
   const marker = join(f.home, 'attempts');
   writeFileSync(join(f.bin, 'roadctl'), '#!/bin/sh\necho "$@" >> "$HOME/attempts"\nexit 1\n', { mode: 0o700 });
@@ -709,7 +712,9 @@ test('OpenClaw task list shares saved work across owner interfaces and isolates 
       { channel: 'vk', channelId: 'webchat' }, { sessionKey: undefined }])
     assert.doesNotMatch(await run('', { ...gateway, ...patch }), /Открытые дела/);
   assert.match(await run('расписание'), /server-watch.*выключено.*30m/);
-  assert.equal(await run('расписание', tui), await run('расписание'));
+  const schedule = await run('расписание');
+  assert.match(schedule, /`\/tasks график ID`/);
+  assert.equal(await run('расписание', tui), schedule.replaceAll('`',''));
   const changeTime = await command.handler({ ...ctx, args: 'время server-watch 1h' });
   const confirmTime = changeTime.channelData.telegram.buttons[0][0].callback_data.slice(7);
   assert.match(await run(confirmTime, tui), /недействительно/);

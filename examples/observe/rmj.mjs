@@ -81,7 +81,7 @@ async function invoke(config, project, args) {
     args = [...args, '--board', board];
   }
   const env = launchEnv(config);
-  const { stdout } = await promisify(execFile)(join(home, '.local/bin/roadctl'), args, { cwd: root, env, ...(['project','launch'].includes(args[0]) ? {timeout:5000} : {}) });
+  const { stdout } = await promisify(execFile)(join(home, '.local/bin/roadctl'), args, { cwd: root, env, ...(['project','launch','next','show'].includes(args[0]) ? {timeout:5000} : {}) });
   return stdout;
 }
 
@@ -99,7 +99,21 @@ export async function initiativeCard(config, run=invoke) {
     if (snap.project!==project) snap=await read(project);
     if (snap.project!==project || snap.selection.project!==project || snap.selection.card!==card ||
         !snap.selection.projects.some(p=>p.project===project && p.card===card && p.eligible===true && p.agent===agent && p.class!=='paused')) return null;
-    const item=snap.next.find(row=>row.id===card && row.status==='ready' && !row.blocked && !row.claim);
+    let shown;
+    let item=snap.next.find(row=>row.id===card && row.status==='ready' && !row.blocked && !row.claim);
+    if (!item && !snap.next.some(row=>row.id===card)) {
+      // Older roadctl bounds snapshot.next to ten; ask its full dependency-aware list.
+      const rows=JSON.parse(await run(config,project,['next','--json']));
+      const candidates=rows.find(row=>row.project===project)?.available;
+      item=Array.isArray(candidates) ? candidates.find(row=>row.id===card && row.status==='ready' && !row.blocked) : null;
+      if (!item) return null;
+      shown=JSON.parse(await run(config,project,['show',card,'--json']));
+      if (shown?.header?.id!==card || shown.header.title!==item.title || shown.header.blocked || Object.hasOwn(shown.header,'claim')) return null;
+      // These reads are not atomic with the portfolio snapshot.
+      const fresh=await read(project);
+      if (fresh.project!==project || fresh.selection.project!==project || fresh.selection.card!==card ||
+          !fresh.selection.projects.some(p=>p.project===project && p.card===card && p.eligible===true && p.agent===agent && p.class!=='paused')) return null;
+    }
     if (!item || typeof item.title!=='string' || !item.title.trim() || item.title.length>200 || /[\p{C}]/u.test(item.title)) return null;
     const profile=config.projects[project].rmjProfile;
     if (profile!==undefined) {
@@ -108,7 +122,24 @@ export async function initiativeCard(config, run=invoke) {
       const desc=JSON.parse(await run(config,project,['launch','--card',card,'--profile',profile,'--json']));
       if (desc.project!==project || desc.id!==card || desc.agent!==agent || desc.profile!==profile || desc.kind!=='card') return null;
     }
-    return {project,id:card,title:item.title,agent};
+    const selected={project,id:card,title:item.title,agent};
+    if (profile===undefined && config.projects[project].allowDevelop===true) {
+      // Only explicit relative file references in the goal/criteria can guide
+      // selection. Never pass the body, instructions, links or logs to a worker.
+      shown??=JSON.parse(await run(config,project,['show',card,'--json']));
+      if (shown?.header?.id!==card || shown.header.title!==item.title || shown.header.status!=='ready' ||
+          shown.header.blocked || Object.hasOwn(shown.header,'claim')) return null;
+      const fields=[shown.sections?.Goal,...(shown.criteria??[]).filter(i=>i.mark!=='x').map(i=>i.text)];
+      const paths=new Set();
+      for (const field of fields) if (typeof field==='string') {
+        for (const match of field.slice(0,6000).matchAll(/`([\w./-]{1,140})`/gu)) {
+          const path=match[1];
+          if (paths.size<8 && /^(?:[\w-][\w.-]*\/)*[\w-][\w.-]*\.[a-z\d]{1,8}$/iu.test(path)) paths.add(path);
+        }
+      }
+      if (paths.size) selected.paths=[...paths];
+    }
+    return selected;
   } catch { return null; }
 }
 

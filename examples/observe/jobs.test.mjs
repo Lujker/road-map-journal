@@ -966,3 +966,36 @@ test('working diff reads only selected tracked files and refuses secrets',async 
   writeFileSync(join(root,'note.md'),'token = "abcdefghijklmnop"');
   assert.throws(()=>workingDiff(p,['note.md']));
 });
+
+test('a short backward clock step waits for real draft time and rechecks consent without extending it',async t=>{
+  const {db,prepare,run,confirm}=fixture(t);
+  const ref=await prepare(), before=getJob(db,'owner',ref).created;
+  const code=await confirm(ref);
+  let now=before-10, starts=0, checks=0;
+  t.mock.method(Date,'now',()=>now);
+  const start=async action=>{if(action==='start') starts++;return {state:'running'};};
+  await assert.rejects(run(code,start,async()=>true,()=>{throw Error('revoked');}),/revoked/);
+  assert.equal(starts,0);
+  await assert.rejects(run(code,start),/clock did not recover/);
+  now=before-3000;
+  await assert.rejects(run(code,start),/in the future/);
+  now=before-10;
+  await run(code,start,async()=>true,()=>{checks++;now=before+1;});
+  assert.ok(checks>1);
+  assert.equal(starts,1);
+  assert.equal(getJob(db,'owner',ref).created,before);
+  await assert.rejects(run(code,start));
+  assert.equal(starts,1);
+});
+
+test('a nonce replaced during a clock correction cannot launch the earlier draft',async t=>{
+  const {db,prepare,run,confirm}=fixture(t);
+  const ref=await prepare(), code=await confirm(ref), at=getJob(db,'owner',ref).created;
+  let now=at-10;
+  t.mock.method(Date,'now',()=>now);
+  await assert.rejects(run(code,()=>assert.fail('stale start'),async()=>true,()=>{
+    now=at+1;
+    db.prepare("UPDATE jobs SET nonce=NULL WHERE ref=?").run(ref);
+  }),/Draft changed/);
+  assert.equal(getJob(db,'owner',ref).state,'draft');
+});

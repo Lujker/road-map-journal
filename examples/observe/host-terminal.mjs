@@ -24,6 +24,18 @@ if (process.argv[1]===import.meta.filename && process.argv[2]==='--assignment') 
   process.exit(status??125);
 }
 
+// An exit code alone is not a collected test. Read the bounded summary
+// from the already open descriptor even if the visible log was truncated.
+export function nonEmptyTestRun(runner,text) {
+  switch (runner) {
+  case 'node': return /^(?:# |ℹ )pass [1-9]\d*\s*$/mu.test(text) && /^(?:# |ℹ )fail 0\s*$/mu.test(text);
+  case 'pytest': return /\b[1-9]\d* passed(?:,| in )/u.test(text);
+  case 'cargo': return /^test result: ok\. [1-9]\d* passed; 0 failed;/mu.test(text);
+  case 'go': return /^--- PASS: \S+/mu.test(text) && /^ok\s+\S+/mu.test(text);
+  default: return false;
+  }
+}
+
 export async function runTerminal(cwd, command, signal, host=false, receipt) {
   if (typeof cwd !== 'string' || !isAbsolute(cwd) || realpathSync(cwd) !== cwd ||
       typeof command !== 'string' || !command || (!host && Buffer.byteLength(command) > 4096) || command.includes('\0') ||
@@ -81,15 +93,21 @@ export async function runTerminal(cwd, command, signal, host=false, receipt) {
         clearTimeout(timer);
         signal?.removeEventListener('abort', cancel);
         await stopping;
+        let testsPassed;
         if (host) {
           try {
             const size=fstatSync(fd).size;
             output=Buffer.alloc(Math.min(size,32768));
             output=output.subarray(0,readSync(fd,output,0,output.length,0));
             truncated=keep=size>output.length;
+            if (receipt?.runner) {
+              const tail=Buffer.alloc(Math.min(size,8192));
+              const n=readSync(fd,tail,0,tail.length,size-tail.length);
+              testsPassed=code===0 && !stopping && nonEmptyTestRun(receipt.runner,tail.toString('utf8',0,n));
+            }
           } catch (error) { reject(error); return; }
         }
-        resolve({ ...(keep?{outputFile}:{}), exitCode: stopping?null:code, output: output.toString('utf8'), truncated });
+        resolve({ ...(keep?{outputFile}:{}),...(testsPassed!==undefined?{testsPassed}:{}), exitCode: stopping?null:code, output: output.toString('utf8'), truncated });
       });
     });
   } finally { if (host && fd!==undefined) closeSync(fd); if (!keep) rmSync(scratch, { recursive: true, force: true }); }

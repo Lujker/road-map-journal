@@ -1,4 +1,4 @@
-import {approved,revokeOwner,digest} from './assignment.mjs';
+import {approved,revokeOwner,digest,testSnapshot} from './assignment.mjs';
 import { execFile, fork } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash, randomUUID } from 'node:crypto';
@@ -253,6 +253,51 @@ async function projectTests(check,signal,id,{settings,tests}) {
   });
 }
 
+// Only unambiguous direct test invocations can be linked as Host command evidence.
+// Never persist the command or its arguments.
+function testInvocation(command) {
+  if (typeof command!=='string' || !/^[\w./@+,:= -]+$/.test(command)) return;
+  let words=command.trim().split(/ +/u);
+  if (words[0]==='roadctl' && words[1]==='lock') {
+    const end=words.indexOf('--');
+    if (end<2 || !/^roadctl lock(?: --board [\w./-]+)?(?: --wait \d+[sm]?)?$/u.test(words.slice(0,end).join(' '))) return;
+    words=words.slice(end+1);
+  }
+  if (words[0]==='env' && words[1]==='-i') {
+    words=words.slice(2);
+    while (/^(?:HOME|PATH|LANG|TZ|ATLAS_RMJ)=[\w./+:-]+$/u.test(words[0])) words.shift();
+  }
+  if (words[0]==='node' && words[1]==='--test') {
+    const tests=words.slice(2);
+    while (/^--(?:test-concurrency=[1-9]\d*|test-reporter=tap)$/u.test(tests[0])) tests.shift();
+    if (tests.length && tests.every(v=>validTest(v) && !v.endsWith('.py'))) return {runner:'node',tests};
+  }
+  if (words[0]==='python3' && words[1]==='-m') words=words.slice(2);
+  if (words[0]==='pytest') {
+    const tests=words.slice(words[1]==='-q'?2:1);
+    if (tests.length && tests.every(v=>validTest(v) && v.endsWith('.py'))) return {runner:'pytest',tests};
+  }
+  if (words.join(' ')==='cargo test') return {runner:'cargo',tests:[]};
+  if (/^go test (?:-v )?\.\/\.\.\.$/.test(words.join(' '))) return {runner:'go',tests:[]};
+}
+export function testCommand(command) {
+  return !!testInvocation(command);
+}
+
+// Reusing a prior tool call is never a new attempt. Only an explicit fresh
+// test referencing a known, finished operation can cross an old binding.
+export function priorCommand(db,assignment,binding,call,fingerprint,repeatTest,isTest) {
+  const prior=db.prepare(`SELECT id,exit_code AS exitCode,fingerprint,binding FROM assignment_commands WHERE assignment=?
+    AND ((binding=? AND call=?) OR (fingerprint=? AND (exit_code IS NULL OR binding<>?)))
+    ORDER BY (binding=? AND call=?) DESC, (exit_code IS NULL) DESC, rowid DESC LIMIT 1`)
+    .get(assignment,binding,call,fingerprint,binding,binding,call);
+  if (prior && prior.fingerprint!==fingerprint) throw Error('Conflicting tool call');
+  if (prior?.binding===binding || repeatTest===undefined) return prior;
+  if (!prior || !isTest || prior.id!==repeatTest || prior.exitCode===null ||
+      !db.prepare("SELECT 1 FROM assignment_test_receipts WHERE id=? AND assignment=? AND kind='hostExec'").get(repeatTest,assignment))
+    throw Error('Unconfirmed test operation');
+}
+
 export async function pilotAction(db,owner,action,guard,signal,request) {
   const native=systemActions.includes(action);
   if (!native && !operations.includes(action)) throw Error('Unknown operation');
@@ -286,18 +331,20 @@ export async function pilotAction(db,owner,action,guard,signal,request) {
     check();
     if (action==='hostExec' && request.progressKey) {
       const binding=request.progressKey;
-      const goal=db.prepare(`SELECT a.id FROM assignment_progress a JOIN assignment_runs r ON r.assignment=a.id AND r.binding=a.binding
-        WHERE a.owner=? AND a.binding=? AND a.state='open' AND r.state='active'`).get(owner,binding);
+      const trusted=key && key===binding && approved(db,key);
+      const goal=db.prepare(`SELECT a.id FROM assignment_progress a LEFT JOIN assignment_runs r ON r.assignment=a.id AND r.binding=a.binding
+        WHERE a.owner=? AND a.binding=? AND a.state='open' AND (r.state='active' OR ?)`).get(owner,binding,Number(!!trusted));
       if (!goal) throw Error('Assignment no longer active');
       const fingerprint=digest(JSON.stringify([request.settings?.root??homedir(),request.command]));
-      const prior=db.prepare(`SELECT id,exit_code AS exitCode,fingerprint FROM assignment_commands WHERE assignment=?
-        AND ((binding=? AND call=?) OR (fingerprint=? AND (exit_code IS NULL OR binding<>?))) LIMIT 1`)
-        .get(goal.id,binding,request.call,fingerprint,binding);
-      if (prior && prior.fingerprint!==fingerprint) throw Error('Conflicting tool call');
+      const test=testInvocation(request.command);
+      const prior=priorCommand(db,goal.id,binding,request.call,fingerprint,request.repeatTest,!!test);
       if (prior) return {ran:false,replayed:true,operation:prior.id,exitCode:prior.exitCode};
       db.prepare('INSERT INTO assignment_commands(id,assignment,binding,call,fingerprint) VALUES(?,?,?,?,?)')
         .run(id,goal.id,binding,request.call,fingerprint);
-      request={...request,receipt:{id,path:db.location()}};
+      if (test && !sensitive.test(JSON.stringify([request.project,test.tests])))
+        db.prepare(`INSERT INTO assignment_test_receipts(id,assignment,kind,project,inputs,revision)
+          VALUES(?,?,'hostExec',?,?,?)`).run(id,goal.id,request.project??null,JSON.stringify(test.tests),request.project?testSnapshot(request.settings?.root):null);
+      request={...request,receipt:{id,path:db.location(),runner:test?.runner}};
     }
     log(db,owner,action,'started');
     const runAction={hostExec,hostCheck:probe,hostService:gatewayState,hostSystem:systemInfo,hostTests:projectTests,hostTerminal:sessionRequest,hostPreview:sessionRequest}[action];
@@ -305,6 +352,22 @@ export async function pilotAction(db,owner,action,guard,signal,request) {
       :native?await serviceAction(action,request.target,controller.signal,policy.services)
       :await runAction(check,controller.signal,id,request,owner,token,action);
     check();
+    if (action==='hostExec' && request.receipt?.runner) {
+      const row=db.prepare("SELECT project,revision FROM assignment_test_receipts WHERE id=?").get(id);
+      const consistent=row && (!row.project || (row.revision && row.revision===testSnapshot(request.settings?.root)));
+      const passed=!!consistent && result.exitCode===0 && result.testsPassed===true;
+      db.prepare('UPDATE assignment_test_receipts SET passed=? WHERE id=?').run(Number(passed),id);
+      result.testsPassed=passed;
+    }
+    if (action==='hostTests' && request.progressKey && typeof result.passed==='boolean' &&
+        !sensitive.test(JSON.stringify([request.project,request.tests])) && db.prepare("SELECT 1 FROM sqlite_master WHERE name='assignment_test_receipts'").get()) {
+      const goal=db.prepare("SELECT id FROM assignment_progress WHERE owner=? AND binding=? AND state='open'").get(owner,request.progressKey);
+      if (goal) {
+        db.prepare(`INSERT INTO assignment_test_receipts(id,assignment,kind,project,inputs,revision,passed)
+          VALUES(?,?,'hostTests',?,?,?,?)`).run(id,goal.id,request.project,JSON.stringify(request.tests),result.revision,Number(result.passed));
+        result.operation=id;
+      }
+    }
     log(db,owner,action,result.passed===false?'test_failed':['hostTerminal','hostExec'].includes(action)&&result.exitCode!==0?'command_failed':'ok');
     return action==='services'?{ran:true,services:result}:{ran:true,...result,...(request?.receipt?{operation:id}:{})};
   } catch {
