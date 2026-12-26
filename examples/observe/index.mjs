@@ -432,16 +432,23 @@ export default {
               else {
                 if (stopped(db) || config.directLaunch!==true)
                   return {text:'RESTRICTED · прямой запуск отключён. Режим не изменён.'};
+                // A just-prepared grant may be ahead of the corrected wall clock.
+                // Recheck identity after waiting, and the same grant inside the write lock.
+                const pending=grantClockWait(db,owner,ctx.abortSignal);
+                const confirm=pending && await pending;
+                if (pending) {
+                  guard();
+                  if (JSON.stringify(local())!==JSON.stringify(config) || ctx.senderIsOwner===false || ctx.backgroundRun) throw Error();
+                }
                 const cfg=api.runtime.config.current();
                 if (pilotOwner(cfg,channel)!==owner) throw Error();
                 const before=hostStatus(db,owner,cfg,true,config);
                 if (!before.projectsPrepared && before.mode!=='projects')
                   return {text:'Для этого канала нет подготовленного доступа. Локально в каталоге Atlas Control выполни\nnode host-access.mjs prepare-projects '+channel};
-                activateProjects(db,owner,config,cfg);
+                activateProjects(db,owner,config,cfg,confirm);
               }
             }
-            // Never delay an access change. Only the subsequent status read
-            // may wait, so a later restriction cannot be undone by this turn.
+            // Restrictions take effect immediately even during clock corrections.
             if (!['off','trusted','restricted'].includes(target)) {
               const pending=grantClockWait(db,owner,ctx.abortSignal);
               if (pending) { await pending; guard(); }
@@ -609,10 +616,11 @@ export default {
             const observed=turns.get(turnId(ctx));
             const turn=observed?.key===key ? observed : null;
             if (turn && _id) turn.ids.add(_id);
-            if (direct && (['begin','checklist','end','discoverAssignments',...systemActions].includes(args.action) ||
-                /^host/.test(args.action))) {
+            let confirm;
+            if (direct && (['begin','checklist','end','discoverAssignments','source',...systemActions].includes(args.action) ||
+                (args.action==='setMode' && args.target==='full-access') || /^host/.test(args.action))) {
               const pending=grantClockWait(db,owner,signal);
-              if (pending) { await pending; ctx.assertInvocationCurrent(); }
+              if (pending) { confirm=await pending; ctx.assertInvocationCurrent(); }
             }
             const assignmentKey=approved(db,key) && !globalAccess(db,owner)?key:undefined;
             const access=()=>ownerConfig(db,local(),owner,assignmentKey);
@@ -738,7 +746,7 @@ export default {
                 } else if (args.action==='setMode') {
                   if (!consumeSwitch(key,_id,args.target)) throw Error();
                   if (args.target==='trusted') useTrusted(db,owner);
-                  else activateProjects(db,owner,config,api.runtime.config.current());
+                  else activateProjects(db,owner,config,api.runtime.config.current(),confirm);
                   result={mode:globalAccess(db,owner)?'FULL_ACCESS':'TRUSTED'};
                 } else if (args.action==='journalLog') {
                   const proposal=await previewLog(config,args.project,args.card,args.content);

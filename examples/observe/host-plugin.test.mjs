@@ -196,10 +196,31 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.match(await mode('vk','mode full'),/prepare-projects vk/);
       execFileSync(process.execPath,['host-access.mjs','prepare-projects','vk']);
       assert.match(await mode('vk','mode'),/TRUSTED/);
-      assert.match(await mode('vk','mode full'),/ATLAS_FULL/);
-      assert.match(await mode('vk','mode full'),/ATLAS_FULL/);
-      assert.match(await mode('telegram','mode trusted'),/TRUSTED/);
       const clock=(await import('./jobs.mjs')).openJobs();
+      const savedNow=Date.now;
+      const preparedAt=clock.prepare("SELECT issued FROM host_pilot WHERE owner=?").get(vkOwner).issued;
+      let simulated=preparedAt-30;
+      Date.now=()=>simulated;
+      // Replace the exact grant after the timer resolves, during the final
+      // owner check. This must not authorize the replacement.
+      const superseded=cmd.handler({...command,channel:'vk',args:'mode full',assertOwnerCurrent() {
+        if (simulated===preparedAt) clock.prepare('UPDATE host_pilot SET token=? WHERE owner=?').run(crypto.randomUUID(),vkOwner);
+      }});
+      simulated=preparedAt;
+      assert.doesNotMatch((await superseded).text,/ATLAS_FULL|FULL_ACCESS/);
+      assert.equal(clock.prepare("SELECT boot FROM host_pilot WHERE owner=?").get(vkOwner).boot,'atlas-pending-v1');
+      simulated=preparedAt-30;
+      const activating=mode('vk','mode full');
+      assert.equal(clock.prepare("SELECT boot FROM host_pilot WHERE owner=?").get(vkOwner).boot,'atlas-pending-v1');
+      simulated=preparedAt;
+      assert.match(await activating,/ATLAS_FULL/);
+      Date.now=savedNow;
+      const {beginProgress}=await import('./assignment.mjs');
+      const vkBinding=JSON.stringify([vkOwner,'vk:private','ordinary']);
+      const work=beginProgress(clock,vkOwner,vkBinding,'Проверить сборку',undefined,true);
+      assert.match(await mode('vk','mode full'),/ATLAS_FULL/);
+      assert.equal(clock.prepare("SELECT binding FROM assignment_progress WHERE id=?").get(work).binding,vkBinding);
+      assert.match(await mode('telegram','mode trusted'),/TRUSTED/);
       const issued=clock.prepare("SELECT issued FROM host_pilot WHERE boot='atlas-projects-v1'").get().issued;
       const actual=Date.now;
       let now=issued-10;
@@ -217,7 +238,7 @@ test('new private installation defaults to TRUSTED, respects live identity and l
         const later=mode('telegram','mode '+level);
         now=base;
         assert.ok((await later).startsWith('telegram · '+level.toUpperCase()));
-        await earlier;
+        assert.doesNotMatch(await earlier,/ATLAS_FULL|FULL_ACCESS/);
         assert.ok((await mode('telegram','mode')).startsWith('telegram · '+level.toUpperCase()),'late '+level+' must win');
         assert.equal(clock.prepare("SELECT count(*) n FROM host_pilot WHERE boot='atlas-pending-v1'").get().n,1);
         Date.now=actual;

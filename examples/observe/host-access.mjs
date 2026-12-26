@@ -69,18 +69,25 @@ function projectScope({project,settings}) {
 // Existing scopes are fixed JSON snapshots. Only an explicit local enrollment
 // writes an owner-v1 scope, which snapshot-only readers reject.
 const projectGrant='atlas-projects-v1', pendingGrant='atlas-pending-v1';
-export function activateProjects(db,owner,config,cfg) {
-  revokeOwner(db,owner);
+export function activateProjects(db,owner,config,cfg,confirm) {
   if (config.directLaunch!==true || !configuredOwner(cfg,owner) || cfg.tools?.elevated?.enabled!==false ||
       process.platform!=='linux' || process.getuid()===0 || process.geteuid()===0) throw Error();
-  if (lease(db,owner)?.projects) return;
-  const now=Date.now();
-  const result=db.prepare(`UPDATE host_pilot SET boot=?,token=?,issued=?
-    WHERE owner=? AND instance=? AND boot=? AND issued<=? AND NOT EXISTS(SELECT 1 FROM atlas_stop)`)
-    .run(projectGrant,randomUUID(),now,owner,instance,pendingGrant,now);
-  if (!result.changes) throw Error();
-  db.prepare('DELETE FROM restricted_owners WHERE owner=?').run(owner);
-  log(db,owner,'projects','activated');
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    confirm?.();
+    // Repeating the current mode must not detach the owner's running work.
+    if (!lease(db,owner)?.projects) {
+      const now=Date.now();
+      const result=db.prepare(`UPDATE host_pilot SET boot=?,token=?,issued=?
+        WHERE owner=? AND instance=? AND boot=? AND issued<=? AND NOT EXISTS(SELECT 1 FROM atlas_stop)`)
+        .run(projectGrant,randomUUID(),now,owner,instance,pendingGrant,now);
+      if (!result.changes) throw Error();
+      revokeOwner(db,owner);
+      db.prepare('DELETE FROM restricted_owners WHERE owner=?').run(owner);
+      log(db,owner,'projects','activated');
+    }
+    db.exec('COMMIT');
+  } catch (e) { db.exec('ROLLBACK'); throw e; }
 }
 export function restricted(db,owner) {
   return !!db.prepare('SELECT 1 FROM restricted_owners WHERE owner=?').get(owner);
@@ -97,7 +104,10 @@ export function useTrusted(db,owner,restrict=false) {
   const changed=db.prepare('UPDATE host_pilot SET boot=?,token=?,issued=? WHERE owner=? AND instance=? AND boot=?')
     .run(pendingGrant,randomUUID(),Date.now(),owner,instance,projectGrant);
   if (changed.changes) log(db,owner,'projects','suspended');
-  else if (db.prepare('SELECT 1 FROM host_pilot WHERE owner=? AND instance=? AND boot<>?').get(owner,instance,pendingGrant))
+  // A later downgrade also cancels a waiting activation of a prepared grant.
+  else if (!db.prepare('UPDATE host_pilot SET token=? WHERE owner=? AND instance=? AND boot=?')
+      .run(randomUUID(),owner,instance,pendingGrant).changes &&
+      db.prepare('SELECT 1 FROM host_pilot WHERE owner=? AND instance=?').get(owner,instance))
     revokePilot(db,owner);
 }
 
@@ -155,11 +165,12 @@ export function grantClockWait(db,owner,signal) {
   if (!grant || (grant.boot!==projectGrant && grant.boot!==pendingGrant && grant.boot!==boot())) return null;
   const wait=grant.issued-Date.now();
   if (wait>2000 || db.isTransaction || blocked(db)) throw Error('Grant time unavailable');
-  return delay(Math.max(0,wait)+1,undefined,{signal}).then(()=>{
+  const confirm=()=>{
     if (signal?.aborted || blocked(db) || Date.now()<grant.issued || !db.prepare(
       'SELECT 1 FROM host_pilot WHERE owner=? AND instance=? AND boot=? AND issued=? AND token IS ? AND scope IS ? AND expires IS ? AND deadline IS ?'
     ).get(owner,instance,grant.boot,grant.issued,grant.token,grant.scope,grant.expires,grant.deadline)) throw Error('Grant or clock changed');
-  });
+  };
+  return delay(Math.max(0,wait)+1,undefined,{signal}).then(()=>{ confirm(); return confirm; });
 }
 
 function lease(db,owner,key) {
