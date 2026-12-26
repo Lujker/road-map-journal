@@ -389,6 +389,8 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
         OR (? IS NOT NULL AND w.delivery IS NULL AND w.phase='bound' AND j.state='running'))`)
       .all(owner,options.channel??null,now-120000,now,options.channel??null);
     for (const job of jobs) {
+      // Unsolicited work reports its outcome only. Explicit plans retain live feedback.
+      if (options.channel && job.delivery==='idle') continue;
       let args;
       try { args=JSON.parse(job.args); } catch { continue; }
       if (!args || !['analysis','develop'].includes(args.mode) || args.project!==job.project ||
@@ -509,7 +511,7 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
   }
   let probe;
   let expectedRevision=snapshot;
-  try { probe=await (options.probe??preflight)(db,config,args,valid,options.budget,snapshot,owner); }
+  try { probe=await (options.probe??preflight)(db,config,args,valid,options.budget,snapshot,owner,idle?item.id:undefined); }
   catch { return defer(item,'Не удалось проверить материалы проекта.',idle); }
   if (idle && (idleBusy(db,owner,item.id,args.mode==='analysis',Date.now()) || !allowed() || state().state!=='active')) return;
   valid();
@@ -558,7 +560,7 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
   if (probe.warnings?.length) return defer(item,'Нужна сверка зависимостей тестов.');
   if (!db.prepare("UPDATE local_work SET phase='claim',next=?,reason='' WHERE id=? AND phase='ready' AND tries=? AND next=?").run(Date.now()+120000,item.id,item.tries,item.next).changes) return;
   try {
-    await launch(db,config,owner,args,valid,options.manage??((op,id,guard)=>unit(op,id,guard,true)),options.budget,undefined,item.id,expectedRevision);
+    await launch(db,config,owner,args,valid,options.manage??((op,id,guard)=>unit(op,id,guard,true)),options.budget,undefined,item.id,expectedRevision,idle?probe.reviewer:undefined);
     if (idle || options.channel) await announceIdle();
   } finally {
     db.prepare("UPDATE local_work SET phase='done',reason='Задание не создано. Проверь существующую работу.' WHERE id=? AND phase='claim'").run(item.id);

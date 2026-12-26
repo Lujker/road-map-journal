@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { openJobs, context, models, quota } from './jobs.mjs';
+import { openJobs, context, models, reviewModels, quota } from './jobs.mjs';
 import { editBase } from './review.mjs';
 import { renderDiff, sensitive } from './checkout.mjs';
 import { meter } from './accounting.mjs';
@@ -20,7 +20,7 @@ const glmInstall = '.t3/tools/glm-acp-agent/1.21.1/npm/lib/node_modules/glm-acp-
 // The provider CLI sees its own login, an empty scratch directory and the approved prompt.
 // No checkout, jobs database, shell, user config, MCP servers or gateway environment.
 export function sandbox(agent, home = homedir()) {
-  if (!Object.hasOwn(models, agent)) throw Error();
+  if (!Object.hasOwn(reviewModels, agent)) throw Error();
   const base = '/home/runner';
   const args = ['--die-with-parent', '--new-session', '--unshare-all', '--share-net', '--clearenv',
     '--setenv', 'HOME', base, '--setenv', 'PATH', '/runtime:/usr/bin', '--setenv', 'LANG', 'C.UTF-8',
@@ -30,7 +30,7 @@ export function sandbox(agent, home = homedir()) {
   for (const path of ['/usr/lib', '/usr/lib64', '/etc/hosts', '/etc/resolv.conf', '/etc/nsswitch.conf', '/etc/ssl/certs/ca-certificates.crt']) mount(path, path);
   mount(process.execPath, '/runtime/node');
   mount(join(here, 'runner.mjs'), '/runtime/runner.mjs');
-  if (agent === 'terra') {
+  if (agent === 'terra' || agent === 'astra') {
     mount(join(home, '.local/bin/codex'), '/runtime/codex');
     mount(join(home, '.codex/auth.json'), base + '/.codex/auth.json');
   } else if (Object.hasOwn(deepseekModels, agent)) {
@@ -47,6 +47,7 @@ export function sandbox(agent, home = homedir()) {
 }
 
 export async function invoke(agent, prompt, progress, review=false, signal) {
+  if (agent==='astra' && review!==true) throw Error('Review only');
   const key = Object.hasOwn(deepseekModels, agent) && deepseekKey();
   const child = spawn('/usr/bin/bwrap', [...sandbox(agent), '--', '/runtime/node', '/runtime/runner.mjs', agent, ...(review ? ['review'] : [])],
     { signal, env: {}, stdio: ['pipe', 'pipe', 'ignore', key ? 'pipe' : 'ignore'] });
@@ -97,7 +98,7 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
   let dshSaved = false;
   try {
     const originalAsk = ask;
-    ask = meter(db, job, models, async (agent, ...args) => {
+    ask = meter(db, job, reviewModels, async (agent, ...args) => {
       const answer = await originalAsk(agent, ...args);
       if (!edit && agent === job.agent && Object.hasOwn(deepseekModels, agent)) {
         if (answer?.state === 'completed') {
@@ -126,8 +127,11 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
     if (revision) goal.push('Atlas read the supplied file data from Git commit '+revision+
       '. Treat it as the source for that revision only. Excerpts are marked. Distinguish the controller read from any checks you performed.');
     if (edit?.feedback) goal.push('Correction requested within this same scope: '+JSON.stringify(edit.feedback));
+    const initiative=edit?.tests && db.prepare('SELECT 1 FROM direct_jobs WHERE id=? AND local_only=1 AND merge_allowed=0').get(id) &&
+      db.prepare("SELECT 1 FROM local_work WHERE job=? AND owner=? AND delivery='idle'").get(id,job.owner);
     if (edit?.tests) {
-      if (edit.reviewer === job.agent || !Object.hasOwn(models, edit.reviewer)) throw Error();
+      if (edit.reviewer === job.agent || !Object.hasOwn(reviewModels, edit.reviewer)) throw Error();
+      if (edit.reviewer==='astra' && (!initiative || job.agent!=='terra')) throw Error('Not an idle review');
       goal.push('Required checks: ' + JSON.stringify(edit.tests), 'Read-only test sources: ' + JSON.stringify(base.tests));
       progress('Исполнитель готовит правки.');
     }
@@ -142,7 +146,7 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
         .run(JSON.stringify(edit), Date.now(), id).changes) throw Error();
     };
     const prompt = [...developer, 'Previous partial answer: ' + job.checkpoint, text].join('\n');
-    const answer = edit?.tests ? await develop(job, edit, base, prompt, ask, budget, progress, saveCandidate, project.testProfile)
+    const answer = edit?.tests ? await develop(job, edit, base, prompt, ask, budget, progress, saveCandidate, project.testProfile, !!initiative)
       : edit ? await ask(job.agent,prompt) : await analyze(job,project.root,files,prompt,ask,budget,progress);
     if (!edit || answer.state !== 'completed') {
       state = answer.state;
@@ -153,12 +157,13 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
     if (Object.keys(changes).length && edit.tests) {
       if (!answer.tree) throw Error();
       edit.tree = answer.tree;
+      if (initiative && answer.addedTests) edit.addedTests=answer.addedTests;
       if (edit.page) {
         const { storeScreens } = await import('./visual.mjs');
         edit.screens = storeScreens(id, answer.images);
       }
       delete edit.recheck;
-      progress('Проверки прошли. Ожидается ревью ' + models[edit.reviewer] + '.');
+      progress('Проверки прошли. Ожидается ревью ' + reviewModels[edit.reviewer] + '.');
       if (!await budget(edit.reviewer)) {
         progress('Нет подтверждённого резерва для ревью. Слияние заблокировано.');
         state = 'blocked';
@@ -186,7 +191,7 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
           db.prepare("UPDATE jobs SET edit=json_set(edit,'$.reviewErrors',json(?)) WHERE id=? AND state='running'")
             .run(JSON.stringify(edit.reviewErrors),id);
           progress('Ответ ревью не принят · ' + code + '. Правки сохранены.');
-          if (attempt || !direct || !['terra','glm'].includes(edit.reviewer) ||
+          if (attempt || !direct || !['terra','glm','astra'].includes(edit.reviewer) ||
               !await budget(edit.reviewer)) return;
           // A malformed first decision always requires manual merge, even if the second succeeds.
           if (!db.prepare("UPDATE direct_jobs SET merge_allowed=0 WHERE id=? AND EXISTS(SELECT 1 FROM jobs WHERE id=? AND state='running') AND NOT EXISTS(SELECT 1 FROM atlas_stop)").run(id,id).changes) return;

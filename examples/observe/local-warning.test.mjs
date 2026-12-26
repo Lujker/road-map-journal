@@ -38,17 +38,17 @@ function fixture(t,channel='telegram') {
   return {db,scope,messages,send,tick,add,complete};
 }
 
-test('запуск и новый итог инициативы доставляются без повторов',async t=>{
+test('фоновый анализ сообщает только итог без повторов',async t=>{
   const f=fixture(t);
   f.add('work');
   await f.tick(null);
   assert.equal(f.messages.length,0);
   await f.tick(f.send); await f.tick(f.send);
-  assert.deepEqual(f.messages,['🔄 **Atlas · Идёт анализ**\nРаботаю локально. Отвечать не нужно.']);
+  assert.deepEqual(f.messages,[]);
   f.complete('work');
   await f.tick(f.send); await f.tick(f.send);
-  assert.equal(f.messages.length,2);
-  assert.match(f.messages[1],/полезная идея/);
+  assert.equal(f.messages.length,1);
+  assert.match(f.messages[0],/полезная идея/);
 });
 
 test('тихое завершение сохраняется до отложенной сводки',async t=>{

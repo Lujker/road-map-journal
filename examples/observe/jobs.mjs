@@ -20,6 +20,8 @@ import { eventSchema, eventCommand, jobLabel } from './events.mjs';
 import { capacityReason, reserve, reserveOrQueue } from './parallel.mjs';
 
 export const models = { terra: 'gpt-6.1-terra', glm: 'glm-5.3-flash', ...deepseekModels };
+// Review-only identities must never become launch, handoff or merge targets.
+export const reviewModels = { ...models, astra:'gpt-6.3-astra' };
 const other = agent => agent === 'terra' ? 'glm' : 'terra';
 const modeOf = edit => edit?.tests ? 'develop' : edit ? 'edit' : 'analysis';
 const ttl = 600_000;
@@ -100,7 +102,7 @@ async function inspect(config, args, parent, snapshot) {
   return {project,agent,task,files,mode,create,tests,page,sources,reviewer,revision,branch,truncated,edit};
 }
 
-export async function preflight(db,config,args,guard,budget=quota,localSnapshot=undefined,localOwner=undefined) {
+export async function preflight(db,config,args,guard,budget=quota,localSnapshot=undefined,localOwner=undefined,idleId=undefined,observe=observeLimits) {
   guard();
   if (config.directLaunch!==true || !['terra','glm','auto'].includes(args.agent) || args.ref!==undefined)
     return {ready:false,reason:'subscription_required'};
@@ -111,7 +113,7 @@ export async function preflight(db,config,args,guard,budget=quota,localSnapshot=
   const check = async agent => {
     if (!available.has(agent)) {
       if (budget===quota) {
-        const status=await subscriptionStatus(agent);
+        const status=await subscriptionStatus(agent,observe);
         available.set(agent,status.ready);
         if (!status.ready) reasons.set(agent,status.reason);
       } else available.set(agent,await budget(agent));
@@ -126,10 +128,18 @@ export async function preflight(db,config,args,guard,budget=quota,localSnapshot=
   for (const name of [agent,reviewer].filter(Boolean)) {
     if (!await check(name)) unavailable.push({agent:name,model:models[name],role:name===agent?'worker':'reviewer',...(reasons.has(name)?{reason:reasons.get(name)}:{})});
   }
+  // Only scheduler-owned auto development may use a second Codex model when
+  // GLM cannot report usage. A known low reserve is not a failed probe.
+  const missing=unavailable[0];
+  const fallback=idleId && selected.mode==='develop' && args.agent==='auto' && agent==='terra' &&
+    unavailable.length===1 && missing.agent==='glm' && missing.role==='reviewer' &&
+    ['unverified','stale'].includes(missing.reason) && localSnapshot===revision &&
+    db.prepare("SELECT 1 FROM local_work WHERE id=? AND owner=? AND phase='ready' AND delivery='idle'").get(idleId,localOwner);
+  if (fallback) unavailable.pop();
   const enough=unavailable.length===0;
   const reason = enough ? capacityReason(db,{project,task,files:JSON.stringify(files),edit,revision,...(localSnapshot===revision ? {owner:localOwner} : {})},config.projects,Boolean(revision && localSnapshot===revision)) : 'quota';
   const warnings = args.tests ? dependencyWarnings(config.projects[project].root,revision,args.tests) : [];
-  return {ready:!reason,reason,warnings,unavailable,canQueue:reason==='busy' && !edit,agent,model:models[agent],reviewer,revision,truncated};
+  return {ready:!reason,reason,warnings,unavailable,canQueue:reason==='busy' && !edit,agent,model:models[agent],reviewer:fallback?'astra':reviewer,revision,truncated};
 }
 
 export async function draft(db, config, owner, args, parent = null, guard = () => {}) {
@@ -164,18 +174,19 @@ function insertDraft(db,owner,details,parent) {
   db.prepare(`INSERT INTO jobs(id,ref,owner,project,agent,task,files,revision,parent,created,updated,state,checkpoint,edit)
     VALUES(?,?,?,?,?,?,?,?,?,?,?,'draft',?,?)`)
     .run(id, ref, owner, project, agent, task, JSON.stringify(files), revision, parent?.id ?? null, now, now, checkpoint, edit);
-  return { ref, project, agent, model: models[agent], task, files, mode, create, context: sources, tests, page, reviewer: models[reviewer],
+  return { ref, project, agent, model: models[agent], task, files, mode, create, context: sources, tests, page, reviewer: reviewModels[reviewer],
     revision, branch, truncated, state: 'draft', preview: '/atlas show ' + ref };
 }
 
 // Only launch work created by this invocation. Existing drafts still require their own confirmation.
-export async function launch(db, config, owner, args, guard, manage, budget, progress, localId, expectedRevision) {
+export async function launch(db, config, owner, args, guard, manage, budget, progress, localId, expectedRevision, localReviewer) {
   guard();
   if (config.directLaunch !== true || args.ref !== undefined || !['terra', 'glm', 'auto'].includes(args.agent))
     throw Error();
   const project = config.projects[args.project];
   if (args.mode && args.mode !== 'analysis' && project && Object.hasOwn(project, 'rmjProfile'))
     throw Error('Use the RMJ assignment');
+  const auto=args.agent==='auto';
   const fingerprint = launchFingerprint(args);
   args = await selectAgent(args, guard, budget ?? quota);
   guard();
@@ -195,6 +206,13 @@ export async function launch(db, config, owner, args, guard, manage, budget, pro
       return {...prior, message:'Задание уже зарегистрировано. Повторного запуска нет.'};
     }
     if (!details) throw Error('Concurrent job changed');
+    if (localReviewer==='astra') {
+      if (!localId || !auto || !expectedRevision || progress || details.mode!=='develop' || details.agent!=='terra' ||
+          !db.prepare("SELECT 1 FROM local_work WHERE id=? AND owner=? AND phase='claim' AND delivery='idle'").get(localId,owner))
+        throw Error('Review fallback is local to an idle initiative');
+      details.reviewer='astra';
+      details.edit=JSON.stringify({...JSON.parse(details.edit),reviewer:details.reviewer});
+    }
     const job = insertDraft(db,owner,details);
     if (expectedRevision && job.revision!==expectedRevision) throw Error('Changed HEAD');
     ref = job.ref;
@@ -221,6 +239,7 @@ async function startDirect(db,config,owner,ref,guard,manage,budget) {
 }
 
 export async function quota(agent) {
+  if (agent==='astra') agent='terra'; // Same subscription, same fresh reserve check.
   if (Object.hasOwn(deepseekModels, agent)) {
     try { return Boolean(deepseekKey()); } catch { return false; }
   }
@@ -257,7 +276,7 @@ export async function status(db, job, manage = unit, fullAccess=false) {
   }
   const edit = job.edit && JSON.parse(job.edit);
   return { ref: job.ref, project: job.project, model: models[job.agent], state, mode: modeOf(edit),
-    ...(edit?.tests ? { reviewer: models[edit.reviewer], tests: edit.tests, commit: edit.commit } : {}),
+    ...(edit?.tests ? { reviewer: reviewModels[edit.reviewer], tests: edit.tests, commit: edit.commit } : {}),
     ...(state==='failed' && edit?.reviewErrors?.length ? savedStatus(db,job,edit) : {}),
     ...(state === 'queued' ? {expiresAt:new Date(job.created+ttl).toISOString()} : {}),
     ...(!fullAccess && state === 'review' && edit?.screens ? { screen: '/atlas screen ' + job.ref } : {}),
@@ -363,7 +382,7 @@ export async function command(db, config, owner, args, guard, manage = unit, bud
       info && 'Основа · ' + info.branch + ' · ' + job.revision,
       info?.tests && 'Worktree · временный на время разработки, повторное применение только после проверки',
       info && 'Цели · ' + [...files, ...info.create].join(', '),
-      info?.tests && 'Критерии · ' + info.tests.join(', ') + ' · независимое ревью ' + models[info.reviewer],
+      info?.tests && 'Критерии · ' + info.tests.join(', ') + ' · независимое ревью ' + reviewModels[info.reviewer],
       info?.tests && ('Риск · после изменения основы нужны повторные проверки.' + (config.fullAccess?'':' Слияние решает владелец.')),
       (info?.candidate || info?.resume) && 'Промежуточные правки сохранены для передачи, запись не разрешена.',
       !config.fullAccess && info?.page && 'Визуальная проверка владельцем · ' + info.page,
@@ -374,7 +393,7 @@ export async function command(db, config, owner, args, guard, manage = unit, bud
     ].filter(Boolean).join('\n');
   }
   if (action === 'refresh') {
-    if (job.state !== 'review' || !edit?.tests || !edit.answer) throw Error();
+    if (job.state !== 'review' || !edit?.tests || !edit.answer || edit.reviewer==='astra') throw Error();
     const settings = config.projects[project];
     const base = await readEditBase(settings, files, edit.create, undefined, edit.tests, edit.context);
     const paths = [...files, ...edit.create, ...edit.tests, ...(edit.context ?? [])];
@@ -411,7 +430,7 @@ export async function command(db, config, owner, args, guard, manage = unit, bud
       return [ref + ' · ' + project + ' · ' + models[agent],
         ...(paid ? ['DSH · Платный API DeepSeek, оплата за токены. Подтверждение разрешает расходы только по этому заданию.'] : []),
         ...(edit?.tests ? [config.fullAccess?'Разработка в отдельном worktree с тестами и ревью.':'Разработка в отдельном worktree до 30 мин. Локальный коммит только после просмотра и /atlas merge.',
-          (edit.recheck ? 'Повторная проверка прежних правок на новой версии. Только тесты и ревью ' : 'Обе модели получат задание, файлы и тесты. Ревью изменений выполнит ') + models[edit.reviewer] + '.',
+          (edit.recheck ? 'Повторная проверка прежних правок на новой версии. Только тесты и ревью ' : 'Обе модели получат задание, файлы и тесты. Ревью изменений выполнит ') + reviewModels[edit.reviewer] + '.',
           ...(edit.recheck ? [] : ['До 4 обращений исполнителя (поиск, чтение, правка и одно исправление), до 2 прогонов тестов и одно ревью.']),
           ...(edit.page ? ['Снимки HTML без JavaScript · ' + edit.page + ' · 1280×800 и 390×844'] : []),
           ...(edit.context ?? []).map(f => 'Только чтение ' + f),

@@ -1,9 +1,9 @@
 import { developInWorktree } from './worktree.mjs';
-import { runChecks } from './checks.mjs';
+import { countChecks } from './checks.mjs';
 import { parseEdits } from './edits.mjs';
 
 // Each response is either one bounded controller request or a complete candidate.
-export async function develop(job, edit, base, prompt, ask, budget, progress, saveCandidate, testProfile) {
+export async function develop(job, edit, base, prompt, ask, budget, progress, saveCandidate, testProfile, initiative=false) {
   const sources = base.context;
   const evidence = [];
   let stopped = false;
@@ -11,7 +11,7 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
   process.on('SIGTERM', stop);
   try {
     return await developInWorktree(edit.root, job.id, base, async (cwd, candidate) => {
-      let retry = '';
+      let retry = '', target, baseline;
       for (let turn = 0; turn < 4; turn++) {
         if (stopped) return {state:'stopped'};
         if (turn && !await budget(job.agent)) return {state:'blocked'};
@@ -36,13 +36,36 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
           if (retry) return {state:'failed'};
           return answer;
         }
+        if (initiative) {
+          const paths=Object.keys(changes);
+          target??=paths[0];
+          if (paths.length!==1 || paths[0]!==target) throw Error('Initiative scope changed');
+          if (edit.tests.includes(target)) {
+            // A new block may be inserted, but no original line may be replaced or removed.
+            const before=base.originals[target].split('\n'), after=changes[target].split('\n');
+            const extra=after.length-before.length;
+            let at=0;
+            while (at<before.length && before[at]===after[at]) at++;
+            if (extra<=0 || before.slice(at).some((line,i)=>line!==after[at+extra+i]))
+              throw Error('Expected additional test lines');
+            if (baseline===undefined) {
+              progress('Проверяю исходные тесты перед добавлением нового случая.');
+              baseline=await countChecks(cwd,[target],undefined,undefined,testProfile);
+              if (!Number.isSafeInteger(baseline) || baseline<1) throw Error('Unconfirmed baseline');
+            }
+          }
+        }
         saveCandidate(answer.text);
-        let failed, failure, detail, images;
+        let failed, failure, detail, images, passed;
         progress('Проверка в отдельном worktree · ' + edit.tests.join(', '));
         const tree = await candidate(changes, async dir => {
           for (const test of edit.tests) {
             if (stopped) return false;
-            try { if (await runChecks(dir, [test], undefined, undefined, testProfile) !== true) throw Error(); }
+            try {
+              passed=await countChecks(dir,[test],undefined,undefined,testProfile);
+              if (baseline!==undefined && test===target && !(passed>baseline))
+                throw Object.assign(Error('Missing additional test'),{reason:'empty'});
+            }
             catch (error) {
               failed = test;
               detail = [Number.isSafeInteger(error?.line) && error.line > 0 ? 'line ' + error.line : '',
@@ -59,7 +82,8 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
           return true;
         });
         if (stopped) return {state:'stopped'};
-        if (tree) return { ...answer, tree, evidence, images };
+        if (tree) return { ...answer, tree, evidence, images,
+          ...(baseline===undefined?{}:{addedTests:{before:baseline,after:passed}}) };
         const diagnosis = failure === 'timeout' ? 'Истекло время проверки ' : failure === 'interrupted' ? 'Проверка прервана ' : 'Не прошла проверка ';
         const final = retry || edit.recheck || ['dependency','empty','timeout','interrupted'].includes(failure);
         progress(diagnosis + failed + ' · ' + failure + (detail ? ' · ' + detail : '') + (final ? '. Слияние заблокировано.' : '. Исполнитель исправляет правки.'));

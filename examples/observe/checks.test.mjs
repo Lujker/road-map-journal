@@ -101,6 +101,7 @@ test('reports failures and timeouts as one fixed error', { skip: skip || !python
     'bad.test.mjs': "import assert from 'node:assert/strict';\nassert.equal(1, 2);\n",
     'skip.test.mjs': "import test from 'node:test'; test.skip('skipped', () => {});",
     'empty_test.py': 'def test_hidden(): assert False',
+    'exit_test.py': 'import sys\nsys.exit(0)\n',
     'slow_test.py': 'import sys\nsys.exit(1)\n',
     'hang.test.mjs': 'setTimeout(() => {}, 600000);\n',
   });
@@ -109,6 +110,7 @@ test('reports failures and timeouts as one fixed error', { skip: skip || !python
   await assert.rejects(runChecks(wt, ['missing.test.mjs']), fail);
   await assert.rejects(runChecks(wt, ['slow_test.py']), fail);
   await assert.rejects(runChecks(wt, ['empty_test.py']), fail);
+  await assert.rejects(runChecks(wt, ['exit_test.py']), fail);
   await assert.rejects(runChecks(wt, ['hang.test.mjs'], 1500), fail);
 });
 

@@ -44,7 +44,7 @@ export function meter(db, job, models, invoke) {
   db.prepare('DELETE FROM calls WHERE started < ?').run(Date.now() - 30*86400000);
   return async (agent, ...args) => {
     const role = agent !== job.agent ? 'review' : mode === 'analysis' ? 'analysis' : 'implementation';
-    const harness = agent === 'terra' ? 'codex' : agent === 'glm' ? 'glm-agent' : 'dsh';
+    const harness = ['terra','astra'].includes(agent) ? 'codex' : agent === 'glm' ? 'glm-agent' : 'dsh';
     const start = Date.now();
     const id = db.prepare(`INSERT INTO calls(owner,job,started,role,harness,model,mode,result)
       VALUES(?,?,?,?,?,?,?,'unknown')`).run(job.owner,job.id,start,role,harness,models[agent],mode).lastInsertRowid;

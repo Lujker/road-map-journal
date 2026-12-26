@@ -3,10 +3,11 @@ import { createInterface } from 'node:readline';
 import { readFileSync } from 'node:fs';
 
 const send = (text, state, usage) => process.stdout.write(JSON.stringify({ text: text?.slice(0, ['dsh','dsh-pro'].includes(process.argv[2]) ? 65536 : 12000), state, usage }) + '\n');
-async function terra(prompt) {
+async function codex(prompt) {
+  const model=process.argv[2]==='astra' ? 'gpt-6.3-astra' : 'gpt-6.1-terra';
   const child = spawn('/runtime/codex', ['exec', '--ephemeral', '--ignore-user-config', '--ignore-rules',
     '--disable', 'shell_tool', '--disable', 'unified_exec', '--disable', 'multi_agent',
-    '--sandbox', 'read-only', '--skip-git-repo-check', '--model', 'gpt-6.1-terra', '--json', '-'],
+    '--sandbox', 'read-only', '--skip-git-repo-check', '--model', model, '--json', '-'],
     { stdio: ['pipe','pipe','ignore'] });
   const exit = new Promise(resolve => {
     child.once('error', () => resolve(-1));
@@ -40,7 +41,7 @@ const onProgress = text => {
     lastUpdate = now;
   }
 };
-const result = process.argv[2] === 'terra' ? await terra(prompt)
+const result = (process.argv[2] === 'terra' || (process.argv[2]==='astra' && process.argv[3]==='review')) ? await codex(prompt)
   : process.argv[2] !== 'glm' ? await (await import('./dsh.mjs')).runDsh(process.argv[2], prompt)
   : await (await import('./glm.mjs')).runGlm({ cwd: '/work', prompt, onProgress, review:process.argv[3]==='review' });
 send(result.text, result.state, result.usage);

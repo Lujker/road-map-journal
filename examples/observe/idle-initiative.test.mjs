@@ -2,7 +2,7 @@ import { beginProgress } from './assignment.mjs';
 import { initiativeCard, workPolicy } from './rmj.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
@@ -55,6 +55,8 @@ async function analysisReady(f) {
 function complete(f, row) {
   f.db.prepare('INSERT INTO jobs(id,owner,project,updated,state,result) VALUES(?,?,?,?,?,?)')
     .run('analysis-job','owner','atlas',Date.now(),'completed','FIX: конкретная ошибка');
+  const {files,snapshot}=JSON.parse(row.args);
+  f.db.prepare("UPDATE jobs SET files=?,revision=? WHERE id='analysis-job'").run(JSON.stringify(files),snapshot);
   f.db.prepare("UPDATE local_work SET phase='bound',job=? WHERE id=?").run('analysis-job',row.id);
 }
 
@@ -352,6 +354,7 @@ test('three attempts in rolling 24h, unchanged pair stays suppressed',async t=>{
 
 test('digest delayed, failed delivery is durable and not replayed',async t=>{
   const f=fixture(t);
+  f.control({action:'localPreference',task:'ideas'});
   const row=await analysisReady(f);
   complete(f,row);
   f.db.prepare("UPDATE jobs SET result='IDEA: сократить повторные проверки'").run();
@@ -391,6 +394,7 @@ test('withdrawn project stays in history and never starts',async t=>{
 
 test('partially claimed digest rolls back before delivery',async t=>{
   const f=fixture(t);
+  f.control({action:'localPreference',task:'ideas'});
   const row=await analysisReady(f);
   complete(f,row);
   f.db.prepare("UPDATE jobs SET result='IDEA: идея'").run();
@@ -863,5 +867,130 @@ test('short notifications end at a complete finding before a clipped sentence in
     assert.ok(notice.length<=180);
     assert.equal(render('Готово. Всё проверено.').split('\n')[1],'Готово. Всё проверено.');
     assert.match(render('Да. '+'результат '.repeat(24)),/Да\. результат .+…/);
+  }
+});
+
+const isolated={skip:process.platform!=='linux' || !existsSync('/usr/bin/bwrap')};
+// Real scheduler, checks, isolated Git worktree, ledger and worker. Only model and channel are doubles.
+async function exerciseIdea(t,{after,changeSource=false,approve=true,channel='telegram',python=false,noop=false}={}) {
+  const {work}=await import('./worker.mjs');
+  const f=fixture(t), root=f.config.workspace;
+  const git=(...args)=>execFileSync('git',args,{cwd:root,encoding:'utf8'}).trim();
+  const testFile=python?'src/test_api.py':'src/api.test.mjs',source=python?'src/api.py':'src/api.mjs';
+  const original=python?"import unittest\nclass Test(unittest.TestCase):\n    def test_a(self): self.assertEqual(1,1)\n":
+    "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('first',()=>assert.ok(true));\n";
+  if (python) { git('rm','-q','src/api.mjs','src/api.test.mjs'); mkdirSync(join(root,'src'),{recursive:true}); }
+  writeFileSync(join(root,source),python?'# fixture':'// fixture');
+  writeFileSync(join(root,testFile),original);
+  git('add','src');git('-c','user.name=Test','-c','user.email=test@example.org','commit','-qm','tests');
+  const revision=git('rev-parse','HEAD'), seen=[], messages=[], pending=[];
+  await f.tick(); f.advance();
+  const tick=()=>localTick(f.db,f.config,'owner',()=>{},async msg=>{messages.push(msg);return 'received';},
+    {channel,allowWork:true,memory:2**31,budget:async()=>true,
+    manage:async(op,id,guard)=>{guard();assert.equal(op,'start');pending.push(id);return {state:'running'};}});
+  await tick();await tick();
+  const run=async()=>{
+    assert.equal(pending.length,1);
+    const id=pending.shift();
+    const row=f.db.prepare('select * from jobs join direct_jobs using(id) where id=?').get(id);
+    assert.equal(row.local_only,1);assert.equal(row.merge_allowed,0);assert.equal(row.revision,revision);
+    await work(f.db,id,f.config.projects,async(agent,prompt)=>{
+      if (!row.edit) return {state:'completed',text:'IDEA: Добавить тест на границу.'};
+      if (agent!==row.agent) {
+        seen.push(agent);
+        return {state:'completed',text:JSON.stringify({approve,reason:'Проверил граничный случай.'})};
+      }
+      const extra=python?'    def test_b(self): self.assertEqual(2,2)\n':"test('second',()=>assert.equal(2,2));\n";
+      const edits=after===null?[]:[{file:testFile,before:original,after:after??original+extra}];
+      if (changeSource) edits.push({file:source,before:'// fixture',after:'// updated'});
+      return {state:'completed',text:JSON.stringify({summary:'Добавлена проверка границы.',edits:noop?[]:edits})};
+    },async()=>true);
+  };
+  await run();await tick();await tick();
+  assert.equal(messages.length,0);
+  assert.equal(f.rows()[0].delivery,'internal');
+  assert.equal(f.rows().length,2);
+  await run();await tick();await tick();
+  assert.equal(pending.length,0);
+  assert.equal(git('rev-parse','HEAD'),revision);assert.equal(git('status','--porcelain','--untracked-files=no'),'');
+  assert.equal(digest(f.db,'owner',true),null);
+  const last=f.db.prepare("select * from jobs where edit is not null").get();
+  return {last,seen,messages};
+}
+test('idea becomes an independently reviewed local change with one receipt and no premature message',isolated,async t=>{
+  const {last,seen,messages}=await exerciseIdea(t);
+  assert.equal(last.state,'review',last.result);
+  assert.deepEqual(seen,[JSON.parse(last.edit).reviewer]);
+  assert.equal(messages.length,1);
+  assert.match(messages[0],/Проверено локально.*\nДобавлена проверка границы\.\nТесты 1 → 2 · Ревью пройдено/);
+  assert.ok(messages[0].includes('/atlas status '+last.ref) && messages[0].length<=180);
+});
+test('Python unittest detects an added case and VK shows a plain-text receipt',isolated,async t=>{
+  const {last,messages}=await exerciseIdea(t,{python:true,channel:'vk'});
+  assert.equal(last.state,'review',last.result);
+  assert.equal(messages.length,1);assert.match(messages[0],/Тесты 1 → 2/);assert.doesNotMatch(messages[0],/[\x60*]/);
+});
+test('a source improvement can only use unchanged tests',isolated,async t=>{
+  const {last,messages}=await exerciseIdea(t,{changeSource:true,after:null});
+  assert.equal(last.state,'review',last.result);assert.match(messages[0],/Тесты и ревью/);
+});
+for (const [label,opts] of [
+  ['simultaneous production and test change',{changeSource:true}],
+  ['test removal',{after:"import test from 'node:test';\ntest('only',()=>{});\n"}],
+  ['skipped new test',{after:"import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('first',()=>assert.ok(true));\ntest.skip('ignored',()=>{});\n"}],
+  ['rejected review',{approve:false}]
+]) test('no successful report on '+label,isolated,async t=>{
+  const {last,seen,messages}=await exerciseIdea(t,opts);
+  assert.equal(last.state,'failed',last.result);
+  assert.equal(seen.length,opts.approve===false?1:0);
+  if (opts.approve===false) assert.match(messages[0],/Ревью отклонило правку/);
+  assert.equal(messages.length,1);assert.doesNotMatch(messages[0],/Проверено локально|Тесты и ревью/);
+});
+
+test('no-op stays in local history without a successful notification',isolated,async t=>{
+  const {last,messages}=await exerciseIdea(t,{noop:true});
+  assert.equal(last.state,'completed');
+  assert.deepEqual(messages,[]);
+});
+
+test('an idea cannot change a different revision or file set',async t=>{
+  const f=fixture(t), row=await analysisReady(f);
+  complete(f,row);
+  f.db.prepare("UPDATE jobs SET result='IDEA: Добавить тест',revision=?").run('a'.repeat(40));
+  await f.tick();
+  assert.equal(f.rows().length,1);
+});
+
+test('fallback reviewer requires missing GLM measurement, available Codex and an idle auto job',async t=>{
+  const {preflight,launch,draft}=await import('./jobs.mjs');
+  const f=fixture(t), row=await analysisReady(f);
+  complete(f,row);await f.tick();
+  const ticket=f.rows()[1];
+  const {snapshot,...args}=JSON.parse(ticket.args);
+  const probe=(id,glm='unknown',codex=70,agent='auto')=>preflight(f.db,f.config,{...args,agent},()=>{},undefined,snapshot,'owner',id,
+    async ([name])=>[name==='codex'?{source:'codex',state:'observed',windows:[{remainingPercent:codex}]}:
+      {source:'glm-agent',state:typeof glm==='string'?glm:'observed',windows:[{remainingPercent:glm}]}]);
+  for(const reason of ['unknown','stale']) {
+    const fallback=await probe(ticket.id,reason);
+    assert.ok(fallback.ready);assert.equal(fallback.reviewer,'astra');
+  }
+  assert.equal((await probe(ticket.id,70)).reviewer,'glm');
+  for(const result of [await probe(undefined),await probe('wrong'),await probe(ticket.id,30),await probe(ticket.id,'unknown',30),
+    await probe(ticket.id,'unknown',70,'terra')]) {
+    assert.equal(result.ready,false); assert.equal(result.reason,'quota');assert.notEqual(result.reviewer,'astra');
+  }
+  f.db.prepare('UPDATE local_work SET delivery=NULL WHERE id=?').run(ticket.id);
+  assert.equal((await probe(ticket.id)).ready,false);
+  await assert.rejects(launch(f.db,f.config,'owner',args,()=>{},null,async()=>true,undefined,undefined,snapshot,'astra'));
+  await assert.rejects(draft(f.db,f.config,'owner',{...args,agent:'astra'}));
+  assert.equal(f.db.prepare("select count(*) n from direct_jobs").get().n,0);
+});
+test('verified results keep the effect, counts and safe status command in both renderers',()=>{
+  const text='Тесты 1 → 2. Добавлен тест для 61 минуты. Он проверяет оплату двух начатых часов и помогает обнаружить ошибку округления.';
+  for (const telegram of [true,false]) {
+    const out=formatLocal([{project:'demo',kind:'REVIEW',text,ref:'1234abc567'}],{summary:false,telegram});
+    assert.ok(out.includes('двух начатых часов') && out.includes('Тесты 1 → 2') && out.includes('Ветка не изменена.'));
+    assert.ok(out.length<=280 && out.includes('/atlas status 1234abc567'));
+    if(!telegram) assert.doesNotMatch(out,/[\x60*]/);
   }
 });

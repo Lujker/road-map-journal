@@ -41,6 +41,7 @@ sys.modules[spec.name] = module
 spec.loader.exec_module(module)
 suite = unittest.defaultTestLoader.loadTestsFromModule(module)
 result = unittest.TextTestRunner().run(suite)
+print('atlas-passed', result.testsRun - len(result.skipped) - len(result.expectedFailures), file=sys.stderr)
 sys.exit(0 if result.wasSuccessful() and result.testsRun > len(result.skipped) else 1)
 `;
 
@@ -81,7 +82,8 @@ const run = (args, ms, signal) => new Promise((resolve, reject) => {
   child.once('close', code => {
     clearTimeout(timer);
     signal?.removeEventListener('abort',cancel);
-    if (!signal?.aborted && code === 0 && (!node || /^# pass [1-9]\d*$/m.test(tail))) resolve();
+    const passed=Number((node ? /^# pass (\d+)$/m.exec(tail) : /atlas-passed (\d+)\s*$/.exec(stderr))?.[1]);
+    if (!signal?.aborted && code === 0 && Number.isSafeInteger(passed) && passed>0) resolve(passed);
     else {
       // Only fixed classifications leave the sandbox. Never expose test output to the model.
       const output = tail + stderr;
@@ -126,6 +128,11 @@ const run = (args, ms, signal) => new Promise((resolve, reject) => {
 });
 
 export async function runChecks(cwd, tests, ms = timeout, signal, profile) {
+  await countChecks(cwd, tests, ms, signal, profile);
+  return true;
+}
+
+export async function countChecks(cwd, tests, ms = timeout, signal, profile) {
   if (typeof cwd !== 'string' || !absolute(cwd) || realpathSync(cwd) !== cwd || !Array.isArray(tests) ||
       tests.length < 1 || tests.length > 4 || !tests.every(validTest) || new Set(tests).size !== tests.length ||
       !Number.isSafeInteger(ms) || ms <= 0) throw error();
@@ -134,7 +141,8 @@ export async function runChecks(cwd, tests, ms = timeout, signal, profile) {
   const scratch = mkdtempSync('/tmp/atlas-checks-');
   closeSync(openSync(join(scratch, 'git'), 'wx'));
   try {
-    for (const file of tests) await run(argv(cwd, join(scratch, 'git'), file, profile), ms, signal);
+    let passed=0;
+    for (const file of tests) passed+=await run(argv(cwd, join(scratch, 'git'), file, profile), ms, signal);
+    return passed;
   } finally { rmSync(scratch, { recursive: true, force: true }); }
-  return true;
 }
