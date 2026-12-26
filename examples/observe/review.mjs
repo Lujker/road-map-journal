@@ -40,8 +40,12 @@ if (parentPort && workerData?.atlasRead) {
   const {atlasRead,args}=workerData;
   if (atlasRead==='edit') parentPort.postMessage(editBase(...args));
   if (atlasRead==='analysis') {
-    const {revision,truncated}=context(...args);
-    parentPort.postMessage({revision,truncated});
+    const [root,files,expected,task,limit]=args;
+    const {text,...meta}=context(root,files,expected,task);
+    // Preflight normally returns metadata only. For a pinned review, omit
+    // incomplete inputs and never enlarge the verifier's context budget.
+    if (expected && limit>0 && !meta.truncated.length && cleanText(text) && text.length<=limit) meta.text=text;
+    parentPort.postMessage(meta);
   }
 }
 
@@ -61,9 +65,9 @@ export function readSnapshot(atlasRead,args,url=import.meta.url) {
 }
 
 export const readEditBase = (...args) => readSnapshot('edit',args);
-export const readAnalysis = (root,files,expected,task) => Array.isArray(files) && !files.length
+export const readAnalysis = (root,files,expected,task,limit=0) => Array.isArray(files) && !files.length
   ? context(root,files,expected,task)
-  : readSnapshot('analysis',[root,files,expected,task]);
+  : readSnapshot('analysis',[root,files,expected,task,limit]);
 
 // Rebuild the proposed files from the exact committed inputs. No caller-supplied patch or path reaches Git.
 export function proposal(project, job, edit) {

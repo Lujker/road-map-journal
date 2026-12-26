@@ -47,3 +47,18 @@ test('reject secrets outside the excerpt, quoted lookalikes, oversized and binar
   assert.throws(()=>context(root,['large.txt']),{code:'ATLAS_CONTEXT_SIZE'});
   assert.throws(()=>context(root,['binary.txt']),{code:'ATLAS_CONTEXT_TEXT'});
 });
+
+test('review material is opt-in and limited to complete, safe files at the requested revision',async t=>{
+  const {readAnalysis}=await import('./review.mjs');
+  const {root,git}=fixture(t,{'a.txt':'committed','long.txt':'x'.repeat(45000),'bad.txt':'text\u202etest'});
+  const revision=git('rev-parse','HEAD').toString().trim();
+  writeFileSync(join(root,'a.txt'),'dirty');
+  const read=(file,limit)=>readAnalysis(root,[file],revision,'Compare',limit);
+  assert.equal((await read('a.txt')).text,undefined);
+  assert.equal((await read('a.txt',1)).text,undefined);
+  assert.equal((await read('a.txt',40000)).text,'\n--- a.txt ---\ncommitted');
+  assert.equal((await read('long.txt',40000)).text,undefined);
+  assert.equal((await read('bad.txt',40000)).text,undefined);
+  git('commit','--allow-empty','-qm','advance');
+  await assert.rejects(read('a.txt',40000),{code:'ATLAS_CONTEXT_REVISION'});
+});

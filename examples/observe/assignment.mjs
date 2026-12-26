@@ -691,7 +691,7 @@ export function linkLocalPlan(db, owner, key, planId) {
 // Keep every result, but don't repeat the same task and files on each revision.
 // Only a later, linked merge on the same inputs can resolve a failed attempt.
 export function jobFacts(db,owner,jobs) {
-  const read=db.prepare(`SELECT j.task,j.agent,j.files,j.revision,j.result,p.ref AS source
+  const read=db.prepare(`SELECT j.task,j.agent,j.files,CASE WHEN j.edit IS NULL THEN j.revision END AS revision,j.result,p.ref AS source
     FROM jobs j LEFT JOIN revisions r ON r.child=j.id
     LEFT JOIN jobs p ON p.id=coalesce(r.source,j.parent) AND p.owner=j.owner AND p.project=j.project
       AND p.revision=j.revision AND p.task=j.task AND p.files=j.files
@@ -912,7 +912,7 @@ const blockedReasons=new Map([
 // Read all linked steps in stable plan order. Only the verifier consumes
 // the private job fields. Never expose command input or edits in status.
 export function linkedSteps(db,owner,id) {
-  return db.prepare(`SELECT p.id AS plan,p.project,p.initiative,s.position,w.args,w.phase,w.reason,j.ref,j.state,j.edit,j.result,j.revision,j.files
+  return db.prepare(`SELECT p.id AS plan,p.project,p.initiative,s.position,w.args,w.phase,w.reason,j.ref,j.state,j.edit,j.result,j.revision,j.files,j.agent
     FROM assignment_local_plans a JOIN local_plans p ON p.id=a.plan AND p.owner=?
     JOIN local_steps s ON s.plan=p.id LEFT JOIN local_work w ON w.id=s.work AND w.owner=p.owner
     LEFT JOIN jobs j ON j.id=w.job AND j.owner=w.owner

@@ -1236,7 +1236,12 @@ stored text for that owner without executing or sending the task again.
 
 For analysis of 1–4 committed files under an active FULL_ACCESS local lease,
 include resumeAnalysis=true, project and files in begin with criteria, or
-set them later with checklist. One checkpoint is enough. If the owner turn
+set them later with checklist. One checkpoint is enough. During recovery
+the same tool-free Terra verifier may re-read the declared files at their
+original Git revision when the current project permissions and plan policy
+allow it. Only complete inputs within the verification budget are supplied.
+This extra context is never attached to a fork or stored in the assignment.
+If the owner turn
 is interrupted with work left, the controller can enqueue that read once.
 A new branch, revision, lease or permission invalidates the checkpoint.
 Use a bounded persistentPlan for development. Neither route restores a shell

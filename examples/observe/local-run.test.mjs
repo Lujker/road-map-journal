@@ -772,6 +772,7 @@ test('an interrupted signed-in read resumes from pinned files, even during quiet
   assert.match(job.task,/Посчитать прирост/);
   const rows=files.map(f=>readAnalysisFile(root,job.revision,f).trim().split('\n').length-1);
   const result='Было '+rows[0]+', стало '+rows[1]+'. Прирост '+(rows[1]-rows[0])+' строка.';
+  writeFileSync(join(root,files[1]),'dirty');
   db.prepare("UPDATE jobs SET state='completed',result=? WHERE id=?").run(result,job.id);
   await tick(options,null);
   const sent=[];
@@ -781,6 +782,8 @@ test('an interrupted signed-in read resumes from pinned files, even during quiet
     assert.equal(facts.steps[0].result,result);
     assert.equal(facts.steps[0].revision,job.revision);
     assert.deepEqual(facts.steps[0].files,files);
+    assert.ok(facts.steps[0].sourceText.includes('name\nred\nblue\ngreen'));
+    assert.ok(!facts.steps[0].sourceText.includes('dirty'));
     return {state:'completed',text:JSON.stringify({approve:true,reason:result,
       proof:[[2,'step:1','Было 2, стало 3'],[3,'step:1','Прирост 1 строка']]})};
   };
@@ -788,6 +791,7 @@ test('an interrupted signed-in read resumes from pinned files, even during quiet
     {config,allowPlan:true,budget:async()=>({ready:true}),ask});
   await Promise.all([recover(),recover()]);wake();await recover();
   assert.deepEqual(sent,['Атлас · '+id+'\n'+result]);
+  assert.ok(!JSON.stringify(db.prepare('SELECT * FROM assignment_runs').all()).includes('blue'));
   assert.equal(recoveryStatus(db,owner)[0].resultStatus,'verified');
   assert.equal(recoveryStatus(db,owner)[0].deliveryStatus,'confirmed');
   assert.equal(db.prepare('SELECT count(*) n FROM jobs').get().n,1);
@@ -1112,4 +1116,28 @@ test('analysis worker knows the Git source, verifier keeps the full approved rep
   assert.equal(savedAnswer(db,owner,id).answer,report);
   assert.equal(recoveryStatus(db,owner)[0].resultStatus,'verified');
   assert.ok(db.prepare('SELECT max(length(evidence)) n FROM assignment_checklist').get().n<=600);
+});
+
+test('confirmed analysis inputs reach only the originating model under current policy, never a fork',async t=>{
+  for (const mode of ['same','other','fork','disabled','unreviewed','stale','revoked']) {
+    const {db,config,git}=fixture(t), owner='owner', key=JSON.stringify([owner,'s','r']);
+    const id=beginProgress(db,owner,key,'Read one.md',undefined,true,{criteria:['Explain the contents']});
+    db.prepare(`INSERT INTO jobs(id,ref,owner,project,state,agent,files,task,revision,result)
+      VALUES('j','abcd','owner','demo','completed',?,'["one.md"]','Explain one.md',?,'First line is one')`)
+      .run(mode==='other'?'glm':'terra',git('rev-parse','HEAD'));
+    db.prepare("INSERT INTO assignment_jobs VALUES(?,'j','abcd','demo')").run(id);
+    db.prepare("UPDATE assignment_runs SET gateway='previous',anchor=?").run(mode==='fork'?'{}':null);
+    if (mode==='unreviewed') config.reviewedProjects.clear();
+    if (mode==='stale') git('-c','user.name=Test','-c','user.email=test@example.org','commit','--allow-empty','-qm','advance');
+    const requests=[];
+    const ask=async (_,prompt)=>{
+      requests.push(JSON.parse(prompt.split('\n').at(-1)).jobs[0].sourceText);
+      return {state:'completed',text:JSON.stringify({approve:true,reason:'First line is one',proof:[[1,'job:abcd','First line is one']]})};
+    };
+    const subagent={runForkedTurn:async({prompt})=>({status:'settled',value:{ok:true,...await ask(null,prompt)}})};
+    const guard=()=>mode!=='revoked' || !db.prepare("SELECT 1 FROM assignment_runs WHERE state='checking'").get();
+    await resumeGoals(db,owner,guard,async()=> 'receipt',new AbortController().signal,
+      {config,allowPlan:mode!=='disabled',budget:async()=>({ready:true}),subagent,ask});
+    assert.deepEqual(requests,mode==='revoked'?[]:[mode==='same'?'\n--- one.md ---\none':undefined],mode);
+  }
 });
