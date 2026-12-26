@@ -5,9 +5,9 @@ import { validTest } from './checks.mjs';
 import { sensitive, validPath, gitFor, readBase } from './checkout.mjs';
 import { initiativeCard } from './rmj.mjs';
 import { unit } from './units.mjs';
-import { digest as scopeDigest, linkLocalPlan } from './assignment.mjs';
+import { digest as scopeDigest, linkLocalPlan, stepStatus } from './assignment.mjs';
 
-import { idleSchema, idleStatus, preference, trusted, idleAllowed, discover, collectIdle, notifyIdleResults, digest, idleBusy, formatLocal } from './idle-initiative.mjs';
+import { idleSchema, idleStatus, preference, trusted, idleAllowed, discover, collectIdle, notifyIdleResults, digest, idleBusy, formatLocal, sourcePairs } from './idle-initiative.mjs';
 
 export function localSchema(db) {
   idleSchema(db);
@@ -140,25 +140,8 @@ function planRows(db,owner,id) {
     JOIN local_work w ON w.id=s.work LEFT JOIN jobs j ON j.id=w.job AND j.owner=w.owner
     WHERE s.plan=? AND w.owner=? ORDER BY s.position`).all(id,owner);
 }
-function outcome(row,initiative) {
-  if (row.phase!=='done') return row.phase;
-  if (row.state==='completed' && (initiative || (row.result?.trim() && JSON.parse(row.args).mode==='analysis'))) return 'inspected';
-  const edit=row.edit && JSON.parse(row.edit);
-  return row.state==='review' && edit?.tree && edit.verdict && edit.answer && !edit.reviewErrors?.length
-    ? 'reviewed' : 'blocked';
-}
-const blockedReasons=new Map([
-  ['failed','Задание завершилось с ошибкой. Необходимо сверить статус этапа.'],
-  ['completed','Задание завершилось без патча.'],
-  ['review','Нет валидного ревью.']
-]);
 function progressOf(plan,rows) {
-  const steps=rows.map(r=>{
-    const state=outcome(r,plan.initiative);
-    const reason=r.reason || (state==='blocked' ? blockedReasons.get(r.state) ?? 'Необходимо сверить состояние задания.' : r.reason);
-    return {position:r.position,ref:r.ref,state,reason,
-      ...(r.phase==='ready' && r.tries>0 ? {retryAt:r.next,retries:r.tries} : {})};
-  });
+  const steps=rows.map(row=>stepStatus(row,plan.initiative));
   const state=rows.some(r=>r.phase!=='done')?'active':steps.some(s=>s.state==='blocked')?'blocked':'ready_for_review';
   return {id:plan.id,project:plan.project,goal:plan.goal,revision:plan.revision,state,steps,localOnly:true,
     delivery:rows[0]?.delivery??null};
@@ -181,7 +164,7 @@ export function advancePlans(db,owner) {
       if (row.phase!=='waiting') continue;
       const required=JSON.parse(row.prerequisites).map(n=>rows[n-1]);
       if (required.some(r=>r.phase!=='done')) continue;
-      const blocked=required.some(r=>outcome(r,plan.initiative)==='blocked');
+      const blocked=required.some(r=>stepStatus(r,plan.initiative).state==='blocked');
       row.phase=blocked?'done':'ready';
       row.reason=blocked?'Не выполнено условие предыдущего шага.':'';
       db.prepare("UPDATE local_work SET phase=?,reason=? WHERE id=? AND phase='waiting'").run(row.phase,row.reason,row.id);
@@ -217,15 +200,8 @@ function planGoal(db,config,owner,{project,task,files},key) {
     .filter(r=>/^100(?:644|755) blob /.test(r)).map(r=>r.split('\t')[1]).filter(validPath));
   const recent=new Set(git('diff-tree','--root','--no-commit-id','--name-only','-r','-z',base.revision).toString().split('\0'));
   const selected=[];
-  for (const test of paths) {
-    if (!validTest(test)) continue;
-    let source=test.replace(/\.test\.(mjs|js|cjs)$/,'.$1').replace(/(^|\/)test_([^/]+)\.py$/,'$1$2.py').replace(/_test\.py$/,'.py');
-    if (!paths.has(source) && Array.isArray(files) && files.length && /^(?:test|tests)\/[^/]+$/.test(test)) {
-      const basename=source.split('/').pop();
-      const matches=[...new Set(files)].filter(path=>paths.has(path) && validPath(path) && !validTest(path) && path.split('/').pop()===basename);
-      if (matches.length===1) source=matches[0];
-    }
-    if (!paths.has(source) || source===test || validTest(source) || (files?.length && !files.includes(source))) continue;
+  for (const [source,test] of sourcePairs(paths,Array.isArray(files)?files:[])) {
+    if (files?.length && !files.includes(source)) continue;
     selected.push({source,test,score:Number(recent.has(source)||recent.has(test))});
   }
   selected.sort((a,b)=>b.score-a.score);
@@ -311,12 +287,13 @@ function localEvents(final,rows,single) {
   return rows.map((row,index)=>{
     const args=JSON.parse(row.args);
     const step=progress?.steps[index];
-    const state=step?.state ?? outcome(row,false);
+    const status=step ?? stepStatus(row,false);
+    const {state}=status;
     const kind=state==='reviewed'?'REVIEW':state==='inspected'?'RESEARCH':
       !final && row.state==='completed'?'NO_CHANGE':'BLOCKED';
     const detail=safeReportText(row.result) || safeReportText(args.task) || 'Сверить результат';
     const prefix=step ? `Шаг ${step.position}: ` : '';
-    const reason=safeReportText(step?.reason ?? row.reason) || blockedReasons.get(row.state) || 'Необходимо сверить состояние задания.';
+    const reason=safeReportText(status.reason) || 'Необходимо сверить состояние задания.';
     const text=prefix+detail;
     return {kind,project:progress?.project ?? args.project,
       text:goal ? `Цель: ${goal} · ${text}` : text,

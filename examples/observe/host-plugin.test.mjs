@@ -271,7 +271,13 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       const original='Проверь журнал без публикации';
       assert.match(hooks.before_prompt_build({currentUserMessage:original},prompt).prependContext,/Quick/);
       await call({action:'localStatus'},'snapshot');
-      assert.ok((await call({action:'begin',task:'Проверь журнал'})).authorized);
+      const start={action:'begin',task:'Проверь журнал',criteria:['журнал']};
+      assert.equal((await api.execute('bad',{...start,criteria:['x','x']})).isError,true);
+      assert.deepEqual(await call({action:'discoverAssignments'}),[]);
+      const started=await call(start);
+      assert.ok(started.authorized);
+      assert.equal(started.next,'continue');
+      assert.equal((await call(start)).assignment,started.assignment);
       const once={action:'hostExec',command:'echo marker >> ran-once'};
       const first=await call(once);
       assert.equal(first.exitCode,0);
@@ -281,6 +287,7 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.equal(readFileSync('ran-once','utf8').trim(),'marker');
       const [progress]=await call({action:'discoverAssignments'});
       assert.equal(progress.goal,original);
+      assert.deepEqual(progress.items.map(i=>[i.title,i.outcome]),[['журнал','pending']]);
       assert.match(hooks.before_prompt_build({currentUserMessage:'Статус?'},prompt).prependContext,/Persistent/);
       const brief=await dispatch('Какой статус?',{messageId:'102'});
       assert.equal(brief.handled,true);
@@ -290,7 +297,7 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.deepEqual(progress.commands,[{id:first.operation,exitCode:0}]);
       assert.ok(!JSON.stringify(progress).includes('ran-once'));
       assert.equal(hooks.before_agent_finalize({},turn).action,'revise');
-      await call({action:'checklist',criteria:['журнал'],item:1,outcome:'done',evidence:'записана одна строка'});
+      await call({action:'checklist',item:1,outcome:'done',evidence:'записана одна строка'});
       const review=await call({action:'end'});
       await call({action:'checklist',item:review.item.item,outcome:'done',evidence:'повтор не создал вторую строку'});
       assert.equal((await call({action:'end'})).closed,true);

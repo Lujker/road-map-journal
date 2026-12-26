@@ -27,61 +27,38 @@ export function quickTopic(input) {
   if (parts.every(p=>/^(?:(?:какая|твоя) (?:у тебя )?(?:сейчас )?версия(?: atlas| атласа)?|версия (?:atlas|атласа)|на какой ты (?:сейчас )?версии|включена ли автономность(?: и инициативность)?|когда будут запуски и отч[её]ты(?: самостоятельные)?|когда (?:будет )?следующ(?:ая попытка|ий (?:самостоятельный )?запуск)|какие (?:ожидаются |будут )?(?:самостоятельные запуски|инициативы|запуски и инициативы)|статус (?:atlas|атласа))$/.test(p))) return 'atlas';
 }
 
-// An explicit request to compare sources can end in a question about the
-// expected result. A question about how to compare them is not a request.
-const quotedText=/«[^»]*»|“[^”]*”|"[^"]*"|`[^`]*`/gu;
-export function sourceAnalysis(input) {
-  const text=input.trim().replace(/\s+/gu,' ');
-  const action=/^(?:(?:атлас|atlas|привет|пожалуйста)[\s,!]+){0,3}(сравни(?:те)?|сопоставь(?:те)?|сверь(?:те)?|проверь(?:те)?|проанализируй(?:те)?|изучи(?:те)?|посмотри(?:те)?)(?=[\s,])/iu.exec(text);
-  if (!action) return false;
-  // Keep quoted filenames, not quoted instructions. Do not treat sources in
-  // a separate question, a negation or an indirect request as direct objects.
-  const rest=text.slice(action[0].length).replace(quotedText,part=>{
-    const file=part.slice(1,-1);
-    return /^[\p{L}\d_./-]+\.[\p{L}][\p{L}\d]{0,11}$/u.test(file)?file:' ';
-  });
-  // A deferred hypothetical or a request for discussion is different from
-  // a constraint on an active task such as "не изменяй файлы".
-  if (/(?:^|[\s,:])(?:не сейчас|не начинай|не приступай|не выполняй|ничего не делай|не (?:надо|нужно) ничего делать|только (?:обсудим|обсуждение)|(?:если|когда) я (?:попрошу|скажу|разрешу|подтвержу)|(?:можно|нужно|стоит) ли)(?!\p{L})/iu.test(rest)) return false;
-  const [subject]=rest.split(/[!?;]|\.(?=\s|$)|[\s,](?:не|как|ли|можно|нужно|зачем|стоит)\s/iu,1);
-  if (/(?:^|[\s,])(?:дв[ае]|об[ае]|2|первой и второй|первого и второго) (?:[\p{L}-]+ ){0,2}(?:файл[аы]|выгрузки|проект[аы]|репозитори[яи]|таблицы|ветки|версии|отч[её]т[аы]|журнал[аы])(?=$|[\s,.:!?])/iu.test(subject)) return true;
-  if (/^(?:сравни|сопоставь|сверь)/iu.test(action[1]) &&
-      (subject.match(/(?:^|[\s,(])[\p{L}\d_./-]+\.[\p{L}][\p{L}\d]{0,11}(?=$|[\s,):!?]|\.(?:\s|$))/giu)??[]).length>=2) return true;
-  return /(?:^|[,.!?:]\s*|\sи\s+)(?:верни|пришли|напиши|представь|составь|подготовь) (?:[\p{L}-]+ ){0,2}отч[её]т(?=$|[\s,.:!?])/iu.test(rest);
-}
-
+// Route the request, not the domain. Quoted data is an operand, never a
+// command. Only exact status reads bypass the agent. Real calls can escalate.
 export function initialMode(input) {
-  const text=input.trim().replace(/\s+/gu,' ');
+  const text=input.trim().toLowerCase().replace(/\s+/gu,' ');
   if (quickTopic(text)) return 'quick';
-  if (/^(?:поставь (?:очередь|автономность) на паузу|(?:приостанови|останови|возобнови) (?:очередь|автономность|инициативу)|pause|resume)[.!]?$/iu.test(text)) return 'action';
-  // This is a hint, never permission. Quoted instructions and negated verbs
-  // must not hide a separate positive request or start work by themselves.
-  if (sourceAnalysis(text)) return 'persistent';
-  let intent=text.replace(quotedText,' ')
-    .replace(/(?:^|[\s,])(?:не (?:надо |нужно |стоит )?|никогда не |do not |don't )[\p{L}-]+/giu,' ');
-  if (/^(?:можно ли|стоит ли|нужно ли|как (?:мне|можно|бы)|объясни|давай обсудим|что значит|what does|how (?:do|can)|is it possible to)(?=[\s,.?!]|$)/iu.test(intent)) {
-    const next=/(?:[?!.;]\s+|,\s*(?:а\s+)?(?:потом|затем)\s+)/iu.exec(intent);
-    if (!next) return 'chat';
-    intent=intent.slice(next.index+next[0].length);
+  if (/^(?:поставь (?:очередь|автономность) на паузу|(?:приостанови|останови|возобнови) (?:очередь|автономность|инициативу)|pause|resume)[.!]?$/u.test(text)) return 'action';
+  const intent=text.replace(/«[^»]*»|“[^”]*”|"[^"]*"|`[^`]*`/gu,' _ ');
+  const brief=/(?:^|[\s,])(?:проверь|посмотри|покажи|статус|версия|инициативность|автономность|когда|сколько|проверить|status|check)(?!\p{L})/u.test(intent)?'quick':'chat';
+  if (/(?:не сейчас|не начинай|не приступай|не выполняй|ничего не делай|не (?:надо|нужно) ничего делать|только (?:обсудим|обсуждение)|(?:если|когда) я (?:попрошу|скажу|разрешу|подтвержу)|not now|only discuss)(?!\p{L})/u.test(intent)) return brief;
+  const clauses=intent.replace(/(?:^|[\s,])(?:не (?:надо |нужно |стоит )?|никогда не |do not |don't )[\p{L}-]+[^,;.!?]*/gu,' ')
+    .split(/(?:[?!.;]\s+|,\s*(?:а\s+)?(?:потом|затем)\s+)/u);
+  let reading=false;
+  for (const clause of clauses) {
+    const line=clause.trim().replace(/^(?:(?:атлас|atlas|привет|пожалуйста|please)[\s,!]+)+/u,'');
+    if (/^(?:как|объясни|расскажи|обсудим|давай обсудим|что значит|что означает|what|how|is it possible to)(?!\p{L})|(?:можно|стоит|нужно|надо) ли /u.test(line)) continue;
+    if (/^(?:(?:нам|мне) )?(?:нужно|надо|прошу|можешь) (?:(?:пожалуйста|сам|также|ещ[её]|теперь|сначала) )*(?!(?:объяснить|рассказать|обсудить|показать|сказать|подсказать|уточнить|ответить|узнать|проверить|посмотреть)(?!\p{L}))[\p{L}-]{3,}(?:ть|ти)(?!\p{L})/u.test(line)) return 'persistent';
+    if (reading && /^(?:что|сколько|где|како\p{L}*|верни|напиши|перечисли|what|which|report)(?!\p{L})/u.test(line)) return 'persistent';
+    if (/^(?:сравни|сопоставь|сверь|compare|cross-check)(?:те)?\s+.*(?:\p{L}{2}|_)/u.test(line)) return 'persistent';
+    if (/(?:^|[\s,])(?:исправь|исправим|подготовь|доработай|добавь|перепроверь|заверши|отремонтируй|собери|восстанови|выполни|доделай|реализуй|опубликуй|публикуй|обнови|обновим|выпусти|внедри|почини|сделай|сделаем|разработай|продолжай|продолжи|запушь|устрани|добейся|разберись|следи|отслеживай|дождись|доведи|прогони|deploy|implement|fix|monitor|investigate)(?!\p{L})/u.test(line)) return 'persistent';
+    if (/(?:проведи|помоги|нужен|нужно|запусти|run) .*(?:анализ|аудит|исследование|разбор|тесты|тестирование|tests|pytest)|чтоб(?:ы)? ты (?:сам )?(?:исправил|сделал|обновил|выпустил|реализовал|доработал|дов[её]л)/u.test(line)) return 'persistent';
+    if (!/^(?:проверь|посмотри|изучи|оцени|проанализируй|найди|check|review)(?!\p{L})/u.test(line)) continue;
+    reading=true;
+    if (/(?:^|[\s,])(?:сравни|составь|посчитай|верни|напиши|выдай|подтверди|анализ|до завершения|compare|report|verify)(?!\p{L})|критическ\p{L}* оценк/u.test(line)) return 'persistent';
   }
-  // An owner can request an audit without asking for changes. Preserve that
-  // distinction in the original goal even when the introduction is informal.
-  if (/(?:^|[\s,])(?:проведи(?:те)?|выполни(?:те)?|помоги(?:те)?(?: мне)? (?:провести|сделать)|нуж(?:ен|но)) (?:[\p{L}-]+ ){0,3}(?:анализ|аудит|исследование|разбор)(?=$|[\s,.:!?])/iu.test(intent) ||
-      /(?:посмотри|изучи|проверь|оцени|проанализируй).*(?:анализ и|критическ[\p{L}]* оценк|рекомендаци[\p{L}]* по|план исправлений)/iu.test(intent) ||
-      /(?:^|[\s,])(?:прогони|запусти|прогнать|запустить|run) (?:[\p{L}-]+ ){0,2}(?:тесты|тестирование|tests|pytest)(?=$|[\s,.:!?])/iu.test(intent) ||
-      /(?:^|[\s,])(?:чтобы|чтоб) ты (?:сам )?(?:исправил|сделал|обновил|выпустил|реализовал|доработал|дов[её]л)(?=$|[\s,.:!?])/iu.test(intent)) return 'persistent';
-  const words=intent.toLowerCase().match(/[\p{L}]+/gu)??[];
-  if (words.some(w=>/^(?:исправь|исправим|исправить|подготовь|доработай|добавь|перепроверь|заверши|отремонтируй|собери|восстанови|выполни|доделай|доделывай|реализуй|реализуем|реализацию|опубликуй|публикуй|обнови|обновим|обновляй|выпусти|выпустим|внедри|почини|сделай|сделаем|разработай|продолжай|продолжи|запушь|засинхри|засинхрим|устрани|добейся|разберись|следи|отслеживай|дождись|deploy|implement|fix|monitor)$/.test(w))) return 'persistent';
-  if (/(?:доведи до|начни (?:новое )?поручение|(?:проверь|сравни|найди|посмотри|проанализируй)(?!\p{L}).*(?:выдай отч[её]т|составь отч[её]т|(?:сравни|найди)(?!\p{L})|до завершения|доказательств|посчитай|разниц[уы]|прогони|подтверди))/iu.test(intent)) return 'persistent';
-  if (words.some(w=>/^(?:проверь|посмотри|покажи|статус|версия|инициативность|автономность|когда|сколько|проверить|status|check)$/.test(w))) return 'quick';
-  return 'chat';
+  return brief;
 }
 
 export const guidance={
   chat:'Chat. Answer from context when sufficient. Do not start work for a discussion.',
   quick:'Quick. Use the narrowest relevant read. For Atlas use localStatus, for current work discoverAssignments. Avoid portfolio scans and source inspection unless requested or needed.',
   action:'Action. Use the dedicated control once within existing permissions, verify its result and answer. Do not replay an uncertain operation.',
-  persistent:'Persistent. For a real multi-step assignment use begin, checklist and end. Resume an existing goal by ref. Respect stop and continue until verified or genuinely blocked.'
+  persistent:'Persistent. Begin with task and criteria in one call. Update the checklist and use end for a verified answer. Resume by ref. Respect stop and genuine blockers.'
 };
 
 const durableActions=new Set(['begin','checklist','launch','persistentPlan','localGoal','revise','recheck','integrate','finish','merge','push','hostExec','batch','next']);
@@ -92,7 +69,12 @@ export function advanceMode(mode,action) {
   return 'quick';
 }
 
-export const goalHelp = 'For Persistent assignments and protected operations (hostExec and development), begin with a concise task (up to 400 characters) naming the project, desired result and publication constraints. Preserve every requirement from the original message in the checklist. For a reply to a blocker recover the same assignment via discoverAssignments and begin with ref only (omit task). Use the saved original outcome and all owner amendments. Record required tests early with testRequired=true, project and tests on a pending item and link a successful hostTests operation (preferred) or a plain hostExec test runner (project, testsPassed=true) as testReceipt, or the linked tested job ref as testJob. Missing receipt: read discoverAssignments.testReceipts. Never retry an unknown operation. After a fix in a new binding, repeatTest may reference the previous completed hostExec test operation. Supply the verified final answer in end.content for crash recovery. For a read-only comparison or analysis of committed files use checklist with resumeAnalysis=true, project and 1-4 committed files. This schedules a single read-only analysis only if interrupted with pending work under an active local lease. Refresh this checkpoint after owner changes. Never register files outside the goal. Ordinary conversation, state reads and specialized single-step actions do not require goals. After begin ALWAYS use checklist criteria for all owner requirements. Update each checklist item immediately after verification. Mark done only with evidence for the entire criterion. Record partial evidence as pending; add missing scope to criteria. Do not stop at an intermediate result. Always compare the final review item to the original request, adding missing criteria. Never ask whether to continue. Call end and follow next: plan, continue, wait or inspect means continue in the same run. After an interim report, failure or empty patch, continue toward the goal or an owner question without duplicating work. Mark blocked only if nothing actionable remains; use evidence "Пробовал: <текст>; Нужен владелец: <вопрос>?".';
+export const goalHelp = [
+  'For multi-step work, development or hostExec, begin once with task (<=400 chars in the owner language, project, result and publication limits) and checklist criteria covering ALL requirements. TRUSTED needs fresh native approval per run. Stop on denial.',
+  'On interruption discoverAssignments, resume the same goal via begin with ref only. Honor amendments. For read-only work on 1-4 committed files under an active FULL_ACCESS local lease, include project, files and resumeAnalysis=true in begin. Refresh via checklist after changes. Skip a separate plan for this analysis.',
+  'Use checklist to add missing criteria or update item, outcome and evidence. Keep partial work pending. For required tests record testRequired=true with project and tests early. Link testReceipt (successful hostTests or plain hostExec test operation) or testJob (linked checked job ref). See discoverAssignments.testReceipts. After fixes in a new binding repeatTest can refer to a completed test command.',
+  'ALWAYS compare the final review to the owner request. Submit the verified answer via end.content. Follow plan, continue, inspect or wait until resolved. Never ask whether to continue. Only when no work remains possible mark blocked with evidence "Пробовал: <попытка>; Нужен владелец: <вопрос>?".'
+].join(' ');
 
 function prepare(db) {
   db.exec(`CREATE TABLE IF NOT EXISTS assignments (
@@ -176,6 +158,8 @@ export function referencedGoal(db,owner,ref) {
 
 export function amendGoal(db,owner,key,note) {
   if (!note || quickTopic(note) || /^(?:продолжай|продолжи|continue|стоп|stop)[.!\s]*$/iu.test(note)) return;
+  if (note.endsWith('?') && initialMode(note)!=='persistent' &&
+      !/^(?:учти|добавь|исправь|ещ[её]|важно|ограничение|уточнение)(?:\s|[,:])/iu.test(note)) return;
   return atomic(db,()=>{
     prepareProgress(db);
     const item=db.prepare(`SELECT a.id,a.goal FROM assignment_progress a JOIN assignment_runs r
@@ -468,14 +452,9 @@ function prepareProgress(db) {
     assignment TEXT NOT NULL, item INTEGER NOT NULL, title TEXT NOT NULL,
     outcome TEXT NOT NULL, evidence TEXT, PRIMARY KEY(assignment,item), UNIQUE(assignment,title)
   );`);
-  if (!db.prepare("SELECT 1 FROM pragma_table_info('assignment_runs') WHERE name='inspection'").get())
-    db.exec('ALTER TABLE assignment_runs ADD COLUMN inspection TEXT');
-  if (!db.prepare("SELECT 1 FROM pragma_table_info('assignment_runs') WHERE name='direct_ready'").get())
-    db.exec('ALTER TABLE assignment_runs ADD COLUMN direct_ready INTEGER');
-  if (!db.prepare("SELECT 1 FROM pragma_table_info('assignment_runs') WHERE name='previous_receipt'").get())
-    db.exec('ALTER TABLE assignment_runs ADD COLUMN previous_receipt TEXT');
-  if (!db.prepare("SELECT 1 FROM pragma_table_info('assignment_runs') WHERE name='delay_reason'").get())
-    db.exec('ALTER TABLE assignment_runs ADD COLUMN delay_reason TEXT');
+  const columns=new Set(db.prepare("SELECT name FROM pragma_table_info('assignment_runs')").all().map(row=>row.name));
+  for (const [name,type] of Object.entries({inspection:'TEXT',direct_ready:'INTEGER',previous_receipt:'TEXT',delay_reason:'TEXT'}))
+    if (!columns.has(name)) db.exec('ALTER TABLE assignment_runs ADD COLUMN '+name+' '+type);
   if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='events'").get())
     db.exec(`CREATE TRIGGER IF NOT EXISTS assignment_suppress AFTER INSERT ON events
       WHEN EXISTS(SELECT 1 FROM assignment_jobs j JOIN assignment_progress a ON a.id=j.assignment
@@ -510,12 +489,23 @@ export function ownsRun(value) {
   catch (error) { return !['ENOENT','ESRCH'].includes(error.code); }
 }
 
-export function beginProgress(db, owner, key, goal, id, persistent=false) {
+export function beginProgress(db, owner, key, goal, id, persistent=false, initial) {
   return atomic(db,()=>{
     const assignment=attach(db,owner,key,goal,id);
     if (persistent) db.prepare(`INSERT INTO assignment_runs(assignment,binding,gateway,state) VALUES(?,?,?,'active')
       ON CONFLICT(assignment) DO UPDATE SET binding=excluded.binding,gateway=excluded.gateway,state='active',attempts=0,due=0,previous_receipt=coalesce(receipt,previous_receipt),receipt=NULL,anchor=NULL,answer=NULL,delay_reason=NULL,direct_ready=NULL,inspection=NULL
       WHERE binding<>excluded.binding`).run(assignment,key,gateway);
+    // The first user turn can end at any tool boundary. Commit the goal,
+    // criteria and optional checkpoint together, using the normal checklist.
+    if (initial) {
+      const {criteria,inspection}=initial;
+      if (id || !Array.isArray(criteria) || (!persistent && inspection!==undefined)) throw Error('Invalid initial checklist');
+      const items=checklistItems(db,assignment);
+      if (!items.length) checklist(db,owner,key,{criteria},inspection);
+      else if (items.length!==criteria.length || items.some((item,i)=>item.title!==criteria[i].trim()) ||
+          (inspection!==undefined && db.prepare('SELECT inspection FROM assignment_runs WHERE assignment=?').get(assignment)?.inspection!==inspection))
+        throw Error('Use checklist to amend an existing goal');
+    }
     return assignment;
   });
 }
@@ -622,13 +612,11 @@ function checklistItems(db, id) {
 
 export const substantive = text => !!text?.trim() && !/^(проверено|готово|сделано|verified|reviewed|resolved|done|checked|ok)[.!\s]*$/i.test(text.trim());
 
-export function checklist(db, owner, key, args={}, inspection) {
+export function checklist(db, owner, key, args={}, inspection, goal) {
   if (!args || typeof args!=='object' || Array.isArray(args)) throw new TypeError('invalid arguments');
   return atomic(db,()=>{
-    prepareProgress(db);
-    const progress=key && db.prepare("SELECT id FROM assignment_progress WHERE owner=? AND binding=? AND state='open'").get(owner,key);
-    if (!progress) throw Error('assignment not found');
-    const id=progress.id;
+    const id=key && ensureProgress(db,owner,key,args.criteria===undefined?undefined:goal);
+    if (!id) throw Error('assignment not found');
     if (args.criteria!==undefined) {
       if (!Array.isArray(args.criteria) || args.criteria.length<1 || args.criteria.length>40 ||
           args.criteria.some(title=>typeof title!=='string' || !title.trim() || Array.from(title).length>300)) throw new TypeError('invalid criteria');
@@ -661,7 +649,8 @@ export function checklist(db, owner, key, args={}, inspection) {
           if (!db.prepare('SELECT 1 FROM assignment_test_scope WHERE assignment=? AND item=? AND project=? AND inputs=?')
               .get(id,args.item,args.project,inputs)) throw new TypeError('test scope already set');
         }
-        const scope=testScope(db,id,{item:args.item,title:previous.title});
+        const saved=db.prepare('SELECT project,inputs FROM assignment_test_scope WHERE assignment=? AND item=?').get(id,args.item);
+        const scope=testScope({...previous,...(saved?{project:saved.project,tests:JSON.parse(saved.inputs)}:{})});
         const receipt=args.testReceipt;
         if (receipt!==undefined && !successfulTestReceipt(db,id,receipt,scope))
           throw new TypeError('successful assignment test receipt required');
@@ -839,10 +828,8 @@ export function testSnapshot(root) {
 function namedTests(text) {
   return (text.match(/(?<![\w./-])[\w./-]+\.(?:[cm]?js|py)\b/gu)??[]).map(t=>t.replace(/^\.\//u,'')).filter(validTest);
 }
-function testScope(db,id,item) {
-  const saved=db.prepare('SELECT project,inputs FROM assignment_test_scope WHERE assignment=? AND item=?').get(id,item.item);
-  const named=namedTests(item.title);
-  return {project:saved?.project,tests:[...new Set([...named,...(saved?JSON.parse(saved.inputs):[])])]};
+function testScope(item) {
+  return {project:item.project,tests:[...new Set([...namedTests(item.title),...(item.tests??[])])]};
 }
 function matchesScope(scope,project,tests) {
   return (!scope?.project || scope.project===project) &&
@@ -861,11 +848,11 @@ function successfulTestReceipt(db,id,receipt,scope,config) {
         WHERE later.assignment=t.assignment AND later.fingerprint=c.fingerprint AND later.rowid>c.rowid)))`).get(id,receipt);
   try { if (!row || !matchesScope(scope,row.project,JSON.parse(row.inputs??'[]'))) return false; }
   catch { return false; }
-  if (!config || !row.project) return true;
+  if (!config || !row.project) return row;
   if (!row.revision || !Object.hasOwn(config.projects,row.project)) return false;
   const root=config.projects[row.project]?.root;
-  if (row.kind==='hostExec') return testSnapshot(root)===row.revision;
-  try { return readBase(root,JSON.parse(row.inputs)).revision===row.revision; }
+  if (row.kind==='hostExec') return testSnapshot(root)===row.revision ? row : false;
+  try { return readBase(root,JSON.parse(row.inputs)).revision===row.revision ? row : false; }
   catch { return false; }
 }
 
@@ -900,7 +887,39 @@ export function successfulTestJob(db,owner,id,ref,scope) {
   } catch { return false; }
 }
 
-export function completionAssurance(db,owner,id,progress,review,proofJobs=new Map(),config,proofReceipts=new Map()) {
+// The scheduler, user-facing status and final verification agree on what
+// counts as a successful step. A finished process alone is not evidence.
+export function stepStatus(row,initiative=row.initiative) {
+  let state=row.phase;
+  if (state==='done') {
+    state='blocked';
+    try {
+      const edit=row.edit && JSON.parse(row.edit);
+      if (row.state==='completed' && (initiative || (row.result?.trim() && JSON.parse(row.args).mode==='analysis'))) state='inspected';
+      if (row.state==='review' && edit?.tree && edit.verdict && edit.answer && !edit.reviewErrors?.length) state='reviewed';
+    } catch { /* Unreadable result stays blocked. */ }
+  }
+  const reason=row.reason || (state==='blocked' ? blockedReasons.get(row.state) ?? 'Необходимо сверить состояние задания.' : row.reason);
+  return {position:row.position,ref:row.ref,state,reason,
+    ...(row.phase==='ready' && row.tries>0 ? {retryAt:row.next,retries:row.tries} : {})};
+}
+const blockedReasons=new Map([
+  ['failed','Задание завершилось с ошибкой. Необходимо сверить статус этапа.'],
+  ['completed','Задание завершилось без патча.'],
+  ['review','Нет валидного ревью.']
+]);
+
+// Read all linked steps in stable plan order. Only the verifier consumes
+// the private job fields. Never expose command input or edits in status.
+export function linkedSteps(db,owner,id) {
+  return db.prepare(`SELECT p.id AS plan,p.project,p.initiative,s.position,w.args,w.phase,w.reason,j.ref,j.state,j.edit,j.result
+    FROM assignment_local_plans a JOIN local_plans p ON p.id=a.plan AND p.owner=?
+    JOIN local_steps s ON s.plan=p.id LEFT JOIN local_work w ON w.id=s.work AND w.owner=p.owner
+    LEFT JOIN jobs j ON j.id=w.job AND j.owner=w.owner
+    WHERE a.assignment=? ORDER BY a.rowid,s.position`).all(owner,id);
+}
+
+export function completionAssurance(db,owner,id,progress,review,proof=new Map(),config) {
   const records=db.prepare("SELECT 1 FROM sqlite_master WHERE name='revisions'").get() ? jobFacts(db,owner,progress.jobs) : progress.jobs;
   const replacement=j=>j.resolvedBy || records.find(r=>r.retryOf===(j.retryOf??j.ref) && successfulTestJob(db,owner,id,r.ref))?.ref;
   const bad=records.find(j=>!['done','merged','completed','review'].includes(j.state) && !replacement(j));
@@ -908,16 +927,8 @@ export function completionAssurance(db,owner,id,progress,review,proofJobs=new Ma
     instruction:'Проверь исход задания через recover; исправь причину и свяжи успешную повторную проверку с прежним заданием, либо укажи конкретный вопрос владельцу в blocked.'};
   const workColumns=db.prepare("SELECT name FROM pragma_table_info('local_work')").all().map(r=>r.name);
   if (workColumns.includes('args') && workColumns.includes('job')) {
-    const steps=db.prepare(`SELECT p.id AS plan,p.project,p.initiative,s.position,w.args,w.phase,j.ref,j.state,j.edit,j.result FROM assignment_local_plans a
-      JOIN local_plans p ON p.id=a.plan AND p.owner=? JOIN local_steps s ON s.plan=p.id
-      LEFT JOIN local_work w ON w.id=s.work AND w.owner=p.owner LEFT JOIN jobs j ON j.id=w.job AND j.owner=w.owner
-      WHERE a.assignment=?`).all(owner,id);
-    for (const step of steps) {
-      let good=false;
-      try { const edit=JSON.parse(step.edit); good=step.phase==='done' &&
-        ((step.state==='review' && edit?.tree && edit?.verdict && edit?.answer && !edit.reviewErrors?.length) ||
-         (step.state==='completed' && (step.initiative || (step.result?.trim() && JSON.parse(step.args).mode==='analysis')))); } catch {}
-      if (!good) {
+    for (const step of linkedSteps(db,owner,id)) {
+      if (step.phase!=='done' || stepStatus(step).state==='blocked') {
         const old=records.find(j=>j.ref===step.ref);
         let resolved=old && replacement(old);
         // A step that never got a job can be repaired by a successful linked job with identical inputs.
@@ -945,27 +956,25 @@ export function completionAssurance(db,owner,id,progress,review,proofJobs=new Ma
     }
   }
   const items=progress.items.filter(i=>i.item!==review);
-  const marked=db.prepare('SELECT item,required,receipt,job FROM assignment_test_proofs WHERE assignment=?').all(id);
   const requested=testInstructions(progress.goal);
   const uncovered=new Set(requested.flatMap(namedTests));
-  const required=items.filter(i=>testInstructions(i.title).length || marked.some(p=>p.item===i.item && p.required));
+  const required=items.filter(i=>testInstructions(i.title).length || i.testRequired);
   if (!required.length && requested.length) {
     if (!items.length) return {next:'plan'};
-    required.push(items.find(i=>marked.some(p=>p.item===i.item && (p.receipt || p.job)) || proofJobs.has(i.item) || proofReceipts.has(i.item)) ?? items[0]);
+    required.push(items.find(i=>i.testReceipt || i.testJob || proof.get(i.item)?.testJob || proof.get(i.item)?.testReceipt) ?? items[0]);
   }
   for (const item of required) {
-    const proof=marked.find(p=>p.item===item.item);
-    const scope=testScope(db,id,item);
-    const operation=proofReceipts.get(item.item) || proof?.receipt;
+    const source=proof.get(item.item);
+    const scope=testScope(item);
+    const operation=source?.testReceipt || item.testReceipt;
     const receipt=operation && successfulTestReceipt(db,id,operation,scope,config);
-    const job=proofJobs.get(item.item) || proof?.job;
+    const job=source?.testJob || item.testJob;
     if (!receipt && !(job && successfulTestJob(db,owner,id,job,scope))) return {next:'continue',item,scope,
       instruction:'Запусти подходящий hostTests и укажи его operation в testReceipt; либо используй operation простой тестовой команды hostExec или testJob проверенного задания. Если проверка недоступна, укажи конкретный вопрос владельцу в blocked.'};
     // A shortened checklist cannot silently drop files from the original
     // request. Separate items may supply separate, independently verified runs.
     if (uncovered.size) {
-      const covered=receipt ?
-        db.prepare('SELECT inputs FROM assignment_test_receipts WHERE id=? AND assignment=?').get(operation,id).inputs :
+      const covered=receipt ? receipt.inputs :
         db.prepare("SELECT json_extract(edit,'$.tests') AS inputs FROM jobs WHERE owner=? AND ref=?").get(owner,job).inputs;
       for (const file of JSON.parse(covered??'[]')) uncovered.delete(file);
     }

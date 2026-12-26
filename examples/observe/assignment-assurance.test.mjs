@@ -285,3 +285,55 @@ test('a later red subset invalidates the combined green receipt in this project 
   review(db,owner,key);
   assert.equal(finishGoal(db,owner,key).closed,true);
 });
+
+test('background keeps each criterion tied to its own job or receipt',async t=>{
+  const {db,key,owner,id}=setup(t,'Прогони one.test.mjs и two.test.mjs');
+  checklist(db,owner,key,{criteria:['Запусти one.test.mjs','Запусти two.test.mjs']});
+  for (const [item,file] of [[1,'one.test.mjs'],[2,'two.test.mjs']])
+    checklist(db,owner,key,{item,outcome:'pending',testRequired:true,project:'demo',tests:[file]});
+  job(db,id,'candidate');
+  db.prepare("INSERT INTO assignment_test_receipts VALUES('green',?,'hostTests','demo',?,'revision',1)")
+    .run(id,JSON.stringify(['two.test.mjs']));
+  db.exec("UPDATE assignment_runs SET gateway='previous'");
+  const ask=async (_,prompt)=>{
+    const facts=JSON.parse(prompt.split('\n').at(-1));
+    return {state:'completed',text:JSON.stringify({approve:true,reason:'Оба теста пройдены',proof:[
+      [1,'job:candidate','Проверки прошли · one.test.mjs'],[2,'test:green',facts.testReceipts[0].result]
+    ]})};
+  };
+  let sent=0;
+  await resumeGoals(db,owner,()=>true,async()=>{sent++;return 'telegram:7'},new AbortController().signal,
+    {ask,budget:async()=>({ready:true})});
+  assert.equal(sent,1);
+  assert.equal(recoveryStatus(db,owner)[0].resultStatus,'verified');
+  assert.deepEqual(db.prepare('SELECT item,receipt,job FROM assignment_test_proofs ORDER BY item').all().map(row=>({...row})),[
+    {item:1,receipt:null,job:'candidate'},{item:2,receipt:'green',job:null}
+  ]);
+});
+
+test('background does not close after a proof changes during verification',async t=>{
+  for (const type of ['receipt','job','scope']) {
+    const {db,key,owner,id}=setup(t,'Прогони one.test.mjs');
+    checklist(db,owner,key,{criteria:['Прогони one.test.mjs'],item:1,outcome:'pending',testRequired:true,project:'demo',tests:['one.test.mjs']});
+    if (type==='job') job(db,id,'candidate');
+    else db.prepare("INSERT INTO assignment_test_receipts VALUES('green',?,'hostTests','demo',?,'revision',1)")
+      .run(id,JSON.stringify(['one.test.mjs']));
+    db.exec("UPDATE assignment_runs SET gateway='previous'");
+    const ask=async (_,prompt)=>{
+      const facts=JSON.parse(prompt.split('\n').at(-1));
+      const proof=type==='job'?[1,'job:candidate','Проверки прошли · one.test.mjs']:
+        [1,'test:green',facts.testReceipts[0].result];
+      if (type==='job') db.exec("UPDATE jobs SET state='failed' WHERE ref='candidate'");
+      else if (type==='receipt') db.exec("UPDATE assignment_test_receipts SET passed=0 WHERE id='green'");
+      else db.prepare('UPDATE assignment_test_scope SET inputs=? WHERE assignment=? AND item=1')
+        .run(JSON.stringify(['two.test.mjs']),id);
+      return {state:'completed',text:JSON.stringify({approve:true,reason:'Тест пройден',proof:[proof]})};
+    };
+    let sent=0;
+    await resumeGoals(db,owner,()=>true,async()=>{sent++;return 'telegram:7'},new AbortController().signal,
+      {ask,budget:async()=>({ready:true})});
+    assert.equal(sent,0,type);
+    assert.notEqual(recoveryStatus(db,owner)[0].resultStatus,'verified',type);
+    assert.equal(db.prepare('SELECT outcome FROM assignment_checklist WHERE assignment=? AND item=1').get(id).outcome,'pending',type);
+  }
+});

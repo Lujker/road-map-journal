@@ -1205,13 +1205,16 @@ has the gateway's OS identity, so it cannot protect against a compromised
 gateway. The terminal and offline renderer are separate from native OpenClaw
 exec, Windows GUI control and connected MCP accounts. Full Access stays off.
 
-### Conversational assignments (0.35)
+### Conversational assignments (0.36)
 
 Use Chat for discussion, Quick for scoped reads and Action for a bounded control.
 In FULL_ACCESS the direct owner can use /atlas now for current progress and
 /atlas metrics for per-mode measurements. See [routing and recovery](persistent.md).
 A mode is never a grant. For Persistent work, call atlas_task begin with a short task
-including the repository and publication intent. FULL_ACCESS proceeds directly.
+including the repository and publication intent. Include criteria in the same
+call so that the initial goal and its checklist survive interruption together.
+Retrying the same start keeps the same items. Update them with checklist. Older
+clients can still add criteria after begin. FULL_ACCESS proceeds directly.
 TRUSTED uses the OpenClaw plugin approval prompt once. An accepted run can use
 the real account shell, RMJ task edits, journalLog, launch, wait and finish.
 This grants user-level shell access for the run, not a filesystem sandbox or
@@ -1231,8 +1234,9 @@ An unknown operation must never be resubmitted. Supply the verified answer
 as end.content. After an interrupted reply, /atlas result ID retrieves the
 stored text for that owner without executing or sending the task again.
 
-For analysis of 1–4 committed files a checklist may set resumeAnalysis=true,
-project and files under an active FULL_ACCESS local lease. If the owner turn
+For analysis of 1–4 committed files under an active FULL_ACCESS local lease,
+include resumeAnalysis=true, project and files in begin with criteria, or
+set them later with checklist. One checkpoint is enough. If the owner turn
 is interrupted with work left, the controller can enqueue that read once.
 A new branch, revision, lease or permission invalidates the checkpoint.
 Use a bounded persistentPlan for development. Neither route restores a shell

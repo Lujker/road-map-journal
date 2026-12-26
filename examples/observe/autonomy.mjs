@@ -1,9 +1,9 @@
 import { InitiativeDeferred } from './idle-initiative.mjs';
 import { unit } from './units.mjs';
-import { localTick, plans, resumeInspection } from './local-run.mjs';
+import { localTick, resumeInspection } from './local-run.mjs';
 import { send, deliveryId } from './notify.mjs';
 import { initiativeCard, workPolicy } from './rmj.mjs';
-import { ownsRun, claimUnsent, completionAssurance, successfulTestJob, jobFacts, revokeAll, gateway, discoverProgress, checklist, finishGoal, ownerQuestion, substantive, pendingDelivery } from './assignment.mjs';
+import { ownsRun, claimUnsent, linkedSteps, stepStatus, completionAssurance, successfulTestJob, jobFacts, revokeAll, gateway, discoverProgress, checklist, finishGoal, ownerQuestion, substantive, pendingDelivery } from './assignment.mjs';
 import { sourceProject } from './projects.mjs';
 import { active, globalAccess, restricted, useTrusted } from './host-access.mjs';
 import { eligibleIds, queueControl } from './queue-control.mjs';
@@ -251,7 +251,7 @@ function recoveryDecision(text,verdict,facts) {
   if (!decision.approve) return decision;
   const pending=facts.items.filter(i=>i.item!==facts.review && i.outcome==='pending');
   if (!Array.isArray(proof) || proof.length!==pending.length) throw Error();
-  const evidence=new Map(), proofJobs=new Map(), proofReceipts=new Map();
+  const evidence=new Map();
   const used=new Set(facts.items.filter(i=>i.outcome==='done').map(i=>normalized(i.evidence??'')));
   for (const entry of proof) {
     if (!Array.isArray(entry) || entry.length!==3) throw Error();
@@ -262,11 +262,10 @@ function recoveryDecision(text,verdict,facts) {
         ![record.result, ...(['reviewed','review','merged'].includes(record.state)?[record.task]:[])]
           .some(value=>typeof value==='string' && normalized(value).includes(normalized(quote)))) throw Error();
     used.add(normalized(quote));
-    evidence.set(item,source+' · '+record.state+' · '+quote);
-    if (record.ref) proofJobs.set(item,record.ref);
-    if (record.operation) proofReceipts.set(item,record.operation);
+    evidence.set(item,{text:source+' · '+record.state+' · '+quote,
+      ...(record.ref?{testJob:record.ref}:{}),...(record.operation?{testReceipt:record.operation}:{})});
   }
-  return {...decision,evidence,proofJobs,proofReceipts};
+  return {...decision,evidence};
 }
 
 // Called only after committing the dispatch claim. Neither a timeout nor a
@@ -308,19 +307,15 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subs
         const lease=db.prepare("SELECT state,expires FROM local_leases WHERE owner=?").get(owner);
         if (lease?.state!=='active' || lease.expires<=Date.now()) return;
       }
-      const steps=a.plans.flatMap(p=>plans(db,owner,p.id).flatMap(plan=>plan.steps.map(step=>{
-        const {args,result}=db.prepare(`SELECT w.args,j.result FROM local_steps s JOIN local_work w ON w.id=s.work
-          LEFT JOIN jobs j ON j.id=w.job AND j.owner=w.owner WHERE s.plan=? AND s.position=? AND w.owner=?`).get(p.id,step.position,owner);
-        const parsed=JSON.parse(args);
-        if (typeof parsed?.task!=='string') throw new SyntaxError('Invalid local task');
-        const {task,tests}=parsed;
-        return {...step,project:plan.project,task,tests,result};
-      })));
+      const steps=a.plans.length ? linkedSteps(db,owner,id).map((row,i)=>{
+        const spec=JSON.parse(row.args);
+        if (typeof spec?.task!=='string') throw new SyntaxError('Invalid local task');
+        return {...stepStatus(row),project:row.project,task:spec.task,tests:spec.tests,result:row.result,sourceId:'step:'+(i+1)};
+      }) : [];
       for (const step of steps) if (guard(step.project)===false) return;
       const jobs=jobFacts(db,owner,a.jobs);
       for (const job of jobs) if (guard(job.project)===false) return;
       jobs.forEach(j=>j.sourceId='job:'+j.ref);
-      steps.forEach((step,i)=>step.sourceId='step:'+(i+1));
       const review=db.prepare('SELECT item FROM assignment_goal_reviews WHERE assignment=?').get(id)?.item;
       const waits=db.prepare('SELECT ref FROM assignment_waits WHERE assignment=? ORDER BY ref').all(id).map(w=>w.ref);
       return {goal:a.goal,items:a.items,review,jobs,steps,testReceipts:a.testReceipts??[],commands:a.commands,uncertain:a.uncertain,endReturnedWait:waits.includes(''),waitRefs:waits.filter(Boolean)};
@@ -420,8 +415,8 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subs
       if (!substantive(decision.reason) || (decision.reason.includes('?') && (decision.approve || !ownerQuestion(decision.reason)))) throw Error();
       if (!decision.approve && /продолж(ать|ить|аем)|continue\s*\?|(?:где|предоставьте|можете).*?(?:подтверждени|доказательств)/i.test(decision.reason)) throw Error();
     } catch { retry(); return; }
-    const verified=!problem && !completionAssurance(db,owner,id,{...facts,plans:[]},facts.review,decision?.proofJobs,config,decision?.proofReceipts) && !facts.uncertain &&
-      (facts.steps.length || facts.jobs.length || decision?.proofReceipts?.size || (facts.items.length && facts.items.every(i=>i.item===facts.review || i.outcome==='done')));
+    const verified=!problem && !completionAssurance(db,owner,id,{...facts,plans:[]},facts.review,decision?.evidence,config) && !facts.uncertain &&
+      (facts.steps.length || facts.jobs.length || [...(decision?.evidence?.values()??[])].some(e=>e.testReceipt) || (facts.items.length && facts.items.every(i=>i.item===facts.review || i.outcome==='done')));
     const done=decision?.approve && verified && !facts.items.some(i=>i.outcome==='blocked');
     if (decision.approve && !done) { retry(); return; }
     // Recheck a rejection against successful records once, without repeating the work.
@@ -434,11 +429,13 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subs
       if (!problem && !facts.items.length) checklist(db,owner,key,{criteria:[facts.goal.slice(0,300)]});
       const items=problem ? [] : checklist(db,owner,key).items;
       if (done) {
-        for (const item of items) if (item.outcome==='pending')
+        for (const item of items) if (item.outcome==='pending') {
+          const proof=decision.evidence.get(item.item);
           checklist(db,owner,key,{item:item.item,outcome:'done',
-            evidence:item.item===facts.review || !facts.items.length ? reason : decision.evidence.get(item.item),
-            ...(decision.proofReceipts?.has(item.item)?{testReceipt:decision.proofReceipts.get(item.item)}:{}),
-            ...(decision.proofJobs?.has(item.item) && successfulTestJob(db,owner,id,decision.proofJobs.get(item.item)) ? {testJob:decision.proofJobs.get(item.item)} : {})});
+            evidence:item.item===facts.review || !facts.items.length ? reason : proof.text,
+            ...(proof?.testReceipt?{testReceipt:proof.testReceipt}:{}),
+            ...(proof?.testJob && successfulTestJob(db,owner,id,proof.testJob) ? {testJob:proof.testJob} : {})});
+        }
         const next=finishGoal(db,owner,key,undefined,false,undefined,config);
         if (next.next==='continue' && next.item.item===db.prepare('SELECT item FROM assignment_goal_reviews WHERE assignment=?').get(id)?.item) checklist(db,owner,key,{item:next.item.item,outcome:'done',evidence:reason});
         if (!next.closed && !finishGoal(db,owner,key,undefined,false,undefined,config).closed) throw Error();

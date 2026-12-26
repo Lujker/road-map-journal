@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { beginProgress, checklist, finishGoal, linkLocalPlan, goalSchema, goalHelp } from './assignment.mjs';
+import { amendGoal, beginProgress, checklist, finishGoal, linkLocalPlan, goalSchema, goalHelp } from './assignment.mjs';
 
 test('checklist schema, help and validation cover bounds and normalized duplicates', () => {
   assert.deepEqual(Object.keys(goalSchema),['criteria','item','outcome','evidence','testRequired','repeatTest','testReceipt','testJob']);
@@ -115,5 +115,43 @@ test('finish creates a unique review for long collisions and supports 40 criteri
     assert.throws(()=>checklist(db,'owner','key',{criteria:['extra']}));
     checklist(db,'owner','key',{item:41,outcome:'done',evidence:'commit abc1234'});
     assert.deepEqual(finishGoal(db,'owner','key'),{closed:true,next:'ready'});
+  } finally { db.close(); }
+});
+
+test('one begin records fresh criteria and the optional recovery point together or leaves nothing',()=>{
+  const db=new DatabaseSync(':memory:');
+  try {
+    const start=seed=>beginProgress(db,'owner','key','Read both exports',undefined,true,seed);
+    const seed={criteria:['Totals','Differences'],inspection:'{"files":["a","b"]}'};
+    const broken={...seed,criteria:['Same',' Same ']};
+    assert.throws(()=>start(broken));
+    assert.throws(()=>beginProgress(db,'owner','other','Not a background grant',undefined,false,seed));
+    const id=start(seed);
+    assert.equal(start(seed),id);
+    assert.throws(()=>start({...seed,criteria:['Something else']}));
+    assert.throws(()=>start({...seed,inspection:'{"files":["other"]}'}));
+    assert.equal(db.prepare('SELECT count(*) n FROM assignment_progress').get().n,1);
+    assert.equal(db.prepare('SELECT count(*) n FROM assignment_runs').get().n,1);
+    assert.equal(db.prepare('SELECT inspection FROM assignment_runs').get().inspection,seed.inspection);
+    assert.deepEqual(checklist(db,'owner','key').items.map(i=>i.title),seed.criteria);
+    const trusted=beginProgress(db,'other','trusted','Direct task',undefined,false,{criteria:['One check']});
+    assert.ok(trusted);
+    assert.equal(db.prepare('SELECT count(*) n FROM assignment_runs WHERE assignment=?').get(trusted).n,0);
+    assert.equal(checklist(db,'other','trusted').items.length,1);
+  } finally {db.close();}
+});
+test('a follow-up assignment ending with a question invalidates a checkpoint, a status question leaves it alone',()=>{
+  const db=new DatabaseSync(':memory:');
+  try {
+    beginProgress(db,'owner','key','Read reports',undefined,true,{criteria:['Compare'],inspection:'pin'});
+    const saved=()=>db.prepare('SELECT goal,inspection FROM assignment_progress JOIN assignment_runs ON assignment=id').get();
+    const original=saved();
+    assert.equal(amendGoal(db,'owner','key','Как идёт работа?'),undefined);
+    assert.deepEqual(saved(),original);
+    const change='Сверь ещё с планом. Какие расхождения?';
+    assert.equal(amendGoal(db,'owner','key',change),true);
+    assert.equal(amendGoal(db,'owner','key',change),undefined);
+    assert.equal(saved().inspection,null);
+    assert.equal(saved().goal.split(change).length,2);
   } finally { db.close(); }
 });

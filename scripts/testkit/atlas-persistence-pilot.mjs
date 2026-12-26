@@ -29,17 +29,16 @@ try {
     projects:{demo:{root,allowDevelop:true,allowEdits:true,trustedMerge:true,trustedBranch:'main'}}};
   const firstTurn=`
     import {openJobs} from './jobs.mjs';
-    import {beginProgress,checklist} from './assignment.mjs';
+    import {beginProgress} from './assignment.mjs';
     import {localControl,inspectionCheckpoint} from './local-run.mjs';
     const config=JSON.parse(process.argv[1]);
     config.reviewedProjects=new Set(['demo']);
     const owner='pilot',key=JSON.stringify([owner,'test','first']);
     const db=openJobs(config.workspace+'/state');
     localControl(db,config,owner,{action:'localResume'});
-    beginProgress(db,owner,key,'Сравни две выгрузки first.csv и second.csv. Сообщи суммы value в обоих файлах, изменение суммы и новый id. Только чтение.',undefined,true);
-    const checkpoint=inspectionCheckpoint(db,config,owner,{project:'demo',files:['first.csv','second.csv']});
-    checklist(db,owner,key,{criteria:['Проверить наличие двух выгрузок','Суммы value по каждому файлу','Разница сумм и новый id'],
-      item:1,outcome:'done',evidence:'Обе выгрузки прочитаны из закреплённой ревизии для проверки доступности.'},checkpoint);
+    const inspection=inspectionCheckpoint(db,config,owner,{project:'demo',files:['first.csv','second.csv']});
+    beginProgress(db,owner,key,'Сравни две выгрузки first.csv и second.csv. Сообщи суммы value в обоих файлах, изменение суммы и новый id. Только чтение.',
+      undefined,true,{criteria:['Суммы value по каждому файлу','Разница сумм и новый id'],inspection});
     process.exit(0);
   `;
   execFileSync(process.execPath,['--input-type=module','-e',firstTurn,JSON.stringify(config)],

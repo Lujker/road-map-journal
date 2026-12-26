@@ -88,12 +88,23 @@ function finding(db,owner,project,key,text,scope) {
   });
 }
 
-function* candidates(blobs,card) {
-  const paths=[...blobs.keys()], unique=new Map();
-  for (const path of paths) if (!validTest(path)) {
+// Resolve colocated tests or an unambiguous source in the caller's permitted scope.
+export function* sourcePairs(paths, fallbackSources) {
+  const available=new Set(paths), unique=new Map();
+  for (const path of new Set(fallbackSources)) if (available.has(path) && !validTest(path)) {
     const name=path.split('/').pop();
     unique.set(name,unique.has(name)?null:path);
   }
+  for (const test of paths) {
+    if (!validTest(test)) continue;
+    let source=test.replace(/\.test\.(mjs|js|cjs)$/,'.$1').replace(/(^|\/)test_([^/]+)\.py$/,'$1$2.py').replace(/_test\.py$/,'.py');
+    if (!available.has(source) && /^(?:test|tests)\/[^/]+$/.test(test)) source=unique.get(source.split('/').pop());
+    if (available.has(source) && source!==test && !validTest(source)) yield [source,test];
+  }
+}
+
+function* candidates(blobs,card) {
+  const paths=[...blobs.keys()];
   const generic=new Set(['test','tests','testing','check','fix','add','work','task','code','file','update','improve','review','проверить','проверка','задача','ошибка','исправить','тест','тесты','работа']);
   const words=card?.title.toLowerCase().match(/[\p{L}\d]{3,}/gu)?.filter(w=>!generic.has(w))??[];
   const score=new Map();
@@ -109,13 +120,7 @@ function* candidates(blobs,card) {
     paths.sort((a,b)=>(score.get(b)??0)-(score.get(a)??0));
   }
   let paired=false;
-  for (const test of paths) {
-    if (!validTest(test)) continue;
-    let source=test.replace(/\.test\.(mjs|js|cjs)$/,'.$1').replace(/(^|\/)test_([^/]+)\.py$/,'$1$2.py').replace(/_test\.py$/,'.py');
-    if (!blobs.has(source) && /^(?:test|tests)\/[^/]+$/.test(test)) {
-      source=unique.get(source.split('/').pop());
-    }
-    if (!blobs.has(source) || source===test || validTest(source)) continue;
+  for (const [source,test] of sourcePairs(paths,blobs.keys())) {
     if (card && !score.has(test) && !score.has(source)) continue;
     paired=true;
     yield [source,test];

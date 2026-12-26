@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { openJobs } from './jobs.mjs';
 import { localControl } from './local-run.mjs';
+import { sourcePairs } from './idle-initiative.mjs';
 
 test('localGoal selects only an unambiguous explicitly scoped source for test directories', t=>{
   const root=mkdtempSync(join(tmpdir(),'atlas-pairs-'));
@@ -31,4 +32,12 @@ test('localGoal selects only an unambiguous explicitly scoped source for test di
   const spec=JSON.parse(rows[0].args);
   assert.deepEqual(spec.files,['host/api.mjs']);
   assert.ok(['test/api.test.mjs','tests/api.test.mjs'].includes(spec.tests[0]));
+});
+
+test('shared pairing keeps caller scopes, ordering and supported test names',()=>{
+  const paths=['src/api.mjs','src/api.test.mjs','src/one.py','test/test_one.py','src/two.py','src/two_test.py','other/one.py'];
+  assert.deepEqual([...sourcePairs(paths,[])],[['src/api.mjs','src/api.test.mjs'],['src/two.py','src/two_test.py']]);
+  assert.deepEqual([...sourcePairs(paths,['src/one.py','src/one.py'])],[
+    ['src/api.mjs','src/api.test.mjs'],['src/one.py','test/test_one.py'],['src/two.py','src/two_test.py']]);
+  assert.deepEqual([...sourcePairs(paths,paths)],[['src/api.mjs','src/api.test.mjs'],['src/two.py','src/two_test.py']]);
 });
