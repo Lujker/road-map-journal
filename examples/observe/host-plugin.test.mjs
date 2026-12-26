@@ -81,7 +81,7 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       const config=JSON.parse(readFileSync('.openclaw/openclaw.json'));
       let tool,cmd,service;
       const hooks={}, turn={sessionKey:'telegram:private',runId:crypto.randomUUID()};
-      plugin.register({registerService(s){service=s},on(name,fn){hooks[name]=fn},registerTool(f,n){if(n.name==='atlas_task')tool=f},registerCommand(c){if(c.name==='atlas')cmd=c},runtime:{config:{current:()=>config}}});
+      plugin.register({registerService(s){service=s},agent:{events:{registerAgentEventSubscription(s){hooks.settled=s.handle}}},on(name,fn){hooks[name]=fn},registerTool(f,n){if(n.name==='atlas_task')tool=f},registerCommand(c){if(c.name==='atlas')cmd=c},runtime:{config:{current:()=>config}}});
       const api=tool.create({...turn,config,messageChannel:'telegram',requesterSenderId:'7',senderIsOwner:true,assertInvocationCurrent(){}});
       const args={action:'hostTerminal',project:'demo',files:['demo.test.mjs'],command:'node --version; wc -l demo.test.mjs; test ! -e /home && test ! -e /run/user && test ! -e /mnt/c'};
       const call=async (a,id='check')=>JSON.parse((await api.execute(id,a)).content[0].text);
@@ -185,6 +185,10 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.match(await mode('now'),/Atlas Control/);
       const chat={...prompt,runId:'chat'};
       assert.match(hooks.before_prompt_build({currentUserMessage:'Объясни, зачем это нужно'},chat).prependContext,/Chat/);
+      hooks.settled({...chat,data:{executionSettled:true,yielded:true}});
+      assert.doesNotMatch(await mode('metrics'),/chat .*ходов 1/);
+      hooks.settled({...chat,data:{executionSettled:true}});
+      assert.match(await mode('metrics'),/chat .*ходов 1/);
       hooks.agent_end({},chat);
       assert.match(await mode('metrics'),/chat .*ходов 1/);
       assert.equal(await dispatch(query,{conversationId:'8'}),undefined);

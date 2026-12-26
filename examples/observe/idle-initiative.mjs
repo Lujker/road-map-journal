@@ -114,6 +114,9 @@ function* candidates(blobs,card) {
   if (!paired) for (const path of paths) if (!validTest(path) && /\.(?:[cm]?js|tsx?|jsx|py|rs|go|java|cpp|luau?|css|html)$/i.test(path)) yield [path];
 }
 
+// Only a pre-launch guard can prove that RMJ never received the request.
+export class InitiativeDeferred extends Error {}
+
 export async function discover(db, config, owner, check, scope, options={}) {
   idleSchema(db);
   const now=Date.now();
@@ -154,14 +157,25 @@ export async function discover(db, config, owner, check, scope, options={}) {
     if (id) {
       const guard=()=>{
         check(card.project);
-        if (!allowed(card.project) || settings(db,owner).task==='ideas' || idleBusy(db,owner,id,true,Date.now())) throw Error();
+        if (!allowed(card.project) || settings(db,owner).task==='ideas') throw Error();
+        if (idleBusy(db,owner,id,true,Date.now())) throw new InitiativeDeferred();
       };
       if (assignmentId && settings(db,owner).task!=='ideas') {
         try {
           const result=await options.runCard({...card,assignmentId},guard);
           const text='RMJ · '+card.id+' · '+(result || 'Условия изменились. Запуска не было.');
           db.prepare('UPDATE idle_history SET text=? WHERE id=? AND owner=?').run(text,id,owner);
-        } catch { /* The durable entry asks for reconciliation, never repeat a launch. */ }
+        } catch (error) {
+          // Unknown launch outcomes retain the durable entry for reconciliation.
+          if (error instanceof InitiativeDeferred) {
+            transaction(db,()=>{
+              if (!db.prepare('DELETE FROM idle_history WHERE id=? AND owner=? AND announced=0').run(id,owner).changes) return;
+              db.prepare("DELETE FROM local_work WHERE id=? AND owner=? AND delivery='recorded'").run(id,owner);
+              db.prepare('DELETE FROM idle_pairs WHERE owner=? AND hash=?').run(owner,fingerprint(['finding',card.project,key]));
+            });
+            return;
+          }
+        }
       }
       return id;
     }

@@ -253,6 +253,7 @@ export function registerConsent(api,openJobs,identify,isFull,blocked,onEnd) {
     id:'atlas-assignment-settled', streams:['lifecycle'], phases:['end','error'], payload:'metadata',
     handle({sessionKey,runId,data}) {
       if (!sessionKey || !runId || data?.executionSettled!==true || data.yielded) return;
+      onEnd?.({sessionKey,runId});
       withDb(db=>{
         prepareProgress(db);
         db.prepare(`UPDATE assignment_runs SET state='waiting' WHERE state='active'

@@ -575,3 +575,33 @@ test('owner arrival at final reservation keeps the initiative ready for exactly 
   await run();
   assert.equal(starts,1);
 });
+
+test('deferred managed initiative can be selected again only before dispatch',async t=>{
+  const {runCard}=await import('./autonomy.mjs');
+  const f=fixture(t), {db,config}=f, service=new AbortController(), turns=new Map();
+  t.after(()=>service.abort());
+  watchGateway(service.signal,turns,()=>0,()=>({cpus:2,load:0,memory:3*1024**3}));
+  config.projects={demo:{root:config.workspace,rmjProfile:'worker'}};
+  const card={project:'demo',id:'A1',agent:'worker@test',title:'Review'};
+  let interrupt=true,starts=0;
+  const run=async(_,action,project,check)=>{
+    if (interrupt) turns.set('owner',true);
+    check();
+    starts++;
+    throw Error('lost receipt');
+  };
+  const selectCard=async()=>card;
+  const tick=()=>localTick(db,config,'owner',()=>{},null,{allowWork:true,memory:2**31,
+    selectCard,eligibleIds:async()=>['a-'+'a'.repeat(32)],
+    runCard:(item,check)=>runCard(db,config,'owner',item,check,run,selectCard)});
+  await tick();f.advance();await tick();
+  assert.equal(starts,0);
+  assert.equal(db.prepare('SELECT state FROM atlas_batches').get().state,'expired');
+  assert.equal(f.rows().length,0);
+  turns.clear();interrupt=false;
+  for (let i=0;i<6;i++) f.advance();
+  await tick();
+  assert.equal(starts,1);
+  assert.equal(db.prepare('SELECT state FROM atlas_batches').get().state,'verify');
+  assert.equal(db.prepare('SELECT count(*) n FROM idle_pairs').get().n,1);
+});

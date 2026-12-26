@@ -1,3 +1,4 @@
+import { InitiativeDeferred } from './idle-initiative.mjs';
 import { unit } from './units.mjs';
 import { localTick, plans } from './local-run.mjs';
 import { send, deliveryId } from './notify.mjs';
@@ -95,6 +96,9 @@ async function dispatchBatch(db,config,owner,guard,run,batch,card) {
     if (Number.isFinite(result?.wait) && result.wait>0) wait=result.wait;
     ok = / · r-[a-f0-9]+ · получен отчёт исполнителя$/.test(result);
     if (card) return ok ? result : wait ? 'Перерыв RMJ. Запуска не было.' : 'Проверь журнал RMJ. Результат не подтверждён.';
+  } catch (error) {
+    if (card && error instanceof InitiativeDeferred) wait=60000;
+    throw error;
   } finally {
     const end=Date.now();
     const delay=wait || (ok ? Math.max(300000,Math.min(1800000,(end-started)/2)) : 3600000);
