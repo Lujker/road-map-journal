@@ -229,7 +229,7 @@ export function copyHints(reply, channel) {
     if (fenced) return line;
     if (/^node host-access\.mjs /.test(line)) return '`'+line+'`';
     // Keep punctuation and explanatory text out of the copied command.
-    const commands=/(^|[\s(])\/(?:atlas\b(?: (?:mode(?: (?:status|trusted|restricted|full-access|full))?|host (?:projects|off|status)|profile export|rmj (?:pause|resume)|autonomy (?:off|on)|access (?:full|trusted|manual) [\w.-]+|handoff [\w-]+ [\w-]+|(?:run|more|merge|apply|journal|record|refresh|discard|show|brief|status|stop|pause|resume|diff|screen|usage|ack|watch) [\w-]+|[a-z]+))?|tasks\b(?: (?:да [\w-]+|отмена|расписание(?: \d+)?|\d+|график [\w-]+|(?:изменить|добавить|регулярно) .+))?)(?![\w-])/gu;
+    const commands=/(^|[\s(])\/(?:atlas\b(?: (?:mode(?: (?:status|trusted|restricted|full-access|full))?|host (?:projects|off|status)|profile export|rmj (?:pause|resume)|autonomy (?:off|on)|access (?:full|trusted|manual) [\w.-]+|handoff [\w-]+ [\w-]+|(?:result|run|more|merge|apply|journal|record|refresh|discard|show|brief|status|stop|pause|resume|diff|screen|usage|ack|watch) [\w-]+|[a-z]+))?|tasks\b(?: (?:да [\w-]+|отмена|расписание(?: \d+)?|\d+|график [\w-]+|(?:изменить|добавить|регулярно) .+))?)(?![\w-])/gu;
     return line.split(/(`[^`]*`)/).map((part,i)=>i%2?part:part.replace(commands,
       (match,prefix)=>prefix+'`'+match.slice(prefix.length)+'`')).join('');
   }).join('\n');

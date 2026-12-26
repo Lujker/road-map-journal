@@ -122,10 +122,10 @@ test('local formatter separates hypotheses, blockers and owner reply',()=>{
   assert.doesNotMatch(plain,/[`*]/);
   const short=formatLocal(items,{summary:false});
   assert.ok(short.length<=180);
-  assert.match(short,/^🌙 \*\*Отложено · Atlas Control\*\*\nдоступ отозван/);
+  assert.match(short,/^⚠️ \*\*Отложено · Atlas Control\*\*\nдоступ отозван\nИтог пока не подтверждён\./);
   const plainShort=formatLocal(items,{summary:false,telegram:false});
   assert.ok(plainShort.length<=180);
-  assert.equal(plainShort,'🌙 Отложено · Atlas Control\nдоступ отозван');
+  assert.equal(plainShort,'⚠️ Отложено · Atlas Control\nдоступ отозван\nИтог пока не подтверждён.');
   assert.doesNotMatch(plainShort,/\*\*/);
 });
 
@@ -164,7 +164,7 @@ test('formatter preserves project names, long details and priority',()=>{
   assert.match(text,/Стоит проверить гипотезу локально/);
   assert.match(text,/\*\*Вопрос к тебе\*\*\nПроверить гипотезу локально\?/);
   assert.match(text,/\*\*Ответ для копирования\*\*\n`Проверь гипотезу локально, без публикации\.`/);
-  assert.match(formatLocal(items,{summary:false}),/^🌙 \*\*Гипотеза · Atlas\*\*\nдефект/);
+  assert.match(formatLocal(items,{summary:false}),/^🔎 \*\*Гипотеза · Atlas\*\*\nдефект\nГипотезу ещё нужно проверить\./);
   assert.match(formatLocal([items[0],{kind:'REVIEW',project:'atlas-control',text:'кандидат'}]),/рассмотреть подготовленный кандидат/);
   const clipped=formatLocal([{kind:'IDEA',project:'atlas',text:'слово '.repeat(100)+'👩‍💻'}]);
   assert.match(clipped,/слово…/);
@@ -819,4 +819,35 @@ test('a blocked worker without a pre-launch receipt is not retried or quoted',as
   await tick();
   assert.equal(messages.length,1);
   assert.equal(f.rows()[0].phase,'done');
+});
+
+test('local notices hide paths, command instructions and sensitive strings in both channels',()=>{
+  for (const telegram of [true,false]) {
+    const hidden=formatLocal([{kind:'IDEA',project:'atlas',text:'src/private.mjs и C:\\work\\demo.js, документы/личное.csv'}],{summary:false,telegram});
+    assert.doesNotMatch(hidden,/src\/private|C:|demo\.js|документы|личное\.csv/);
+    const command=formatLocal([{kind:'RESEARCH',project:'atlas',text:'Запусти node --test private.test.mjs'}],{summary:false,telegram});
+    assert.doesNotMatch(command,/Запусти|node --test|private\.test/);
+    assert.match(command,/подробности скрыты/);
+    const secret=formatLocal([{kind:'IDEA',project:'atlas',text:'token=abcdefghijklmnop'}],{summary:false,telegram});
+    assert.doesNotMatch(secret,/abcdefghijklmnop/);
+    assert.ok(hidden.length<=180 && command.length<=180);
+    if (!telegram) assert.doesNotMatch(hidden+command,/[\x60*]/);
+  }
+});
+
+test('short initiative replies preserve counts and offer only a scoped job lookup',()=>{
+  const item={kind:'RESEARCH',project:'atlas',text:'Пройдено 5/7 проверок',ref:'1234abc567'};
+  const render=(telegram,ref=item.ref)=>formatLocal([{...item,ref}],{telegram,summary:false});
+  assert.ok(render(true).endsWith('Пройдено 5/7 проверок\nПодробнее · `/atlas status 1234abc567`'));
+  assert.ok(render(false).endsWith('Пройдено 5/7 проверок\nПодробнее · /atlas status 1234abc567'));
+  assert.doesNotMatch(render(false,'/atlas run 123'),/atlas run|atlas status/);
+});
+
+test('a trailing command never erases a standalone fact or escapes into chat',()=>{
+  const text='При заказе 50 единиц скидка не применяется. Запусти node --test private.js';
+  for (const telegram of [true,false]) {
+    const value=formatLocal([{kind:'FIX',project:'atlas',text}],{summary:false,telegram});
+    assert.match(value,/50 единиц/);
+    assert.doesNotMatch(value,/Запусти|node|private|скрыт/);
+  }
 });

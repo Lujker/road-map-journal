@@ -16,7 +16,7 @@ import { readAnalysis, readEditBase, reviewCommand } from './review.mjs';
 import { deepseekModels } from './dsh.mjs';
 import { deepseekKey } from './deepseek.mjs';
 import { elapsed, usageSchema, formatReport, usageReport } from './accounting.mjs';
-import { eventSchema, eventCommand } from './events.mjs';
+import { eventSchema, eventCommand, jobLabel } from './events.mjs';
 import { capacityReason, reserve, reserveOrQueue } from './parallel.mjs';
 
 export const models = { terra: 'gpt-6.1-terra', glm: 'glm-5.3-flash', ...deepseekModels };
@@ -309,9 +309,17 @@ export async function command(db, config, owner, args, guard, manage = unit, bud
   if (!action || action === 'list') {
     const rows = db.prepare("SELECT * FROM jobs WHERE owner=? ORDER BY created DESC LIMIT 10").all(owner);
     const lines = [];
-    for (const row of rows) lines.push([row.ref, row.project, row.agent, (await status(db, row, manage)).state].join(' · '));
-    if (config.fullAccess) return lines.join('\n') || 'Нет заданий.';
-    return [...lines, '/atlas show ID · status ID · pause ID · resume ID · stop ID · handoff ID terra|glm|dsh|dsh-pro · diff ID · discard ID', '/atlas brief ID · usage [ID] · screen ID · events · profile'].join('\n');
+    for (const row of rows) {
+      const state=(await status(db,row,manage)).state;
+      lines.push([jobLabel(state),state,row.project,row.agent].join(' · ')+'\n/atlas status '+row.ref);
+    }
+    const list=lines.length ? ['📋 Задания',...lines].join('\n\n') : '📋 Нет заданий.';
+    if (action || config.fullAccess) return list;
+    return [list, 'Команды для задания · вместо ID подставь его номер',
+      '/atlas show ID · /atlas brief ID · /atlas usage ID · /atlas screen ID',
+      '/atlas pause ID · /atlas resume ID · /atlas stop ID',
+      '/atlas handoff ID terra|glm|dsh|dsh-pro · /atlas diff ID · /atlas discard ID',
+      '/atlas events · /atlas profile'].join('\n');
   }
   if (!target && ['events','ack','watch'].includes(action)) {
     guard();
@@ -351,7 +359,7 @@ export async function command(db, config, owner, args, guard, manage = unit, bud
     const latest = getJob(db,owner,ref);
     const successor = db.prepare("SELECT ref FROM jobs WHERE parent=? AND owner=? AND state<>'draft'").get(id,owner);
     const info = latest.edit && JSON.parse(latest.edit);
-    return [project + ' · ' + ref + ' · ' + current.state, 'Цель · ' + JSON.stringify(task),
+    return [jobLabel(current.state) + ' · ' + current.state, project + ' · ' + ref, 'Цель · ' + JSON.stringify(task),
       info && 'Основа · ' + info.branch + ' · ' + job.revision,
       info?.tests && 'Worktree · временный на время разработки, повторное применение только после проверки',
       info && 'Цели · ' + [...files, ...info.create].join(', '),
@@ -482,7 +490,12 @@ export async function command(db, config, owner, args, guard, manage = unit, bud
   }
   if (action === 'status') {
     const s = await status(db, job, manage, config.fullAccess);
-    return [ref, s.model, s.reviewer && 'Ревью · ' + s.reviewer, s.state, s.updatedAt, s.result.slice(-2600), s.commit, s.screen, s.preview].filter(Boolean).join('\n');
+    const when=value=>new Date(value).toLocaleString('ru-RU',{timeZone:'Europe/Moscow',day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'})+' МСК';
+    return [jobLabel(s.state)+' · '+s.state, project+' · '+ref+' · '+s.model,
+      s.reviewer && 'Ревью · '+s.reviewer,'Обновлено '+when(s.updatedAt),
+      s.expiresAt && 'В очереди до '+when(s.expiresAt),
+      s.result && '\n'+s.result.slice(-2600)+'\n',s.commit && 'Коммит · '+s.commit,
+      s.screen,s.preview,'Подробнее · /atlas brief '+ref].filter(Boolean).join('\n');
   }
   if (action==='stop' && job.state==='queued') {
     guard();

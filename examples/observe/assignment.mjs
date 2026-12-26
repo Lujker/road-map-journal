@@ -996,7 +996,7 @@ function finalText(content,items) {
 
 export function savedAnswer(db,owner,id) {
   prepareProgress(db);
-  return db.prepare(`SELECT r.answer,r.state,r.receipt IS NOT NULL AS confirmed FROM assignment_runs r
+  return db.prepare(`SELECT r.answer,r.state,a.state AS goal,r.receipt IS NOT NULL AS confirmed FROM assignment_runs r
     JOIN assignment_progress a ON a.id=r.assignment WHERE a.id=? AND a.owner=? AND a.state<>'archived'
     AND r.state IN ('complete','sent','sending','uncertain','question') AND r.answer IS NOT NULL`).get(id,owner);
 }

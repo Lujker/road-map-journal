@@ -1006,3 +1006,35 @@ test('a nonce replaced during a clock correction cannot launch the earlier draft
   }),/Draft changed/);
   assert.equal(getJob(db,'owner',ref).state,'draft');
 });
+
+
+test('Russian job and notice labels preserve state and keep notifications free of task data', async t => {
+  const {jobLabel,noticeText}=await import('./events.mjs');
+  assert.match(jobLabel('review'),/Ожидает проверки/);
+  assert.doesNotMatch(jobLabel('review'),/Завершено|слито/i);
+  assert.match(jobLabel('merged'),/Слито локально/);
+  assert.equal(jobLabel('__proto__'),'❔ Состояние неизвестно');
+  const message=noticeText([
+    {ref:'a1b2c3d4e5',state:'review',task:'secret task',project:'secret project'},
+    {ref:'bad\n/atlas stop a1b2c3d4e5',state:'secret state'}
+  ]);
+  assert.match(message,/🔎 Ожидает проверки · \/atlas status a1b2c3d4e5/);
+  assert.match(message,/❔ Состояние неизвестно · \/atlas list/);
+  assert.doesNotMatch(message,/secret|stop/);
+  const {db,run,prepare}=fixture(t);
+  const ref=await prepare();
+  db.prepare("UPDATE jobs SET state='review',result='test result' WHERE ref=?").run(ref);
+  const brief=await run('brief '+ref);
+  assert.match(brief,/🔎 Ожидает проверки · review/);
+  assert.match(brief,/Check changes/);
+  assert.match(brief,/test result/);
+  const detail=await run('status '+ref);
+  assert.match(detail,/🔎 Ожидает проверки · review/);
+  assert.match(detail,/test result/);
+  assert.match(detail,/Обновлено .* МСК/);
+  const list=await run('list');
+  assert.match(list,/🔎 Ожидает проверки · review/);
+  assert.ok(list.includes('/atlas status '+ref));
+  assert.doesNotMatch(list,/handoff ID|stop ID/);
+  assert.match(await run(''),/handoff ID/);
+});

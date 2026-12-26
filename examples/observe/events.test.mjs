@@ -117,7 +117,13 @@ test('progress card uses only linked owner jobs and edits when the role changes'
   const deliver=async (text,messageId) => { log.push([text,messageId]); return '123'; };
   await progressCard(d,'me',deliver);
   assert.match(log[0][0],/Анализ/);
-  assert.match(log[0][0],/меньше минуты/);
+  assert.match(log[0][0],/Начало .* МСК/);
+  const {sessionProgress}=await import('./notify.mjs');
+  const current=sessionProgress(d,'me','s');
+  assert.match(current,/Анализ[\s\S]*Прошло меньше минуты/);
+  assert.doesNotMatch(current,/secret|foreign|own/);
+  assert.equal(sessionProgress(d,'me','unrelated'),'');
+  assert.equal(sessionProgress(d,'other','s'),'');
   assert.doesNotMatch(log[0][0],/Применяю правки|foreign|own|running/);
   d.prepare('INSERT INTO calls(owner,job,duration,role) VALUES(?,?,NULL,?)').run('me','ownownown','review');
   await progressCard(d,'me',deliver);
@@ -153,7 +159,7 @@ test('notify sends and edits Telegram progress without a watch and respects revo
   const calls=[];
   const exec=async (_file,args,options) => {
     calls.push({args,options});
-    return {stdout:JSON.stringify({action:'send',channel:'telegram',dryRun:false,messageId:'42',payload:{chatId:7,messageId:42}})};
+    return {stdout:JSON.stringify({action:args[2],handledBy:'plugin',channel:'telegram',dryRun:false,messageId:'42',payload:{ok:true,chatId:7,messageId:42}})};
   };
   const opts={access:(_db,o,b)=>o===owner && b===binding,exec};
   const controller=new AbortController();
@@ -168,6 +174,7 @@ test('notify sends and edits Telegram progress without a watch and respects revo
   await tick(()=>true);
   assert.deepEqual(calls[1].args.slice(1,3),['message','edit']);
   assert.equal(calls[1].args[calls[1].args.indexOf('--message-id')+1],'42');
+  assert.match(d.prepare('SELECT rendered FROM progress_cards').get().rendered,/Ожидание/);
   d.prepare("UPDATE assignment_runs SET state='checking' WHERE assignment=?").run(id);
   await tick(async()=>{ cfg.channels.telegram.allowFrom=[]; return true; });
   assert.equal(calls.length,2);
@@ -328,10 +335,10 @@ test('notifications require explicit consent, keep inbox on delivery failure and
   eventCommand(d,owner,'watch','on');
   await tick();
   assert.equal(notices.length,0);
-  add(owner,'ref1','limit',Date.now()+1);
+  add(owner,'abc1def123','limit',Date.now()+1);
   await tick();
   await tick();
-  assert.deepEqual(notices,[['telegram','7','Атлас · limit · `/atlas status ref1`']]);
+  assert.deepEqual(notices,[['telegram','7','🔔 События заданий\n⏳ Достигнут лимит · `/atlas status abc1def123`']]);
   assert.equal(listEvents(d,owner).length,2);
   add(owner,'ref2','blocked',Date.now()+2);
   cfg.channels.telegram.allowFrom = [];
@@ -356,8 +363,8 @@ test('digest claims only current unread subscribed owner events and does not rep
   add('other','foreign','failed',now-1000);
   add(owner,'read','review',now-3000);
   ackEvent(d,owner,listEvents(d,owner).find(e => e.ref === 'read').id);
-  add(owner,'first','blocked',now-2000);
-  add(owner,'second','failed',now-1000);
+  add(owner,'1111111111','blocked',now-2000);
+  add(owner,'2222222222','failed',now-1000);
   const notices = [];
   const deliver = async (_channel,_target,text) => { notices.push(text); throw Error(); };
   const tick = allow => notify(()=>cfg,ownerKey,new AbortController().signal,deliver,root,allow);
@@ -367,7 +374,7 @@ test('digest claims only current unread subscribed owner events and does not rep
   await at('2026-12-19T04:59:59Z');
   assert.equal(notices.length,0);
   await at('2026-12-19T05:00:00Z');
-  assert.deepEqual(notices,['Атлас · события:\nblocked · `/atlas status first`\nfailed · `/atlas status second`']);
+  assert.deepEqual(notices,['🔔 События заданий\n⛔ Заблокировано · `/atlas status 1111111111`\n❌ Ошибка · `/atlas status 2222222222`']);
   reopen();
   await tick(() => assert.fail('idle tick must skip permission lookup and write claim'));
   assert.equal(notices.length,1);
@@ -449,4 +456,85 @@ test('the progress card explains a delayed check and removes the hint on recover
   d.exec("UPDATE local_work SET phase='bound'");
   await wake();
   assert.doesNotMatch(sent[3].text,/Жду исполнителя/);
+});
+test('edits require a successful receipt for this operation, peer and message',async()=>{
+  const {deliveryId}=await import('./notify.mjs');
+  const ok={action:'edit',channel:'telegram',dryRun:false,handledBy:'plugin',messageId:'123',payload:{ok:true,messageId:123,chatId:'7'}};
+  const parse=patch=>deliveryId('telegram','7',{stdout:JSON.stringify({...ok,...patch})},'123');
+  assert.equal(parse({}),'telegram:123');
+  for (const patch of [{action:'send'},{channel:'vk'},{dryRun:true},{messageId:'124'},{handledBy:null},
+      {payload:{}},...[{ok:false},{messageId:124},{chatId:'8'},{deliveryStatus:'partial_failed'}].map(p=>({payload:{...ok.payload,...p}}))])
+    assert.throws(()=>parse(patch));
+  assert.throws(()=>deliveryId('telegram','7',{stdout:''},'123'));
+});
+
+test('one quiet card survives long waits and links only to a saved result',async t=>{
+  const {progressCard,sessionProgress}=await import('./notify.mjs');
+  const {d,reopen}=fixture(t);
+  const id=beginProgress(d,'me',JSON.stringify(['me','s','r']),'secret',undefined,true);
+  const sent=[];
+  const deliver=async (text,msg)=>{sent.push({text,msg});return '9';};
+  await progressCard(d,'me',deliver);
+  assert.equal(sent.length,0);
+  const insert=d.prepare('INSERT INTO assignment_checklist VALUES(?,?,?,?,?)');
+  for (let n=1;n<=4;n++) insert.run(id,n,'secret'+n,n<3?'done':'pending',null);
+  const now=Date.now();
+  t.mock.method(Date,'now',()=>now+30500);
+  await progressCard(d,'me',deliver);
+  assert.match(sent[0].text,/●●○○  Готово 2\/4/);
+  assert.doesNotMatch(sent[0].text,/secret|result/);
+  Date.now.mock.mockImplementation(()=>now+3900000);
+  await progressCard(d,'me',deliver);
+  assert.equal(sent.length,1);
+  assert.match(sessionProgress(d,'me','s'),/Прошло 1 ч 5 мин\./);
+  d.exec("UPDATE assignment_checklist SET outcome='done'; UPDATE assignment_progress SET state='closed',binding=NULL; UPDATE assignment_runs SET state='complete',answer='secret'");
+  await progressCard(d,'me',deliver);
+  assert.equal(sent.length,2);
+  assert.equal(sent[1].msg,'9');
+  assert.ok(sent[1].text.endsWith('Открыть итог · `/atlas result '+id+'`'));
+  assert.doesNotMatch(sent[1].text,/secret|Начало/);
+  const next=reopen();
+  await progressCard(next,'me',deliver);
+  next.prepare("UPDATE progress_cards SET rendered=?,attempted=?").run(...Array(2).fill('📋 **Ход поручения**\nИтог готов · Готово 4/4'));
+  await progressCard(next,'me',deliver);
+  assert.equal(sent.length,2);
+});
+
+test('VK notices are opt-in, plain, scoped, and skip Telegram progress edits',async t=>{
+  const {notify}=await import('./notify.mjs');
+  const {ownerKey}=await import('./rmj.mjs');
+  const {d,add,root}=fixture(t);
+  const cfg={commands:{ownerAllowFrom:['vk:7']},channels:{vk:{allowFrom:['7'],dmPolicy:'allowlist',groupPolicy:'disabled'}}};
+  const owner=ownerKey(cfg,'vk','7'),sent=[];
+  const tick=()=>notify(()=>cfg,ownerKey,new AbortController().signal,async (channel,id,text)=>sent.push([channel,id,text]),root,()=>true,
+    {exec:()=>sent.push('unexpected edit')});
+  beginProgress(d,owner,JSON.stringify([owner,'s','r']),'secret',undefined,true);
+  d.exec('UPDATE assignment_progress SET created=0');
+  add(owner,'1111111111','failed',Date.now()-4000);
+  await tick();
+  assert.equal(sent.length,0);
+  d.prepare('INSERT INTO watches VALUES(?,?)').run(owner,Date.now()-2000);
+  add(owner,'123456789a','review',Date.now()-1000);
+  add('other','123456789b','blocked',Date.now());
+  await tick(); await tick();
+  assert.deepEqual(sent,[['vk','7','🔔 События заданий\n🔎 Ожидает проверки · /atlas status 123456789a']]);
+});
+
+test('final verification is a stage and does not change the number of requested criteria',async t=>{
+  const {sessionProgress,progressCard}=await import('./notify.mjs');
+  const {d}=fixture(t),id=beginProgress(d,'me',JSON.stringify(['me','s','r']),'secret goal',undefined,true);
+  d.exec('UPDATE assignment_progress SET created=0');
+  const add=d.prepare('INSERT INTO assignment_checklist VALUES(?,?,?,?,?)');
+  add.run(id,1,'goal','done','proof');
+  add.run(id,2,'hidden review','pending',null);
+  d.prepare('INSERT INTO assignment_goal_reviews VALUES(?,2)').run(id);
+  const status=sessionProgress(d,'me','s');
+  assert.match(status,/Сверяю итог с исходной целью[\s\S]*Готово 1\/1/);
+  const cards=[];
+  const deliver=async text=>{cards.push(text);return '123';};
+  await progressCard(d,'me',deliver);
+  d.exec("UPDATE assignment_checklist SET outcome='done';UPDATE assignment_progress SET state='closed',binding=NULL;UPDATE assignment_runs SET state='complete',answer='ok'");
+  await progressCard(d,'me',deliver);
+  assert.match(cards[1],/Итог готов · цель проверена[\s\S]*Готово 1\/1/);
+  assert.doesNotMatch(cards.join(' '),/1\/2|2\/2|hidden|secret/);
 });

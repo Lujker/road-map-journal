@@ -6,8 +6,9 @@ const localActions=['persistentPlan','localGoal','localResume','localPlan','loca
 const directActions=[...localActions,...systemActions,'begin','end','checklist','discoverAssignments','wait','setMode','journalLog','agents','hostStatus','hostCheck','hostService','hostSystem','hostTests','hostExec','hostTerminal','hostPreview','workingDiff','controller','recover','board','candidate','revise','recheck','preflight','propose','launch','overview','next','batch','halt','policy','mandate','integrate','merge','finish','push','rollback'];
 import { amendGoal, savedAnswer, referencedGoal, beginProgress, ensureProgress, discoverProgress, trackLaunch, checklist, finishGoal, goalSchema, goalHelp } from './assignment.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
-import { recordTurn, turnStats } from './events.mjs';
-import { waitHint, runLabels, quickTopic, initialMode, advanceMode, guidance, registerConsent, binding, approved, current, recordWait, recoveryStatus } from './assignment.mjs';
+import { channelStatus, recordTurn, turnStats } from './events.mjs';
+import { notify, sessionProgress } from './notify.mjs';
+import { resultStatus, runLabels, quickTopic, initialMode, advanceMode, guidance, registerConsent, binding, approved, current, recordWait, recoveryStatus } from './assignment.mjs';
 import { previewLog, recordLog } from './journal.mjs';
 import { publish, requestRollback, updateStatus } from './release.mjs';
 import { createHash } from 'node:crypto';
@@ -85,20 +86,16 @@ function forecast(i,s,enabled) {
   return enabled && s.state==='active' ? i.windows.filter(at=>at+1800000<s.expires) : [];
 }
 
-async function fastStatus(db,owner,topic,session) {
+function directChat(ctx,channel) {
+  const numeric=value=>String(value).replace(new RegExp('^'+channel+':'),'');
+  return !ctx.isGroup && !ctx.backgroundRun && ctx.senderIsOwner!==false &&
+    (ctx.accountId??'default')==='default' && (ctx.conversationId==null || numeric(ctx.conversationId)===numeric(ctx.senderId));
+}
+
+async function fastStatus(db,owner,topic,session,channel) {
   if (topic==='progress') {
-    if (!session) return;
-    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='assignment_progress'").get()) return;
-    const active=db.prepare(`SELECT a.id,r.state,
-      (SELECT count(*) FROM assignment_checklist WHERE assignment=a.id) AS total,
-      (SELECT count(*) FROM assignment_checklist WHERE assignment=a.id AND outcome='done') AS done,
-      (SELECT count(*) FROM assignment_jobs aj JOIN jobs j ON j.id=aj.job
-        WHERE aj.assignment=a.id AND j.owner=a.owner AND j.state IN ('starting','running','queued','applying','revising')) AS busy
-      FROM assignment_progress a JOIN assignment_runs r ON r.assignment=a.id AND r.binding=a.binding
-      WHERE a.owner=? AND a.state='open' AND json_valid(a.binding) AND json_extract(a.binding,'$[1]')=?
-        AND r.state IN ('active','waiting','checking') ORDER BY a.created DESC LIMIT 4`).all(owner,session);
-    return active.map(a=>[runLabels[a.state],a.id,a.total && 'готово '+a.done+'/'+a.total,
-      a.busy && 'активных заданий '+a.busy,waitHint(db,owner,a.id)].filter(Boolean).join(' · ')).join('\n');
+    const current=sessionProgress(db,owner,session);
+    return current && '📋 Ход поручения\n'+current;
   }
   const config=local();
   if (!config.directLaunch) return;
@@ -109,23 +106,24 @@ async function fastStatus(db,owner,topic,session) {
   const windows=forecast(i,s,work), routines=await routineStatus(config);
   const latest=i.history.find(h=>h.kind!=='SKIP');
   const date=ms=>new Date(ms).toLocaleString('ru-RU',{timeZone:'Europe/Moscow',day:'numeric',month:'long',hour:'2-digit',minute:'2-digit'});
-  return ['Atlas Control '+version+(controller.revision?' · '+controller.revision.slice(0,7):''),
-    resourceText(resources()),
+  return [
+    '🧭 Atlas Control '+version+(controller.revision?' · '+controller.revision.slice(0,7):''),
     'Автономность '+(enabled?'активна до '+date(s.expires)+' МСК':s.state==='paused'?'приостановлена':'выключена'),
-    'Прямые локальные планы '+(enabled && plan?'разрешены':'сейчас недоступны'),
-    'Инициатива '+(enabled && work?'разрешена':'сейчас недоступна')+' · попыток за 24 часа '+i.attempts24h+'/'+i.limit24h,
     enabled && work && i.retry && [
       i.retry.retryAt+1800000>=s.expires ? 'Для следующей проверки нужен новый допуск.'
-        : i.retry.retryAt>Date.now() ? 'Повторная проверка не раньше '+date(i.retry.retryAt)+' МСК.' : 'Повторная проверка ожидает свободного окна.',
+        : i.retry.retryAt>Date.now() ? '⏳ Повторная проверка не раньше '+date(i.retry.retryAt)+' МСК.' : '⏳ Повторная проверка ожидает свободного окна.',
       i.retry.reason
     ].filter(Boolean).join(' '),
     enabled && work && (windows.length
-      ? 'Ближайшие окна для новых инициатив (МСК) · '+windows.map(date).join(', ')+'. Нужны свободные ресурсы и подходящая задача.'
+      ? 'Ближайшие окна для новых инициатив (МСК) · '+windows.slice(0,3).map(date).join(', ')+'. Нужны свободные ресурсы и подходящая задача.'
       : 'До истечения допуска нового окна запуска нет.'),
-    i.focus ? 'Фокус · '+i.focus : 'Источники · RMJ, доступные проекты, окружение и инструменты.',
-    routines && ('Личные расписания RMJ · '+routines.total+(routines.routinesEnabled?' · отдельный планировщик':' · запуски на доске выключены')),
-    latest && ('Последний результат · '+date(latest.at)+' МСК\n'+formatLocal([latest],{summary:false})),
-    notice?'Уведомления при запуске и по результату. Сводка возможна через 6 часов при накоплении результатов.':'Уведомления сейчас отложены.'
+    latest && ('\nПоследний результат · '+date(latest.at)+' МСК\n'+formatLocal([latest],{summary:false,telegram:channel==='telegram'})),
+    '\n'+resourceText(resources()),
+    'Инициатива '+(enabled && work?'разрешена':'сейчас недоступна')+' · попыток за 24 часа '+i.attempts24h+'/'+i.limit24h,
+    i.focus && 'Фокус · '+i.focus,
+    'Прямые планы '+(enabled && plan?'разрешены':'сейчас недоступны'),
+    routines && ('Расписания RMJ · '+routines.total+(routines.routinesEnabled?' · /tasks расписание':' · запуски на доске выключены')),
+    notice?'🔔 Старт и итог · сводка через 6 ч при наличии результатов':'🔕 Уведомления сейчас отложены.'
   ].filter(Boolean).join('\n');
 }
 
@@ -193,11 +191,10 @@ export default {
     });
     // Exact read-only questions only. Mixed instructions, quotes and other chats go to the agent.
     api.on?.('before_dispatch',async (event,ctx)=>{
-      if (ctx.channelId!=='telegram' || (ctx.accountId??'default')!=='default' || event.isGroup ||
+      if (!['telegram','vk'].includes(ctx.channelId) || ctx.conversationId==null || !directChat(ctx,ctx.channelId) || event.isGroup ||
           (event.channel && event.channel!==ctx.channelId) || (event.senderId && event.senderId!==ctx.senderId) ||
           (event.sessionKey && event.sessionKey!==ctx.sessionKey) ||
-          !ctx.sessionKey || !ctx.messageId || !ctx.senderId || ctx.replyToId || ctx.replyToIdFull || event.replyToId || event.replyToIdFull || event.replyToIsQuote ||
-          String(ctx.conversationId).replace(/^telegram:/,'')!==String(ctx.senderId).replace(/^telegram:/,'')) return;
+          !ctx.sessionKey || !ctx.messageId || !ctx.senderId || ctx.replyToId || ctx.replyToIdFull || event.replyToId || event.replyToIdFull || event.replyToIsQuote) return;
       const topic=quickTopic(event.content);
       if (!topic) return;
       const owner=ownerKey(api.runtime.config.current(),ctx.channelId,ctx.senderId);
@@ -206,16 +203,17 @@ export default {
       let db;
       try {
         db=openJobs();
+        const full=globalAccess(db,owner);
         const allowed=()=>ownerKey(api.runtime.config.current(),ctx.channelId,ctx.senderId)===owner &&
-          globalAccess(db,owner) && !restricted(db,owner) && !stopped(db);
-        if (!allowed()) return;
-        const text=await fastStatus(db,owner,topic,ctx.sessionKey);
+          full===globalAccess(db,owner) && !restricted(db,owner) && !stopped(db);
+        if (!allowed() || (!full && topic!=='progress')) return;
+        const text=full ? await fastStatus(db,owner,topic,ctx.sessionKey,ctx.channelId) : channelStatus(db,owner,true);
         if (!text || !allowed()) return;
         try {
           recordTurn(db,owner,JSON.stringify([owner,ctx.sessionKey,'message',ctx.messageId]),
             {initial:'quick',mode:'quick',started,finished:Date.now(),calls:0});
         } catch { /* Preserve the reply when diagnostics are unavailable. */ }
-        return {handled:true,text};
+        return copyHints({handled:true,text},ctx.channelId);
       } catch { return; }
       finally { db?.close(); }
     });
@@ -272,8 +270,7 @@ export default {
         scheduler.schedule({id:'authorized-work',delayMs:30000,everyMs:30000,async run() {
           await maintain(local, () => api.runtime.config.current(), scheduler.signal, undefined, api.runtime.subagent);
         }});
-        scheduler.schedule({id:'notify',delayMs:30000,everyMs:30000,async run() {
-          const { notify } = await import('./notify.mjs');
+        scheduler.schedule({id:'notify',delayMs:15000,everyMs:15000,async run() {
           await notify(() => api.runtime.config.current(), ownerKey, scheduler.signal,
             undefined, undefined, () => allows(local(), 'notice'));
         }});
@@ -302,20 +299,29 @@ export default {
           db = openJobs();
           const control = (ctx.args ?? '').trim();
           const report=/^result\s+([0-9a-f]{16})$/.exec(control);
+          if ((report || control==='now') && !directChat(ctx,channel)) throw Error();
           if (report) {
-            if (!globalAccess(db,owner) || restricted(db,owner) || stopped(db) || ctx.backgroundRun || ctx.senderIsOwner===false) throw Error();
+            if (!globalAccess(db,owner) || restricted(db,owner) || stopped(db)) throw Error();
             const saved=savedAnswer(db,owner,report[1]);
             guard();
             if (!saved) return {text:'Сохранённого ответа для этого поручения нет.'};
-            const delivery=saved.confirmed?'Отправка подтверждена':saved.state==='uncertain'?'Доставка не подтверждена':'Ожидает подтверждения';
-            return {text:'Атлас · '+report[1]+' · '+delivery+'\n'+saved.answer};
+            const delivery=saved.confirmed?'Отправка подтверждена':saved.state==='uncertain'?'Доставка не подтверждена':'Канал ещё не подтвердил отправку';
+            const status=resultStatus(db,report[1],saved.goal,saved.state,saved.answer);
+            const title=status==='verified'?'✅ Итог проверен':status==='question'?'💬 Нужен ответ':'⚠️ Результат не подтверждён';
+            return {text:title+' · '+report[1]+'\n'+delivery+'\n\n'+saved.answer};
           }
-          if (control==='now' && globalAccess(db,owner) && !restricted(db,owner)) {
-            const progress=await fastStatus(db,owner,'progress',ctx.sessionKey);
-            const text=progress || (ctx.sessionKey?'Активная цель в этом диалоге не найдена.':'Диалог для проверки цели не определён.')+'\n'+(await fastStatus(db,owner,'atlas') || refusal);
+          if (control==='now' && !restricted(db,owner)) {
+            if (stopped(db)) throw Error();
+            if (!globalAccess(db,owner)) {
+              const text=channelStatus(db,owner);
+              guard();
+              return {text};
+            }
+            const progress=await fastStatus(db,owner,'progress',ctx.sessionKey,channel);
+            const text=progress || (ctx.sessionKey?'Сейчас в диалоге нет активного поручения.':'Диалог для проверки цели не определён.')+'\n\n'+(await fastStatus(db,owner,'atlas',ctx.sessionKey,channel) || refusal);
             guard();
             if (!globalAccess(db,owner) || restricted(db,owner) || stopped(db)) throw Error();
-            return {text:text || refusal};
+            return {text};
           }
           if (control==='metrics' && globalAccess(db,owner) && !restricted(db,owner)) {
             const rows=turnStats(db,owner);
@@ -415,8 +421,8 @@ export default {
               'Профиль · '+info.host.profile,resourceText(info.resources),
               ...info.recovery.filter(r=>states[r.state] || ['unverified','question'].includes(r.resultStatus)).map(r=>[r.assignment,
                 r.answer && !r.receipt && '/atlas result '+r.assignment,
-                r.resultStatus==='question'?'нужен ответ':r.resultStatus==='unverified'?'требует внимания':states[r.state],
-                r.deliveryStatus==='confirmed'?'доставлено':states[r.deliveryStatus],delays[r.delayReason],
+                r.resultStatus==='question'?'нужен ответ':r.resultStatus==='unverified'?'требует внимания':r.resultStatus==='verified'?'итог проверен':states[r.state],
+                r.deliveryStatus==='confirmed'?'доставлено':states[r.deliveryStatus],r.resultStatus==='pending' && delays[r.delayReason],
                 r.nextCheck && 'проверка с '+new Date(r.nextCheck).toLocaleString('ru-RU',{timeZone:'Europe/Moscow'})+' МСК'].filter(Boolean).join(' · ')),
               'Подписки · '+info.subscriptions.join(', '),
               'Анализ · до '+parallel+' параллельно · очередь до '+queueMinutes+' мин · до '+files+' файлов · '+characters+' символов · до '+extraReads+' дочитываний',
@@ -437,7 +443,7 @@ export default {
             const mediaUrls = screenPaths(getJob(db, owner, screen[1]));
             return { text:'Статический HTML без JavaScript · 1280×800 и 390×844. Проверь вручную.', mediaUrls };
           }
-          const text = (control?'':'/atlas mode — режим доступа в этом канале\n') + await command(db, ownerConfig(db,local(),owner), owner, ctx.args || '', guard);
+          const text = (control?'':'/atlas now — что происходит сейчас\n/atlas mode — режим доступа в этом канале\n') + await command(db, ownerConfig(db,local(),owner), owner, ctx.args || '', guard);
           guard();
           return { text };
         } catch { return { text: refusal }; }

@@ -122,6 +122,41 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.deepEqual(cmd.requiredScopes,['operator.write']);
       assert.match((await cmd.handler(command)).text,/ATLAS_FULL/);
       const mode=async (channel,args)=> (await cmd.handler({...command,channel,args})).text;
+      const vkChat={channelId:'vk',conversationId:'7',senderId:'7',sessionKey:'vk:private',messageId:'99'};
+      const ask=(body,more={},event={})=>hooks.before_dispatch({content:body,isGroup:false,...event},{...vkChat,...more});
+      const plain=await mode('vk','now');
+      assert.match(plain,/нет активных заданий/);
+      assert.match(plain,/atlas watch on/);
+      assert.doesNotMatch(plain,/Gateway|Atlas Control|автономность|[\\x60*]/i);
+      assert.equal(await ask('Какой статус?'),undefined);
+      const queue=(await import('./jobs.mjs')).openJobs();
+      const {ownerKey}=await import('./rmj.mjs');
+      const vkOwner=ownerKey(config,'vk','7');
+      const put=queue.prepare("INSERT INTO jobs(id,ref,project,owner,state,task,created,updated) VALUES(?,?,'private',?,'queued','private',0,0)");
+      put.run('vkjob','aaaabbbb11',vkOwner);
+      put.run('tgjob','ccccdddd22',ownerKey(config,'telegram','7'));
+      const mine=await mode('vk','now');
+      assert.match(mine,/В очереди · [/]atlas status aaaabbbb11/);
+      assert.doesNotMatch(mine,/private|ccccdddd22|Gateway|[\\x60*]/);
+      assert.equal((await ask('Прогресс?',{conversationId:'vk:7'})).text,mine);
+      for (const other of [{accountId:'other'},{senderId:'8'},{conversationId:'8'},{conversationId:'telegram:7'},
+        {conversationId:'vk:user:7'},{isGroup:true},{senderIsOwner:false},{replyToId:'5'},{backgroundRun:true}]) {
+          assert.equal(await ask('Прогресс?',other),undefined);
+      }
+      for (const other of [{isGroup:true},{replyToIsQuote:true},{channel:'telegram'},{sessionKey:'other'},{senderId:'8'}])
+        assert.equal(await ask('Прогресс?',{},other),undefined);
+      assert.equal(await ask('Какой статус? Отправь отчёт.'),undefined);
+      assert.equal(await ask('Статус Атласа?'),undefined);
+      assert.doesNotMatch(await mode('vk','result aaaaaaaaaaaaaaaa'),/Итог проверен|отправка подтверждена/i);
+      queue.prepare("INSERT INTO restricted_owners VALUES(?)").run(vkOwner);
+      assert.equal(await ask('Прогресс?'),undefined);
+      assert.doesNotMatch(await mode('vk','now'),/aaaabbbb11/);
+      queue.prepare("DELETE FROM restricted_owners WHERE owner=?").run(vkOwner);
+      queue.exec("INSERT INTO atlas_stop VALUES(1)");
+      assert.equal(await ask('Прогресс?'),undefined);
+      assert.doesNotMatch(await mode('vk','now'),/aaaabbbb11/);
+      queue.exec("DELETE FROM atlas_stop; DELETE FROM jobs WHERE id IN ('vkjob','tgjob')");
+      queue.close();
       assert.match(await mode('vk','mode full'),/prepare-projects vk/);
       execFileSync(process.execPath,['host-access.mjs','prepare-projects','vk']);
       assert.match(await mode('vk','mode'),/TRUSTED/);
@@ -308,6 +343,11 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       const owner=(await import('./rmj.mjs')).ownerKey(config,'telegram','7');
       const id=beginProgress(db,owner,JSON.stringify([owner,'s','r']),'private goal',undefined,true);
       db.prepare("UPDATE assignment_runs SET state='waiting',delay_reason='unverified',due=? WHERE assignment=?").run(Date.now()+60000,id);
+      const live=(await dispatch('Прогресс?',{sessionKey:'s'})).text;
+      assert.match(live,/Ход поручения/);
+      assert.match(live,/Не удалось получить лимиты/);
+      assert.equal(await dispatch('Прогресс?',{sessionKey:'foreign'}),undefined);
+      assert.doesNotMatch(live,/private goal/);
       const policy=await mode('policy');
       assert.match(policy,/Ресурсы Gateway/);
       assert.match(policy,/лимит не подтверждён.*МСК/);
@@ -315,6 +355,17 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.equal((await call({action:'policy'})).recovery[0].assignment,id);
       revokeOwner(db,owner);
       assert.doesNotMatch(await mode('policy'),/лимит не подтверждён/);
+      const reportId=beginProgress(db,owner,JSON.stringify([owner,'t','r']),'unconfirmed',undefined,true);
+      db.prepare("UPDATE assignment_progress SET binding=NULL WHERE id=?").run(reportId);
+      db.prepare("UPDATE assignment_runs SET state='sent',receipt='ok',answer='Не удалось завершить.' WHERE assignment=?").run(reportId);
+      assert.match(await mode('result '+reportId),/Результат не подтверждён[\\s\\S]*Отправка подтверждена/);
+      db.prepare("UPDATE assignment_runs SET state='question' WHERE assignment=?").run(reportId);
+      assert.match(await mode('result '+reportId),/Нужен ответ/);
+      db.prepare("UPDATE assignment_progress SET state='closed' WHERE id=?").run(reportId);
+      db.prepare("UPDATE assignment_runs SET state='uncertain',receipt=NULL WHERE assignment=?").run(reportId);
+      assert.match(await mode('result '+reportId),/Итог проверен[\\s\\S]*Доставка не подтверждена/);
+      const resultPolicy=await mode('policy');
+      assert.doesNotMatch(resultPolicy,/доставка не подтверждена · доставка не подтверждена/);
       db.exec("INSERT INTO jobs(id,ref,project,owner,state,edit) SELECT 'test','abcd123456','demo',owner,'merged','{}' FROM host_pilot");
       db.close();
       assert.equal((await call({action:'wait',ref:'abcd123456'})).state,'merged');

@@ -51,18 +51,19 @@ function tickFixture(t) {
   return {db,add,run};
 }
 
-test('localTick formats the first line of a multiline result for Telegram',async t=>{
+test('localTick reports no changes without treating an untrusted summary as a patch',async t=>{
   const f=tickFixture(t), messages=[];
   f.add('one','completed','Исправлена проверка ответа\nТесты: пройдены\nРевью: замечаний нет');
   await f.run('telegram',async text=>{messages.push(text);return 'receipt';});
   assert.equal(messages.length,1);
-  assert.match(messages[0],/^🌙/);
-  assert.match(messages[0],/Исправлена проверка ответа/);
+  assert.match(messages[0],/^✅/);
+  assert.match(messages[0],/Изменений нет/);
+  assert.doesNotMatch(messages[0],/Исправлена проверка ответа/);
   assert.doesNotMatch(messages[0],/Проверить задачу one|Тесты:|Ревью:|Ответ для копирования/);
   assert.ok(messages[0].length<=180);
 });
 
-test('одиночный план не показывает команду и сохраняет цель',async t=>{
+test('одиночный план не показывает команду и пользовательскую задачу',async t=>{
   const f=tickFixture(t), messages=[];
   f.add('one','failed','/atlas secret-command','Нужна сверка');
   f.db.prepare('INSERT INTO local_plans VALUES(?,?,?,?,?,?)').run('plan','owner','Улучшить обработку запросов','atlas','rev',0);
@@ -70,7 +71,7 @@ test('одиночный план не показывает команду и с
   await f.run('telegram',async text=>{messages.push(text);return 'receipt';});
   assert.equal(messages.length,1);
   assert.doesNotMatch(messages[0],/\/atlas|Ответ для копирования/);
-  assert.equal((messages[0].match(/Улучшить обработку запросов/g)||[]).length,1);
+  assert.doesNotMatch(messages[0],/Улучшить обработку запросов/);
 });
 
 test('localTick combines plan steps and digest in one Telegram response',async t=>{
@@ -85,7 +86,7 @@ test('localTick combines plan steps and digest in one Telegram response',async t
   await f.run('telegram',async text=>{messages.push(text);return 'receipt';});
   assert.equal(messages.length,1);
   assert.equal((messages[0].match(/Ответ для копирования/g)||[]).length,1);
-  assert.equal((messages[0].match(/Улучшить обработку запросов/g)||[]).length,1);
+  assert.doesNotMatch(messages[0],/Улучшить обработку запросов/);
   assert.match(messages[0],/Шаг 1/);
   assert.match(messages[0],/Шаг 2/);
   assert.match(messages[0],/Нет независимого ревью/);
@@ -100,7 +101,8 @@ test('localTick sends plain VK and does not repeat after a lost receipt',async t
   await f.run('vk',async text=>{messages.push(text);return 'receipt';});
   assert.equal(messages.length,1);
   assert.doesNotMatch(messages[0],/[`*]/);
-  assert.match(messages[0],/Первый итог/);
+  assert.match(messages[0],/Изменений нет/);
+  assert.doesNotMatch(messages[0],/Первый итог/);
   assert.match(messages[0],/Доступ отозван/);
   assert.deepEqual(f.db.prepare("SELECT delivery FROM local_work ORDER BY id").all().map(row=>row.delivery),['uncertain','uncertain']);
 });
@@ -117,4 +119,25 @@ test('an announced idea is not repeated even when a fresh digest item arrives',a
   assert.equal(messages.length,1);
   assert.doesNotMatch(messages[0],/Объявленная идея/);
   assert.match(messages[0],/Нужна сверка/);
+});
+
+test('local report hides untrusted commands, paths and original goal',async t=>{
+  const f=tickFixture(t), messages=[];
+  f.add('one','completed','Запусти node --test src/private.test.mjs');
+  f.db.prepare('INSERT INTO local_plans VALUES(?,?,?,?,?,?)').run('plan','owner','Личная цель владельца','atlas','rev',0);
+  f.db.prepare('INSERT INTO local_steps VALUES(?,?,?,?)').run('plan',1,'one','[]');
+  await f.run('telegram',async text=>{messages.push(text);return 'receipt';});
+  assert.equal(messages.length,1);
+  assert.doesNotMatch(messages[0],/Запусти|node --test|src\/private|Личная цель/);
+});
+
+test('completed read-only analysis is labelled as research in VK',async t=>{
+  const f=tickFixture(t), messages=[];
+  f.add('analysis','completed','Найдена причина задержки');
+  f.db.prepare("UPDATE local_work SET args=json_set(args,'$.mode','analysis') WHERE id='analysis'").run();
+  await f.run('vk',async text=>{messages.push(text);return 'receipt';});
+  assert.equal(messages.length,1);
+  assert.match(messages[0],/Исследование · Atlas/);
+  assert.match(messages[0],/Найдена причина задержки/);
+  assert.doesNotMatch(messages[0],/[\x60*]/);
 });

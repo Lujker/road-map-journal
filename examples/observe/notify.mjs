@@ -1,11 +1,11 @@
 import { copyHints } from './rmj.mjs';
-import { resultStatus, runLabels, waitHint } from './assignment.mjs';
+import { resultStatus, runLabels, savedAnswer, waitHint } from './assignment.mjs';
 import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { claimNotice, hasNotice } from './events.mjs';
+import { claimNotice, hasNotice, noticeText } from './events.mjs';
 import { openJobs, status } from './jobs.mjs';
 import { restricted, globalAccess } from './host-access.mjs';
 
@@ -13,16 +13,95 @@ export const send = (channel,target,message,signal) => promisify(execFile)(proce
   realpathSync(join(homedir(),'.local/bin/openclaw')), 'message','send','--channel',channel,
   '--target',target,'--message',message,'--json'], {timeout:30000,signal,maxBuffer:65536});
 
-export function deliveryId(channel,target,{stdout}) {
+export function deliveryId(channel,target,{stdout},editId) {
   const r=JSON.parse(stdout);
   const p=r.payload;
   const id=String(r.messageId??p?.messageId??'');
-  if (r.action!=='send' || r.channel!==channel || r.dryRun!==false || r.ok===false || r.error ||
+  if (editId!==undefined && (channel!=='telegram' || r.handledBy!=='plugin' || p?.ok!==true ||
+      String(r.messageId)!==editId || String(p.messageId)!==editId || String(p.chatId)!==target)) throw Error('Edit unconfirmed');
+  if (r.action!==(editId===undefined?'send':'edit') || r.channel!==channel || r.dryRun!==false || r.ok===false || r.error ||
       p?.ok===false || p?.error || r.sentBeforeError || p?.deliveryStatus==='partial_failed' ||
       (p?.chatId!=null && String(p.chatId)!==target) ||
       (p?.messageId!=null && String(p.messageId)!==id) ||
       (channel==='telegram' ? !/^[1-9]\d*$/.test(id) : !id)) throw Error('Delivery unconfirmed');
   return channel+':'+id;
+}
+
+// Direct answers and background edits must agree. Keep the two terminal
+// prefixes stable so an upgrade never reopens a card from an older release.
+function progressText(db,owner,a,now,live=false) {
+  let stage, busy=0, final=true;
+  const result=resultStatus(db,a.id,a.state,a.run_state,a.answer);
+  if (result==='verified') stage = 'Итог готов';
+  else if (a.state === 'archived' || a.run_state === 'stopped') stage = 'Остановлено';
+  else if (result==='question') stage = 'Нужен ответ';
+  else if (result==='unverified' && a.run_state!=='sending') stage = 'Требует внимания';
+  else if (['paused','local_resumed'].includes(a.run_state)) stage=runLabels[a.run_state];
+  else if (a.state === 'open' && a.binding != null && a.binding !== '' && a.binding === a.run_binding) {
+    stage = runLabels[a.run_state];
+    if (a.run_state === 'active' || a.run_state === 'waiting') {
+      const jobs = db.prepare(`SELECT j.id, j.state FROM assignment_jobs aj
+        JOIN jobs j ON j.id=aj.job
+        WHERE aj.assignment=? AND j.owner=? AND j.state IN ('starting','queued','running','applying','revising')
+        ORDER BY j.updated DESC, j.id DESC`).all(a.id,owner);
+      const [job]=jobs;
+      busy=jobs.length;
+      if (job) {
+        const jobStage = {starting:'Запуск', revising:'Исправляю замечания', queued:'В очереди', applying:'Применяю правки'}[job.state];
+        if (jobStage) stage = jobStage;
+        else if (job.state === 'running' && db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='calls'").get()) {
+          const call = db.prepare('SELECT role FROM calls WHERE owner=? AND job=? AND duration IS NULL ORDER BY id DESC LIMIT 1').get(owner,job.id);
+          stage = {review:'Независимое ревью', implementation:'Готовлю правки', analysis:'Анализ'}[call?.role] ?? stage;
+        }
+      }
+    }
+    final = false;
+  }
+  if (!stage) return;
+  // A final comparison with the owner's goal is a verification phase,
+  // not another deliverable. Do not change the denominator at the end.
+  const review=db.prepare("SELECT 1 FROM sqlite_master WHERE name='assignment_goal_reviews'").get() &&
+    db.prepare('SELECT item FROM assignment_goal_reviews WHERE assignment=?').get(a.id);
+  const counts = db.prepare(`SELECT count(*) AS total,
+    count(*) FILTER (WHERE outcome='done') AS done,
+    count(*) FILTER (WHERE outcome='pending' AND length(trim(evidence))>0) AS partial,
+    count(*) FILTER (WHERE outcome='blocked') AS blocked
+    FROM assignment_checklist WHERE assignment=? AND item IS NOT ?`).get(a.id,review?.item??null);
+  const {done,total,partial,blocked}=counts;
+  if (review && !final && !busy && total===done && a.run_state==='active') stage='Сверяю итог с исходной целью';
+  if (review && result==='verified') stage='Итог готов · цель проверена';
+  const details=[total && `Готово ${done}/${total}`,partial && 'Частично '+partial,blocked && 'Заблокировано '+blocked];
+  // Each mark stands for one real criterion. Long lists use counts only.
+  const meter=total>0 && total<=10 ? '●'.repeat(done)+'○'.repeat(total-done)+'  ' : '';
+  const lines=[stage+(busy>1?' · активных заданий '+busy:'')];
+  if (total) lines.push(meter+details.filter(Boolean).join(' · '));
+  if (!final) {
+    const hint=waitHint(db,owner,a.id);
+    if (hint) lines.push(hint);
+    if (live) {
+      const minutes=Math.max(0,Math.floor((now-a.created)/60000));
+      const elapsed=minutes>=60?Math.floor(minutes/60)+' ч '+minutes%60+' мин.':minutes?minutes+' мин.':'меньше минуты';
+      lines.push('Прошло '+elapsed+' · '+a.id);
+    } else {
+      // A fixed start time keeps long waits quiet and remains correct offline.
+      const start=new Date(a.created).toLocaleString('ru-RU',{timeZone:'Europe/Moscow',day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'});
+      lines.push('Начало · '+start+' МСК');
+    }
+  } else if (a.answer && /^[0-9a-f]{16}$/.test(a.id) && savedAnswer(db,owner,a.id)) {
+    const label=result==='verified'?'Открыть итог':result==='question'?'Открыть вопрос':'Подробности';
+    lines.push(label+' · /atlas result '+a.id);
+  }
+  return {text:lines.join('\n'),final};
+}
+
+export function sessionProgress(db,owner,session) {
+  if (!session || !db.prepare("SELECT 1 FROM sqlite_master WHERE name='assignment_progress'").get()) return;
+  const rows=db.prepare(`SELECT a.id,a.created,a.state,a.binding,r.binding AS run_binding,r.state AS run_state
+    FROM assignment_progress a JOIN assignment_runs r ON r.assignment=a.id AND r.binding=a.binding
+    WHERE a.owner=? AND a.state='open' AND json_valid(a.binding) AND json_extract(a.binding,'$[1]')=?
+      AND r.state IN ('active','waiting','checking') ORDER BY a.created DESC LIMIT 4`).all(owner,session);
+  const now=Date.now();
+  return rows.map(a=>progressText(db,owner,a,now,true)?.text).filter(Boolean).join('\n\n');
 }
 
 export async function progressCard(db, owner, deliver, guard=() => true) {
@@ -50,49 +129,11 @@ export async function progressCard(db, owner, deliver, guard=() => true) {
     const exists = a.card_assignment != null;
     if (exists && (typeof a.message_id !== 'string' || !/^[1-9][0-9]*$/.test(a.message_id))) continue;
     if (a.busy && now-a.busy < 90000) continue;
-    let stage, final = true;
-    const result=resultStatus(db,a.id,a.state,a.run_state,a.answer);
-    if (result==='verified') stage = 'Итог готов';
-    else if (a.state === 'archived' || a.run_state === 'stopped') stage = 'Остановлено';
-    else if (result==='question') stage = 'Нужен ответ';
-    else if (result==='unverified' && a.run_state!=='sending') stage = 'Требует внимания';
-    else if (['paused','local_resumed'].includes(a.run_state)) stage=runLabels[a.run_state];
-    else if (a.state === 'open' && a.binding != null && a.binding !== '' && a.binding === a.run_binding) {
-      stage = runLabels[a.run_state];
-      if (a.run_state === 'active' || a.run_state === 'waiting') {
-        const job = db.prepare(`SELECT j.id, j.state FROM assignment_jobs aj
-          JOIN jobs j ON j.id=aj.job
-          WHERE aj.assignment=? AND j.owner=? AND j.state IN ('starting','queued','running','applying')
-          ORDER BY j.updated DESC, j.id DESC LIMIT 1`).get(a.id,owner);
-        if (job) {
-          const jobStage = {starting:'Запуск', queued:'В очереди', applying:'Применяю правки'}[job.state];
-          if (jobStage) stage = jobStage;
-          else if (job.state === 'running' && table.get('calls')) {
-            const call = db.prepare('SELECT role FROM calls WHERE owner=? AND job=? AND duration IS NULL ORDER BY id DESC LIMIT 1').get(owner,job.id);
-            stage = {review:'Независимое ревью', implementation:'Готовлю правки', analysis:'Анализ'}[call?.role] ?? stage;
-          }
-        }
-      }
-      final = false;
-    }
-    if (!stage || (!exists && (final || now-a.created <= 30000))) continue;
-    const counts = db.prepare(`SELECT count(*) AS total,
-      count(*) FILTER (WHERE outcome='done') AS done,
-      count(*) FILTER (WHERE outcome='pending' AND length(trim(evidence))>0) AS partial,
-      count(*) FILTER (WHERE outcome='blocked') AS blocked
-      FROM assignment_checklist WHERE assignment=?`).get(a.id);
-    const details = [stage];
-    const hint=!final && waitHint(db,owner,a.id);
-    if (hint) details.push(hint);
-    if (counts.total) details.push(`Готово ${counts.done}/${counts.total}`);
-    if (counts.partial) details.push(`Частично ${counts.partial}`);
-    if (counts.blocked) details.push(`Заблокировано ${counts.blocked}`);
-    if (!final) {
-      const minutes = Math.max(0,Math.floor((now-a.created)/60000));
-      details.push(minutes ? `${minutes} мин.` : 'меньше минуты');
-    }
-    const text = `📋 **Ход поручения**\n${details.join(' · ')}`;
-    if (exists && (a.rendered === text || a.attempted === text)) continue;
+    if (!exists && (a.state!=='open' || now-a.created<30000)) continue;
+    const card=progressText(db,owner,a,now);
+    if (!card || (!exists && card.final)) continue;
+    const text=copyHints({text:'📋 **Ход поручения**\n'+card.text},'telegram').text;
+    if (exists && a.attempted === text) continue;
     if (!await guard(a.binding)) continue;
     const current = db.prepare(`SELECT a.state, a.binding, r.state AS run_state, r.binding AS run_binding
       FROM assignment_progress a LEFT JOIN assignment_runs r ON r.assignment=a.id
@@ -135,7 +176,7 @@ export async function notify(current, ownerKey, signal, deliver=send, dir=join(h
             if (!id) args.push('--silent');
             args.push('--json');
             const result=await run(process.execPath,[join(homedir(),'.local/bin/openclaw'),...args],{timeout:30000,signal,maxBuffer:65536});
-            return id ?? deliveryId(channel,target,result).slice(channel.length+1);
+            return deliveryId(channel,target,result,id).slice(channel.length+1);
           },async binding => {
             if (!await allowNotice()) return false;
             return !signal.aborted && ownerKey(current(),channel,target)===owner &&
@@ -153,9 +194,7 @@ export async function notify(current, ownerKey, signal, deliver=send, dir=join(h
       if (!allowed || signal.aborted || ownerKey(current(),channel,target) !== owner) continue;
       const events = claimNotice(db,owner);
       if (!events.length) continue;
-      const message = events.length === 1
-        ? 'Атлас · '+events[0].state+' · /atlas status '+events[0].ref
-        : ['Атлас · события:', ...events.map(e => e.state+' · /atlas status '+e.ref)].join('\n');
+      const message = noticeText(events);
       try {
         await deliver(channel,target,copyHints({text:message},channel).text,signal);
       } catch { /* Leave the notice in /atlas events. Never retry ambiguous delivery. */ }

@@ -273,31 +273,30 @@ function planReport(plan,rows) {
   }), 'План '+p.id+' · Локально, без слияния и публикации.'].join('\n');
 }
 
-function safeReportText(value) {
+// Forward one line only. formatLocal applies the same redaction to all channels.
+function reportLine(value) {
   if (typeof value!=='string' || sensitive.test(value)) return '';
   const line=value.split(/\r?\n/,1)[0].trim();
-  if (/^\/(?:atlas|tasks)\b/i.test(line) || /[\p{Cc}\p{Cf}`]/u.test(line) ||
-      /(?:^|\s)(?:sudo|npm|npx|node|git|curl|wget|bash|sh)\s/i.test(line)) return '';
-  return line;
+  return /[\p{Cc}\p{Cf}`]/u.test(line) ? '' : line;
 }
 
-function localEvents(final,rows,single) {
+function localEvents(final,rows) {
   const progress=final && progressOf(final.plan,rows);
-  const goal=single && progress ? safeReportText(progress.goal) : '';
   return rows.map((row,index)=>{
     const args=JSON.parse(row.args);
     const step=progress?.steps[index];
     const status=step ?? stepStatus(row,false);
     const {state}=status;
-    const kind=state==='reviewed'?'REVIEW':state==='inspected'?'RESEARCH':
+    const kind=state==='reviewed'?'REVIEW':state==='inspected' || (!final && row.state==='completed' && args.mode==='analysis')?'RESEARCH':
       !final && row.state==='completed'?'NO_CHANGE':'BLOCKED';
-    const detail=safeReportText(row.result) || safeReportText(args.task) || 'Сверить результат';
-    const prefix=step ? `Шаг ${step.position}: ` : '';
-    const reason=safeReportText(status.reason) || 'Необходимо сверить состояние задания.';
+    const detail=kind==='RESEARCH' ? (reportLine(row.result) || 'Анализ завершён.') :
+      kind==='REVIEW' ? 'Кандидат подготовлен локально.' : kind==='NO_CHANGE' ? 'Изменений нет.' : 'Сверить результат.';
+    const prefix=step ? `Шаг ${step.position} · ` : '';
+    const reason=reportLine(status.reason) || 'Необходимо сверить состояние задания.';
     const text=prefix+detail;
-    return {kind,project:progress?.project ?? args.project,
-      text:goal ? `Цель: ${goal} · ${text}` : text,
-      reason:kind==='BLOCKED' ? `${prefix}${reason}${goal ? ` · Цель: ${goal}` : ''} · ${detail}` : undefined};
+    return {kind,ref:row.ref,project:progress?.project ?? args.project,
+      text,
+      reason:kind==='BLOCKED' ? `${prefix}${reason}` : undefined};
   });
 }
 
@@ -400,9 +399,10 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
       const message=job.state==='running'
         ? (args.mode==='analysis'?'анализ начат':'разработка начата')
         : (args.mode==='analysis'?'анализ завершён':'изменения готовы к проверке');
-      const project=job.project==='atlas'?'Atlas':job.project==='atlas-control'?'Atlas Control':job.project;
-      const title=`${project} · ${args.mode==='analysis'?'Анализ начат':'Разработка начата'}`;
-      try { await deliver(options.channel ? `🌙 ${options.channel==='telegram'?`**${title}**`:title}` : `🌙 ${job.project} · ${message}`); } catch {}
+      const project=(job.project==='atlas'?'Atlas':job.project==='atlas-control'?'Atlas Control':job.project)
+        .replace(/[^\p{L}\d .-]/gu,' ').trim().slice(0,40) || 'Проект';
+      const title=`${project} · ${args.mode==='analysis'?'Идёт анализ':'Идёт разработка'}`;
+      try { await deliver(options.channel ? `🔄 ${options.channel==='telegram'?`**${title}**`:title}\nРаботаю локально. Отвечать не нужно.` : `🌙 ${job.project} · ${message}`); } catch {}
     }
   };
   await announceIdle();
@@ -411,7 +411,7 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
     await notifyIdleResults(db,config,owner,ids,check,scope,options.channel,deliver);
   }
   const final=advancePlans(db,owner);
-  const rows=final?.rows ?? db.prepare(`SELECT w.*,j.state,j.result,j.edit FROM local_work w LEFT JOIN jobs j ON w.job=j.id
+  const rows=final?.rows ?? db.prepare(`SELECT w.*,j.ref,j.state,j.result,j.edit FROM local_work w LEFT JOIN jobs j ON w.job=j.id AND j.owner=w.owner
     WHERE w.owner=? AND phase='done' AND delivery IS NULL AND NOT EXISTS(SELECT 1 FROM local_steps WHERE work=w.id) ORDER BY w.rowid LIMIT 4`).all(owner);
   const canStart=s.expires-Date.now()>1800000 &&
     (options.memory??process.availableMemory())>=1024**3 &&
@@ -430,9 +430,8 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
     let body;
     if (options.channel) {
       const single=rows.length+(note?.items?.length??0)===1;
-      const events=[...localEvents(final,rows,single),...(note?.items??[])];
-      const title=safeReportText(final?.plan.goal) || undefined;
-      body=events.length ? formatLocal(events,{title,telegram:options.channel==='telegram',summary:!single}) : '';
+      const events=[...localEvents(final,rows),...(note?.items??[])];
+      body=events.length ? formatLocal(events,{telegram:options.channel==='telegram',summary:!single}) : '';
     } else {
       const report=final ? planReport(final.plan,rows) : ['🌙 Атлас · локальный отчёт',...rows.map(summary),'Без слияния и публикации.'].join('\n\n');
       body=[rows.length ? report : '',note?.text].filter(Boolean).join('\n\n');

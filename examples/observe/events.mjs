@@ -3,6 +3,47 @@ import { createHash } from 'node:crypto';
 const significant = "'review','blocked','failed','limit','interrupted','verify','merged','applied'";
 const retention = 7 * 86400000;
 
+const jobLabels = Object.freeze({
+  draft:'📝 Черновик', queued:'🕒 В очереди', starting:'⏳ Запуск', running:'⚙️ В работе',
+  paused:'⏸ Пауза', review:'🔎 Ожидает проверки', revising:'🔧 Исправляется',
+  done:'✅ Завершено', completed:'✅ Завершено', merged:'✅ Слито локально',
+  applied:'📄 Правки применены', applying:'⏳ Применяются правки',
+  blocked:'⛔ Заблокировано', failed:'❌ Ошибка', limit:'⏳ Достигнут лимит',
+  interrupted:'⚠️ Прервано', verify:'⚠️ Нужна проверка результата',
+  stopped:'⏹ Остановлено', expired:'⌛ Срок истёк', cancelled:'⏹ Отменено',
+  superseded:'↪️ Заменено', discarded:'🗑 Отклонено', unknown:'❔ Исход неизвестен',
+  unavailable:'❔ Состояние недоступно'
+});
+
+export function jobLabel(state) {
+  return typeof state==='string' && Object.hasOwn(jobLabels,state) ? jobLabels[state] : '❔ Состояние неизвестно';
+}
+
+// Notifications contain only fixed labels and a validated public reference.
+function jobLine(event) {
+  const ref=typeof event?.ref==='string' && /^[a-f0-9]{10}$/.test(event.ref) ? event.ref : null;
+  return jobLabel(event?.state)+' · '+(ref?'/atlas status '+ref:'/atlas list');
+}
+
+export function noticeText(events) {
+  if (!Array.isArray(events) || !events.length) return '🔔 Новых событий нет.';
+  return ['🔔 События заданий',...events.map(jobLine)].join('\n');
+}
+
+// An allowlisted private chat can read its own queue without host privileges.
+export function channelStatus(db,owner,onlyActive=false) {
+  const rows=db.prepare(`SELECT ref,state FROM jobs WHERE owner=?
+    AND state IN ('queued','starting','running','applying','revising','paused','review','verify')
+    ORDER BY updated DESC LIMIT 4`).all(owner);
+  if (!rows.length && onlyActive) return;
+  const watching=db.prepare('SELECT 1 FROM watches WHERE owner=?').get(owner);
+  return ['📋 Задания в этом диалоге',
+    ...(rows.length ? rows.slice(0,3).map(jobLine) : ['Сейчас нет активных заданий.']),
+    rows.length>3 ? 'Все задания · /atlas list' : 'История · /atlas list',
+    watching?'🔔 Оповещения включены · /atlas events':'🔕 Оповещения выключены · /atlas watch on'
+  ].join('\n');
+}
+
 // Capture real transitions atomically. Viewing a diff changes updated but is not a new event.
 export function eventSchema(db) {
   db.exec(`CREATE TABLE IF NOT EXISTS turn_metrics(
@@ -48,8 +89,8 @@ export function eventCommand(db, owner, action, key) {
   else if (action === 'watch' && key === 'off') db.prepare('DELETE FROM watches WHERE owner=?').run(owner);
   else if (key) throw Error();
   const on = db.prepare('SELECT 1 FROM watches WHERE owner=?').get(owner);
-  const items = listEvents(db,owner).map(e => [e.project,e.state,'/atlas status '+e.ref,'/atlas ack '+e.id].join(' · '));
-  return ['Оповещения в этом канале '+(on ? 'включены' : 'выключены')+' · /atlas watch '+(on ? 'off' : 'on'),
+  const items = listEvents(db,owner).map(e => [jobLabel(e.state)+' · '+e.state, e.project, '/atlas status '+e.ref, '/atlas ack '+e.id].join(' · '));
+  return ['🔔 События · оповещения '+(on ? 'включены' : 'выключены'), '/atlas watch '+(on ? 'off' : 'on'),
     ...items.length ? items : ['Новых событий нет.']].join('\n');
 }
 

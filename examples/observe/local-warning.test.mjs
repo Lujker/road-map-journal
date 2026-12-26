@@ -44,7 +44,7 @@ test('запуск и новый итог инициативы доставля�
   await f.tick(null);
   assert.equal(f.messages.length,0);
   await f.tick(f.send); await f.tick(f.send);
-  assert.deepEqual(f.messages,['🌙 **Atlas · Анализ начат**']);
+  assert.deepEqual(f.messages,['🔄 **Atlas · Идёт анализ**\nРаботаю локально. Отвечать не нужно.']);
   f.complete('work');
   await f.tick(f.send); await f.tick(f.send);
   assert.equal(f.messages.length,2);
@@ -79,5 +79,5 @@ test('обычный localPlan без шагов сообщает о запус�
   const f=fixture(t,'vk');
   f.add('manual',null,'develop');
   await f.tick(f.send); await f.tick(f.send);
-  assert.deepEqual(f.messages,['🌙 Atlas · Разработка начата']);
+  assert.deepEqual(f.messages,['🔄 Atlas · Идёт разработка\nРаботаю локально. Отвечать не нужно.']);
 });
