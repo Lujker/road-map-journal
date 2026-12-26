@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { dependencyWarnings, runChecks, validTest } from './checks.mjs';
+import { countChecks, dependencyWarnings, runChecks, validTest } from './checks.mjs';
 
 const fail = /^Error: Checks failed$/u;
 const capable = spawnSync('/usr/bin/bwrap', ['--unshare-all', '--die-with-parent', '--dev', '/dev', '--proc', '/proc',
@@ -112,6 +112,39 @@ test('reports failures and timeouts as one fixed error', { skip: skip || !python
   await assert.rejects(runChecks(wt, ['empty_test.py']), fail);
   await assert.rejects(runChecks(wt, ['exit_test.py']), fail);
   await assert.rejects(runChecks(wt, ['hang.test.mjs'], 1500), fail);
+});
+
+test('count completed Python cases even when one case skips several subtests', {skip: skip || !python}, async t=>{
+  const head=`import unittest
+class Cases(unittest.TestCase):
+    @unittest.expectedFailure
+    def test_known(self):
+        self.fail()
+    @unittest.skip("optional")
+    def test_not_here(self): pass
+`;
+  const good=`    def test_ok(self):
+        for i in range(3):
+            with self.subTest(i=i):
+                self.assertEqual(i,i)
+`;
+  const skipped=`    def test_optional(self):
+        for i in range(3):
+            with self.subTest(i=i):
+                self.skipTest("optional")
+`;
+  const wt=worktree(t,{
+    'test_mixed.py':head+good+skipped,
+    'test_good.py':head+good,
+    'test_no_pass.py':head+skipped,
+    'test_expected.py':head,
+    'test_unexpected.py':head+good+'    @unittest.expectedFailure\n    def test_unexpected(self): pass\n'
+  });
+  assert.equal(await countChecks(wt,['test_good.py']),1);
+  assert.equal(await countChecks(wt,['test_mixed.py']),1);
+  assert.equal(await countChecks(wt,['test_good.py','test_mixed.py']),2);
+  for(const name of ['test_no_pass.py','test_expected.py','test_unexpected.py'])
+    await assert.rejects(countChecks(wt,[name]),fail);
 });
 
 test('missing dependency reports only a fixed classification', {skip:skip || !python}, async t=>{

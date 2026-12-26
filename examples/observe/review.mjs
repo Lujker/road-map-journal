@@ -7,10 +7,11 @@ import { cleanText, parseEdits } from './edits.mjs';
 import { validTest } from './checks.mjs';
 import { forgetLocal, mergeWorktree } from './worktree.mjs';
 
+export const editInputLimit=40000;
 export function validateEditInputs(originals, tests) {
   for (const group of [originals, tests]) {
     const input = Object.values(group ?? {}).join('\n');
-    if (input.length > 40000 || !cleanText(input)) throw Error();
+    if (input.length > editInputLimit || !cleanText(input)) throw Error();
   }
 }
 

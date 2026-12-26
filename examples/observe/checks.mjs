@@ -18,16 +18,23 @@ export function dependencyWarnings(root, revision, tests) {
     let source;
     try { source = git('cat-file','blob',revision+':'+file).toString('utf8'); }
     catch { continue; }
-    if (file.endsWith('.py')) {
-      if (/^\s*(?:from\s+telethon(?:\.|\s)|import\s+telethon(?:\.|\s|$))/m.test(source))
-        warnings.add('python-telethon-unavailable');
-      if (/^\s*(?:from\s+pytest(?:\.|\s)|import\s+pytest(?:\.|\s|$))|\btmp_path\b/m.test(source))
-        warnings.add('python-pytest-unavailable');
-    } else if (/['"]\.\.\/road-map-journal-p7\.2['"]/.test(source)) {
-      warnings.add('external-rmj-checkout-unavailable');
-    }
+    for (const warning of testWarnings(file,source)) warnings.add(warning);
   }
   return [...warnings];
+}
+
+// Discovery and preflight apply the same rules to the same committed content.
+export function testWarnings(file,source) {
+  const warnings=[];
+  if (file.endsWith('.py')) {
+    if (/^\s*(?:from\s+telethon(?:\.|\s)|import\s+telethon(?:\.|\s|$))/m.test(source))
+      warnings.push('python-telethon-unavailable');
+    if (/^\s*(?:from\s+pytest(?:\.|\s)|import\s+pytest(?:\.|\s|$))|\btmp_path\b/m.test(source))
+      warnings.push('python-pytest-unavailable');
+  } else if (/['"]\.\.\/road-map-journal-p7\.2['"]/.test(source)) {
+    warnings.push('external-rmj-checkout-unavailable');
+  }
+  return warnings;
 }
 
 // Running a Python file directly can exit successfully without collecting any tests.
@@ -40,9 +47,18 @@ module = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = module
 spec.loader.exec_module(module)
 suite = unittest.defaultTestLoader.loadTestsFromModule(module)
-result = unittest.TextTestRunner().run(suite)
-print('atlas-passed', result.testsRun - len(result.skipped) - len(result.expectedFailures), file=sys.stderr)
-sys.exit(0 if result.wasSuccessful() and result.testsRun > len(result.skipped) else 1)
+# A single test case can have several skipped subtests. Count successful
+# cases directly instead of subtracting outcomes with different units.
+class Checks(unittest.TextTestResult):
+    passed = 0
+
+    def addSuccess(self, test):
+        super().addSuccess(test)
+        self.passed += 1
+
+result = unittest.TextTestRunner(resultclass=Checks).run(suite)
+print('atlas-passed', result.passed, file=sys.stderr)
+sys.exit(0 if result.wasSuccessful() and result.passed > 0 else 1)
 `;
 
 // Hide the linked checkout's Git metadata and expose only a read-only project snapshot.

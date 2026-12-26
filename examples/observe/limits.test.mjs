@@ -66,6 +66,20 @@ test('cache answers only fresh whole windows; stale and unknown carry no numbers
   assert.doesNotMatch(JSON.stringify(rows), /reserve|error|app-server|probe failed/);
 });
 
+test('cache freshness includes five minutes but excludes the next millisecond', async t => {
+  const measuredAt = at(now - 5 * MIN);
+  const root = fixture(t, {
+    codex: { state: 'known', measured_at: measuredAt, windows: [{ name: 'five_hour', used_percent: 25, resets_at: null }] },
+  });
+  assert.deepEqual(await observeLimits(['codex'], { home: root, now }), [
+    { provider: 'codex', state: 'observed', source: 'cache', measuredAt,
+      windows: [{ name: 'five_hour', remainingPercent: 75, resetsAt: null }] },
+  ]);
+  assert.deepEqual(await observeLimits(['codex'], { home: root, now: now + 1 }), [
+    { provider: 'codex', state: 'stale', source: 'cache', measuredAt, windows: [] },
+  ]);
+});
+
 test('liveCodex measures codex once through the installed module with the minimal env', async t => {
   const root = fixture(t,
     {

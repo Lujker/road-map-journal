@@ -1145,3 +1145,52 @@ test('neutral rotation gets past repeatedly unsafe candidates without raising th
   assert.equal(await scan(0),undefined);
   assert.deepEqual((await scan(5)).files,['src/zzz.mjs','src/zzz.test.mjs']);
 });
+
+test('discovery avoids test dependencies that would block development before paying for analysis',async t=>{
+  const f=fixture(t),root=f.config.workspace;
+  const git=(...args)=>execFileSync('git',args,{cwd:root,encoding:'utf8'}).trim();
+  const commit=()=>{git('add','src');git('-c','user.name=Test','-c','user.email=test@example.org','commit','-qm','options');};
+  writeFileSync(join(root,'src/api.test.mjs'),"const path='../road-map-journal-p7.2';");
+  writeFileSync(join(root,'src/server.py'),'def fetch(): return 42');
+  writeFileSync(join(root,'src/test_server.py'),'import pytest\n');
+  commit();
+  const scan=(opts={},goal=null)=>readSnapshot('initiative',[root,'main','atlas',goal,new Set(),
+    {rank:true,...opts}],new URL('./idle-initiative.mjs',import.meta.url));
+  assert.equal(await scan(),undefined);
+  assert.equal(await scan({rank:false}),undefined);
+  assert.equal((await scan({ideasOnly:true})).files[0],'src/api.mjs');
+  writeFileSync(join(root,'src/zzz.mjs'),'export const answer=42;');
+  writeFileSync(join(root,'src/zzz.test.mjs'),"import test from 'node:test';");
+  commit();
+  assert.equal(await scan({}, {id:'C22',title:'api',paths:['src/api.mjs']}),undefined);
+  await f.tick();f.advance();await f.tick();
+  assert.equal(f.rows().length,1);
+  assert.deepEqual(JSON.parse(f.rows()[0].args).files,['src/zzz.mjs','src/zzz.test.mjs']);
+  assert.equal(f.probes(),0);
+  assert.equal(f.db.prepare('SELECT count(*) n FROM idle_attempts').get().n,1);
+  assert.equal(f.db.prepare('SELECT count(*) n FROM idle_history').get().n,0);
+});
+
+test('an ideas-only owner can still request analysis when automatic development is unsuitable',async t=>{
+  const f=fixture(t),root=f.config.workspace;
+  writeFileSync(join(root,'src/api.test.mjs'),"const path='../road-map-journal-p7.2';");
+  execFileSync('git',['add','src'],{cwd:root});
+  execFileSync('git',['-c','user.name=Test','-c','user.email=test@example.org','commit','-qm','dep'],{cwd:root});
+  f.control({action:'localPreference',task:'ideas'});
+  const row=await analysisReady(f);
+  assert.equal(JSON.parse(row.args).mode,'analysis');
+});
+
+test('ranked discovery prefers fitting pairs without rejecting a valid multibyte file',async t=>{
+  const f=fixture(t),root=f.config.workspace;
+  for(const name of ['a','aa','aaa','ab','zzz']) {
+    writeFileSync(join(root,'src',name+'.mjs'),'// '+(name==='zzz'?'ok':'a'.repeat(39998)));
+    writeFileSync(join(root,'src',name+'.test.mjs'),'// test '+name);
+  }
+  writeFileSync(join(root,'src/api.mjs'),'// '+'ы'.repeat(20700));
+  execFileSync('git',['add','src'],{cwd:root});
+  execFileSync('git',['-c','user.name=Test','-c','user.email=test@example.org','commit','-qm','sizes'],{cwd:root});
+  const scan=(goal=null)=>readSnapshot('initiative',[root,'main','atlas',goal,new Set(),{rank:true}],new URL('./idle-initiative.mjs',import.meta.url));
+  assert.equal((await scan()).files[0],'src/zzz.mjs');
+  assert.equal((await scan({id:'C1',title:'api',paths:['src/api.mjs']})).files[0],'src/api.mjs');
+});
