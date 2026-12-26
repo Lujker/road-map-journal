@@ -27,13 +27,37 @@ export function quickTopic(input) {
   if (parts.every(p=>/^(?:(?:какая|твоя) (?:у тебя )?(?:сейчас )?версия(?: atlas| атласа)?|версия (?:atlas|атласа)|на какой ты (?:сейчас )?версии|включена ли автономность(?: и инициативность)?|когда будут запуски и отч[её]ты(?: самостоятельные)?|когда (?:будет )?следующ(?:ая попытка|ий (?:самостоятельный )?запуск)|какие (?:ожидаются |будут )?(?:самостоятельные запуски|инициативы|запуски и инициативы)|статус (?:atlas|атласа))$/.test(p))) return 'atlas';
 }
 
+// An explicit request to compare sources can end in a question about the
+// expected result. A question about how to compare them is not a request.
+const quotedText=/«[^»]*»|“[^”]*”|"[^"]*"|`[^`]*`/gu;
+export function sourceAnalysis(input) {
+  const text=input.trim().replace(/\s+/gu,' ');
+  const action=/^(?:(?:атлас|atlas|привет|пожалуйста)[\s,!]+){0,3}(сравни(?:те)?|сопоставь(?:те)?|сверь(?:те)?|проверь(?:те)?|проанализируй(?:те)?|изучи(?:те)?|посмотри(?:те)?)(?=[\s,])/iu.exec(text);
+  if (!action) return false;
+  // Keep quoted filenames, not quoted instructions. Do not treat sources in
+  // a separate question, a negation or an indirect request as direct objects.
+  const rest=text.slice(action[0].length).replace(quotedText,part=>{
+    const file=part.slice(1,-1);
+    return /^[\p{L}\d_./-]+\.[\p{L}][\p{L}\d]{0,11}$/u.test(file)?file:' ';
+  });
+  // A deferred hypothetical or a request for discussion is different from
+  // a constraint on an active task such as "не изменяй файлы".
+  if (/(?:^|[\s,:])(?:не сейчас|не начинай|не приступай|не выполняй|ничего не делай|не (?:надо|нужно) ничего делать|только (?:обсудим|обсуждение)|(?:если|когда) я (?:попрошу|скажу|разрешу|подтвержу)|(?:можно|нужно|стоит) ли)(?!\p{L})/iu.test(rest)) return false;
+  const [subject]=rest.split(/[!?;]|\.(?=\s|$)|[\s,](?:не|как|ли|можно|нужно|зачем|стоит)\s/iu,1);
+  if (/(?:^|[\s,])(?:дв[ае]|об[ае]|2|первой и второй|первого и второго) (?:[\p{L}-]+ ){0,2}(?:файл[аы]|выгрузки|проект[аы]|репозитори[яи]|таблицы|ветки|версии|отч[её]т[аы]|журнал[аы])(?=$|[\s,.:!?])/iu.test(subject)) return true;
+  if (/^(?:сравни|сопоставь|сверь)/iu.test(action[1]) &&
+      (subject.match(/(?:^|[\s,(])[\p{L}\d_./-]+\.[\p{L}][\p{L}\d]{0,11}(?=$|[\s,):!?]|\.(?:\s|$))/giu)??[]).length>=2) return true;
+  return /(?:^|[,.!?:]\s*|\sи\s+)(?:верни|пришли|напиши|представь|составь|подготовь) (?:[\p{L}-]+ ){0,2}отч[её]т(?=$|[\s,.:!?])/iu.test(rest);
+}
+
 export function initialMode(input) {
   const text=input.trim().replace(/\s+/gu,' ');
   if (quickTopic(text)) return 'quick';
   if (/^(?:поставь (?:очередь|автономность) на паузу|(?:приостанови|останови|возобнови) (?:очередь|автономность|инициативу)|pause|resume)[.!]?$/iu.test(text)) return 'action';
   // This is a hint, never permission. Quoted instructions and negated verbs
   // must not hide a separate positive request or start work by themselves.
-  let intent=text.replace(/«[^»]*»|“[^”]*”|"[^"]*"|`[^`]*`/gu,' ')
+  if (sourceAnalysis(text)) return 'persistent';
+  let intent=text.replace(quotedText,' ')
     .replace(/(?:^|[\s,])(?:не (?:надо |нужно |стоит )?|никогда не |do not |don't )[\p{L}-]+/giu,' ');
   if (/^(?:можно ли|стоит ли|нужно ли|как (?:мне|можно|бы)|объясни|давай обсудим|что значит|what does|how (?:do|can)|is it possible to)(?=[\s,.?!]|$)/iu.test(intent)) {
     const next=/(?:[?!.;]\s+|,\s*(?:а\s+)?(?:потом|затем)\s+)/iu.exec(intent);
@@ -48,7 +72,7 @@ export function initialMode(input) {
       /(?:^|[\s,])(?:чтобы|чтоб) ты (?:сам )?(?:исправил|сделал|обновил|выпустил|реализовал|доработал|дов[её]л)(?=$|[\s,.:!?])/iu.test(intent)) return 'persistent';
   const words=intent.toLowerCase().match(/[\p{L}]+/gu)??[];
   if (words.some(w=>/^(?:исправь|исправим|исправить|подготовь|доработай|добавь|перепроверь|заверши|отремонтируй|собери|восстанови|выполни|доделай|доделывай|реализуй|реализуем|реализацию|опубликуй|публикуй|обнови|обновим|обновляй|выпусти|выпустим|внедри|почини|сделай|сделаем|разработай|продолжай|продолжи|запушь|засинхри|засинхрим|устрани|добейся|разберись|следи|отслеживай|дождись|deploy|implement|fix|monitor)$/.test(w))) return 'persistent';
-  if (/(?:доведи до|начни (?:новое )?поручение|(?:проверь|сравни|найди|посмотри|проанализируй).*(?:выдай отч[её]т|составь отч[её]т|сравни|найди|до завершения|доказательств|посчитай|разниц[уы]|прогони|подтверди))/iu.test(intent)) return 'persistent';
+  if (/(?:доведи до|начни (?:новое )?поручение|(?:проверь|сравни|найди|посмотри|проанализируй)(?!\p{L}).*(?:выдай отч[её]т|составь отч[её]т|(?:сравни|найди)(?!\p{L})|до завершения|доказательств|посчитай|разниц[уы]|прогони|подтверди))/iu.test(intent)) return 'persistent';
   if (words.some(w=>/^(?:проверь|посмотри|покажи|статус|версия|инициативность|автономность|когда|сколько|проверить|status|check)$/.test(w))) return 'quick';
   return 'chat';
 }

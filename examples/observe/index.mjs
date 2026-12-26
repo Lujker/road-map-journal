@@ -7,7 +7,7 @@ const directActions=[...localActions,...systemActions,'begin','end','checklist',
 import { amendGoal, savedAnswer, referencedGoal, beginProgress, ensureProgress, discoverProgress, trackLaunch, checklist, finishGoal, goalSchema, goalHelp } from './assignment.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { recordTurn, turnStats } from './events.mjs';
-import { waitHint, runLabels, quickTopic, initialMode, advanceMode, guidance, registerConsent, binding, approved, current, recordWait, recoveryStatus } from './assignment.mjs';
+import { waitHint, runLabels, quickTopic, initialMode, sourceAnalysis, advanceMode, guidance, registerConsent, binding, approved, current, recordWait, recoveryStatus } from './assignment.mjs';
 import { previewLog, recordLog } from './journal.mjs';
 import { publish, requestRollback, updateStatus } from './release.mjs';
 import { createHash } from 'node:crypto';
@@ -234,7 +234,7 @@ export default {
     const consumeSwitch=registerConsent(api,openJobs,ownerKey,globalAccess,(db,owner)=>stopped(db)||restricted(db,owner),finishTurn,finishStopped,(ctx,owner)=>{
       const turn=turns.get(turnId(ctx));
       if (turn?.owner!==owner || turn.initial!=='persistent' || turn.registered || turn.askedToBegin ||
-          !turn.goal || turn.goal.endsWith('?') || turn.mode==='action') return false;
+          !turn.goal || (turn.goal.endsWith('?') && !sourceAnalysis(turn.goal)) || turn.mode==='action') return false;
       turn.askedToBegin=true;
       return true;
     });

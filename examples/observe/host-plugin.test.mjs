@@ -221,6 +221,29 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.equal(hooks.reply_payload_sending({kind:'final',payload:{text:'status'}},statusTurn),undefined);
       assert.deepEqual(await readStatus({action:'discoverAssignments'}),[]);
       hooks.agent_end({},statusTurn);
+      for(const [text,expected] of [
+        ['Сравни две выгрузки. Что изменилось?',true],
+        ['Сравни first.csv и second.csv. Верни короткий отчёт.',true],
+        ['Сравни две выгрузки, не публикуй. Что изменилось?',true],
+        ['Как сравнить две выгрузки?',false],
+        ['Сравни две выгрузки, но не сейчас?',false],
+        ['Сравни две выгрузки, если я попрошу?',false],
+        ['Сравни две выгрузки, но только обсудим?',false],
+        ['Проверь две версии, можно ли их сравнить?',false],
+        ['Сравни две выгрузки: не надо ничего делать?',false],
+        ['Не надо сравнивать файлы. Статус?',false],
+        ['Можешь объяснить, что такое «сравни два файла»?',false]
+      ]) {
+        const ctx={...prompt,runId:crypto.randomUUID(),requester:{senderId:'7',senderIsOwner:true,channel:'telegram'}};
+        const hint=hooks.before_prompt_build({currentUserMessage:text},ctx).prependContext;
+        assert.equal(hint.startsWith('Persistent.'),expected,text);
+        const result=hooks.before_agent_finalize({},ctx);
+        assert.equal(result?.action,expected?'revise':undefined,text);
+        if(expected) assert.equal(result.retry.idempotencyKey,'atlas-start');
+        assert.equal(hooks.before_agent_finalize({},ctx),undefined);
+        hooks.agent_end({},ctx);
+      }
+      assert.deepEqual(await readStatus({action:'discoverAssignments'}),[]);
       const original='Проверь журнал без публикации';
       assert.match(hooks.before_prompt_build({currentUserMessage:original},prompt).prependContext,/Quick/);
       await call({action:'localStatus'},'snapshot');
