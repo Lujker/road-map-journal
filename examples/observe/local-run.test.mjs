@@ -718,6 +718,35 @@ test('a direct goal cannot request continue, and its final receipt stays tied to
   assert.equal(view().resultStatus,'verified');
 });
 
+test('only an exact streamed answer for this closed run can get a Telegram receipt',t=>{
+  const {db,config}=fixture(t), owner='owner', ctx={sessionKey:'s',runId:'r',channelId:'telegram'};
+  const key=JSON.stringify([owner,ctx.sessionKey,ctx.runId]), hooks={};
+  registerConsent({on:(n,fn)=>hooks[n]=fn},()=>openJobs(join(config.workspace,'state')));
+  beginProgress(db,owner,key,'Вычислить разницу',undefined,true,{criteria:['Сверить итог']});
+  const answer='Проверил значения в обеих выгрузках. Разница 18 единиц.';
+  const block=(text,extra={})=>hooks.reply_payload_sending({kind:'block',payload:{text}},{...ctx,...extra});
+  assert.equal(block(answer).cancel,true);
+  checklist(db,owner,key,{item:1,outcome:'done',evidence:'Два итога дают разность 18'});
+  const review=finishGoal(db,owner,key);
+  checklist(db,owner,key,{item:review.item.item,outcome:'done',evidence:'Значения сверены с обеими выгрузками'});
+  assert.equal(finishGoal(db,owner,key,undefined,false,answer).closed,true);
+  const read=()=>db.prepare('SELECT direct_ready,state,receipt FROM assignment_runs').get();
+  const telegram={sessionKey:'s',channelId:'telegram'};
+  const ack=(id,change={},where=telegram)=>hooks.message_sent({success:true,messageId:id,content:answer,...change},where);
+  block(answer.slice(0,20)); block(answer,{runId:'wrong'}); block(answer,{sessionKey:'other'});
+  block(answer,{runId:undefined});
+  ack(1);
+  assert.equal(read().direct_ready,1);
+  assert.equal(read().receipt,null);
+  block(answer);
+  assert.equal(read().state,'sending');
+  ack(2,{success:false});ack(3,{content:'Другая строка'});ack(4,{},{...telegram,sessionKey:'other'});
+  assert.equal(read().receipt,null);
+  ack(5);
+  assert.equal(read().state,'sent');
+  block(answer);ack(6);
+  assert.equal(read().receipt,'telegram:5');
+});
 test('identical answers need a run ID when the Telegram session alone is ambiguous',t=>{
   const {db,config}=fixture(t), hooks={}, ctx={sessionKey:'s',channelId:'telegram'};
   registerConsent({on:(n,fn)=>hooks[n]=fn},()=>openJobs(join(config.workspace,'state')));

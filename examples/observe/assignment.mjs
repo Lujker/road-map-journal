@@ -251,19 +251,24 @@ export function registerConsent(api,openJobs,identify,isFull,blocked,onEnd,onSto
     if ((ctx.trigger !== undefined && ctx.trigger !== 'user') || ctx.abortSignal?.aborted || !ctx.sessionKey || !ctx.runId) return;
     const config=api.runtime.config.current();
     const r=ctx.requester;
-    const sender=r?.senderId;
+    // Some agent runtimes supply the chat id in channelId and the sender and
+    // transport directly on the agent context rather than under requester.
+    const channel=r?.channel??ctx.channel??ctx.messageProvider??ctx.channelId;
+    const sender=r?.senderId??ctx.senderId;
+    const direct=ctx.trigger==='user' && !!ctx.senderId &&
+      (!ctx.inputProvenance || ctx.inputProvenance.kind==='external_user') && r?.senderIsOwner!==false;
     return withDb(db=>{
       prepareProgress(db);
       const candidates=new Set();
       if (sender !== undefined && sender !== null && sender !== '') {
-        const owner=identify(config,r?.channel??ctx.channelId,sender);
+        const owner=identify(config,channel,sender);
         if (owner) candidates.add(owner);
       } else {
         const allow=config?.commands?.ownerAllowFrom;
         if (Array.isArray(allow)) for (const entry of allow) {
           if (typeof entry !== 'string') continue;
           const match=/^(telegram|vk):(.+)$/.exec(entry);
-          if (!match || (ctx.channelId && ctx.channelId !== match[1])) continue;
+          if (!match || (channel && channel !== match[1])) continue;
           const owner=identify(config,match[1],match[2]);
           if (owner) candidates.add(owner);
         }
@@ -272,7 +277,7 @@ export function registerConsent(api,openJobs,identify,isFull,blocked,onEnd,onSto
         const key=binding(owner,ctx);
         return key && db.prepare("SELECT 1 FROM assignment_progress WHERE owner=? AND binding=? AND state='open'").get(owner,key);
       });
-      if (!matches.length && candidates.size===1 && ctx.requester?.senderIsOwner===true) {
+      if (!matches.length && candidates.size===1 && (r?.senderIsOwner===true || direct)) {
         const [owner]=candidates;
         if (isFull(db,owner) && !blocked(db,owner) && missedGoal?.(ctx,owner))
           return {action:'revise',reason:'Уточни, осталось ли поручение без исполнения.',retry:{idempotencyKey:'atlas-start',maxAttempts:1,
@@ -315,10 +320,13 @@ export function registerConsent(api,openJobs,identify,isFull,blocked,onEnd,onSto
           WHERE a.state='open' AND r.state IN ('active','waiting','checking')
           AND json_extract(r.binding,'$[1]')=? AND json_extract(r.binding,'$[2]')=?`).get(session,run))
         return {cancel:true,reason:'Atlas is still working on this assignment'};
-      if (event.kind==='final') atomic(db,()=>{
-        const rows=db.prepare(`SELECT binding FROM assignment_runs WHERE state IN ('complete','question')
+      // A streaming provider can deliver the entire accepted answer as a block.
+      // Only arm its receipt for an exact, closed answer in this run.
+      const block=event.kind==='block';
+      if (event.kind==='final' || block) atomic(db,()=>{
+        const rows=db.prepare(`SELECT binding,answer FROM assignment_runs WHERE state IN ('complete','question')
           AND json_extract(binding,'$[1]')=? AND json_extract(binding,'$[2]')=? LIMIT 2`).all(session,run);
-        if (rows.length!==1) return;
+        if (rows.length!==1 || (block && (!rows[0].answer || event.payload?.text!==rows[0].answer))) return;
         const key=rows[0].binding;
         // A missing receipt after this boundary is ambiguous, including media.
         db.prepare(`UPDATE assignment_runs SET state='sending',direct_ready=NULL,due=?

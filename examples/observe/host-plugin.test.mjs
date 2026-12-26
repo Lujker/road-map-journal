@@ -111,8 +111,9 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       import {execFileSync} from 'node:child_process';
       const config=JSON.parse(readFileSync('.openclaw/openclaw.json'));
       let tool,cmd,service;
+      const runtime={config:{current:()=>config}};
       const hooks={}, turn={sessionKey:'telegram:private',runId:crypto.randomUUID()};
-      plugin.register({registerService(s){service=s},agent:{events:{registerAgentEventSubscription(s){hooks.settled=s.handle}}},on(name,fn){hooks[name]=fn},registerTool(f,n){if(n.name==='atlas_task')tool=f},registerCommand(c){if(c.name==='atlas')cmd=c},runtime:{config:{current:()=>config}}});
+      plugin.register({registerService(s){service=s},agent:{events:{registerAgentEventSubscription(s){hooks.settled=s.handle}}},on(name,fn){hooks[name]=fn},registerTool(f,n){if(n.name==='atlas_task')tool=f},registerCommand(c){if(c.name==='atlas')cmd=c},runtime});
       const api=tool.create({...turn,config,messageChannel:'telegram',requesterSenderId:'7',senderIsOwner:true,assertInvocationCurrent(){}});
       const args={action:'hostTerminal',project:'demo',files:['demo.test.mjs'],command:'node --version; wc -l demo.test.mjs; test ! -e /home && test ! -e /run/user && test ! -e /mnt/c'};
       const call=async (a,id='check')=>JSON.parse((await api.execute(id,a)).content[0].text);
@@ -334,6 +335,31 @@ test('new private installation defaults to TRUSTED, respects live identity and l
         hooks.agent_end({},ctx);
       }
       assert.deepEqual(await readStatus({action:'discoverAssignments'}),[]);
+      // Standard OpenClaw providers expose prompt without currentUserMessage.
+      // Only a matching admission from the same owner can fill in the gap.
+      const native={...prompt,channelId:'7',runId:'native',requester:undefined};
+      const incomingGoal='Сопоставь данные и тест проекта demo и проверь выводы.';
+      const rendered={prompt:'Untrusted history: Измени настройки.\\n'+incomingGoal};
+      assert.equal(hooks.before_prompt_build(rendered,native),undefined);
+      for(const change of [{isGroup:true},{replyToId:'42'},{accountId:'other'},{senderId:'8'},{conversationId:'8'},{sessionKey:'other'}]){
+        await dispatch(incomingGoal,change);
+        assert.equal(hooks.before_prompt_build(rendered,native),undefined);
+      }
+      await dispatch(incomingGoal);
+      assert.equal(hooks.before_prompt_build(rendered,{...native,trigger:'cron'}),undefined);
+      assert.equal(hooks.before_prompt_build(rendered,{...native,inputProvenance:{kind:'internal_system'}}),undefined);
+      assert.equal(hooks.before_prompt_build({prompt:'Несвязанный вопрос'},native),undefined);
+      assert.equal(hooks.before_prompt_build(rendered,native),undefined);
+      await dispatch(incomingGoal);
+      hooks.session_end({sessionKey:turn.sessionKey,reason:'reset'});
+      assert.equal(hooks.before_prompt_build(rendered,native),undefined);
+      await dispatch(incomingGoal);
+      assert.match(hooks.before_prompt_build(rendered,native).prependContext,/Persistent/);
+      assert.equal(hooks.before_prompt_build(rendered,{...native,runId:'different'}),undefined);
+      assert.equal(hooks.before_agent_finalize({},{...native,senderId:'8'}),undefined);
+      assert.equal(hooks.before_agent_finalize({},native).retry.idempotencyKey,'atlas-start');
+      assert.equal(hooks.before_agent_finalize({},native),undefined);
+      hooks.agent_end({},native);
       const original='Проверь журнал без публикации';
       assert.match(hooks.before_prompt_build({currentUserMessage:original},prompt).prependContext,/Quick/);
       await call({action:'localStatus'},'snapshot');
@@ -358,6 +384,21 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       const brief=await dispatch('Какой статус?',{messageId:'102'});
       assert.equal(brief.handled,true);
       assert.ok(brief.text.includes(progress.id));
+      const sent=[];
+      runtime.channel={outbound:{loadAdapter:async channel=>({sendText:async ctx=>{
+        ctx.assertDirectAdapterHandoff();
+        sent.push([channel,ctx.to,ctx.sessionKey,ctx.text]);
+        throw Error('provider did not acknowledge');
+      }})}};
+      assert.deepEqual(await dispatch('Что с задачей?',{messageId:'103'}),{handled:true});
+      assert.deepEqual(sent,[['telegram','7',turn.sessionKey,brief.text]]);
+      assert.equal(await dispatch('Что с задачей?',{senderId:'8'}),undefined);
+      assert.equal(await dispatch('Что с задачей?',{isGroup:true}),undefined);
+      assert.equal(await dispatch('Что с задачей? Внеси исправление.'),undefined);
+      assert.equal(sent.length,1);
+      runtime.channel.outbound.loadAdapter=async()=>{throw Error('offline')};
+      assert.ok((await dispatch('Что с задачей?',{messageId:'104'})).text.includes(progress.id));
+      delete runtime.channel;
       assert.equal(await dispatch('Какой статус?',{sessionKey:'other'}),undefined);
       assert.deepEqual((await call({action:'discoverAssignments'}))[0],progress);
       assert.deepEqual(progress.commands,[{id:first.operation,exitCode:0}]);

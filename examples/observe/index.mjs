@@ -93,11 +93,13 @@ function directChat(ctx,channel) {
     (ctx.accountId??'default')==='default' && (ctx.conversationId==null || numeric(ctx.conversationId)===numeric(ctx.senderId));
 }
 
+function progressReply(db,owner,session) {
+  const current=sessionProgress(db,owner,session);
+  return current && '📋 Ход поручения\n'+current;
+}
+
 async function fastStatus(db,owner,topic,session,channel) {
-  if (topic==='progress') {
-    const current=sessionProgress(db,owner,session);
-    return current && '📋 Ход поручения\n'+current;
-  }
+  if (topic==='progress') return progressReply(db,owner,session);
   const config=local();
   if (!config.directLaunch) return;
   const {work,notice,plan}=await workPolicy(config);
@@ -137,6 +139,13 @@ export default {
   register(api) {
     // Routing hints are scoped to one admitted turn. A rebuild never resets an active goal.
     const turns=new Map();
+    // Some runtimes omit currentUserMessage. Keep at most one authenticated
+    // direct message per owner briefly. Never use a rendered prompt as a goal.
+    const incoming=new Map();
+    function clearIncoming(owner) {
+      const row=incoming.get(owner);
+      if (row) { clearTimeout(row.timer);incoming.delete(owner); }
+    }
     const turnId=ctx=>JSON.stringify([ctx.sessionKey,ctx.runId]);
     function finishTurn(ctx) {
       const id=turnId(ctx), turn=turns.get(id);
@@ -151,12 +160,19 @@ export default {
       } catch { /* Measurement must not interrupt delivery or recovery. */ }
       finally { db?.close(); }
     }
-    api.on?.('before_prompt_build',({currentUserMessage},ctx)=>{
-      if (ctx.trigger!=='user' || (ctx.inputProvenance && ctx.inputProvenance.kind!=='external_user') ||
-          typeof currentUserMessage!=='string') return;
-      const owner=ownerKey(api.runtime.config.current(),ctx.channel??ctx.messageProvider,ctx.senderId);
+    api.on?.('before_prompt_build',({currentUserMessage,prompt},ctx)=>{
+      if (ctx.trigger!=='user' || (ctx.inputProvenance && ctx.inputProvenance.kind!=='external_user')) return;
+      const channel=ctx.channel??ctx.messageProvider;
+      const owner=ownerKey(api.runtime.config.current(),channel,ctx.senderId);
       const key=binding(owner,ctx);
-      if (!key || !currentUserMessage.trim()) return;
+      if (!key) return;
+      const row=incoming.get(owner);
+      if (row?.session===ctx.sessionKey && directChat(ctx,channel)) {
+        if (currentUserMessage===undefined && typeof prompt==='string' && prompt.trimEnd().endsWith(row.text))
+          currentUserMessage=row.text;
+        clearIncoming(owner);
+      }
+      if (typeof currentUserMessage!=='string' || !currentUserMessage.trim()) return;
       const id=turnId(ctx);
       const goal=currentUserMessage.length<=8192 && !sensitive.test(currentUserMessage) && !/[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(currentUserMessage)
         ? currentUserMessage.trim().replace(/\s+/g,' ') : undefined;
@@ -197,10 +213,19 @@ export default {
           (event.channel && event.channel!==ctx.channelId) || (event.senderId && event.senderId!==ctx.senderId) ||
           (event.sessionKey && event.sessionKey!==ctx.sessionKey) ||
           !ctx.sessionKey || !ctx.messageId || !ctx.senderId || ctx.replyToId || ctx.replyToIdFull || event.replyToId || event.replyToIdFull || event.replyToIsQuote) return;
-      const topic=quickTopic(event.content);
-      if (!topic) return;
       const owner=ownerKey(api.runtime.config.current(),ctx.channelId,ctx.senderId);
       if (!owner) return;
+      const topic=quickTopic(event.content);
+      if (!topic) {
+        clearIncoming(owner);
+        if (typeof event.content==='string' && event.content.length<=8192 &&
+            event.content.trim() && !sensitive.test(event.content) && !event.content.trimStart().startsWith('/')) {
+          const timer=setTimeout(()=>incoming.delete(owner),120000);
+          timer.unref();
+          incoming.set(owner,{session:ctx.sessionKey,text:event.content.trim(),timer});
+        }
+        return;
+      }
       const started=Date.now();
       let db;
       try {
@@ -215,7 +240,27 @@ export default {
           recordTurn(db,owner,JSON.stringify([owner,ctx.sessionKey,'message',ctx.messageId]),
             {initial:'quick',mode:'quick',started,finished:Date.now(),calls:0});
         } catch { /* Preserve the reply when diagnostics are unavailable. */ }
-        return copyHints({handled:true,text},ctx.channelId);
+        // A normal handled reply is queued behind the running agent. Answer an
+        // exact progress question now, after rechecking the live owner and state.
+        if (topic==='progress' && full && api.runtime.channel?.outbound?.loadAdapter) {
+          let adapter;
+          try { adapter=await api.runtime.channel.outbound.loadAdapter(ctx.channelId); }
+          catch { /* No send attempted. Normal delivery is still available. */ }
+          if (adapter?.sendText) {
+            const current=progressReply(db,owner,ctx.sessionKey);
+            if (!current || !allowed()) return {handled:true};
+            const guard=()=>{
+              if (!allowed() || current!==progressReply(db,owner,ctx.sessionKey)) throw Error('Progress expired');
+            };
+            try {
+              await adapter.sendText({cfg:api.runtime.config.current(),to:String(ctx.senderId).replace(/^(?:telegram|vk):/,''),
+                accountId:ctx.accountId??'default',sessionKey:ctx.sessionKey,text:current,
+                signal:AbortSignal.timeout(10000),assertDirectAdapterHandoff:guard});
+            } catch { /* An uncertain channel send must never be repeated. */ }
+            return {handled:true};
+          }
+        }
+        return allowed()?copyHints({handled:true,text},ctx.channelId):{handled:true};
       } catch { return; }
       finally { db?.close(); }
     });
@@ -229,6 +274,7 @@ export default {
       } finally { db.close(); }
     });
     function finishStopped(runIds,sessions) {
+      for (const [owner,row] of incoming) if (sessions.some(s=>s.sessionKey===row.session)) clearIncoming(owner);
       for (const id of turns.keys()) {
         const [sessionKey,runId]=JSON.parse(id);
         if (runIds.length ? runIds.includes(runId) : sessions.some(s=>s.sessionKey===sessionKey))
