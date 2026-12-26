@@ -560,7 +560,7 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
   if (probe.warnings?.length) return defer(item,'Нужна сверка зависимостей тестов.');
   if (!db.prepare("UPDATE local_work SET phase='claim',next=?,reason='' WHERE id=? AND phase='ready' AND tries=? AND next=?").run(Date.now()+120000,item.id,item.tries,item.next).changes) return;
   try {
-    await launch(db,config,owner,args,valid,options.manage??((op,id,guard)=>unit(op,id,guard,true)),options.budget,undefined,item.id,expectedRevision,idle?probe.reviewer:undefined);
+    await launch(db,config,owner,args,valid,options.manage??((op,id,guard)=>unit(op,id,guard,true)),options.budget,undefined,item.id,expectedRevision,{agent:probe.agent,reviewer:idle?probe.reviewer:undefined});
     if (idle || options.channel) await announceIdle();
   } finally {
     db.prepare("UPDATE local_work SET phase='done',reason='Задание не создано. Проверь существующую работу.' WHERE id=? AND phase='claim'").run(item.id);

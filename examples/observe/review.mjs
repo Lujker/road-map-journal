@@ -5,7 +5,7 @@ import { uptime } from 'node:os';
 import { readBase, renderDiff, applyChanges } from './checkout.mjs';
 import { cleanText, parseEdits } from './edits.mjs';
 import { validTest } from './checks.mjs';
-import { mergeWorktree } from './worktree.mjs';
+import { forgetLocal, mergeWorktree } from './worktree.mjs';
 
 export function validateEditInputs(originals, tests) {
   for (const group of [originals, tests]) {
@@ -77,19 +77,29 @@ export function proposal(project, job, edit) {
   if (!diff || !Object.keys(changes).length) throw Error();
   if (edit.tests && (!edit.tree || !edit.verdict || edit.reviewer === job.agent)) throw Error();
   const hash = createHash('sha256').update(JSON.stringify([job.id, project.root, base, changes, diff,
-    edit.tests, edit.tree, edit.reviewer, edit.verdict, edit.page, edit.screens])).digest('hex');
+    edit.tests, edit.tree, edit.reviewer, edit.verdict, edit.page, edit.screens, ...(edit.localCommit?[edit.localCommit]:[])])).digest('hex');
   return { base, changes, diff, hash };
 }
 
-export function reviewCommand(db, project, job, action, guard) {
+// Commands are built from the persisted job or the freshly issued preview.
+// Never interpret commands embedded in a model summary, a path or a diff.
+export function reviewActions(ref,action,nonce) {
+  if (!/^[a-f0-9]{10}$/.test(ref)) return;
+  const first=!action ? ['Изменения','diff '+ref,'primary']
+    : action==='more' ? ['Дальше','more '+nonce,'primary']
+    : ['Применить',action+' '+nonce,'success'];
+  return [first,['Отклонить','discard '+ref,'danger']];
+}
+
+export function reviewCommand(db, project, job, action, guard, controls) {
   const { ref, id } = job;
   if (job.state !== 'review' || !job.edit) throw Error();
   const edit = JSON.parse(job.edit);
   const write = edit.tests ? 'merge' : 'apply';
   if (action === 'discard') {
     guard();
-    if (!db.prepare("UPDATE jobs SET state='discarded',nonce=NULL,updated=? WHERE id=? AND state='review'").run(Date.now(), id).changes) throw Error();
-    return ref + ' · Предложение отклонено.';
+    if (!db.prepare("UPDATE jobs SET state='discarded',nonce=NULL,updated=? WHERE id=? AND owner=? AND state='review' AND edit=?").run(Date.now(), id,job.owner,job.edit).changes) throw Error();
+    return ref + ' · Предложение отклонено.' + forgetLocal(project.root,id,edit);
   }
   if (action !== 'diff') {
     const age = Date.now() - job.updated;
@@ -103,7 +113,7 @@ export function reviewCommand(db, project, job, action, guard) {
   } catch {
     db.prepare("UPDATE jobs SET nonce=NULL WHERE id=? AND state='review' AND nonce IS ?").run(id, job.nonce);
     return ref + ' · Не удалось подтвердить исходную версию и правки. Запись заблокирована. Проверь ветку, файлы и разрешения.' +
-      (edit.tests ? '\nЕсли изменилась только версия ветки, повтори проверки через /atlas refresh ' + ref : '');
+      (edit.tests && edit.reviewer!=='astra' ? '\nЕсли изменилась только версия ветки, повтори проверки через /atlas refresh ' + ref : '');
   }
   guard();
   if (action === write) {
@@ -124,6 +134,7 @@ export function reviewCommand(db, project, job, action, guard) {
   const nonce = randomBytes(8).toString('hex');
   if (!db.prepare("UPDATE jobs SET edit=?,nonce=?,updated=? WHERE id=? AND state='review' AND nonce IS ? AND edit=?")
     .run(JSON.stringify({ ...edit, hash, next }), nonce, Date.now(), id, job.nonce, job.edit).changes) throw Error();
+  controls?.(reviewActions(ref, next!==null ? 'more' : write, nonce));
   const excerpt = diff.slice(offset, end);
   const fence = '`'.repeat(Math.max(3, ...[...excerpt.matchAll(/`+/g)].map(m => m[0].length + 1)));
   return [ref + ' · ' + job.project + ' · ' + edit.branch + ' · ' + job.revision.slice(0, 10),
@@ -139,7 +150,7 @@ export function reviewCommand(db, project, job, action, guard) {
 // Both approval paths must atomically consume the review before attempting a write.
 export function writeReviewed(db, project, { id, ref }, edit, patch) {
   try {
-    if (edit.tests) edit.commit = mergeWorktree(project.root, id, patch.base, patch.changes, edit.tree);
+    if (edit.tests) edit.commit = mergeWorktree(project.root, id, patch.base, patch.changes, edit.tree, edit.localCommit);
     else applyChanges(project.root, patch.base, patch.changes);
   } catch {
     db.prepare("UPDATE jobs SET state='verify',updated=? WHERE id=?").run(Date.now(), id);
@@ -147,7 +158,7 @@ export function writeReviewed(db, project, { id, ref }, edit, patch) {
   }
   if (edit.tests) {
     db.prepare("UPDATE jobs SET state='merged',edit=?,updated=? WHERE id=?").run(JSON.stringify(edit), Date.now(), id);
-    return ref + ' · Локальный коммит в ' + edit.branch + ' · ' + edit.commit + '. Без push.';
+    return ref + ' · Локальный коммит в ' + edit.branch + ' · ' + edit.commit + '. Без push.' + forgetLocal(project.root,id,edit);
   }
   db.prepare("UPDATE jobs SET state='applied',updated=? WHERE id=?").run(Date.now(), id);
   return [ref + ' · Правки записаны в рабочую папку. Коммита нет.', ...Object.keys(patch.changes)].join('\n');

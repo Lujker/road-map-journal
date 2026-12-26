@@ -161,3 +161,31 @@ test('a live probe crossing a small backward clock step waits once and still app
   }
   assert.notEqual((await query({now:now-1})).state,'observed');
 });
+
+test('concurrent reads of one subscription coalesce without caching a later launch or another account',async t=>{
+  const create=()=>fixture(t,null,root=>`
+    import {appendFileSync} from 'node:fs';
+    let count=0;
+    export async function probeProvider() {
+      const n=++count;
+      appendFileSync(${JSON.stringify(join(root,'calls'))},'1');
+      await new Promise(resolve=>setTimeout(resolve,30));
+      if (n===2) throw Error('Temporary outage');
+      return {state:'known',measured_at:${JSON.stringify(at(now-1000))},windows:[{name:'five_hour',used_percent:n===1?10:80}]};
+    }
+  `);
+  const a=create(),b=create();
+  const read=(home,stamp=now)=>observeLimits(['codex'],{home,liveCodex:true,now:stamp}).then(([r])=>r);
+  const calls=home=>readFileSync(join(home,'calls'),'utf8').length;
+  const [first,second,other,expired]=await Promise.all([read(a),read(a),read(b),read(a,now+6*MIN)]);
+  assert.deepEqual(first,second);
+  assert.equal(first.windows[0].remainingPercent,90);
+  assert.equal(other.windows[0].remainingPercent,90);
+  // A stale live observation falls through to the absent cache.
+  assert.equal(expired.state,'unknown');
+  assert.deepEqual(expired.windows,[]);
+  assert.equal(calls(a),1);assert.equal(calls(b),1);
+  assert.equal((await read(a)).state,'unknown');
+  assert.equal((await read(a)).windows[0].remainingPercent,20);
+  assert.equal(calls(a),3);
+});

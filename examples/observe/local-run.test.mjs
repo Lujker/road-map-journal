@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
@@ -733,6 +733,87 @@ test('identical answers need a run ID when the Telegram session alone is ambiguo
   assert.equal(db.prepare('SELECT count(receipt) n FROM assignment_runs').get().n,0);
   hooks.message_sent(event,{...ctx,runId:'second'});
   assert.equal(db.prepare('SELECT count(receipt) n FROM assignment_runs').get().n,1);
+});
+
+function interruptedTest(t,{fail=false}={}) {
+  const f=fixture(t), {action,config,db,git}=f;
+  action('localResume');
+  const tests=['one.test.mjs'];
+  writeFileSync(join(config.workspace,tests[0]),"import test from 'node:test';\ntest('isolated case',()=>{"+(fail?"throw Error('failed')":"")+"});\n");
+  git('add',...tests);
+  git('-c','user.name=Test','-c','user.email=test@example.org','commit','-qm','checks');
+  const key=JSON.stringify(['owner','s','prior']);
+  const initial=`
+    import {openJobs} from './jobs.mjs';
+    import {beginProgress,checklist} from './assignment.mjs';
+    import {inspectionCheckpoint} from './local-run.mjs';
+    import {grantPilot} from './host-access.mjs';
+    const {config,key,tests}=JSON.parse(process.argv[1]);
+    config.reviewedProjects=new Set(['demo']);
+    const db=openJobs(config.workspace+'/state');
+    grantPilot(db,'owner',2,{project:'demo',settings:config.projects.demo});
+    const pin=inspectionCheckpoint(db,config,'owner',{project:'demo',files:tests});
+    beginProgress(db,'owner',key,'Проверить тест и сообщить результат.',undefined,true,{criteria:['Проверить one.test.mjs'],inspection:pin});
+    checklist(db,'owner',key,{item:1,outcome:'pending',testRequired:true,project:'demo',tests},
+      undefined,undefined,pin);
+    db.close();
+  `;
+  execFileSync(process.execPath,['--input-type=module','-e',initial,JSON.stringify({config,key,tests})],{cwd:new URL('.',import.meta.url)});
+  const receipts=()=>db.prepare('SELECT * FROM assignment_test_receipts').all();
+  const wake=(extra={},deliver=null,guard=()=>true)=>resumeGoals(db,'owner',guard,deliver,new AbortController().signal,
+    {config,allowPlan:true,budget:async()=>({ready:true}),ask:assert.fail,...extra});
+  return {...f,key,receipts,wake};
+}
+const pinnedTest={skip:process.platform!=='linux'||process.getuid()===0||!existsSync('/usr/bin/bwrap')};
+test('after process loss the pending test runs once in isolation even without a delivery window',pinnedTest,async t=>{
+  const {wake,db,receipts,git}=interruptedTest(t);
+  await wake({allowPlan:false});
+  assert.equal(receipts().length,0);
+  await Promise.all([wake(),wake()]);
+  await wake();
+  assert.equal(receipts().length,1,JSON.stringify(db.prepare('SELECT action,outcome FROM host_audit').all()));
+  const [receipt]=receipts();
+  assert.equal(receipt.passed,1);
+  assert.equal(receipt.revision,git('rev-parse','HEAD'));
+  const [item]=discoverProgress(db,'owner')[0].items;
+  assert.equal(item.testReceipt,receipt.id);
+  assert.equal(item.outcome,'done');
+  const sent=[];
+  const deliver=async text=>{ sent.push(text);return 'telegram:7'; };
+  const ask=async()=>({state:'completed',text:JSON.stringify({approve:true,proof:[],reason:'Тест one.test.mjs пройден в изолированной копии.'})});
+  await wake({ask},deliver);await wake({ask},deliver);
+  assert.equal(sent.length,1,JSON.stringify(db.prepare('SELECT state,attempts FROM assignment_runs').get()));
+  assert.equal(discoverProgress(db,'owner').length,0);
+  assert.equal(receipts().length,1);
+  assert.equal(git('status','--porcelain','--untracked-files=no'),'');
+});
+test('failed automatic test is evidence of failure and is never rerun',pinnedTest,async t=>{
+  const {wake,db,receipts}=interruptedTest(t,{fail:true});
+  await wake();await wake();
+  assert.equal(receipts().length,1);
+  assert.equal(receipts()[0].passed,0);
+  assert.equal(discoverProgress(db,'owner')[0].plans.length,0,'a failed required test must not turn into a source analysis');
+  assert.equal(discoverProgress(db,'owner')[0].items[0].outcome,'pending');
+});
+test('recovery cannot run a saved check on changed inputs, a replacement lease, an uncertain command or a revoked project',pinnedTest,async t=>{
+  for (const change of ['dirty','advance','replace','stop','scope','guard','uncertain','pending']) {
+    const {wake,db,receipts,action,config,git,key}=interruptedTest(t);
+    if (change==='dirty') writeFileSync(join(config.workspace,'one.test.mjs'),'changed');
+    if (change==='advance') git('-c','user.name=Test','-c','user.email=test@example.org','commit','-q','--allow-empty','-m','advance');
+    if (change==='replace') {
+      const first=localState(db,'owner').generation;
+      action('localPause');
+      assert.ok(action('localResume').generation>first);
+    }
+    if (change==='stop') revoke(db);
+    if (change==='scope') config.projects.demo.trustedBranch='other';
+    if (change==='pending') checklist(db,'owner',key,{criteria:['Ещё не законченная работа']});
+    if (change==='uncertain') db.prepare(`INSERT INTO assignment_commands(id,assignment,binding,call,fingerprint)
+      SELECT 'operation',assignment,binding,'call','never' FROM assignment_runs`).run();
+    await wake({},null,p=>!p || change!=='guard');
+    assert.equal(receipts().length,0,change);
+    assert.equal(db.prepare("SELECT count(*) n FROM host_audit WHERE action='hostTests' AND outcome='started'").get().n,0,change);
+  }
 });
 
 test('an interrupted signed-in read resumes from pinned files, even during quiet hours, and reports once',async t=>{

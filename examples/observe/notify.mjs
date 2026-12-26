@@ -9,9 +9,30 @@ import { claimNotice, hasNotice, noticeText } from './events.mjs';
 import { openJobs, status } from './jobs.mjs';
 import { restricted, globalAccess } from './host-access.mjs';
 
-export const send = (channel,target,message,signal) => promisify(execFile)(process.execPath, [
+// OpenClaw's Telegram command action only routes built-in commands reliably.
+// An Atlas callback has a narrow grammar and an authenticated plugin handler.
+export const isButton=value=>typeof value==='string' && /^(?:now|list|mode|(?:diff|discard|status) [a-f0-9]{10}|(?:result|more|merge|apply) [a-f0-9]{16})$/.test(value);
+
+export function commandControls(channel,actions) {
+  if (!actions?.length || !['telegram','vk'].includes(channel)) return {};
+  const buttons=actions.map(([text,args,style])=>{
+    if (!isButton(args)) throw Error('Invalid Atlas action');
+    return {text,callback_data:(channel==='telegram'?'atlas:':'/atlas ')+args,style};
+  });
+  return {channelData:{[channel]:{buttons:[buttons]}}};
+}
+
+function telegramPresentation(actions) {
+  const [row]=commandControls('telegram',actions).channelData.telegram.buttons;
+  return {blocks:[{type:'buttons',buttons:row.map(({text,callback_data,style})=>
+    ({label:text,action:{type:'callback',value:callback_data},style}))}]};
+}
+
+export const send = (channel,target,message,signal,actions) => promisify(execFile)(process.execPath, [
   realpathSync(join(homedir(),'.local/bin/openclaw')), 'message','send','--channel',channel,
-  '--target',target,'--message',message,'--json'], {timeout:30000,signal,maxBuffer:65536});
+  '--target',target,'--message',message,
+  ...(actions?.length && channel==='telegram'?['--presentation',JSON.stringify(telegramPresentation(actions))]:[]),
+  '--json'], {timeout:30000,signal,maxBuffer:65536});
 
 export function deliveryId(channel,target,{stdout},editId) {
   const r=JSON.parse(stdout);
@@ -74,8 +95,9 @@ function progressText(db,owner,a,now,live=false) {
   }
   if (review && result==='verified') stage='Итог готов · цель проверена';
   const details=[total && `Готово ${done}/${total}`,partial && 'Частично '+partial,blocked && 'Заблокировано '+blocked];
-  // Each mark stands for one real criterion. Long lists use counts only.
-  const meter=total>0 && total<=10 ? '●'.repeat(done)+'○'.repeat(total-done)+'  ' : '';
+  // Each mark stands for a criterion; partial and blocked never look complete.
+  const meter=total>0 && total<=10
+    ? '●'.repeat(done)+'◐'.repeat(partial)+'×'.repeat(blocked)+'○'.repeat(total-done-partial-blocked)+'  ' : '';
   const lines=[stage+(busy>1?' · активных заданий '+busy:'')];
   if (total) lines.push(meter+details.filter(Boolean).join(' · '));
   if (!final) {
@@ -107,7 +129,9 @@ export function sessionProgress(db,owner,session) {
   return rows.map(a=>progressText(db,owner,a,now,true)?.text).filter(Boolean).join('\n\n');
 }
 
-export async function progressCard(db, owner, deliver, guard=() => true) {
+export async function progressCard(db, owner, deliver, guard=() => true,channel='telegram') {
+  if (!['telegram','vk'].includes(channel)) return;
+  const snapshot=channel==='vk';
   const required = ['assignment_progress','assignment_runs','assignment_checklist','assignment_jobs','jobs'];
   const table = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?");
   if (!required.every(name => table.get(name))) return;
@@ -130,19 +154,28 @@ export async function progressCard(db, owner, deliver, guard=() => true) {
        (a.state='archived' AND c.rendered NOT LIKE '📋 **Ход поручения**' || char(10) || 'Остановлено%'))))`).all(owner);
   for (const a of rows) {
     const exists = a.card_assignment != null;
+    // The VK plugin cannot edit a sent message. Offer a single dated
+    // checkpoint for opted-in long jobs, never a stream of stale cards.
+    if (snapshot && exists) continue;
     if (exists && (typeof a.message_id !== 'string' || !/^[1-9][0-9]*$/.test(a.message_id))) continue;
     if (a.busy && now-a.busy < 90000) continue;
-    if (!exists && (a.state!=='open' || now-a.created<15000)) continue;
+    if (!exists && (a.state!=='open' || now-a.created<(snapshot?60000:15000))) continue;
     const card=progressText(db,owner,a,now);
     if (!card || (!exists && card.final)) continue;
-    const text=copyHints({text:'📋 **Ход поручения**\n'+card.text},'telegram').text;
+    const text=snapshot
+      ? '📋 Ход поручения на '+new Date(now).toLocaleTimeString('ru-RU',{timeZone:'Europe/Moscow',hour:'2-digit',minute:'2-digit'})+' МСК\n'+
+        card.text+'\nОбновить · /atlas now'
+      : copyHints({text:'📋 **Ход поручения**\n'+card.text},'telegram').text;
     if (exists && a.attempted === text) continue;
     if (!await guard(a.binding)) continue;
-    const current = db.prepare(`SELECT a.state, a.binding, r.state AS run_state, r.binding AS run_binding
-      FROM assignment_progress a LEFT JOIN assignment_runs r ON r.assignment=a.id
-      WHERE a.id=? AND a.owner=?`).get(a.id,owner);
+    const current = db.prepare(`SELECT a.id,a.created,a.state,a.binding,r.state AS run_state,
+      r.binding AS run_binding,r.answer FROM assignment_progress a
+      LEFT JOIN assignment_runs r ON r.assignment=a.id WHERE a.id=? AND a.owner=?`).get(a.id,owner);
     if (!current || current.state !== a.state || current.binding !== a.binding ||
         current.run_state !== a.run_state || current.run_binding !== a.run_binding) continue;
+    // The guard can yield while checklist items, jobs or evidence change.
+    const fresh=progressText(db,owner,current,now);
+    if (!fresh || fresh.final!==card.final || fresh.text!==card.text) continue;
     const claim = Math.max(1, Date.now());
     const claimed = exists
       ? db.prepare('UPDATE progress_cards SET busy=?, attempted=? WHERE owner=? AND assignment=? AND busy=? AND message_id=? AND rendered=? AND attempted=?').run(claim,text,owner,a.id,a.busy,a.message_id,a.rendered,a.attempted).changes
@@ -169,9 +202,10 @@ export async function notify(current, ownerKey, signal, deliver=send, dir=join(h
       const [,channel,target] = match;
       const owner = ownerKey(current(),channel,target);
       if (!owner) continue;
-      if (channel === 'telegram') {
+      if (channel === 'telegram' || watching.get(owner)) {
         try {
           await progressCard(db,owner,async (text,id) => {
+            if (channel==='vk') return deliveryId(channel,target,await deliver(channel,target,text,signal)).slice(channel.length+1);
             const run=opts.exec ?? promisify(execFile);
             const args=['message',id ? 'edit' : 'send','--channel',channel,'--target',target];
             if (id) args.push('--message-id',id);
@@ -181,11 +215,11 @@ export async function notify(current, ownerKey, signal, deliver=send, dir=join(h
             const result=await run(process.execPath,[join(homedir(),'.local/bin/openclaw'),...args],{timeout:30000,signal,maxBuffer:65536});
             return deliveryId(channel,target,result,id).slice(channel.length+1);
           },async binding => {
-            if (!await allowNotice()) return false;
+            if (!await allowNotice() || !await (opts.access ?? globalAccess)(db,owner,binding)) return false;
             return !signal.aborted && ownerKey(current(),channel,target)===owner &&
               !db.prepare('SELECT 1 FROM atlas_stop').get() && !restricted(db,owner) &&
-              await (opts.access ?? globalAccess)(db,owner,binding);
-          });
+              (channel==='telegram' || !!watching.get(owner));
+          },channel);
         } catch { /* Progress delivery must not interrupt ordinary notices. */ }
       }
       if (!watching.get(owner)) continue;

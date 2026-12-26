@@ -1,6 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { linkLaunch, linkFollowup, launchFingerprint } from './assignment.mjs';
 import { dependencyWarnings } from './checks.mjs';
+import { forgetLocal } from './worktree.mjs';
 import { selectAgent } from './select-agent.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomBytes } from 'node:crypto';
@@ -12,7 +13,7 @@ import { unit } from './units.mjs';
 import { observeLimits } from './limits.mjs';
 import { parseEdits } from './edits.mjs';
 import { renderDiff, sensitive, validPath, unchangedInputs } from './checkout.mjs';
-import { readAnalysis, readEditBase, reviewCommand } from './review.mjs';
+import { readAnalysis, readEditBase, reviewActions, reviewCommand } from './review.mjs';
 import { deepseekModels } from './dsh.mjs';
 import { deepseekKey } from './deepseek.mjs';
 import { elapsed, usageSchema, formatReport, usageReport } from './accounting.mjs';
@@ -125,8 +126,10 @@ export async function preflight(db,config,args,guard,budget=quota,localSnapshot=
   const {project,agent,task,files,edit,revision,truncated,reviewer} = await inspect(config,selected);
   guard();
   const unavailable=[];
-  for (const name of [agent,reviewer].filter(Boolean)) {
-    if (!await check(name)) unavailable.push({agent:name,model:models[name],role:name===agent?'worker':'reviewer',...(reasons.has(name)?{reason:reasons.get(name)}:{})});
+  const names=[agent,reviewer].filter(Boolean);
+  await Promise.all(names.map(check));
+  for (const name of names) {
+    if (!available.get(name)) unavailable.push({agent:name,model:models[name],role:name===agent?'worker':'reviewer',...(reasons.has(name)?{reason:reasons.get(name)}:{})});
   }
   // Only scheduler-owned auto development may use a second Codex model when
   // GLM cannot report usage. A known low reserve is not a failed probe.
@@ -179,7 +182,7 @@ function insertDraft(db,owner,details,parent) {
 }
 
 // Only launch work created by this invocation. Existing drafts still require their own confirmation.
-export async function launch(db, config, owner, args, guard, manage, budget, progress, localId, expectedRevision, localReviewer) {
+export async function launch(db, config, owner, args, guard, manage, budget, progress, localId, expectedRevision, localChoice) {
   guard();
   if (config.directLaunch !== true || args.ref !== undefined || !['terra', 'glm', 'auto'].includes(args.agent))
     throw Error();
@@ -188,7 +191,11 @@ export async function launch(db, config, owner, args, guard, manage, budget, pro
     throw Error('Use the RMJ assignment');
   const auto=args.agent==='auto';
   const fingerprint = launchFingerprint(args);
-  args = await selectAgent(args, guard, budget ?? quota);
+  // A local preflight already selected the worker. Keep the original
+  // fingerprint and recheck its subscription at the actual launch below.
+  if (localChoice!==undefined && (!localId || !localChoice || typeof localChoice!=='object')) throw Error();
+  args = auto && args.mode==='analysis' && ['terra','glm'].includes(localChoice?.agent)
+    ? {...args,agent:localChoice.agent} : await selectAgent(args, guard, budget ?? quota);
   guard();
   const previous = db.prepare(`SELECT ref,state FROM direct_jobs JOIN jobs USING(id) WHERE owner=? AND fingerprint=?
       AND (state IN ('queued','starting','running','review','applying','verify') OR (created>? AND state<>'blocked'))
@@ -206,7 +213,7 @@ export async function launch(db, config, owner, args, guard, manage, budget, pro
       return {...prior, message:'Задание уже зарегистрировано. Повторного запуска нет.'};
     }
     if (!details) throw Error('Concurrent job changed');
-    if (localReviewer==='astra') {
+    if (localChoice?.reviewer==='astra') {
       if (!localId || !auto || !expectedRevision || progress || details.mode!=='develop' || details.agent!=='terra' ||
           !db.prepare("SELECT 1 FROM local_work WHERE id=? AND owner=? AND phase='claim' AND delivery='idle'").get(localId,owner))
         throw Error('Review fallback is local to an idle initiative');
@@ -319,7 +326,7 @@ async function awaitDraftTime(db, job, now, guard) {
       ).get(job.id,job.owner,job.nonce,job.created)) throw Error('Draft changed or clock did not recover');
 }
 
-export async function command(db, config, owner, args, guard, manage = unit, budget = quota, direct = false) {
+export async function command(db, config, owner, args, guard, manage = unit, budget = quota, direct = false, controls) {
   const [action, key, target, ...extra] = args.trim().split(/\s+/);
   if (action === 'start' && !extra.length) {
     const { startAssignment } = await import('./rmj.mjs');
@@ -369,7 +376,7 @@ export async function command(db, config, owner, args, guard, manage = unit, bud
   if (!job || !Object.hasOwn(config.projects, job.project)) throw Error();
   if (job.edit && Object.hasOwn(config.projects[job.project], 'rmjProfile') &&
       ['run', 'more', 'apply', 'merge', 'resume', 'handoff'].includes(action)) throw Error('Use the RMJ assignment');
-  if (['diff','more','apply','merge','discard'].includes(action)) return reviewCommand(db, config.projects[job.project], job, action, guard);
+  if (['diff','more','apply','merge','discard'].includes(action)) return reviewCommand(db, config.projects[job.project], job, action, guard, controls);
   const { id, ref, agent, project, task } = job;
   const files = JSON.parse(job.files);
   const edit = job.edit && JSON.parse(job.edit);
@@ -405,7 +412,8 @@ export async function command(db, config, owner, args, guard, manage = unit, bud
     const now = Date.now();
     if (!db.prepare(`UPDATE jobs SET state='draft',revision=?,edit=?,nonce=NULL,result='',created=?,updated=?
       WHERE id=? AND state='review' AND edit=?`).run(base.revision, JSON.stringify(next), now, now, id, job.edit).changes) throw Error();
-    return command(db, config, owner, 'show ' + ref, guard, manage, budget);
+    const warning=forgetLocal(settings.root,id,edit);
+    return warning+await command(db, config, owner, 'show ' + ref, guard, manage, budget);
   }
   if (action === 'handoff') {
     if (db.prepare("SELECT 1 FROM jobs WHERE parent=? AND state<>'draft'").get(id) ||
@@ -446,7 +454,10 @@ export async function command(db, config, owner, args, guard, manage = unit, bud
     }
     for (const active of db.prepare("SELECT * FROM jobs WHERE state IN ('starting','running')").all())
       await status(db, active, manage);
-    if ((!edit?.recheck && !await budget(agent)) || (edit?.tests && !await budget(edit.reviewer))) {
+    const required=[!edit?.recheck && agent,edit?.tests && edit.reviewer].filter(Boolean);
+    const enough=budget===quota ? (await Promise.all(required.map(quota))).every(Boolean)
+      : (edit?.recheck || await budget(agent)) && (!edit?.tests || await budget(edit.reviewer));
+    if (!enough) {
       guard();
       db.exec('BEGIN IMMEDIATE');
       try {
@@ -509,11 +520,14 @@ export async function command(db, config, owner, args, guard, manage = unit, bud
   }
   if (action === 'status') {
     const s = await status(db, job, manage, config.fullAccess);
+    if (s.state==='review' && job.edit) controls?.(reviewActions(ref));
     const when=value=>new Date(value).toLocaleString('ru-RU',{timeZone:'Europe/Moscow',day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'})+' МСК';
     return [jobLabel(s.state)+' · '+s.state, project+' · '+ref+' · '+s.model,
       s.reviewer && 'Ревью · '+s.reviewer,'Обновлено '+when(s.updatedAt),
       s.expiresAt && 'В очереди до '+when(s.expiresAt),
-      s.result && '\n'+s.result.slice(-2600)+'\n',s.commit && 'Коммит · '+s.commit,
+      s.result && '\n'+s.result.slice(-2600)+'\n',
+      s.state==='review' && edit?.localCommit && 'Локальный коммит · '+edit.localCommit.slice(0,10)+' · Ветка не изменена.',
+      s.commit && 'Коммит · '+s.commit,
       s.screen,s.preview,'Подробнее · /atlas brief '+ref].filter(Boolean).join('\n');
   }
   if (action==='stop' && job.state==='queued') {

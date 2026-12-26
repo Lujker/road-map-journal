@@ -9,6 +9,7 @@ import { openJobs, context, models, reviewModels, quota } from './jobs.mjs';
 import { editBase } from './review.mjs';
 import { renderDiff, sensitive } from './checkout.mjs';
 import { meter } from './accounting.mjs';
+import { checkedCommit } from './worktree.mjs';
 import { develop } from './development.mjs';
 import { deepseekModels } from './dsh.mjs';
 import { dshInstall, deepseekKey } from './deepseek.mjs';
@@ -203,6 +204,15 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
         return;
       }
       edit.verdict = v.reason;
+      // Only a new, passing block in one existing test can be kept automatically.
+      // Source changes and unconfirmed reviews stay on the manual path.
+      const counts=edit.addedTests;
+      if (initiative && !edit.reviewErrors?.length && edit.tests.length===1 && Object.keys(changes).length===1 &&
+          Object.hasOwn(changes,edit.tests[0]) && Number.isSafeInteger(counts?.before) && counts.before>0 &&
+          Number.isSafeInteger(counts.after) && counts.after>counts.before) {
+        try { edit.prepared=checkedCommit(project.root,id,base,changes,edit.tree); }
+        catch { /* A missing checkpoint must not cancel an otherwise valid review. */ }
+      }
     }
     delete edit.candidate;
     delete edit.resume;

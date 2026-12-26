@@ -1,14 +1,15 @@
 import { InitiativeDeferred } from './idle-initiative.mjs';
 import { unit } from './units.mjs';
-import { localTick, resumeInspection } from './local-run.mjs';
+import { inspectionCheckpoint, localTick, resumeInspection } from './local-run.mjs';
 import { send, deliveryId } from './notify.mjs';
 import { initiativeCard, workPolicy } from './rmj.mjs';
 import { goalSchema, reportLimit, ownsRun, claimUnsent, linkedSteps, stepStatus, completionAssurance, successfulTestJob, jobFacts, revokeAll, gateway, discoverProgress, checklist, finishGoal, ownerQuestion, substantive, pendingDelivery } from './assignment.mjs';
 import { sourceProject } from './projects.mjs';
-import { active, globalAccess, restricted, useTrusted } from './host-access.mjs';
+import { active, globalAccess, pilotAction, restricted, useTrusted } from './host-access.mjs';
 import { eligibleIds, queueControl } from './queue-control.mjs';
 import { trustedMerge } from './trusted-merge.mjs';
 import { ownerKey } from './rmj.mjs';
+import { validTest } from './checks.mjs';
 import { sensitive } from './checkout.mjs';
 import { readAnalysis } from './review.mjs';
 import { openJobs, status, resumeQueued, subscriptionStatus } from './jobs.mjs';
@@ -154,9 +155,9 @@ export async function maintain(load, current, signal, dir, subagent) {
       await resumeQueued(db,config,owner,guard);
       await advance(db,config,owner,guard);
       const policy=await workPolicy(config);
-      const deliver=policy.notice ? async text=>{
+      const deliver=policy.notice ? async (text,actions)=>{
         if (signal.aborted || stopped(db) || identify()!==owner || restricted(db,owner)) throw Error();
-        return deliveryId(match[1],match[2],await send(match[1],match[2],text,signal));
+        return deliveryId(match[1],match[2],await send(match[1],match[2],text,signal,actions));
       } : null;
       if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='local_leases'").get() &&
           db.prepare("SELECT 1 FROM local_leases WHERE owner=?").get(owner)) {
@@ -279,6 +280,55 @@ async function sendClaim(db,guard,deliver,signal,{id,key,text}) {
   }
 }
 
+// Finish one pending, explicitly scoped test when the original turn disappears.
+// No shell, user-supplied command, changed branch, new lease or repeat of an
+// uncertain operation is allowed. The normal host path writes the test receipt.
+async function resumeTest(db,owner,row,items,config,guard,signal,allowPlan) {
+  const {assignment:id,binding:key}=row;
+  const checks=JSON.parse(row.pending_tests);
+  const item=items.find(i=>checks?.[i.item] && !i.testJob && !i.testReceipt && !db.prepare(`SELECT 1
+    FROM assignment_test_receipts t,json_each(t.inputs) f WHERE t.assignment=? AND t.project=? AND f.value=?`)
+    .get(id,i.project,i.tests?.[0]));
+  if (!item) return false;
+  if (!allowPlan || !config || active(db)) return true;
+  const {project,tests}=item, saved=checks[item.item];
+  if (!Array.isArray(tests) || tests.length!==1 || !validTest(tests[0]) || saved.project!==project ||
+      JSON.stringify(tests)!==JSON.stringify(saved.files) || guard(project)===false) throw Error();
+  const lease=()=>db.prepare('SELECT * FROM local_leases WHERE owner=?').get(owner);
+  if (lease()?.state==='paused' && lease()?.reason==='paused') return true;
+  const fresh=inspectionCheckpoint(db,config,owner,{project,files:tests});
+  if (JSON.stringify(saved)!==fresh) throw Error('Changed test snapshot');
+  const due=Date.now()+180000;
+  delete checks[item.item];
+  const remaining=JSON.stringify(checks);
+  const claimed=db.prepare(`UPDATE assignment_runs SET pending_tests=?,state='checking',gateway=?,due=?,delay_reason=NULL
+    WHERE assignment=? AND binding=? AND state=? AND gateway=? AND due=? AND attempts=? AND pending_tests=?
+    AND EXISTS(SELECT 1 FROM assignment_progress WHERE id=? AND owner=? AND binding=? AND state='open')
+    AND NOT EXISTS(SELECT 1 FROM atlas_stop)`)
+    .run(remaining,gateway,due,id,key,row.state,row.gateway,row.due,row.attempts,row.pending_tests,id,owner,key);
+  if (!claimed.changes) return true;
+  const current=`assignment=? AND binding=? AND state='checking' AND gateway=? AND due=? AND pending_tests=?`;
+  const match=[id,key,gateway,due,remaining];
+  const check=()=>{
+    const live=lease();
+    if (signal.aborted || stopped(db) || guard(project)===false || live?.state!=='active' ||
+        live.generation!==saved.generation || live.expires<=Date.now() ||
+        !db.prepare('SELECT 1 FROM assignment_runs WHERE '+current).get(...match)) throw Error('Test revoked');
+  };
+  try {
+    const settings=config.projects[project];
+    const result=await pilotAction(db,owner,'hostTests',check,signal,{settings,project,tests,progressKey:key,
+      expected:{branch:settings.trustedBranch,revision:saved.revision}});
+    check();
+    if (result.ran && result.passed && result.operation && result.revision===saved.revision)
+      checklist(db,owner,key,{item:item.item,outcome:'done',testReceipt:result.operation,
+        evidence:'Проверка '+tests[0]+' пройдена в изолированной копии '+saved.revision.slice(0,12)+'.'});
+  } finally {
+    db.prepare("UPDATE assignment_runs SET state='waiting',due=0 WHERE "+current).run(...match);
+  }
+  return true;
+}
+
 export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subscriptionStatus,subagent,config,allowPlan=false}={}) {
   if ((!deliver && !allowPlan) || !db.prepare("SELECT 1 FROM sqlite_master WHERE name='assignment_runs'").get()) return;
   if (signal.aborted || stopped(db)) return;
@@ -294,7 +344,7 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subs
     AND ((r.state='active' AND r.gateway<>?) OR (r.state IN ('waiting','checking') AND r.due<=?))
     ORDER BY r.due,a.created`).all(owner,gateway,Date.now());
   for (const row of rows) {
-    if ((!deliver && !row.inspection) || (row.state==='active' && ownsRun(row.gateway))) continue;
+    if ((!deliver && !row.inspection && !row.pending_tests) || (row.state==='active' && ownsRun(row.gateway))) continue;
     const {assignment:id,binding:key}=row;
     const readFacts=()=>{
       if (signal.aborted || stopped(db)) return;
@@ -336,10 +386,21 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subs
       : !facts ? 'повреждена запись плана' : input.length>40000 ? 'объём записей превышает 40 000 символов'
       : sensitive.test(input) ? 'в записях возможны секретные данные' : null;
     const pendingItems=facts?.items.filter(i=>i.outcome==='pending' && i.item!==facts.review);
-    if (!problem && row.inspection && pendingItems?.length && !facts.uncertain && !facts.steps.length &&
+    if (!problem && row.pending_tests && pendingItems?.length && pendingItems.every(i=>i.testRequired) &&
+        !facts.uncertain && !facts.items.some(i=>i.outcome==='blocked') &&
+        facts.commands.every(c=>c.exitCode===0) && !facts.jobs.length && !facts.steps.length) {
+      try {
+        if (await resumeTest(db,owner,row,pendingItems,config,guard,signal,allowPlan)) continue;
+      } catch {
+        problem='сохранённый тест не удалось подтвердить с прежними правами и версией. Повтор исключён';
+      }
+    }
+    // Reading a source file cannot replace a required test or repair its failure.
+    const unread=pendingItems?.filter(i=>!i.testRequired);
+    if (!problem && row.inspection && unread?.length && !facts.uncertain && !facts.steps.length &&
         !facts.items.some(i=>i.outcome==='blocked') && !facts.jobs.length) {
       try {
-        const queued=resumeInspection(db,config,owner,row,guard,facts.goal,pendingItems,allowPlan);
+        const queued=resumeInspection(db,config,owner,row,guard,facts.goal,unread,allowPlan);
         if (queued.deferred) continue;
         problem=queued.reason;
       } catch {

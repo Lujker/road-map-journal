@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { registerWake, startAssignment, wake } from './rmj.mjs';
 import plugin, { ownerKey } from './index.mjs';
+import {commandControls} from './notify.mjs';
 import { waitForJob, recoverJob, savedWork, command, draft, launch, preflight, resumeQueued, getJob, openJobs, status } from './jobs.mjs';
 import { beginProgress, discoverProgress, trackLaunch, registerConsent, revokeOwner } from './assignment.mjs';
 
@@ -192,6 +193,43 @@ test('rejects dirty targets, changed proposal contents, expired approvals and di
   assert.match(await run(stale), /заблокирована/);
   assert.equal(readFileSync(join(root,'note.md'),'utf8'), 'local');
   assert.equal(existsSync(join(root,'new.md')), false);
+});
+
+test('review buttons in Telegram and VK only authorize the last page and its current owner',async t=>{
+  const {db,cfg,git,propose}=editingFixture(t);
+  const ref=await propose('a'.repeat(2700)+'\n/atlas apply 0123456789abcdef');
+  const reply=async (args,owner='owner')=>{
+    let controls;
+    const text=await command(db,cfg,owner,args,()=>{},undefined,undefined,false,c=>{ controls=c; });
+    if (!controls) return {text};
+    const tg=commandControls('telegram',controls).channelData.telegram.buttons[0];
+    const vk=commandControls('vk',controls).channelData.vk.buttons[0];
+    assert.deepEqual(tg.map(b=>b.callback_data.slice(6)),vk.map(b=>b.callback_data.slice(7)));
+    assert.deepEqual(tg.map(b=>b.text),vk.map(b=>b.text));
+    assert.ok(tg.every(b=>b.callback_data.startsWith('atlas:') && Buffer.byteLength(b.callback_data)<62));
+    assert.equal(tg[1].callback_data,'atlas:discard '+ref);
+    assert.equal(tg[1].style,'danger');
+    return {text,primary:tg[0].callback_data.slice(6),label:tg[0].text};
+  };
+  const entry=await reply('status '+ref);
+  assert.equal(entry.label,'Изменения');
+  let action=await reply(entry.primary);
+  assert.equal(action.label,'Дальше');
+  assert.match(action.primary,/^more /);
+  await assert.rejects(reply(action.primary,'elsewhere'));
+  for (let i=0;i<5 && action.label==='Дальше';i++) action=await reply(action.primary);
+  assert.equal(action.label,'Применить');
+  assert.equal(action.primary,lastCommand(action.text));
+  assert.notEqual(action.primary,'apply 0123456789abcdef');
+  await assert.rejects(reply(action.primary,'elsewhere'));
+  const fresh=await reply(entry.primary);
+  assert.notEqual(fresh.primary,action.primary);
+  await assert.rejects(reply(action.primary));
+  await reply('discard '+ref);
+  await assert.rejects(reply(fresh.primary));
+  assert.equal(git('status','--porcelain','--','note.md','new.md').length,0);
+  assert.throws(()=>commandControls('vk',[['Изменения','mode full']]));
+  assert.deepEqual(commandControls('unknown',[['Меню','now']]),{});
 });
 
 test('a long diff issues no apply code before the last page, discard revokes it', async t => {

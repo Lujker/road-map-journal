@@ -8,9 +8,10 @@ import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { watchGateway } from './host-adapters.mjs';
-import { openJobs } from './jobs.mjs';
+import { readSnapshot } from './review.mjs';
+import { command, openJobs } from './jobs.mjs';
 import { localControl, localTick } from './local-run.mjs';
-import { collectIdle, notifyIdleResults, digest, formatLocal } from './idle-initiative.mjs';
+import { idleStatus, collectIdle, notifyIdleResults, digest, formatLocal } from './idle-initiative.mjs';
 
 function fixture(t) {
   const root=mkdtempSync(join(tmpdir(),'atlas-idle-'));
@@ -915,7 +916,7 @@ async function exerciseIdea(t,{after,changeSource=false,approve=true,channel='te
   assert.equal(git('rev-parse','HEAD'),revision);assert.equal(git('status','--porcelain','--untracked-files=no'),'');
   assert.equal(digest(f.db,'owner',true),null);
   const last=f.db.prepare("select * from jobs where edit is not null").get();
-  return {last,seen,messages};
+  return {last,seen,messages,git,f,revision,testFile};
 }
 test('idea becomes an independently reviewed local change with one receipt and no premature message',isolated,async t=>{
   const {last,seen,messages}=await exerciseIdea(t);
@@ -925,6 +926,46 @@ test('idea becomes an independently reviewed local change with one receipt and n
   assert.match(messages[0],/Проверено локально.*\nДобавлена проверка границы\.\nТесты 1 → 2 · Ревью пройдено/);
   assert.ok(messages[0].includes('/atlas status '+last.ref) && messages[0].length<=180);
 });
+test('a saved local test keeps the checked tree and only the owner can release it',isolated,async t=>{
+  const {last,git,f,revision,testFile,messages}=await exerciseIdea(t);
+  const edit=JSON.parse(last.edit);
+  const ref='refs/atlas/initiatives/'+last.id;
+  assert.ok(edit.localCommit,JSON.stringify(Object.keys(edit)));
+  assert.equal(git('rev-parse',ref),edit.localCommit);
+  assert.equal(git('show','-s','--format=%T %P',ref),edit.tree+' '+revision);
+  assert.equal(git('diff','--name-only',revision,ref),testFile);
+  assert.equal(git('branch','--format=%(refname:short)'),'main');
+  assert.ok(messages[0].includes('Коммит '+edit.localCommit.slice(0,10)));
+  const act=(args,owner='owner')=>command(f.db,f.config,owner,args,()=>{});
+  await assert.rejects(act('discard '+last.ref,'other'));
+  assert.equal(git('rev-parse',ref),edit.localCommit);
+  const diff=await act('diff '+last.ref);
+  const approval=diff.split('/atlas ').at(-1);
+  assert.match(approval,/^merge [0-9a-f]{16}$/);
+  await assert.rejects(act(approval,'other'));
+  assert.equal(git('rev-parse','HEAD'),revision);
+  assert.match(await act(approval),/Локальный коммит/);
+  assert.equal(git('rev-parse','HEAD'),edit.localCommit);
+  assert.match(formatLocal(idleStatus(f.db,'owner').history,{summary:false}),/Применено локально/);
+  assert.equal(git('for-each-ref','refs/atlas/initiatives/'),'');
+  await assert.rejects(act(approval));
+});
+for (const moved of [false,true]) test('discard forgets only its own unmodified local ref · moved='+moved,isolated,async t=>{
+  const {last,git,f,revision}=await exerciseIdea(t);
+  const ref='refs/atlas/initiatives/'+last.id;
+  assert.equal(git('rev-parse',ref),JSON.parse(last.edit).localCommit);
+  if (moved) git('update-ref',ref,revision);
+  const act=args=>command(f.db,f.config,'owner',args,()=>{});
+  const approval=(await act('diff '+last.ref)).split('/atlas ').at(-1);
+  const reply=await act('discard '+last.ref);
+  assert.equal(reply.includes('Не удалось'),moved);
+  assert.match(formatLocal(idleStatus(f.db,'owner').history,{summary:false}),/Отклонено/);
+  f.db.exec("UPDATE idle_history SET announced=0");
+  assert.equal(digest(f.db,'owner',true),null);
+  assert.equal(git('for-each-ref','--format=%(objectname)',ref),moved?revision:'');
+  assert.equal(git('rev-parse','HEAD'),revision);
+  await assert.rejects(act(approval));
+});
 test('Python unittest detects an added case and VK shows a plain-text receipt',isolated,async t=>{
   const {last,messages}=await exerciseIdea(t,{python:true,channel:'vk'});
   assert.equal(last.state,'review',last.result);
@@ -933,6 +974,7 @@ test('Python unittest detects an added case and VK shows a plain-text receipt',i
 test('a source improvement can only use unchanged tests',isolated,async t=>{
   const {last,messages}=await exerciseIdea(t,{changeSource:true,after:null});
   assert.equal(last.state,'review',last.result);assert.match(messages[0],/Тесты и ревью/);
+  assert.equal(JSON.parse(last.edit).localCommit,undefined);
 });
 for (const [label,opts] of [
   ['simultaneous production and test change',{changeSource:true}],
@@ -993,4 +1035,113 @@ test('verified results keep the effect, counts and safe status command in both r
     assert.ok(out.length<=280 && out.includes('/atlas status 1234abc567'));
     if(!telegram) assert.doesNotMatch(out,/[\x60*]/);
   }
+});
+
+test('initiative ranks bounded evidence, preserves RMJ precedence and eventually rotates',async t=>{
+  const f=fixture(t), root=f.config.workspace;
+  const git=(...args)=>execFileSync('git',args,{cwd:root,env:{...process.env,GIT_AUTHOR_DATE:'2025-01-01T00:00:00Z',GIT_COMMITTER_DATE:'2025-01-01T00:00:00Z'}}).toString().trim();
+  git('-c','user.name=Test','-c','user.email=test@example.org','commit','--amend','--no-edit','-q');
+  for(const name of ['src/zzz.mjs','src/zzz.test.mjs']) writeFileSync(join(root,name),'// '+name);
+  execFileSync('git',['add','src/zzz.mjs','src/zzz.test.mjs'],{cwd:root});
+  execFileSync('git',['-c','user.name=Test','-c','user.email=test@example.org','commit','-qm','recent'],{cwd:root});
+  const revision=execFileSync('git',['rev-parse','HEAD'],{cwd:root,encoding:'utf8'}).trim();
+  const api=['src/api.mjs','src/api.test.mjs'], zzz=['src/zzz.mjs','src/zzz.test.mjs'], now=Date.now();
+  const scan=(opts={},goal=null)=>readSnapshot('initiative',[root,'main','atlas',goal,new Set(),
+    {decisions:[],checks:[],rank:true,now,...opts}],new URL('./idle-initiative.mjs',import.meta.url));
+  assert.deepEqual((await scan()).files,zzz);
+  assert.deepEqual((await scan({rank:false})).files,api);
+  assert.deepEqual((await scan({}, {id:'C1',title:'api',paths:['src/api.mjs']})).files,api);
+  const decision=(state,files,extra={})=>({state,files:JSON.stringify(files),...extra});
+  assert.deepEqual((await scan({decisions:[decision('discarded',zzz)]})).files,api);
+  assert.deepEqual((await scan({decisions:[decision('merged',api)]})).files,api);
+  const checks=passed=>({inputs:JSON.stringify([api[1]]),revision,passed});
+  assert.deepEqual((await scan({checks:[checks(0),checks(0),checks(1)]})).files,api);
+  assert.deepEqual((await scan({checks:[checks(1),checks(0),checks(0)]})).files,zzz);
+  assert.deepEqual((await scan({checks:[{...checks(0),revision:'a'.repeat(40)},checks(0)]})).files,zzz);
+});
+
+test('initiative feedback is confined to the same owner, project and scope',async t=>{
+  const f=fixture(t), root=f.config.workspace, db=f.db;
+  const git=(...args)=>execFileSync('git',args,{cwd:root,env:{...process.env,GIT_AUTHOR_DATE:'2025-01-01T00:00:00Z',GIT_COMMITTER_DATE:'2025-01-01T00:00:00Z'}});
+  git('-c','user.name=Test','-c','user.email=test@example.org','commit','--amend','--no-edit','-q');
+  for(const name of ['src/zzz.mjs','src/zzz.test.mjs']) writeFileSync(join(root,name),'// '+name);
+  execFileSync('git',['add','src/zzz.mjs','src/zzz.test.mjs'],{cwd:root});
+  execFileSync('git',['-c','user.name=Test','-c','user.email=test@example.org','commit','-qm','recent'],{cwd:root});
+  await f.tick();
+  f.advance();
+  const path=JSON.stringify(['src/zzz.mjs','src/zzz.test.mjs']);
+  const add=(id,owner,project,scope)=>{
+    db.prepare("INSERT INTO jobs(id,owner,project,state,files,updated) VALUES(?,?,?,'discarded',?,?)").run('j-'+id,owner,project,path,Date.now());
+    db.prepare("INSERT INTO local_work(id,owner,scope,args,phase,delivery,job) VALUES(?,?,?,'{}','done','recorded',?)").run(id,owner,scope,'j-'+id);
+    db.prepare("INSERT INTO idle_history(id,owner,project,kind,text,at) VALUES(?,?,?,'REVIEW','fixture',?)").run(id,owner,project,Date.now());
+  };
+  const scope=JSON.stringify([f.config.workspace,f.config.projects.atlas]);
+  add('other-owner','other','atlas',scope);
+  add('other-project','owner','beta',scope);
+  add('other-scope','owner','atlas','other-scope');
+  f.advance();
+  await f.tick();
+  const args=JSON.parse(f.rows().find(r=>r.phase==='ready').args);
+  assert.deepEqual(args.files,['src/zzz.mjs','src/zzz.test.mjs']);
+});
+
+test('test failure ranking reads only matching owner, project and revision',async t=>{
+  const f=fixture(t), root=f.config.workspace, db=f.db;
+  const git=(...args)=>execFileSync('git',args,{cwd:root,env:{...process.env,GIT_AUTHOR_DATE:'2025-01-01T00:00:00Z',GIT_COMMITTER_DATE:'2025-01-01T00:00:00Z'}});
+  git('-c','user.name=Test','-c','user.email=test@example.org','commit','--amend','--no-edit','-q');
+  for(const name of ['src/zzz.mjs','src/zzz.test.mjs']) writeFileSync(join(root,name),'// '+name);
+  execFileSync('git',['add','src/zzz.mjs','src/zzz.test.mjs'],{cwd:root});
+  execFileSync('git',['-c','user.name=Test','-c','user.email=test@example.org','commit','-qm','recent'],{cwd:root});
+  const revision=execFileSync('git',['rev-parse','HEAD'],{cwd:root,encoding:'utf8'}).trim();
+  await f.tick();
+  f.advance();
+  db.exec(`CREATE TABLE IF NOT EXISTS assignment_progress(id TEXT PRIMARY KEY,owner TEXT,created INTEGER);
+    CREATE TABLE IF NOT EXISTS assignment_test_receipts(id TEXT PRIMARY KEY,assignment TEXT,kind TEXT,project TEXT,inputs TEXT,revision TEXT,passed INTEGER);`);
+  const a=db.prepare('INSERT INTO assignment_progress(id,owner,created) VALUES(?,?,?)');
+  a.run('own','owner',Date.now()); a.run('foreign','other',Date.now());
+  const receipt=db.prepare("INSERT INTO assignment_test_receipts VALUES(?,?,'hostTests',?,?,?,?)");
+  const input=JSON.stringify(['src/api.test.mjs']);
+  receipt.run('1','own','atlas',input,revision,0); receipt.run('2','own','atlas',input,revision,0);
+  receipt.run('3','foreign','atlas',input,revision,1); receipt.run('4','own','other-project',input,revision,1);
+  receipt.run('5','own','atlas',input,'a'.repeat(40),1);
+  await f.tick();
+  assert.deepEqual(JSON.parse(f.rows().find(r=>r.phase==='ready').args).files,['src/api.mjs','src/api.test.mjs']);
+});
+
+test('legacy test evidence schema falls back to normal discovery',async t=>{
+  const f=fixture(t);
+  f.db.exec('CREATE TABLE IF NOT EXISTS assignment_progress(id TEXT PRIMARY KEY,owner TEXT,created INTEGER); CREATE TABLE IF NOT EXISTS assignment_test_receipts(id TEXT PRIMARY KEY,assignment TEXT)');
+  await f.tick(); f.advance(); await f.tick();
+  assert.equal(f.rows().filter(row=>row.phase==='ready').length,1);
+});
+
+test('one project alternates scored and neutral selection across real attempts',async t=>{
+  const f=fixture(t), root=f.config.workspace, db=f.db;
+  const git=(...args)=>execFileSync('git',args,{cwd:root,env:{...process.env,GIT_AUTHOR_DATE:'2025-01-01T00:00:00Z',GIT_COMMITTER_DATE:'2025-01-01T00:00:00Z'}});
+  git('-c','user.name=Test','-c','user.email=test@example.org','commit','--amend','--no-edit','-q');
+  for(const name of ['src/zzz.mjs','src/zzz.test.mjs']) writeFileSync(join(root,name),'// '+name);
+  execFileSync('git',['add','src/zzz.mjs','src/zzz.test.mjs'],{cwd:root});
+  execFileSync('git',['-c','user.name=Test','-c','user.email=test@example.org','commit','-qm','recent'],{cwd:root});
+  await f.tick(); f.advance(); await f.tick();
+  const first=f.rows().find(r=>r.phase==='ready');
+  assert.deepEqual(JSON.parse(first.args).files,['src/zzz.mjs','src/zzz.test.mjs']);
+  db.prepare("UPDATE local_work SET phase='done',delivery='recorded' WHERE id=?").run(first.id);
+  for(let i=0;i<6;i++) f.advance();
+  await f.tick();
+  assert.deepEqual(JSON.parse(f.rows().find(r=>r.phase==='ready').args).files,['src/api.mjs','src/api.test.mjs']);
+});
+
+test('neutral rotation gets past repeatedly unsafe candidates without raising the scan bound',async t=>{
+  const f=fixture(t),root=f.config.workspace;
+  for(const name of ['a','b','c','d','zzz']) {
+    writeFileSync(join(root,'src',name+'.mjs'),'// source '+name);
+    writeFileSync(join(root,'src',name+'.test.mjs'),'// test '+name);
+  }
+  execFileSync('git',['add','src'],{cwd:root});
+  execFileSync('git',['-c','user.name=Test','-c','user.email=test@example.org','commit','-qm','pairs'],{cwd:root});
+  for(const name of ['a','api','b','c','d']) writeFileSync(join(root,'src',name+'.mjs'),'// dirty');
+  const scan=offset=>readSnapshot('initiative',[root,'main','atlas',null,new Set(),
+    {decisions:[],checks:[],rank:false,offset}],new URL('./idle-initiative.mjs',import.meta.url));
+  assert.equal(await scan(0),undefined);
+  assert.deepEqual((await scan(5)).files,['src/zzz.mjs','src/zzz.test.mjs']);
 });

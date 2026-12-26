@@ -89,7 +89,7 @@ test('progress card separates partial evidence from completed items and updates 
   const log=[];
   const deliver=async (text,messageId) => { log.push([text,messageId]); return '123'; };
   await progressCard(d,'me',deliver);
-  assert.match(log[0][0],/Готово 1\/4 · Частично 1 · Заблокировано 1/);
+  assert.match(log[0][0],/●◐×○  Готово 1\/4 · Частично 1 · Заблокировано 1/);
   assert.doesNotMatch(log[0][0],/secret/);
   d.prepare("UPDATE assignment_checklist SET evidence='more secret' WHERE assignment=? AND item=3").run(id);
   await progressCard(d,'me',deliver);
@@ -145,6 +145,49 @@ test('progress card rechecks state after an asynchronous guard', async t => {
   await pending;
   assert.equal(calls,0);
   assert.equal(d.prepare('SELECT count(*) AS n FROM progress_cards').get().n,0);
+});
+
+test('progress card rechecks checklist after an asynchronous guard', async t => {
+  const {progressCard}=await import('./notify.mjs');
+  const {d}=fixture(t);
+  const id=beginProgress(d,'me',JSON.stringify(['me','s','r']),'secret goal',undefined,true);
+  d.exec('UPDATE assignment_progress SET created=0');
+  d.prepare("INSERT INTO assignment_checklist VALUES(?,1,'private','pending',NULL)").run(id);
+  let release;
+  const gate=new Promise(resolve => { release=resolve; });
+  const sent=[];
+  const pending=progressCard(d,'me',async text => {sent.push(text);return '123';},()=>gate);
+  d.prepare("UPDATE assignment_checklist SET outcome='done',evidence='private' WHERE assignment=?").run(id);
+  release(true);
+  await pending;
+  assert.equal(sent.length,0);
+  await progressCard(d,'me',async text => {sent.push(text);return '123';});
+  assert.equal(sent.length,1);
+  assert.match(sent[0],/Готово 1\/1/);
+  assert.doesNotMatch(sent[0],/secret|private/);
+});
+
+test('progress card rechecks executor role after an asynchronous guard', async t => {
+  const {progressCard}=await import('./notify.mjs');
+  const {d,add}=fixture(t);
+  const id=beginProgress(d,'me',JSON.stringify(['me','s','r']),'secret goal',undefined,true);
+  d.exec('UPDATE assignment_progress SET created=0');
+  add('me','own','running',Date.now());
+  d.prepare("INSERT INTO assignment_jobs VALUES(?,'ownownown','own','atlas')").run(id);
+  d.exec('CREATE TABLE IF NOT EXISTS calls (id INTEGER PRIMARY KEY, owner TEXT, job TEXT, duration INTEGER, role TEXT)');
+  d.prepare('INSERT INTO calls(owner,job,duration,role) VALUES(?,?,NULL,?)').run('me','ownownown','analysis');
+  let release;
+  const gate=new Promise(resolve => { release=resolve; });
+  const sent=[];
+  const pending=progressCard(d,'me',async text => {sent.push(text);return '123';},()=>gate);
+  d.prepare('INSERT INTO calls(owner,job,duration,role) VALUES(?,?,NULL,?)').run('me','ownownown','review');
+  release(true);
+  await pending;
+  assert.equal(sent.length,0);
+  await progressCard(d,'me',async text => {sent.push(text);return '123';});
+  assert.equal(sent.length,1);
+  assert.match(sent[0],/Независимое ревью/);
+  assert.doesNotMatch(sent[0],/secret|own/);
 });
 
 test('notify sends and edits Telegram progress without a watch and respects revoked permission', async t => {
@@ -557,4 +600,35 @@ test('a planned run shows one early private progress card and stays quiet withou
   assert.equal(sent[1].msg,'9');
   assert.match(sent[1].text,/Частично 1/);
   assert.doesNotMatch(sent[1].text,/План готов|secret/);
+});
+
+test('VK sends one timestamped checkpoint for opted-in long tasks without repeated edits',async t=>{
+  const {notify}=await import('./notify.mjs');
+  const {ownerKey}=await import('./rmj.mjs');
+  const {d,root}=fixture(t),cfg={commands:{ownerAllowFrom:['vk:7']},channels:{vk:{allowFrom:['7'],dmPolicy:'allowlist',groupPolicy:'disabled'}}};
+  const owner=ownerKey(cfg,'vk','7'),sent=[];
+  const id=beginProgress(d,owner,JSON.stringify([owner,'s','r']),'secret goal',undefined,true);
+  d.prepare("INSERT INTO assignment_checklist VALUES(?,1,'private','pending',NULL)").run(id);
+  const tick=(access=()=>true)=>notify(()=>cfg,ownerKey,new AbortController().signal,async(channel,target,text)=>{
+    sent.push([channel,target,text]);
+    return {stdout:JSON.stringify({channel,action:'send',dryRun:false,messageId:'9',payload:{chatId:target}})};
+  },root,()=>true,{access,exec:assert.fail});
+  d.exec('UPDATE assignment_progress SET created=0');
+  await tick();
+  d.prepare('INSERT INTO watches VALUES(?,?)').run(owner,Date.now());
+  await tick(()=>false);
+  await tick(async()=>{d.exec('DELETE FROM watches');return true;});
+  d.prepare('INSERT INTO watches VALUES(?,?)').run(owner,Date.now());
+  d.prepare('UPDATE assignment_progress SET created=?').run(Date.now()-35000);
+  await tick();
+  assert.equal(sent.length,0);
+  d.prepare('UPDATE assignment_progress SET created=?').run(Date.now()-61000);
+  await tick();
+  d.exec("UPDATE assignment_checklist SET outcome='done',evidence='private'");
+  await tick(); await tick();
+  assert.equal(sent.length,1);
+  assert.deepEqual(sent[0].slice(0,2),['vk','7']);
+  assert.match(sent[0][2],/Ход поручения на \d+:\d+ МСК[\s\S]*Готово 0\/1[\s\S]*\/atlas now/);
+  assert.doesNotMatch(sent[0][2],/secret|private|[\x60*]/);
+  assert.equal(d.prepare('SELECT message_id FROM progress_cards WHERE assignment=?').get(id).message_id,'9');
 });

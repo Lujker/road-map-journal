@@ -1,13 +1,14 @@
 import { gatewayIsolation, watchGateway, workerPolicy } from './host-adapters.mjs';
 import { idleStatus, formatLocal } from './idle-initiative.mjs';
 import { replyToReport, localState } from './local-lease.mjs';
+import { validTest } from './checks.mjs';
 import { inspectionCheckpoint, localControl, localSchema, plans } from './local-run.mjs';
 const localActions=['persistentPlan','localGoal','localResume','localPlan','localPreference','localPause','localAck','localStatus'];
 const directActions=[...localActions,...systemActions,'begin','end','checklist','discoverAssignments','wait','setMode','journalLog','agents','hostStatus','hostCheck','hostService','hostSystem','hostTests','hostExec','hostTerminal','hostPreview','workingDiff','controller','recover','board','candidate','revise','recheck','preflight','propose','launch','overview','next','batch','halt','policy','mandate','integrate','merge','finish','push','rollback'];
 import { amendGoal, savedAnswer, referencedGoal, beginProgress, ensureProgress, discoverProgress, trackLaunch, checklist, finishGoal, goalSchema, goalHelp } from './assignment.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { channelStatus, recordTurn, turnStats } from './events.mjs';
-import { notify, sessionProgress } from './notify.mjs';
+import { commandControls, isButton, notify, sessionProgress } from './notify.mjs';
 import { resultStatus, runLabels, quickTopic, initialMode, advanceMode, guidance, registerConsent, binding, approved, current, recordWait, recoveryStatus } from './assignment.mjs';
 import { previewLog, recordLog } from './journal.mjs';
 import { publish, requestRollback, updateStatus } from './release.mjs';
@@ -104,7 +105,7 @@ async function fastStatus(db,owner,topic,session,channel) {
   const s=localState(db,owner);
   const i=idleStatus(db,owner), enabled=s.state==='active';
   const windows=forecast(i,s,work), routines=await routineStatus(config);
-  const latest=i.history.find(h=>h.kind!=='SKIP');
+  const latest=i.history.find(h=>h.kind!=='SKIP' && h.delivery!=='internal');
   const date=ms=>new Date(ms).toLocaleString('ru-RU',{timeZone:'Europe/Moscow',day:'numeric',month:'long',hour:'2-digit',minute:'2-digit'});
   return [
     '🧭 Atlas Control '+version+(controller.revision?' · '+controller.revision.slice(0,7):''),
@@ -118,12 +119,13 @@ async function fastStatus(db,owner,topic,session,channel) {
       ? 'Ближайшие окна для новых инициатив (МСК) · '+windows.slice(0,3).map(date).join(', ')+'. Нужны свободные ресурсы и подходящая задача.'
       : 'До истечения допуска нового окна запуска нет.'),
     latest && ('\nПоследний результат · '+date(latest.at)+' МСК\n'+formatLocal([latest],{summary:false,telegram:channel==='telegram'})),
+    latest?.announced===-1 && 'Доставка результата не подтверждена. Повторно не отправляю.',
     '\n'+resourceText(resources()),
-    'Инициатива '+(enabled && work?'разрешена':'сейчас недоступна')+' · попыток за 24 часа '+i.attempts24h+'/'+i.limit24h,
+    'Инициатива '+(enabled && work?'разрешена':'сейчас недоступна')+' · попыток за 24 часа '+i.attempts24h+' · лимит '+i.limit24h,
     i.focus && 'Фокус · '+i.focus,
     'Прямые планы '+(enabled && plan?'разрешены':'сейчас недоступны'),
     routines && ('Расписания RMJ · '+routines.total+(routines.routinesEnabled?' · /tasks расписание':' · запуски на доске выключены')),
-    notice?'🔔 Старт и итог · сводка через 6 ч при наличии результатов':'🔕 Уведомления сейчас отложены.'
+    notice?'🔔 По инициативам — итог. Сводка через 6 ч, если есть новые результаты.':'🔕 Уведомления сейчас отложены.'
   ].filter(Boolean).join('\n');
 }
 
@@ -285,7 +287,28 @@ export default {
         return copyHints(reply,ctx.channelId||ctx.channel);
       },
     });
-    async function handle(ctx) {
+    api.registerInteractiveHandler?.({
+      channel:'telegram',namespace:'atlas',
+      async handler(ctx) {
+        const {callback,respond}=ctx;
+        const config=api.runtime.config.current();
+        const allowed=ctx.channel==='telegram' && ctx.auth?.isAuthorizedSender===true && directChat(ctx,'telegram') &&
+          ctx.accountId==='default' && !ctx.isForum && ctx.threadId==null && !!ctx.callbackId &&
+          callback?.namespace==='atlas' && String(callback.chatId)===String(ctx.senderId) &&
+          Number.isSafeInteger(callback.messageId) && callback.messageId>0 &&
+          ownerKey(config,'telegram',ctx.senderId) && isButton(callback.payload);
+        if (!allowed) return {handled:true};
+        // Only the registered channel callback can take this path. The same
+        // live owner, stop, project, revision and single-use checks still run.
+        const reply=await handle({...ctx,config,isAuthorizedSender:true,args:callback.payload},true);
+        try {
+          await respond.reply({text:reply.text,buttons:reply.channelData?.telegram?.buttons});
+          await respond.clearButtons();
+        } catch { /* Never replay a command after an uncertain channel response. */ }
+        return {handled:true};
+      }
+    });
+    async function handle(ctx,button=false) {
         const channel = ctx.channelId || ctx.channel;
         const owner = ownerKey(ctx.config, channel, ctx.senderId);
         if (!ctx.isAuthorizedSender || !owner) return { text: refusal };
@@ -299,7 +322,10 @@ export default {
           db = openJobs();
           const control = (ctx.args ?? '').trim();
           const report=/^result\s+([0-9a-f]{16})$/.exec(control);
-          if ((report || control==='now') && !directChat(ctx,channel)) throw Error();
+          const reviewing=/^(?:diff|more|merge|apply|discard|status|refresh)(?:\s|$)/.test(control);
+          if ((report || control==='now' || reviewing) && !directChat(ctx,channel)) throw Error();
+          if (reviewing && !/^status\s/.test(control) &&
+              (stopped(db) || (!button && typeof ctx.assertOwnerCurrent!=='function'))) throw Error();
           if (report) {
             if (!globalAccess(db,owner) || restricted(db,owner) || stopped(db)) throw Error();
             const saved=savedAnswer(db,owner,report[1]);
@@ -315,13 +341,19 @@ export default {
             if (!globalAccess(db,owner)) {
               const text=channelStatus(db,owner);
               guard();
-              return {text};
+              return {text,...commandControls(channel,[['Обновить','now','primary'],['Режим','mode']])};
             }
-            const progress=await fastStatus(db,owner,'progress',ctx.sessionKey,channel);
-            const text=progress || (ctx.sessionKey?'Сейчас в диалоге нет активного поручения.':'Диалог для проверки цели не определён.')+'\n\n'+(await fastStatus(db,owner,'atlas',ctx.sessionKey,channel) || refusal);
+            let session=ctx.sessionKey;
+            if (button && !session && db.prepare("SELECT 1 FROM sqlite_master WHERE name='assignment_progress'").get()) {
+              const sessions=db.prepare(`SELECT DISTINCT json_extract(binding,'$[1]') AS key FROM assignment_progress
+                WHERE owner=? AND state='open' AND json_valid(binding) LIMIT 2`).all(owner);
+              if (sessions.length===1) session=sessions[0].key;
+            }
+            const progress=await fastStatus(db,owner,'progress',session,channel);
+            const text=progress || (session?'Сейчас в диалоге нет активного поручения.':'Диалог для проверки цели не определён.')+'\n\n'+(await fastStatus(db,owner,'atlas',ctx.sessionKey,channel) || refusal);
             guard();
             if (!globalAccess(db,owner) || restricted(db,owner) || stopped(db)) throw Error();
-            return {text};
+            return {text,...commandControls(channel,[['Обновить','now','primary'],['Задания','list']])};
           }
           if (control==='metrics' && globalAccess(db,owner) && !restricted(db,owner)) {
             const rows=turnStats(db,owner);
@@ -443,10 +475,14 @@ export default {
             const mediaUrls = screenPaths(getJob(db, owner, screen[1]));
             return { text:'Статический HTML без JavaScript · 1280×800 и 390×844. Проверь вручную.', mediaUrls };
           }
-          const text = (control?'':'/atlas now — что происходит сейчас\n/atlas mode — режим доступа в этом канале\n') + await command(db, ownerConfig(db,local(),owner), owner, ctx.args || '', guard);
+          let actions=control || !directChat(ctx,channel)?undefined:[['Сейчас','now','primary'],['Режим','mode']];
+          const text = (control?'':'/atlas now — что происходит сейчас\n/atlas mode — режим доступа в этом канале\n') + await command(db, ownerConfig(db,local(),owner), owner, ctx.args || '', guard,
+            undefined,undefined,false,buttons=>{ actions=buttons; });
           guard();
-          return { text };
-        } catch { return { text: refusal }; }
+          return { text, ...commandControls(channel,actions) };
+        } catch {
+          return {text:button?'Не удалось подтвердить действие. Открой актуальное состояние через /atlas list.':refusal};
+        }
         finally { db?.close(); }
     }
     api.registerTool({ contextVersion: 2, create(ctx) {
@@ -517,7 +553,8 @@ export default {
             const observed=turns.get(turnId(ctx));
             const turn=observed?.key===key ? observed : null;
             if (turn && _id) turn.ids.add(_id);
-            if (direct && ['begin','checklist','end','discoverAssignments','hostStatus'].includes(args.action)) {
+            if (direct && (['begin','checklist','end','discoverAssignments',...systemActions].includes(args.action) ||
+                /^host/.test(args.action))) {
               const pending=grantClockWait(db,owner,signal);
               if (pending) { await pending; ctx.assertInvocationCurrent(); }
             }
@@ -577,7 +614,7 @@ export default {
                     result.initiative.noticesAllowed=notice;
                     result.planAllowed=plan && result.state==='active' && !stopped(db);
                     result.initiative.earliestAttemptISO=result.initiative.windows.length ? new Date(result.initiative.earliestAttempt).toISOString() : null;
-                    result.initiative.reports='Start and result notices when allowed. A digest needs pending results and may follow after six hours. No fixed send time.';
+                    result.initiative.reports='Idle work reports results only. Explicit plans can announce progress. A digest needs pending results and may follow after six hours. No fixed send time.';
                   }
                 } else if (args.action==='end') {
                   if (args.archive===true && (!args.ref || !globalAccess(db,owner) || stopped(db))) throw Error();
@@ -606,7 +643,18 @@ export default {
                     if (args.ref && original && original!==task && amendGoal(db,owner,key,original)) turn.amended=true;
                     result={authorized:true,mode:assignmentKey?'TRUSTED':'FULL_ACCESS',scope:assignmentKey?'current_run':'owner',assignment:id,
                       next:initial?'continue':'checklist',...(args.ref?{goal:referencedGoal(db,owner,id)}:{})};
-                  } else result=checklist(db,owner,key,args,inspection,original);
+                  } else {
+                    let testCheckpoint;
+                    if (!assignmentKey && args.outcome==='pending' && args.testRequired===true &&
+                        Array.isArray(args.tests) && args.tests.length===1 && validTest(args.tests[0]) &&
+                        !args.testJob && !args.testReceipt && await allows(config,'plan')) {
+                      guard();
+                      try { testCheckpoint=inspectionCheckpoint(db,config,owner,{project:args.project,files:args.tests}); }
+                      catch { /* The checklist remains usable outside a local lease. */ }
+                    }
+                    result=checklist(db,owner,key,args,inspection,original,testCheckpoint);
+                    if (testCheckpoint) result.resumeTest=true;
+                  }
                   if (turn) turn.registered=true;
                   if (inspection!==undefined) result.resumeAnalysis=!!inspection;
                 } else if (args.action==='discoverAssignments') {

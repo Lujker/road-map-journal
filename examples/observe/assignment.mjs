@@ -21,10 +21,24 @@ export const goalSchema = {
 export function quickTopic(input) {
   if (typeof input!=='string' || input.length>300) return;
   const text=input.trim().toLowerCase().replace(/\s+/g,' ').replace(/[?!.]+$/,'');
-  if (/^(?:ну,? (?:и )?)?(?:какой |что за )?(?:сейчас |текущий )?(?:статус|прогресс)(?: сейчас| работы| задачи| поручения)?$/.test(text)) return 'progress';
+  if (/^(?:(?:ну,? (?:и )?)|а )?(?:какой |что за )?(?:сейчас |текущий )?(?:статус|прогресс)(?: сейчас| работы| задачи| поручения)?$/.test(text)) return 'progress';
+  if (/^(?:есть (?:ли )?прогресс|ты (?:ещ[её] |сейчас )?работаешь|что с (?:задачей|поручением|проверкой)|как (?:дела с (?:задачей|проверкой)|ид[её]т (?:работа|проверка))|на каком (?:ты )?этапе)$/u.test(text)) return 'progress';
+  if (/^когда (?:будет )?следующая инициатива$/u.test(text)) return 'atlas';
   if (text==='какая версия' || text==='какая сейчас версия') return;
   const parts=text.split(/[?.!]+\s*/);
   if (parts.every(p=>/^(?:(?:какая|твоя) (?:у тебя )?(?:сейчас )?версия(?: atlas| атласа)?|версия (?:atlas|атласа)|на какой ты (?:сейчас )?версии|включена ли автономность(?: и инициативность)?|когда будут запуски и отч[её]ты(?: самостоятельные)?|когда (?:будет )?следующ(?:ая попытка|ий (?:самостоятельный )?запуск)|какие (?:ожидаются |будут )?(?:самостоятельные запуски|инициативы|запуски и инициативы)|статус (?:atlas|атласа))$/.test(p))) return 'atlas';
+}
+
+// Strip only a greeting and polite address. A separate condition, a second
+// action or another deliverable must not disappear into a single control.
+const address=/^(?:(?:атлас|atlas|привет|пожалуйста|please)[\s,!]+)+/u;
+function controlOnly(text) {
+  const operation=text.replace(address,'').replace(/[.!?]$/u,'')
+    .replace(/[, ]+(?:и |затем |потом )?(?:проверь|покажи|сообщи) (?:его |е[её] |их )?статус$/u,'');
+  if (operation==='pause' || operation==='resume') return true;
+  if (/^(?:перезапусти|останови|запусти) (?:(?:службу|сервис) [\w.@-]+|gateway)$/u.test(operation)) return true;
+  if (/^(?:включи|выключи|отключи|останови|возобнови) (?:уведомления|оповещения)(?: в (?:telegram|телеграме?|vk|вк))?$/u.test(operation)) return true;
+  return /^(?:(?:поставь на паузу|приостанови|останови|возобнови) (?:очередь|автономность|инициатив[уы])|поставь (?:очередь|автономность|инициатив[уы]) на паузу)$/u.test(operation);
 }
 
 // Route the request, not the domain. Quoted data is an operand, never a
@@ -32,24 +46,28 @@ export function quickTopic(input) {
 export function initialMode(input) {
   const text=input.trim().toLowerCase().replace(/\s+/gu,' ');
   if (quickTopic(text)) return 'quick';
-  if (/^(?:поставь (?:очередь|автономность) на паузу|(?:приостанови|останови|возобнови) (?:очередь|автономность|инициативу)|pause|resume)[.!]?$/u.test(text)) return 'action';
-  const intent=text.replace(/«[^»]*»|“[^”]*”|"[^"]*"|`[^`]*`/gu,' _ ');
-  const brief=/(?:^|[\s,])(?:проверь|посмотри|покажи|статус|версия|инициативность|автономность|когда|сколько|проверить|status|check)(?!\p{L})/u.test(intent)?'quick':'chat';
-  if (/(?:не сейчас|не начинай|не приступай|не выполняй|ничего не делай|не (?:надо|нужно) ничего делать|только (?:обсудим|обсуждение)|(?:если|когда) я (?:попрошу|скажу|разрешу|подтвержу)|not now|only discuss)(?!\p{L})/u.test(intent)) return brief;
-  const clauses=intent.replace(/(?:^|[\s,])(?:не (?:надо |нужно |стоит )?|никогда не |do not |don't )[\p{L}-]+[^,;.!?]*/gu,' ')
+  if (controlOnly(text)) return 'action';
+  const intent=text.replace(/«[^»]*»|“[^”]*”|"[^"]*"|`[^`]*`/gu,' _ ').replace(address,'');
+  const discussion=/^(?:объясни|расскажи|обсудим|давай обсудим|что значит|что означает|как (?:можно |мне )?[\p{L}-]+(?:ть|ти))(?!\p{L})/u.test(intent);
+  const brief=!discussion && /(?:^|[\s,])(?:проверь|посмотри|покажи|статус|прогресс|версия|инициативность|автономность|когда|сколько|проверить|какой (?:сейчас )?режим|(?:есть|остались) (?:ли )?(?:активные )?(?:задачи|поручения)|status|check)(?!\p{L})/u.test(intent)?'quick':'chat';
+  if (/(?:не сейчас|не (?:начинай|приступай)(?: сейчас| пока| ничего| к работе)?(?=$|[,;.!?])|не выполняй (?:эту работу|ничего)|ничего (?:пока )?не делай|не (?:надо|нужно) ничего делать|только (?:обсудим|обсуждение)|(?:если|когда) я (?:попрошу|скажу|разрешу|подтвержу)|not now|only discuss)(?!\p{L})/u.test(intent)) return brief;
+  const clauses=intent.replace(/\s+(?:но|а)\s+(?=(?:исследуй|изучи|проверь|посмотри|найди|сравни|сопоставь|сверь|подготовь|исправь|сделай|обнови|реализуй)(?!\p{L}))/gu,'; ')
+    .replace(/(?:^|[\s,])(?:не (?:надо |нужно |стоит )?|никогда не |do not |don't )[\p{L}-]+[^,;.!?]*/gu,' ')
     .split(/(?:[?!.;]\s+|,\s*(?:а\s+)?(?:потом|затем)\s+)/u);
   let reading=false;
   for (const clause of clauses) {
-    const line=clause.trim().replace(/^(?:(?:атлас|atlas|привет|пожалуйста|please)[\s,!]+)+/u,'');
+    const line=clause.trim().replace(/^[,\s]+/u,'').replace(/^(?:(?:атлас|atlas|привет|пожалуйста|please|и|а|но|затем|потом)[\s,!]+)+/u,'');
     if (/^(?:как|объясни|расскажи|обсудим|давай обсудим|что значит|что означает|what|how|is it possible to)(?!\p{L})|(?:можно|стоит|нужно|надо) ли /u.test(line)) continue;
     if (/^(?:(?:нам|мне) )?(?:нужно|надо|прошу|можешь) (?:(?:пожалуйста|сам|также|ещ[её]|теперь|сначала) )*(?!(?:объяснить|рассказать|обсудить|показать|сказать|подсказать|уточнить|ответить|узнать|проверить|посмотреть)(?!\p{L}))[\p{L}-]{3,}(?:ть|ти)(?!\p{L})/u.test(line)) return 'persistent';
+    if (/^(?:давай )?(?:(?:начни|начинай|начн[её]м|провед[её]м|нужен|нужна|нужно) (?:[\p{L}-]+ ){0,3}(?:работ[уы]|исследовани|аудит|диагностик|проверк|разработк)|(?:найди|определи|выясни) (?:[\p{L}-]+ ){0,2}причин)/u.test(line)) return 'persistent';
     if (reading && /^(?:что|сколько|где|како\p{L}*|верни|напиши|перечисли|what|which|report)(?!\p{L})/u.test(line)) return 'persistent';
-    if (/^(?:сравни|сопоставь|сверь|compare|cross-check)(?:те)?\s+.*(?:\p{L}{2}|_)/u.test(line)) return 'persistent';
-    if (/(?:^|[\s,])(?:исправь|исправим|подготовь|доработай|добавь|перепроверь|заверши|отремонтируй|собери|восстанови|выполни|доделай|реализуй|опубликуй|публикуй|обнови|обновим|выпусти|внедри|почини|сделай|сделаем|разработай|продолжай|продолжи|запушь|устрани|добейся|разберись|следи|отслеживай|дождись|доведи|прогони|deploy|implement|fix|monitor|investigate)(?!\p{L})/u.test(line)) return 'persistent';
-    if (/(?:проведи|помоги|нужен|нужно|запусти|run) .*(?:анализ|аудит|исследование|разбор|тесты|тестирование|tests|pytest)|чтоб(?:ы)? ты (?:сам )?(?:исправил|сделал|обновил|выпустил|реализовал|доработал|дов[её]л)/u.test(line)) return 'persistent';
+    if (/(?:^|[\s,])(?:сравни|сопоставь|сверь|compare|cross-check)(?:те)?\s+.*(?:\p{L}{2}|_)/u.test(line)) return 'persistent';
+    if (/(?:^|[\s,])(?:исследуй|исправь|исправим|подготовь|доработай|добавь|перепроверь|заверши|отремонтируй|собери|восстанови|выполни|доделай|реализуй|опубликуй|публикуй|обнови|обновим|выпусти|внедри|почини|сделай|сделаем|разработай|продолжай|продолжи|запушь|устрани|добейся|разберись|разбери|следи|проследи|отслеживай|установи|устанавливай|дождись|доведи|прогони|deploy|implement|fix|monitor|investigate)(?!\p{L})/u.test(line)) return 'persistent';
+    if (/(?:проведи|помоги|нужен|нужно|запусти|run) .*(?:анализ|аудит|исследование|разбор|тесты|тестирование|tests|pytest)|чтоб(?:ы)? ты (?:сам )?(?:исправил|сделал|обновил|выпустил|реализовал|доработал|проверил|исследовал|дов[её]л)/u.test(line)) return 'persistent';
     if (!/^(?:проверь|посмотри|изучи|оцени|проанализируй|найди|check|review)(?!\p{L})/u.test(line)) continue;
     reading=true;
-    if (/(?:^|[\s,])(?:сравни|составь|посчитай|верни|напиши|выдай|подтверди|анализ|до завершения|compare|report|verify)(?!\p{L})|критическ\p{L}* оценк/u.test(line)) return 'persistent';
+    if (/(?:^|[\s,])(?:сравни|составь|посчитай|верни|напиши|выдай|подтверди|предложи|подведи|перечисли|пересчитай|убедись|перезапусти|запусти|анализ|до завершения|compare|report|verify)(?!\p{L})|критическ\p{L}* оценк/u.test(line) ||
+        /(?:нескольк\p{L}*|разн\p{L}*|дв[аеух]|тр[иеёх]|[2-9])\s+(?:[\p{L}-]+\s+){0,2}источник/u.test(line)) return 'persistent';
   }
   return brief;
 }
@@ -72,7 +90,7 @@ export function advanceMode(mode,action) {
 export const goalHelp = [
   'For multi-step work, development or hostExec, begin once with task (<=400 chars in the owner language, project, result and publication limits) and checklist criteria covering ALL requirements. TRUSTED needs fresh native approval per run. Stop on denial.',
   'On interruption discoverAssignments, resume the same goal via begin with ref only. Honor amendments. For read-only work on 1-4 committed files under an active FULL_ACCESS local lease, include project, files and resumeAnalysis=true in begin. Refresh via checklist after changes. Skip a separate plan for this analysis.',
-  'Use checklist to add missing criteria or update item, outcome and evidence. Keep partial work pending. For required tests record testRequired=true with project and tests early. Link testReceipt (successful hostTests or plain hostExec test operation) or testJob (linked checked job ref). See discoverAssignments.testReceipts. After fixes in a new binding repeatTest can refer to a completed test command.',
+  'Use checklist to add missing criteria or update item, outcome and evidence. Keep partial work pending. For each required test record a pending item with testRequired=true, project and tests:[file] before running it. resumeTest means the same isolated test can finish after interruption. Never assume a pass. Link testReceipt (successful hostTests or plain hostExec test operation) or testJob (linked checked job ref). See discoverAssignments.testReceipts. After fixes in a new binding repeatTest can refer to a completed test command.',
   'ALWAYS compare the final review to the owner request. Submit the verified answer via end.content. For checklist and end omit ref or use the exact current assignment ID. Follow plan, continue, inspect or wait until resolved. Never ask whether to continue. Only when no work remains possible mark blocked with evidence "Пробовал: <попытка>; Нужен владелец: <вопрос>?".'
 ].join(' ');
 
@@ -157,9 +175,9 @@ export function referencedGoal(db,owner,ref) {
 }
 
 export function amendGoal(db,owner,key,note) {
-  if (!note || quickTopic(note) || /^(?:продолжай|продолжи|continue|стоп|stop)[.!\s]*$/iu.test(note)) return;
+  if (!note || quickTopic(note) || /^(?:продолжай|продолжи|continue|стоп|stop|спасибо|понятно|понял[аи]?|хорошо|ладно|ок(?:ей)?)[.!\s]*$/iu.test(note)) return;
   if (note.endsWith('?') && initialMode(note)!=='persistent' &&
-      !/^(?:учти|добавь|исправь|ещ[её]|важно|ограничение|уточнение)(?:\s|[,:])/iu.test(note)) return;
+      !/^(?:нет[, ]+)?(?:учти|добавь|исправь|ещ[её]|важно|ограничение|уточнение|точнее|поправка|вместо|только|без|лучше|используй|бери|друг(?:ой|ую|ие))(?:\s|[,:])/iu.test(note)) return;
   return atomic(db,()=>{
     prepareProgress(db);
     const item=db.prepare(`SELECT a.id,a.goal FROM assignment_progress a JOIN assignment_runs r
@@ -169,7 +187,7 @@ export function amendGoal(db,owner,key,note) {
     if (item.goal.includes(addition)) return;
     if (item.goal.length+addition.length>12000) return false;
     db.prepare('UPDATE assignment_progress SET goal=goal||? WHERE id=?').run(addition,item.id);
-    db.prepare('UPDATE assignment_runs SET inspection=NULL WHERE assignment=?').run(item.id);
+    db.prepare('UPDATE assignment_runs SET inspection=NULL,pending_tests=NULL WHERE assignment=?').run(item.id);
     // Previous final review cannot cover an amendment made after the review.
     db.prepare(`UPDATE assignment_checklist SET outcome='pending',evidence=NULL WHERE assignment=?
       AND item=(SELECT item FROM assignment_goal_reviews WHERE assignment=?)`).run(item.id,item.id);
@@ -453,7 +471,7 @@ function prepareProgress(db) {
     outcome TEXT NOT NULL, evidence TEXT, PRIMARY KEY(assignment,item), UNIQUE(assignment,title)
   );`);
   const columns=new Set(db.prepare("SELECT name FROM pragma_table_info('assignment_runs')").all().map(row=>row.name));
-  for (const [name,type] of Object.entries({inspection:'TEXT',direct_ready:'INTEGER',previous_receipt:'TEXT',delay_reason:'TEXT'}))
+  for (const [name,type] of Object.entries({inspection:'TEXT',pending_tests:'TEXT',direct_ready:'INTEGER',previous_receipt:'TEXT',delay_reason:'TEXT'}))
     if (!columns.has(name)) db.exec('ALTER TABLE assignment_runs ADD COLUMN '+name+' '+type);
   if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='events'").get())
     db.exec(`CREATE TRIGGER IF NOT EXISTS assignment_suppress AFTER INSERT ON events
@@ -493,7 +511,7 @@ export function beginProgress(db, owner, key, goal, id, persistent=false, initia
   return atomic(db,()=>{
     const assignment=attach(db,owner,key,goal,id);
     if (persistent) db.prepare(`INSERT INTO assignment_runs(assignment,binding,gateway,state) VALUES(?,?,?,'active')
-      ON CONFLICT(assignment) DO UPDATE SET binding=excluded.binding,gateway=excluded.gateway,state='active',attempts=0,due=0,previous_receipt=coalesce(receipt,previous_receipt),receipt=NULL,anchor=NULL,answer=NULL,delay_reason=NULL,direct_ready=NULL,inspection=NULL
+      ON CONFLICT(assignment) DO UPDATE SET binding=excluded.binding,gateway=excluded.gateway,state='active',attempts=0,due=0,previous_receipt=coalesce(receipt,previous_receipt),receipt=NULL,anchor=NULL,answer=NULL,delay_reason=NULL,direct_ready=NULL,inspection=NULL,pending_tests=NULL
       WHERE binding<>excluded.binding`).run(assignment,key,gateway);
     // The first user turn can end at any tool boundary. Commit the goal,
     // criteria and optional checkpoint together, using the normal checklist.
@@ -612,7 +630,7 @@ function checklistItems(db, id) {
 
 export const substantive = text => !!text?.trim() && !/^(проверено|готово|сделано|verified|reviewed|resolved|done|checked|ok)[.!\s]*$/i.test(text.trim());
 
-export function checklist(db, owner, key, args={}, inspection, goal) {
+export function checklist(db, owner, key, args={}, inspection, goal, testCheckpoint) {
   if (!args || typeof args!=='object' || Array.isArray(args)) throw new TypeError('invalid arguments');
   return atomic(db,()=>{
     const id=key && ensureProgress(db,owner,key,args.criteria===undefined || args.ref!==undefined ? undefined : goal);
@@ -668,6 +686,15 @@ export function checklist(db, owner, key, args={}, inspection, goal) {
       const review=db.prepare('SELECT item FROM assignment_goal_reviews WHERE assignment=?').get(id);
       if (review && review.item!==args.item && (previous.outcome!==args.outcome || previous.evidence!==evidence || args.testReceipt!==undefined || args.testJob!==undefined))
         db.prepare("UPDATE assignment_checklist SET outcome='pending',evidence=NULL WHERE assignment=? AND item=?").run(id,review.item);
+    }
+    if (testCheckpoint) {
+      // Only the controller can bind this test to a verified revision and lease.
+      const saved=JSON.parse(testCheckpoint);
+      if (args.outcome!=='pending' || !args.testRequired || !Number.isInteger(args.item) ||
+          saved.project!==args.project || JSON.stringify(saved.files)!==JSON.stringify(args.tests) ||
+          !db.prepare(`UPDATE assignment_runs SET pending_tests=json_set(coalesce(pending_tests,'{}'),?,json(?))
+            WHERE assignment=? AND binding=? AND state='active' AND gateway=?`)
+            .run('$."'+args.item+'"',testCheckpoint,id,key,gateway).changes) throw Error('Inactive check');
     }
     if (inspection!==undefined && !db.prepare(`UPDATE assignment_runs SET inspection=? WHERE assignment=? AND binding=?
       AND state='active' AND gateway=?`).run(inspection,id,key,gateway).changes) throw Error('Inactive assignment');
@@ -1031,7 +1058,7 @@ export function finishGoal(db, owner, key, ref, archive=false, content, config) 
       if (approved(db,key)) db.prepare(`INSERT INTO assignment_runs(assignment,binding,gateway,state,answer)
           VALUES(?,?,?,?,?) ON CONFLICT(assignment) DO UPDATE SET binding=excluded.binding,gateway=excluded.gateway,
           state=excluded.state,answer=excluded.answer,previous_receipt=coalesce(receipt,previous_receipt),receipt=NULL,
-          due=0,direct_ready=NULL,anchor=NULL,inspection=NULL,attempts=0,delay_reason=NULL`).run(bound.id,key,gateway,state,answer);
+          due=0,direct_ready=NULL,anchor=NULL,inspection=NULL,pending_tests=NULL,attempts=0,delay_reason=NULL`).run(bound.id,key,gateway,state,answer);
     };
     if (archive && ref && key) {
       const [a]=discoverProgress(db,owner,ref);

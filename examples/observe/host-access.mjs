@@ -145,20 +145,20 @@ export function revokePilot(db,owner) {
   log(db,owner,'pilot','revoked');
 }
 
-// A newly issued project grant can land just ahead of wall time after
+// A newly issued grant can land just ahead of wall time after
 // a clock correction. Never use it early, renew it or trust a replacement.
 // Callers run all normal permission checks after this bounded wait.
 export function grantClockWait(db,owner,signal) {
-  const grant=db.prepare(`SELECT boot,issued,token,scope FROM host_pilot
-    WHERE owner=? AND instance=? AND boot IN (?,?) AND issued>?`)
-    .get(owner,instance,projectGrant,pendingGrant,Date.now());
-  if (!grant) return null;
+  const grant=db.prepare(`SELECT boot,issued,token,scope,expires,deadline FROM host_pilot
+    WHERE owner=? AND instance=? AND issued>?`)
+    .get(owner,instance,Date.now());
+  if (!grant || (grant.boot!==projectGrant && grant.boot!==pendingGrant && grant.boot!==boot())) return null;
   const wait=grant.issued-Date.now();
   if (wait>2000 || db.isTransaction || blocked(db)) throw Error('Grant time unavailable');
   return delay(Math.max(0,wait)+1,undefined,{signal}).then(()=>{
     if (signal?.aborted || blocked(db) || Date.now()<grant.issued || !db.prepare(
-      'SELECT 1 FROM host_pilot WHERE owner=? AND instance=? AND boot=? AND issued=? AND token IS ? AND scope IS ?'
-    ).get(owner,instance,grant.boot,grant.issued,grant.token,grant.scope)) throw Error('Grant or clock changed');
+      'SELECT 1 FROM host_pilot WHERE owner=? AND instance=? AND boot=? AND issued=? AND token IS ? AND scope IS ? AND expires IS ? AND deadline IS ?'
+    ).get(owner,instance,grant.boot,grant.issued,grant.token,grant.scope,grant.expires,grant.deadline)) throw Error('Grant or clock changed');
   });
 }
 
@@ -254,9 +254,9 @@ async function hostExec(check,signal,id,{settings,command,receipt}) {
   return {...result,output:sensitive.test(result.output)?'[sensitive output hidden]':result.output};
 }
 
-async function projectTests(check,signal,id,{settings,tests}) {
+async function projectTests(check,signal,id,{settings,tests,expected}) {
   if (!Array.isArray(tests) || tests.length!==1 || !validTest(tests[0])) throw Error();
-  const root=settings.root, base=readBase(root,tests);
+  const root=settings.root, base=readBase(root,tests,[],expected);
   const warnings=dependencyWarnings(root,base.revision,tests);
   check();
   return developInWorktree(root,id,base,async cwd=>{

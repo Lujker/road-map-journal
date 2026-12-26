@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, readFileSync, writeFileSync, lstatSync, existsSync } from 'node:fs';
+import { realpathSync, mkdtempSync, rmSync, readFileSync, writeFileSync, lstatSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { readBase, renderDiff } from './checkout.mjs';
@@ -84,7 +84,8 @@ export async function developInWorktree(root, id, base, run) {
     rmSync(dir, { recursive: true, force: true });
   }
 }
-export function mergeWorktree(root, id, base, changes, expectedTree) {
+// Build objects only. Neither HEAD, the index nor any ref is written here.
+export function checkedCommit(root, id, base, changes, expectedTree, saved) {
   validate(root, id, base, changes);
   if (!oid(expectedTree)) throw Error('Invalid tree');
   const dir = mkdtempSync(join(tmpdir(), 'atlas-index-'));
@@ -95,13 +96,54 @@ export function mergeWorktree(root, id, base, changes, expectedTree) {
       const path = out(git(root, ['rev-parse', '--git-path', name]));
       if (existsSync(path.startsWith('/') ? path : join(root, path))) throw Error('Operation in progress');
     }
-    const commit = out(git(root, ['commit-tree', expectedTree, '-p', base.revision, '-m', 'Atlas ' + id.slice(0, 10) + ' · ' + Object.keys(changes).join(', ')]));
-    validate(root, id, base, changes);
-    git(root, ['merge', '--ff-only', '--no-edit', '--no-squash', '--no-autostash', '--no-overwrite-ignore', commit]);
-    if (out(git(root, ['rev-parse', 'HEAD'])) !== commit ||
-        out(git(root, ['symbolic-ref', 'HEAD'])) !== 'refs/heads/' + base.branch) throw Error('Verify merge');
-    const merged = readBase(root, Object.keys(changes));
-    if (Object.keys(changes).some(file => changes[file] !== merged.originals[file])) throw Error('Verify checkout');
-    return commit;
+    if (saved) {
+      if (!oid(saved) || out(git(root,['show','-s','--format=%T %P',saved]))!==expectedTree+' '+base.revision)
+        throw Error('Changed local commit');
+      return saved;
+    }
+    return out(git(root, ['commit-tree', expectedTree, '-p', base.revision, '-m', 'Atlas ' + id.slice(0, 10) + ' · ' + Object.keys(changes).join(', ')]));
   } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
+// Private refs survive GC but are not branches or tags. Publish only the
+// worker's verified commit, atomically checking the original branch tip.
+function localRef(root,id,commit) {
+  if (!/^[a-f0-9]{32}$/.test(id) || !oid(commit) || realpathSync(root)!==root ||
+      out(git(root,['rev-parse','--show-toplevel']))!==root) throw Error('Invalid local candidate');
+  return 'refs/atlas/initiatives/'+id;
+}
+export function keepLocal(root,id,base,edit,guard) {
+  const ref=localRef(root,id,edit.prepared);
+  if (!oid(base) || !oid(edit.tree) ||
+      out(git(root,['symbolic-ref','HEAD']))!=='refs/heads/'+edit.branch ||
+      out(git(root,['show','-s','--format=%T %P',edit.prepared]))!==edit.tree+' '+base) throw Error('Changed candidate');
+  guard();
+  // Idempotent after a crash between Git and the database commit.
+  const current=out(git(root,['for-each-ref','--format=%(objectname) %(symref)',ref]));
+  if (current===edit.prepared) return;
+  if (current) throw Error('Existing candidate');
+  git(root,['update-ref','--stdin'],{},'verify HEAD '+base+'\noption no-deref\ncreate '+ref+' '+edit.prepared+'\n');
+}
+export function forgetLocal(root,id,edit) {
+  if (!edit.localCommit) return '';
+  try {
+    if (root!==edit.root) throw Error();
+    const ref=localRef(root,id,edit.localCommit);
+    const current=out(git(root,['for-each-ref','--format=%(objectname) %(symref)',ref]));
+    if (!current) return '';
+    if (current!==edit.localCommit) throw Error();
+    git(root,['update-ref','--no-deref','-d',ref,edit.localCommit]);
+    return '';
+  } catch { return ' Не удалось безопасно удалить локальную ссылку Atlas.'; }
+}
+
+export function mergeWorktree(root,id,base,changes,expectedTree,saved) {
+  const commit=checkedCommit(root,id,base,changes,expectedTree,saved);
+  validate(root, id, base, changes);
+  git(root, ['merge', '--ff-only', '--no-edit', '--no-squash', '--no-autostash', '--no-overwrite-ignore', commit]);
+  if (out(git(root, ['rev-parse', 'HEAD'])) !== commit ||
+      out(git(root, ['symbolic-ref', 'HEAD'])) !== 'refs/heads/' + base.branch) throw Error('Verify merge');
+  const merged = readBase(root, Object.keys(changes));
+  if (Object.keys(changes).some(file => changes[file] !== merged.originals[file])) throw Error('Verify checkout');
+  return commit;
 }

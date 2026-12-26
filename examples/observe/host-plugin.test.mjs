@@ -30,9 +30,27 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       import plugin from './index.mjs';
       import {readFileSync} from 'node:fs';
       const config=JSON.parse(readFileSync('.openclaw/openclaw.json'));
-      let tool,cmd;
+      let tool,cmd,callback;
       plugin.register({registerTool(f,n){if(n.name==='atlas_task')tool=f},registerCommand(c){if(c.name==='atlas')cmd=c},
-        runtime:{config:{current:()=>config}}});
+        registerInteractiveHandler(c){callback=c},runtime:{config:{current:()=>config}}});
+      assert.equal(callback.namespace,'atlas');
+      const replies=[];
+      const button={channel:'telegram',accountId:'default',callbackId:'cb',conversationId:'7',senderId:'7',
+        auth:{isAuthorizedSender:true},callback:{payload:'mode',namespace:'atlas',chatId:'7',messageId:12},
+        respond:{reply:async r=>replies.push(r),clearButtons:async()=>replies.push('cleared')}};
+      const tap=change=>callback.handler({...button,...change});
+      for (const change of [{isGroup:true},{isForum:true},{threadId:3},{senderId:'8'},{conversationId:'8'},
+        {accountId:'other'},{callbackId:''},{channel:'vk'},{senderIsOwner:false},{backgroundRun:true},
+        {auth:{isAuthorizedSender:false}},...['host off','mode full','apply test','rollback','merge 1234567890123456 x'].map(payload=>
+          ({callback:{...button.callback,payload}})),{callback:{...button.callback,chatId:'8'}},
+          {callback:{...button.callback,namespace:'other'}},{callback:{...button.callback,messageId:-1}}])
+        assert.equal((await tap(change)).handled,true);
+      assert.equal(replies.length,0);
+      await tap({});
+      assert.match(replies[0].text,/TRUSTED/);
+      assert.equal(replies[1],'cleared');
+      const result=await cmd.handler({channel:'telegram',config,senderId:'7',isAuthorizedSender:true,args:''});
+      assert.equal(result.channelData.telegram.buttons[0][0].callback_data,'atlas:now');
       const ctx={config,messageChannel:'telegram',requesterSenderId:'7',senderIsOwner:true,assertInvocationCurrent(){}};
       for (const change of [{requesterSenderId:'8'},{messageChannel:'vk'},{senderIsOwner:false},{backgroundRun:true}])
         assert.equal(tool.create({...ctx,...change}),null);
@@ -40,10 +58,23 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       const call=async action=>JSON.parse((await api.execute('check',{action})).content[0].text);
       assert.equal((await call('hostStatus')).profile,'TRUSTED');
       assert.equal((await api.execute('check',{action:'hostCheck',task:'extra'})).isError,true);
-      assert.equal((await call('hostCheck')).cleanup,'ok');
+      const db=(await import('./jobs.mjs')).openJobs();
+      const grant=db.prepare('SELECT * FROM host_pilot').get();
+      const now=Date.now;
+      let current=grant.issued-30;
+      Date.now=()=>current;
+      const checking=call('hostCheck');
+      assert.equal(db.prepare('SELECT COUNT(*) AS n FROM host_operation').get().n,0);
+      current=grant.issued;
+      assert.equal((await checking).cleanup,'ok');
+      Date.now=now;
+      assert.deepEqual(db.prepare('SELECT * FROM host_pilot').get(),grant);
+      db.close();
       await cmd.handler({channel:'telegram',config,senderId:'7',isAuthorizedSender:true,args:'host off'});
       assert.equal((await call('hostCheck')).ran,false);
       config.commands.ownerAllowFrom=[];
+      await tap({});
+      assert.equal(replies.length,2);
       assert.equal((await api.execute('check',{action:'hostStatus'})).isError,true);
     `);
     const root=join(cwd,'demo');

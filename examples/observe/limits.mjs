@@ -61,6 +61,18 @@ function measurement(provider, source, entry, now) {
   return row(provider, windows.length ? 'observed' : 'stale', source, Number.isFinite(measured) ? iso(measured) : null, windows);
 }
 
+// Share only an in-flight call to the same installation. A later launch
+// and the worker's independent review always get a new live measurement.
+const inFlight=new Map();
+function liveProbe(home,codex) {
+  const key=JSON.stringify([home,codex]);
+  if (!inFlight.has(key)) {
+    const pending=(codex?probeCodex(home):probeGlm(home)).finally(()=>inFlight.delete(key));
+    inFlight.set(key,pending);
+  }
+  return inFlight.get(key);
+}
+
 // Only fixed account queries. Never execute a command or model probe from the registry.
 export async function observeLimits(providers, { liveCodex = false, liveGlm = false, home = homedir(), now } = {}) {
   let store;
@@ -70,7 +82,7 @@ export async function observeLimits(providers, { liveCodex = false, liveGlm = fa
     const codex = provider === 'codex' && liveCodex === true;
     if (codex || (provider === 'z.ai' && liveGlm === true)) {
       try {
-        const probe = await (codex ? probeCodex(home) : probeGlm(home));
+        const probe = await liveProbe(home,codex);
         // A live provider may timestamp at request start. If wall time stepped
         // back, wait once, never admit a future measurement or extend a window.
         let at = now ?? Date.now();

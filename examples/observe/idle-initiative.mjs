@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { gitFor, readBase, sensitive, validPath } from './checkout.mjs';
+import { keepLocal } from './worktree.mjs';
 import { validTest } from './checks.mjs';
 import { parentPort, workerData } from 'node:worker_threads';
-import { readSnapshot, validateEditInputs } from './review.mjs';
+import { readSnapshot, reviewActions, validateEditInputs } from './review.mjs';
 import { initiativeCard, valid } from './rmj.mjs';
 import { environmentFindings, workerPolicy } from './host-adapters.mjs';
 const clean = value => typeof value === 'string' && value.length <= 500 && !sensitive.test(value) && !/[\p{Cc}\p{Cf}]/u.test(value) ? value.trim() : '';
@@ -67,12 +68,13 @@ export function idleStatus(db, owner) {
     WHERE owner=? AND phase='ready' AND delivery='idle' AND tries>0 ORDER BY next,rowid LIMIT 1`).get(owner);
   if (retry) retry.reason=localSafe(retry.reason,180);
   // Older recorded refusals can still be explained without changing or replaying them.
-  const history=db.prepare(`SELECT h.id,h.project,h.kind,h.text,h.at,h.announced,w.delivery,j.ref,
+  const history=db.prepare(`SELECT h.id,h.project,h.kind,h.text,h.at,h.announced,w.delivery,j.ref,j.state AS jobState,
+    CASE WHEN j.state='review' AND json_valid(j.edit) THEN json_extract(j.edit,'$.localCommit') END AS localCommit,
     coalesce(nullif(w.reason,''),CASE r.reason WHEN 'quota' THEN ? WHEN 'conflict' THEN ? ELSE w.reason END) AS reason
     FROM idle_history h JOIN local_work w ON w.id=h.id AND w.owner=h.owner
     LEFT JOIN jobs j ON j.id=w.job AND j.owner=w.owner
     LEFT JOIN local_refusals r ON r.job=j.id AND j.state='blocked' AND h.kind='BLOCKED'
-    WHERE h.owner=? ORDER BY h.at DESC LIMIT 10`).all(refusalReasons.quota,refusalReasons.conflict,owner);
+    WHERE h.owner=? ORDER BY h.at DESC,h.rowid DESC LIMIT 10`).all(refusalReasons.quota,refusalReasons.conflict,owner);
   return {...settings(db,owner),...idleWindow(db,owner,Date.now()),retry,history};
 }
 export function idleAllowed(db, owner, args) {
@@ -118,7 +120,7 @@ export function* sourcePairs(paths, fallbackSources) {
   }
 }
 
-function* candidates(blobs,card) {
+function* candidates(blobs,card,signals) {
   const paths=[...blobs.keys()];
   const generic=new Set(['test','tests','testing','check','fix','add','work','task','code','file','update','improve','review','проверить','проверка','задача','ошибка','исправить','тест','тесты','работа']);
   const words=card?.title.toLowerCase().match(/[\p{L}\d]{3,}/gu)?.filter(w=>!generic.has(w))??[];
@@ -134,14 +136,15 @@ function* candidates(blobs,card) {
     if (!score.size) return;
     paths.sort((a,b)=>(score.get(b)??0)-(score.get(a)??0));
   }
-  let paired=false;
-  for (const [source,test] of sourcePairs(paths,blobs.keys())) {
-    if (card && !score.has(test) && !score.has(source)) continue;
-    paired=true;
-    yield [source,test];
-  }
-  // Repositories without supported tests can still receive analysis, never an untested edit.
-  if (!paired) for (const path of paths) if ((!card || score.has(path)) && !validTest(path) && /\.(?:[cm]?js|tsx?|jsx|py|rs|go|java|cpp|luau?|css|html)$/i.test(path)) yield [path];
+  const weight=files=>files.reduce((sum,path)=>sum+(signals.score[path]??0),0);
+  const relevant=files=>Math.max(...files.map(path=>score.get(path)??0));
+  const pairs=[...sourcePairs(paths,blobs.keys())].filter(files=>!card || relevant(files));
+  pairs.sort((a,b)=>(card?relevant(b)-relevant(a):0) || weight(b)-weight(a));
+  const rows=pairs.length ? pairs : paths.filter(path=>(!card || score.has(path)) && !validTest(path) &&
+    /\.(?:[cm]?js|tsx?|jsx|py|rs|go|java|cpp|luau?|css|html)$/i.test(path))
+    .sort((a,b)=>(card?(score.get(b)??0)-(score.get(a)??0):0) || weight([b])-weight([a])).map(path=>[path]);
+  const start=!card && rows.length && signals.offset?signals.offset%rows.length:0;
+  for (let i=0;i<rows.length;i++) yield rows[(i+start)%rows.length];
 }
 
 // Only a pre-launch guard can prove that RMJ never received the request.
@@ -223,7 +226,26 @@ export async function discover(db, config, owner, check, scope, options={}) {
       check(project);
       const {root,trustedBranch}=config.projects[project];
       const goal=card?.project===project ? card : null;
-      const match=await readSnapshot('initiative',[root,trustedBranch,project,goal,seen],import.meta.url);
+      // Only small, same-owner and same-scope facts cross into the snapshot worker.
+      const target=scope(config,project);
+      const round=Math.floor(turn/projects.length),rank=round%2===0;
+      let decisions=[],checks=[];
+      if (rank) {
+        decisions=db.prepare(`SELECT CASE WHEN length(j.files)<=2048 THEN j.files END AS files,j.state FROM idle_history h
+          JOIN local_work w ON w.id=h.id AND w.owner=h.owner
+          JOIN jobs j ON j.id=w.job AND j.owner=w.owner AND j.project=h.project
+          WHERE h.owner=? AND h.project=? AND h.kind='REVIEW' AND w.scope=?
+            AND j.state IN ('merged','discarded') AND j.updated>?
+          ORDER BY j.updated DESC,j.rowid DESC LIMIT 80`).all(owner,project,target,now-30*86400000);
+        try {
+          if (db.prepare("SELECT count(*) n FROM sqlite_master WHERE type='table' AND name IN ('assignment_progress','assignment_test_receipts')").get().n===2)
+            checks=db.prepare(`SELECT CASE WHEN length(t.inputs)<=2048 THEN t.inputs END AS inputs,
+              CASE WHEN length(t.revision) IN (40,64) THEN t.revision END AS revision,t.passed FROM assignment_test_receipts t
+              JOIN assignment_progress a ON a.id=t.assignment WHERE a.owner=? AND t.project=? AND t.kind='hostTests'
+              AND a.created>? ORDER BY t.rowid DESC LIMIT 60`).all(owner,project,now-30*86400000);
+        } catch { /* Older schemas have no usable test evidence. */ }
+      }
+      const match=await readSnapshot('initiative',[root,trustedBranch,project,goal,seen,{decisions,checks,rank,offset:rank?0:Math.floor(round/2)}],import.meta.url);
       if (!match) continue;
       check(project);
       if (idleBusy(db,owner,'',true,Date.now())) return;
@@ -239,12 +261,13 @@ export async function discover(db, config, owner, check, scope, options={}) {
       const task=topic+(topic.length+history.length+instruction.length<=1000?history:'')+instruction;
       if (task.length>1000) continue;
       const args={project,mode:'analysis',agent:'auto',files,snapshot:revision,task,...(goal?{card:goal.id,cardTitle:goal.title}:{})};
-      const target=scope(config,project);
       const inserted=transaction(db,()=>{
-        if (!idleAllowed(db,owner,args)) return false;
+        if (!idleAllowed(db,owner,args) || scope(config,project)!==target) return false;
         if (!db.prepare('INSERT OR IGNORE INTO idle_pairs(owner,hash) VALUES(?,?)').run(owner,hash).changes) return false;
         db.prepare("INSERT INTO local_work(id,owner,scope,args,phase,delivery) VALUES(?,?,?,?,'ready','idle')").run(randomUUID(),owner,target,JSON.stringify(args));
-        if (!goal) db.prepare('UPDATE idle_timing SET cursor=? WHERE owner=?').run(projects.indexOf(project)+1,owner);
+        // Advance past skipped projects too. Toggle ranking after a full
+        // rotation, otherwise an even number of projects always sees the same policy.
+        if (!goal) db.prepare('UPDATE idle_timing SET cursor=? WHERE owner=?').run(turn+order.indexOf(project)+1,owner);
         return true;
       });
       if (inserted) return;
@@ -252,12 +275,41 @@ export async function discover(db, config, owner, check, scope, options={}) {
   }
 }
 
-function scan(root,branch,project,goal,seen) {
+function scan(root,branch,project,goal,seen,{decisions=[],checks=[],rank=false,offset=0}={}) {
   const base=readBase(root,[]);
   if (base.branch!==branch) return;
   const blobs=new Map(gitFor(root)('ls-tree','-rz',base.revision).toString().split('\0').filter(r=>/^100(?:644|755) blob /.test(r)).map(r=>[r.split('\t')[1],r.split(' ')[2].split('\t')[0]]).filter(([path])=>validPath(path) && !privatePath.test(path)));
+  const score=Object.create(null), decided=new Set();
+  const files=value=>{ try { const list=typeof value==='string' && value.length<=2048 ? JSON.parse(value) : null; return Array.isArray(list) && list.length<=4 ? list.filter(p=>validPath(p) && blobs.has(p)) : []; } catch { return []; } };
+  for (const row of decisions) for (const path of files(row.files)) {
+    if (rank && !decided.has(path) && ['merged','discarded'].includes(row.state)) {
+      score[path]=row.state==='merged'?3:-3;
+      decided.add(path);
+    }
+  }
+  if (rank) {
+    // Limit both history and Git work; the alternating unranked pass prevents starvation.
+    try {
+      const changed=gitFor(root)('log','-8','--since=14.days.ago','--format=','--name-only','--no-renames','-z',base.revision)
+        .toString().split('\0').filter(Boolean).slice(0,200);
+      for (const path of new Set(changed)) if (blobs.has(path)) score[path]=(score[path]??0)+2;
+    } catch { /* Missing history does not block ordinary discovery. */ }
+    const failures=new Map();
+    for (const row of checks) if (row.revision===base.revision) {
+      let inputs;
+      try { inputs=typeof row.inputs==='string' && row.inputs.length<=2048 ? JSON.parse(row.inputs) : null; } catch {}
+      if (!Array.isArray(inputs) || inputs.length!==1 || !validTest(inputs[0]) || !blobs.has(inputs[0])) continue;
+      const path=inputs[0], prior=failures.get(path)??{count:0,closed:false};
+      if (!prior.closed) {
+        if (row.passed===0) prior.count++;
+        else prior.closed=true;
+        failures.set(path,prior);
+      }
+    }
+    for (const [path,result] of failures) if (result.count>=2) score[path]=(score[path]??0)+4;
+  }
   let inspected=0;
-  for (const files of candidates(blobs,goal)) {
+  for (const files of candidates(blobs,goal,{score,offset})) {
     const hash=fingerprint([project,...files.map(f=>blobs.get(f)),...(goal?[goal.id]:[])]);
     if (seen.has(hash)) continue;
     if (++inspected>4) break;
@@ -270,6 +322,29 @@ function scan(root,branch,project,goal,seen) {
   }
 }
 if (parentPort && workerData?.atlasRead==='initiative') parentPort.postMessage(scan(...workerData.args));
+
+// The worker produced an object, not permission to move a ref. The collector
+// still owns the idle row and holds the SQLite claim for this exact review.
+function saveTest(db,config,owner,row,args,edit,check,scope) {
+  const project=config.projects[args.project];
+  if (!edit.prepared || !config.fullAccess || !config.directLaunch || !trusted(config,args.project) ||
+      project.trustedMerge!==true || project.trustedBranch!==edit.branch || project.root!==edit.root ||
+      scope(config,args.project)!==row.scope || args.tests.length!==1 || !validTest(args.tests[0]) ||
+      args.files?.length!==2 || args.files[1]!==args.tests[0] || edit.create?.length || edit.page || edit.screens ||
+      edit.addedTests.before<1 || !idleAllowed(db,owner,args)) return;
+  const eligible=db.prepare(`SELECT 1 FROM jobs j JOIN direct_jobs d USING(id)
+    JOIN local_leases l ON l.owner=j.owner WHERE j.id=? AND j.owner=? AND j.project=? AND j.state='review'
+    AND j.edit=? AND j.nonce IS NULL AND d.local_only=1 AND d.merge_allowed=0
+    AND l.state='active' AND l.expires>? AND NOT EXISTS(SELECT 1 FROM atlas_stop)`);
+  const guard=()=>{
+    if (check(args.project)===false || !eligible.get(row.job,owner,args.project,row.edit,Date.now())) throw Error();
+  };
+  guard();
+  keepLocal(project.root,row.job,row.revision,edit,guard);
+  const {prepared,...rest}=edit;
+  db.prepare('UPDATE jobs SET edit=? WHERE id=? AND owner=? AND edit=?').run(
+    JSON.stringify({...rest,localCommit:prepared}),row.job,owner,row.edit);
+}
 
 export function collectIdle(db, config, owner, check, scope) {
   idleSchema(db);
@@ -308,6 +383,10 @@ export function collectIdle(db, config, owner, check, scope) {
         const counts=reviewed && edit.addedTests;
         const proof=Number.isSafeInteger(counts?.before) && Number.isSafeInteger(counts.after) && counts.after>counts.before
           ? 'Тесты '+counts.before+' → '+counts.after+'. ' : '';
+        if (proof && edit.prepared) {
+          try { saveTest(db,config,owner,row,args,edit,check,scope); }
+          catch { /* No implicit retry or claim about an unconfirmed ref. */ }
+        }
         const skip=row.state==='completed' && args.mode==='analysis' && row.result?.trim()==='SKIP';
         const kind=skip?'SKIP':reviewed?'REVIEW':row.state==='completed' && args.mode==='develop'?'NO_CHANGE':'BLOCKED';
         const detail={SKIP:'Нет полезных предложений.',REVIEW:proof+(summary || 'Подготовлено локальное изменение.'),NO_CHANGE:'Изменений не потребовалось.',BLOCKED:'Нет проверенного результата.'}[kind];
@@ -340,8 +419,9 @@ export async function notifyIdleResults(db,config,owner,ids,check,scope,channel,
   if (!['telegram','vk'].includes(channel) || typeof deliver!=='function') return;
   idleSchema(db);
   for (const id of ids) {
-    const row=db.prepare(`SELECT h.*,w.reason,w.args,w.scope,j.ref FROM idle_history h
-      JOIN local_work w ON w.id=h.id LEFT JOIN jobs j ON j.id=w.job AND j.owner=w.owner WHERE h.id=? AND h.owner=? AND w.owner=? AND w.delivery='recorded' AND h.announced=0`).get(id,owner,owner);
+    const row=db.prepare(`SELECT h.*,w.reason,w.args,w.scope,j.ref,
+      CASE WHEN j.state='review' AND json_valid(j.edit) THEN json_extract(j.edit,'$.localCommit') END AS localCommit FROM idle_history h
+      JOIN local_work w ON w.id=h.id LEFT JOIN jobs j ON j.id=w.job AND j.owner=w.owner WHERE h.id=? AND h.owner=? AND w.owner=? AND w.delivery='recorded' AND h.announced=0 AND (h.kind!='REVIEW' OR j.state='review')`).get(id,owner,owner);
     if (!row || row.kind==='SKIP') continue;
     try {
       const args=JSON.parse(row.args);
@@ -357,7 +437,8 @@ export async function notifyIdleResults(db,config,owner,ids,check,scope,channel,
     } catch { continue; }
     if (!db.prepare("UPDATE idle_history SET announced=-1 WHERE id=? AND owner=? AND announced=0 AND EXISTS (SELECT 1 FROM local_work w WHERE w.id=idle_history.id AND w.owner=? AND w.delivery='recorded')").run(id,owner,owner).changes) continue;
     try {
-      const receipt=await deliver(formatLocal([row],{summary:false,telegram:channel==='telegram'}));
+      const actions=row.kind==='REVIEW' && row.ref ? reviewActions(row.ref) : undefined;
+      const receipt=await deliver(formatLocal([row],{summary:false,telegram:channel==='telegram'}),actions);
       if ((typeof receipt==='string' && receipt.trim()) || (typeof receipt==='number' && receipt>0))
         db.prepare('UPDATE idle_history SET announced=1 WHERE id=? AND owner=? AND announced=-1').run(id,owner);
     } catch { /* A lost receipt must not cause another send. */ }
@@ -400,6 +481,8 @@ function localSafe(value,max=300) {
 export function formatLocal(items,{title,telegram=true,summary=true}={}) {
   const safe=(Array.isArray(items)?items:[]).slice(0,16).map(item=>({
     kind:Object.hasOwn(localLabels,item?.kind)?item.kind:'BLOCKED',
+    jobState:item?.jobState,
+    localCommit:typeof item?.localCommit==='string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(item.localCommit) ? item.localCommit.slice(0,10) : null,
     ref:typeof item?.ref==='string' && /^[a-f0-9]{10}$/.test(item.ref)?item.ref:null,
     project:localSafe(item?.project,40),text:localSafe(item?.text,440),reason:localSafe(item?.reason,440)
   }));
@@ -417,9 +500,13 @@ export function formatLocal(items,{title,telegram=true,summary=true}={}) {
       BLOCKED:'Итог пока не подтверждён.'
     }[focus.kind] || '';
     if (focus.kind==='REVIEW') {
+      const decided=focus.jobState==='merged'?'Применено локально':focus.jobState==='discarded'?'Отклонено':
+        focus.jobState && focus.jobState!=='review'?'Состояние изменилось':'';
+      if (decided) return [(focus.jobState==='merged'?'✅ ':'📋 ')+bold(name(focus)+' · '+decided),next].filter(Boolean).join('\n');
       const header='✅ '+bold(name(focus)+' · Проверено локально');
       const counts=/^Тесты (\d+ → \d+)\. /.exec(detail(focus));
-      const proof=counts ? 'Тесты '+counts[1]+' · Ревью пройдено. Ветка не изменена.' : 'Тесты и ревью пройдены. Ветка не изменена.';
+      const proof=(counts ? 'Тесты '+counts[1]+' · Ревью пройдено.' : 'Тесты и ревью пройдены.')+
+        (focus.localCommit?'\nКоммит '+focus.localCommit+' · Ветка не изменена.':' Ветка не изменена.');
       return [header,shorten(detail(focus).slice(counts?.[0].length??0),280-header.length-proof.length-next.length-3),proof,next].filter(Boolean).join('\n');
     }
     const budget=180-prefix.length-next.length-2;
@@ -463,8 +550,10 @@ export function formatLocal(items,{title,telegram=true,summary=true}={}) {
 }
 // Background summaries use the existing sending/sent/uncertain receipt protocol.
 export function digest(db,owner,withReport,allow=()=>true) {
-  const rows=db.prepare(`SELECT h.*,w.reason,j.ref FROM idle_history h JOIN local_work w ON w.id=h.id
-    LEFT JOIN jobs j ON j.id=w.job AND j.owner=w.owner WHERE h.owner=? AND w.owner=h.owner AND w.delivery='recorded' AND h.kind!='SKIP' AND h.announced=0
+  const rows=db.prepare(`SELECT h.*,w.reason,j.ref,
+    CASE WHEN j.state='review' AND json_valid(j.edit) THEN json_extract(j.edit,'$.localCommit') END AS localCommit
+    FROM idle_history h JOIN local_work w ON w.id=h.id
+    LEFT JOIN jobs j ON j.id=w.job AND j.owner=w.owner WHERE h.owner=? AND w.owner=h.owner AND w.delivery='recorded' AND h.kind!='SKIP' AND h.announced=0 AND (h.kind!='REVIEW' OR j.state='review')
     ORDER BY h.at DESC,h.id LIMIT 40`).all(owner).reverse().filter(row=>allow(row.project)).slice(0,4);
   if (!rows.length || (!withReport && Date.now()-rows[0].at<6*3600000)) return null;
   return {text:formatLocal(rows),items:rows,ids:rows.map(r=>r.id)};

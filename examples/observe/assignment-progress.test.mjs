@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { beginProgress, discoverProgress, trackLaunch, linkLaunch, linkLocalPlan, endProgress, detachRuns, checklist } from './assignment.mjs';
-import { request, decide, approved, revokeAll, revokeOwner, finishGoal, registerConsent } from './assignment.mjs';
+import { request, decide, approved, revokeAll, revokeOwner, finishGoal, registerConsent, amendGoal, initialMode, quickTopic } from './assignment.mjs';
 
 test('local plans survive restart, remain owner scoped and gate finish', () => {
   const dir=mkdtempSync('/tmp/atlas-local-progress-'), path=join(dir,'db');
@@ -352,8 +352,7 @@ test('verify requires inspection and failure requires independent resolution',()
   db.close();
 });
 
-test('owner intent distinguishes research, execution and a question that precedes a real assignment',async()=>{
-  const {initialMode,quickTopic}=await import('./assignment.mjs');
+test('owner intent distinguishes research, execution and a question that precedes a real assignment',()=>{
   for(const text of [
     'Посмотри проекты Atlas и RMJ. Помоги провести анализ и критическую оценку автономности.',
     'Посмотри два проекта в WSL, нужна критическая оценка того, как работает бот',
@@ -373,8 +372,7 @@ test('owner intent distinguishes research, execution and a question that precede
     assert.equal(initialMode(text),'quick',text);
 });
 
-test('a direct comparison of sources remains an assignment with an embedded question',async()=>{
-  const {initialMode,quickTopic}=await import('./assignment.mjs');
+test('a direct comparison of sources remains an assignment with an embedded question',()=>{
   for(const text of [
     'Сравни две выгрузки first.csv и second.csv из проекта demo. Сколько в каждой суммарно по value, на сколько изменилась сумма и какой id появился? Только посмотри, файлы не изменяй. Верни короткий отчёт.',
     'Сравни две выгрузки. Что изменилось?',
@@ -408,8 +406,7 @@ test('a direct comparison of sources remains an assignment with an embedded ques
     'Скажи, что означает фраза "Сравни две выгрузки и верни отчёт"'
   ]) assert.notEqual(initialMode(text),'persistent',text);
 });
-test('routing depends on work and deliverables, not a particular repo or artifact type',async()=>{
-  const {initialMode}=await import('./assignment.mjs');
+test('routing depends on work and deliverables, not a particular repo or artifact type',()=>{
   for(const text of [
     'Сопоставь тарифы всех поставщиков. Чем они отличаются?',
     'Сверь прогноз с фактом по кварталам.',
@@ -483,4 +480,74 @@ test('a stale checklist ref cannot read or update this run or implicitly start a
   assert.equal(discoverProgress(db,'me').length,2);
   assert.equal(checklist(db,'me','key',{ref:id}).items[0].outcome,'pending');
   assert.equal(checklist(db,'me','key',{ref:id,...update}).items[0].outcome,'done');
+});
+
+test('multi-source research and explicit work retain their full intent',()=>{
+  for (const text of [
+    'Исследуй три источника и сопоставь выводы.',
+    'Давай проведём полный аудит перед обновлением.',
+    'Найди причину падения сборки по логам.',
+    'Разбери журналы и предложи решение.',
+    'Проследи за прогоном тестов, при ошибке сними диагностику.',
+    'Проверь три таблицы и пересчитай сумму.',
+    'Проверь очередь, при сбое перезапусти её и убедись, что задания идут.',
+    'Начинай работы и исследования, устанавливай новую версию и проверяй её.',
+    'Поставь очередь на паузу, а затем сравни отчёты до и после.',
+    'Изучи несколько источников и подведи итоги.',
+    'Найди причины сбоя по журналам и предложи исправление.',
+    'Помоги разобраться, почему сбоит обработка, и сравни два варианта.',
+    'Не обновляй проект, но исследуй несколько источников.',
+    'Не начинай обновление, но исследуй несколько источников.',
+    'Не публикуй, сравни два отчёта и покажи разницу.',
+    'Не изменяй файлы, а изучи несколько источников и составь отчёт.',
+    'Не выполняй тесты, но изучи три источника и верни выводы.'
+  ]) { assert.equal(initialMode(text),'persistent',text); assert.equal(quickTopic(text),undefined,text); }
+});
+
+test('discussion, scoped negation, status and simple controls stay distinct',()=>{
+  for (const text of [
+    'Можешь объяснить, как исследовать несколько источников?',
+    'Не исследуй несколько источников, покажи статус.',
+    'Не сравнивай отчёты и не публикуй результат.',
+    'Исследуй источники, но пока ничего не делай.',
+    'Исследуй источники, но пока не начинай.',
+    'Вчера я исследовал три источника.',
+    'Что значит «исследуй несколько источников»?'
+  ]) assert.notEqual(initialMode(text),'persistent',text);
+  for (const text of ['А статус?', 'Как идёт работа?', 'Есть прогресс?', 'Что с поручением?','Ты ещё работаешь?'])
+    assert.equal(quickTopic(text),'progress',text);
+  for (const text of ['Что с поручением? Перезапусти службу.', 'Есть прогресс? Исправь сбой.', 'На каком этапе сборка сервера?'])
+    assert.equal(quickTopic(text),undefined,text);
+  assert.equal(initialMode('Как перезапустить службу и убедиться, что работает?'),'chat');
+  assert.equal(initialMode('У тебя сейчас есть активные задачи?'),'quick');
+  for (const text of ['Включи оповещения в VK','Отключи уведомления в Telegram','Поставь инициативы на паузу',
+    'Пожалуйста, возобнови автономность.','Перезапусти gateway','Поставь на паузу очередь','Перезапусти службу gateway','Останови сервис gateway',
+    'Перезапусти службу gateway и проверь её статус','Поставь на паузу очередь, потом покажи статус'])
+    assert.equal(initialMode(text),'action',text);
+  assert.equal(initialMode('Посмотри статус сервиса'),'quick');
+});
+
+test('owner corrections update the same active goal and invalidate the old review',()=>{
+  const db=new DatabaseSync(':memory:');
+  try {
+    db.exec('CREATE TABLE jobs(id TEXT PRIMARY KEY, ref TEXT, project TEXT, owner TEXT, state TEXT)');
+    const id=beginProgress(db,'owner','key','Изучи документы',undefined,true,{criteria:['Проверка']});
+    checklist(db,'owner','key',{item:1,outcome:'done',evidence:'Проверен документ A'});
+    const review=finishGoal(db,'owner','key');
+    checklist(db,'owner','key',{item:review.item.item,outcome:'done',evidence:'Сверены запрошенные данные'});
+    const goal=()=>db.prepare('SELECT goal FROM assignment_progress WHERE id=?').get(id).goal;
+    for (const message of ['А статус?', 'Спасибо!', 'Как идёт работа?', 'Нет, версия уже известна?']) {
+      assert.equal(amendGoal(db,'owner','key',message),undefined,message);
+      assert.equal(checklist(db,'owner','key').items.at(-1).outcome,'done');
+    }
+    assert.equal(amendGoal(db,'other','key','Нет, используй ветку beta?'),undefined);
+    assert.equal(amendGoal(db,'owner','other-key','Нет, используй ветку beta?'),undefined);
+    const correction='Нет, сравни ещё с документом B?';
+    assert.equal(amendGoal(db,'owner','key',correction),true);
+    assert.match(goal(),/документом B/);
+    assert.equal(checklist(db,'owner','key').items.at(-1).outcome,'pending');
+    assert.equal(amendGoal(db,'owner','key',correction),undefined);
+    assert.equal(amendGoal(db,'owner','key','Нет, используй ветку beta?'),true);
+    assert.equal(db.prepare('SELECT count(*) n FROM assignment_progress').get().n,1);
+  } finally { db.close(); }
 });

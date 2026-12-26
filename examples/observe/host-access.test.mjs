@@ -139,3 +139,25 @@ test('short clock rollback waits only for the existing grant and never changes i
   await assert.rejects(waiting);
   assert.equal(hostStatus(db,'owner').mode,'off');
 });
+test('a short clock rollback cannot start a temporary pilot early or extend it',{skip},async t=>{
+  const {grantClockWait}=await import('./host-access.mjs');
+  const db=fixture(t), issued=Date.now();
+  let now=issued;
+  t.mock.method(Date,'now',()=>now);
+  for (const change of ['', 'expires=expires+1','deadline=deadline+1',"token='other'","boot='old'"]) {
+    grantPilot(db,'owner',1);
+    const before=db.prepare('SELECT * FROM host_pilot').get();
+    now=issued-8;
+    const pending=grantClockWait(db,'owner');
+    assert.ok(pending);
+    assert.equal(hostStatus(db,'owner').mode,'off');
+    if (change) db.exec('UPDATE host_pilot SET '+change);
+    now=issued;
+    if (change) await assert.rejects(pending,/changed/);
+    else {
+      await pending;
+      assert.deepEqual(db.prepare('SELECT * FROM host_pilot').get(),before);
+      assert.equal(hostStatus(db,'owner').mode,'pilot');
+    }
+  }
+});
