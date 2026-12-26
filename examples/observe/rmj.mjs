@@ -38,6 +38,24 @@ export async function allows(config, action, ms = Date.now(), clock) {
     (!b.workHours || inside(b.workHours));
 }
 
+// Schedule ownership stays with RMJ. Reading the personal board never wakes its timer.
+export async function workPolicy(config) {
+  const [work,notice,plan,routine]=await Promise.all(['initiative','notice','plan','routine'].map(a=>allows(config,a)));
+  return {work,notice,plan,routine};
+}
+
+export async function routineStatus(config) {
+  const project=config.tasksProject;
+  if (!valid(project) || !Object.hasOwn(config.projects,project)) return null;
+  try {
+    const dir=join(config.workspace,'projects',project,'board');
+    if (!isAbsolute(dir) || realpathSync(dir)!==dir) return null;
+    const {taskPage}=await import(pathToFileURL(join(homedir(),'.local/share/road-map-journal/roadctl/task-list.mjs')));
+    const {routinesEnabled,total,rows}=taskPage(dir,true,1);
+    return {project,routinesEnabled,total,firstPage:rows.map(({id,enabled,held,once,calendar,every,hours})=>({id,enabled,held,once,calendar,every,hours}))};
+  } catch { return null; }
+}
+
 export function checkService(config, service) {
   if (service?.workspace !== config.workspace || !Array.isArray(service.projects) || !service.projects.length ||
       service.projects.some(name => !valid(name) || !Object.hasOwn(config.projects, name))) throw Error('Check RMJ service scope');
@@ -63,8 +81,35 @@ async function invoke(config, project, args) {
     args = [...args, '--board', board];
   }
   const env = launchEnv(config);
-  const { stdout } = await promisify(execFile)(join(home, '.local/bin/roadctl'), args, { cwd: root, env });
+  const { stdout } = await promisify(execFile)(join(home, '.local/bin/roadctl'), args, { cwd: root, env, ...(['project','launch'].includes(args[0]) ? {timeout:5000} : {}) });
   return stdout;
+}
+
+// Take only the portfolio's current START. A ready card, by itself, is not permission.
+export async function initiativeCard(config, run=invoke) {
+  const agent=config.executors?.codex;
+  if (typeof agent!=='string' || !/^[\w.-]+@[\w.-]+$/.test(agent)) return null;
+  try {
+    const seed=Object.keys(config.projects).find(p=>valid(p) && existsSync(join(config.workspace,'projects',p,'board','config.json')));
+    if (!seed && run===invoke) return null;
+    const read=async p=>JSON.parse(await run(config,p,['project','snapshot','--consumer','atlas','--agent',agent,'--json']));
+    let snap=await read(seed);
+    const {project,card}=snap.selection;
+    if (!valid(project) || !valid(card) || !Object.hasOwn(config.projects,project)) return null;
+    if (snap.project!==project) snap=await read(project);
+    if (snap.project!==project || snap.selection.project!==project || snap.selection.card!==card ||
+        !snap.selection.projects.some(p=>p.project===project && p.card===card && p.eligible===true && p.agent===agent && p.class!=='paused')) return null;
+    const item=snap.next.find(row=>row.id===card && row.status==='ready' && !row.blocked && !row.claim);
+    if (!item || typeof item.title!=='string' || !item.title.trim() || item.title.length>200 || /[\p{C}]/u.test(item.title)) return null;
+    const profile=config.projects[project].rmjProfile;
+    if (profile!==undefined) {
+      if (!valid(profile)) return null;
+      // launch prints a bounded description. Only the existing supervisor can run managed work.
+      const desc=JSON.parse(await run(config,project,['launch','--card',card,'--profile',profile,'--json']));
+      if (desc.project!==project || desc.id!==card || desc.agent!==agent || desc.profile!==profile || desc.kind!=='card') return null;
+    }
+    return {project,id:card,title:item.title,agent};
+  } catch { return null; }
 }
 
 const sources = ['native', 'timer', 'hermes'];
@@ -73,7 +118,7 @@ export async function wake(config, source, signal, run = invoke) {
   if (config.initiative !== undefined) {
     if (!sources.includes(config.initiative) || Object.values(config.projects).some(p => p.wake !== undefined))
       throw Error('Choose a single service wake source or per-project routine checks');
-    if (config.initiative !== source || !await allows(config, 'initiative') || signal?.aborted) return;
+    if (config.initiative !== source || !(await workPolicy(config)).work || signal?.aborted) return;
     try { await run(config, null, ['serve', '--once', '--json']); }
     catch (error) {
       // Busy and paused are normal outcomes. Never forward process output into gateway logs.
@@ -85,7 +130,7 @@ export async function wake(config, source, signal, run = invoke) {
   for (const [name, settings] of Object.entries(config.projects)) {
     if (signal?.aborted) break;
     if (settings.wake !== source) continue;
-    if (!await allows(config, 'routine') || signal?.aborted) break;
+    if (!(await workPolicy(config)).routine || signal?.aborted) break;
     if (!valid(config.machine)) throw Error('Missing RMJ environment');
     try { await run(config, name, ['routine', 'run-due', '--env', config.machine]); }
     catch { failed.push(name); }

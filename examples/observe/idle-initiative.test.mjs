@@ -1,3 +1,5 @@
+import { beginProgress } from './assignment.mjs';
+import { initiativeCard, workPolicy } from './rmj.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -404,4 +406,126 @@ test('partially claimed digest rolls back before delivery',async t=>{
   await run();await run();
   assert.equal(calls,1);
   assert.ok(f.rows().every(r=>r.delivery==='sent'));
+});
+
+test('three days of rolling forecasts, owner preferences and rotation outside Atlas',async t=>{
+  const f=fixture(t), {config,control,db}=f;
+  const root=config.projects.atlas;
+  config.projects={alpha:root,beta:root,denied:root,privateRepo:root};
+  config.excludedProjects=['privateRepo'];
+  config.reviewedProjects=new Set(['alpha','beta','privateRepo']);
+  assert.throws(()=>control({action:'localPreference',task:'focus',project:'missing'}));
+  await f.tick();
+  f.advance();
+  const start=Date.now(), hour=3600000;
+  for(let day=0;day<3;day++){
+    const expected=[0,3,6].map(h=>start+(day*24+h)*hour);
+    const info=control({action:'localStatus'}).initiative;
+    assert.deepEqual(info.windows,expected);
+    for(let i=0;i<48;i++){
+      await f.tick();
+      for(const row of f.rows().filter(row=>row.phase==='ready')) {
+        const {project}=JSON.parse(row.args);
+        const id='job-'+project;
+        db.prepare("INSERT INTO jobs(id,owner,project,state,result,updated) VALUES(?,'owner',?,'completed','SKIP',?)").run(id,project,Date.now());
+        db.prepare("UPDATE local_work SET phase='bound',job=? WHERE id=?").run(id,row.id);
+        await f.tick();
+      }
+      f.advance();
+    }
+    assert.deepEqual(db.prepare('SELECT at FROM idle_attempts ORDER BY at').all().map(row=>row.at),expected);
+  }
+  assert.deepEqual(f.rows().map(r=>JSON.parse(r.args).project),['alpha','beta']);
+  assert.equal(f.probes(),0);
+});
+
+test('environment alone offers one private diagnostic, without launch or repeated delivery',async t=>{
+  const f=fixture(t), notices=[];
+  f.config.projects={};
+  f.config.reviewedProjects.clear();
+  const tick=()=>localTick(f.db,f.config,'owner',()=>{},async text=>{notices.push(text);return 'receipt'},
+    {allowWork:true,memory:2**31,channel:'telegram',runtime:{mcp:{servers:{hidden:{command:'/missing-private-binary'}}}}});
+  await tick(); f.advance(); await tick();
+  for(let i=0;i<16;i++){f.advance();await tick();}
+  assert.equal(notices.length,1);
+  assert.match(notices[0],/Окружение/);
+  assert.doesNotMatch(notices[0],/hidden|binary/);
+  assert.equal(f.rows().length,1);
+  assert.equal(f.rows()[0].phase,'done');
+  assert.equal(f.db.prepare('SELECT count(*) n FROM jobs').get().n,0);
+  assert.equal(digest(f.db,'owner',true),null);
+});
+
+test('RMJ selection precedes rotation, rechecks permission before dispatch and does not override focus',async t=>{
+  const f=fixture(t);
+  f.config.projects.beta=f.config.projects.atlas;
+  f.config.reviewedProjects.add('beta');
+  let selected={project:'beta',id:'P3',title:'Проверить API'}, launches=0;
+  const tick=()=>localTick(f.db,f.config,'owner',()=>{},null,{allowWork:true,memory:2**31,
+    selectCard:async()=>selected,probe:async()=>{launches++;return {ready:false}}});
+  await tick(); f.advance(); await tick();
+  assert.equal(JSON.parse(f.rows()[0].args).card,'P3');
+  selected=null;
+  await tick();
+  assert.equal(launches,0);
+  assert.equal(f.rows()[0].phase,'done');
+  f.control({action:'localPreference',task:'focus',project:'atlas'});
+  selected={project:'beta',id:'P4',title:'Новая задача'};
+  for(let i=0;i<6;i++) f.advance();
+  await tick();
+  assert.equal(JSON.parse(f.rows().at(-1).args).project,'atlas');
+});
+
+test('managed RMJ selection checks actual START and launch description, never executes argv',async t=>{
+  const f=fixture(t);
+  const c=f.config,agent='worker@test';
+  c.executors={codex:agent};
+  c.projects={demo:{root:c.workspace,rmjProfile:'worker'}};
+  c.reviewedProjects.clear();
+  const row={project:'demo',card:'A1',eligible:true,agent};
+  const item={id:'A1',status:'ready',title:'Review a proposal'};
+  const calls=[];
+  const run=async(_,project,args)=>{
+    calls.push(args[0]);
+    return JSON.stringify(args[0]==='project'?{project:'demo',selection:{project:'demo',card:'A1',projects:[row]},next:[item]}:
+      {kind:'card',id:'A1',profile:'worker',agent,project,argv:['DO-NOT-RUN']});
+  };
+  const selectCard=()=>initiativeCard(c,run);
+  for(const key of ['blocked','claim']) {
+    item[key]='pending';
+    assert.equal(await selectCard(),null);
+    delete item[key];
+  }
+  row.eligible=false;
+  assert.equal(await selectCard(),null);
+  row.eligible=true;
+  const tick=()=>localTick(f.db,c,'owner',()=>{},null,{allowWork:true,memory:2**31,selectCard});
+  await tick();f.advance();await tick();
+  assert.deepEqual(calls,['project','project','project','project','launch']);
+  assert.equal(f.rows()[0].phase,'done');
+  assert.match(f.control({action:'localStatus'}).initiative.history[0].text,/A1/);
+  assert.doesNotMatch(JSON.stringify(f.rows()),/DO-NOT-RUN/);
+});
+
+test('same policy separates authorized duties, direct plans and initiative',async()=>{
+  const behavior={version:1,role:'employee',level:'authorized'};
+  assert.deepEqual(await workPolicy({behavior}),{work:false,notice:true,plan:true,routine:true});
+  behavior.role='coordinator';
+  assert.deepEqual(await workPolicy({behavior}),{work:true,notice:true,plan:true,routine:false});
+  behavior.level='manual';
+  assert.deepEqual(await workPolicy({behavior}),{work:false,notice:false,plan:false,routine:false});
+});
+
+test('an attached goal waiting without a running worker blocks idle discovery without spending an attempt',async t=>{
+  const f=fixture(t);
+  await f.tick();
+  f.advance();
+  const id=beginProgress(f.db,'owner','bound','manual work',undefined,true);
+  f.db.prepare("UPDATE assignment_runs SET state='waiting' WHERE assignment=?").run(id);
+  await f.tick();
+  assert.equal(f.rows().length,0);
+  assert.equal(f.control({action:'localStatus'}).initiative.attempts24h,0);
+  f.db.prepare("UPDATE assignment_progress SET binding=NULL WHERE id=?").run(id);
+  await f.tick();
+  assert.equal(f.rows().length,1);
 });

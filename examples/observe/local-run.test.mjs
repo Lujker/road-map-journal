@@ -731,6 +731,30 @@ test('a late receipt reconciles only the matching answer after recovery without 
   assert.equal(deliveries,1);
 });
 
+test('persistent goal survives reopening the database without repeating a lost delivery',async t=>{
+  const root=mkdtempSync(join(tmpdir(),'atlas-restart-'));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const dir=join(root,'state'), key=JSON.stringify(['owner','s','r']);
+  let db=openJobs(dir);
+  const id=beginProgress(db,'owner',key,'Check size',undefined,true);
+  checklist(db,'owner',key,{criteria:['read'],item:1,outcome:'done',evidence:'read 42 bytes'});
+  db.exec("UPDATE assignment_runs SET gateway='previous'");
+  db.close();
+  db=openJobs(dir);
+  let deliveries=0, checks=0;
+  const tick=()=>resumeGoals(db,'owner',()=>{},async()=>{deliveries++;throw Error('response lost')},
+    new AbortController().signal,{budget:async()=>({ready:true}),ask:async()=>{checks++;return {state:'completed',text:JSON.stringify({approve:true,reason:'read 42 bytes'})}}});
+  assert.equal(discoverProgress(db,'owner',id).length,1);
+  await tick();
+  db.close();
+  db=openJobs(dir);
+  await tick();
+  assert.equal(checks,1);
+  assert.equal(deliveries,1);
+  assert.equal(recoveryStatus(db,'owner')[0].deliveryStatus,'uncertain');
+  db.close();
+});
+
 test('a stale Host slot with no exit receipt cannot certify a command or silently hang',async t=>{
   const {db,messages}=fixture(t), key=JSON.stringify(['owner','s','lost']);
   const id=beginProgress(db,'owner',key,'one task',undefined,true);

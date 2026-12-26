@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, accessSync, constants } from 'node:fs';
+import { existsSync, readFileSync, accessSync, statfsSync, constants } from 'node:fs';
 
 // Configuration is a prerequisite. Per-agent, channel and runtime policies can still deny access.
 export function adapterStatus(cfg = {}) {
@@ -56,4 +56,25 @@ export async function adapterDoctor(cfg,signal) {
   status.sandbox=!!await probe('/usr/bin/bwrap',['--unshare-all','--die-with-parent','--ro-bind','/usr','/usr',
     '--symlink','usr/lib','/lib','--symlink','usr/lib64','/lib64','--','/usr/bin/true']);
   return status;
+}
+
+// Read-only, bounded probes; unavailable evidence is omitted.
+export function environmentFindings(db, config = {}, owner) {
+  const findings = [];
+  try {
+    const disk = statfsSync('/');
+    if (disk.blocks > 0 && disk.bavail / disk.blocks < 0.1)
+      findings.push({key:'disk-low', text:'На системном диске свободно менее 10%. Стоит проверить, что занимает место, до очистки.'});
+  } catch {}
+  let missing = false;
+  for (const server of Object.values(config.mcp?.servers ?? {}).slice(0, 32)) {
+    if (!server || server.enabled === false || typeof server.command !== 'string' || !server.command.startsWith('/')) continue;
+    try { accessSync(server.command, constants.X_OK); } catch (e) { if (e.code === 'ENOENT' || e.code === 'EACCES') missing = true; }
+  }
+  if (missing) findings.push({key:'local-tool-unavailable', text:'Настроенный локальный инструмент недоступен для запуска. Стоит проверить его установку и настройки.'});
+  try {
+    const row = db.prepare('SELECT COUNT(*) AS n FROM launch_failures WHERE owner=? AND at>=?').get(owner, Date.now()-86400000);
+    if (row.n >= 2) findings.push({key:'launch-failures', text:'За последние сутки повторялись отказы запуска. Стоит сверить журнал исполнителей.'});
+  } catch {}
+  return findings;
 }

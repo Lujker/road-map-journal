@@ -33,12 +33,17 @@ async function snapshot(config, project) {
   return { paused, items, candidates };
 }
 
-export async function eligibleIds(config, project) {
-  const { paused, candidates } = await snapshot(config, project);
-  return paused ? [] : candidates.map(item => item.id);
+function matchesCard(item,card) {
+  return item.cards[0]===card.id && item.executor===card.agent &&
+    /\bscope=([^\s,]+)/.exec(item.cards_current[0]?.approval)?.[1].split('+').includes('auto');
 }
 
-export async function queueControl(config, action, project, guard, { assignmentId } = {}) {
+export async function eligibleIds(config, project, card) {
+  const { paused, candidates } = await snapshot(config, project);
+  return paused ? [] : candidates.filter(item=>!card || matchesCard(item,card)).map(item => item.id);
+}
+
+export async function queueControl(config, action, project, guard, { assignmentId, card } = {}) {
   guard();
   if (action === 'pause' || action === 'resume') {
     // Native, authenticated owner command only. Never remove a caller's unattended markers.
@@ -65,7 +70,7 @@ export async function queueControl(config, action, project, guard, { assignmentI
       ...candidates.slice(0, 10).map(item => item.cards[0] + ' · ' + item.id)].join('\n');
   }
   if (paused) return 'RMJ на паузе. Запуска не было.';
-  const selected = assignmentId === undefined ? candidates : candidates.filter(item => item.id === assignmentId);
+  const selected = assignmentId === undefined ? candidates : candidates.filter(item => item.id === assignmentId && (!card || matchesCard(item,card)));
   if (!selected.length) return 'Нет подходящего принятого поручения RMJ с разрешением на автозапуск или действующим L4. Запуска не было.';
   if (selected.length > 1) return 'Несколько поручений RMJ. Уточни назначение. Запуска не было.';
   const wait = selected[0].cards_current[0].l4_wait_ms;

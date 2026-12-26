@@ -1,7 +1,7 @@
 import { unit } from './units.mjs';
 import { localTick, plans } from './local-run.mjs';
 import { send, deliveryId } from './notify.mjs';
-import { allows } from './rmj.mjs';
+import { initiativeCard, workPolicy } from './rmj.mjs';
 import { unresolved, jobFacts, revokeAll, gateway, discoverProgress, checklist, finishGoal, ownerQuestion, substantive, pendingDelivery } from './assignment.mjs';
 import { sourceProject } from './projects.mjs';
 import { active, globalAccess, restricted, useTrusted } from './host-access.mjs';
@@ -59,6 +59,30 @@ export async function advance(db, config, owner, guard, run=queueControl) {
   if (!db.prepare(`UPDATE atlas_batches SET state='starting' WHERE project=? AND owner=?
       AND state='ready' AND expires=? AND ids=? AND NOT EXISTS(SELECT 1 FROM atlas_batches WHERE state='starting')`)
       .run(project,owner,expires,batch.ids).changes) return;
+  return dispatchBatch(db,config,owner,guard,run,batch);
+}
+
+// A spontaneous launch never leaves a ready batch that could outlive the local lease.
+export async function runCard(db,config,owner,card,guard,run=queueControl,select=initiativeCard) {
+  const {project}=card;
+  if (config.initiative || !config.fullAccess || !config.projects[project]?.rmjProfile) return;
+  guard(project);
+  const current=await select(config);
+  if (!current || current.project!==project || current.id!==card.id || current.agent!==card.agent || current.title!==card.title ||
+      !/^a-[0-9a-f]{32}$/.test(card.assignmentId)) return;
+  const ids=[card.assignmentId];
+  guard(project);
+  const expires=Date.now()+3600000, encoded=JSON.stringify(ids);
+  if (!db.prepare(`INSERT INTO atlas_batches(project,owner,scope,ids,state,expires)
+      SELECT ?,?,?,?,'starting',? WHERE NOT EXISTS(SELECT 1 FROM atlas_batches WHERE state IN ('starting','ready','verify'))
+      AND NOT EXISTS(SELECT 1 FROM atlas_break WHERE until_ms>?)
+      ON CONFLICT(project) DO UPDATE SET owner=excluded.owner,scope=excluded.scope,ids=excluded.ids,state='starting',expires=excluded.expires
+      WHERE state IN ('done','cancelled','expired')`).run(project,owner,'initiative',encoded,expires,Date.now()).changes) return;
+  return dispatchBatch(db,config,owner,guard,run,{project,expires,ids:encoded},card);
+}
+
+async function dispatchBatch(db,config,owner,guard,run,batch,card) {
+  const {project,expires}=batch;
   const [assignmentId,...rest] = JSON.parse(batch.ids);
   const check = () => {
     guard(project);
@@ -67,15 +91,16 @@ export async function advance(db, config, owner, guard, run=queueControl) {
   const started=Date.now();
   let wait=0, ok=false;
   try {
-    const result = await run(config,'next',project,check,{assignmentId});
+    const result = await run(config,'next',project,check,{assignmentId,card});
     if (Number.isFinite(result?.wait) && result.wait>0) wait=result.wait;
     ok = / · r-[a-f0-9]+ · получен отчёт исполнителя$/.test(result);
+    if (card) return ok ? result : wait ? 'Перерыв RMJ. Запуска не было.' : 'Проверь журнал RMJ. Результат не подтверждён.';
   } finally {
     const end=Date.now();
     const delay=wait || (ok ? Math.max(300000,Math.min(1800000,(end-started)/2)) : 3600000);
     db.prepare('INSERT OR REPLACE INTO atlas_break(id,until_ms) VALUES(1,?)').run(end+delay);
     db.prepare(`UPDATE atlas_batches SET state=?,ids=?,expires=? WHERE project=? AND state='starting' AND expires=?`)
-      .run(wait ? 'ready' : ok ? (rest.length ? 'ready':'done') : 'verify',
+      .run(wait ? (card?'expired':'ready') : ok ? (rest.length ? 'ready':'done') : 'verify',
         ok ? JSON.stringify(rest):batch.ids,end+delay+3600000,project,expires);
   }
 }
@@ -123,7 +148,8 @@ export async function maintain(load, current, signal, dir, subagent) {
       }
       await resumeQueued(db,config,owner,guard);
       await advance(db,config,owner,guard);
-      const deliver=await allows(config,'notice') ? async text=>{
+      const policy=await workPolicy(config);
+      const deliver=policy.notice ? async text=>{
         if (signal.aborted || stopped(db) || identify()!==owner || restricted(db,owner)) throw Error();
         return deliveryId(match[1],match[2],await send(match[1],match[2],text,signal));
       } : null;
@@ -132,7 +158,7 @@ export async function maintain(load, current, signal, dir, subagent) {
         await localTick(db,config,owner,p=>{
           guard(p);
           if (!globalAccess(db,owner)) throw Error();
-        },deliver,{allowWork:await allows(config,'initiative'),allowPlan:await allows(config,'plan'),channel:match[1]});
+        },deliver,{eligibleIds,runCard:(card,check)=>runCard(db,config,owner,card,check),runtime:current(),allowWork:policy.work,allowPlan:policy.plan,channel:match[1]});
       }
       if (deliver && globalAccess(db,owner)) await resumeGoals(db,owner,project=>{
         guard(project);

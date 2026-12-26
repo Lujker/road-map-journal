@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { openJobs, launch } from './jobs.mjs';
-import { advance, planBatch, stopped, revoke, setAccess, ownerConfig } from './autonomy.mjs';
+import { advance, runCard, planBatch, stopped, revoke, setAccess, ownerConfig } from './autonomy.mjs';
 
 const config={workspace:'/workspace',directLaunch:true,projects:{demo:{root:'/demo',rmjProfile:'worker'}}};
 const guard=()=>{};
@@ -103,4 +103,26 @@ test('all-project access snapshots eligible roots and respects explicit manual c
   assert.equal(setAccess(db,cfg,'owner','all','manual'),2);
   assert.ok(!ownerConfig(db,cfg,'owner').projects.a.trustedMerge);
   assert.equal(setAccess(db,cfg,'owner','all','full'),1);
+});
+
+test('one approved initiative consumes one managed assignment and never retries an unknown outcome', async t=>{
+  const db=openJobs(store(t));
+  t.after(()=>db.close());
+  const c={...config,fullAccess:true}, card={project:'demo',id:'A',agent:'worker@test',title:'Review',assignmentId:'a-'+'a'.repeat(32)};
+  let calls=0;
+  const run=async (_,act,p,check,options)=>{
+    check();
+    assert.equal(options.assignmentId,card.assignmentId);
+    calls++;
+    return 'unknown';
+  };
+  const attempt=(selected=card)=>runCard(db,c,'a',card,guard,run,async()=>selected);
+  await attempt({...card,id:'B'});
+  assert.equal(calls,0);
+  await Promise.all([attempt(),attempt()]);
+  db.exec('DELETE FROM atlas_break');
+  await attempt();
+  await advance(db,c,'a',guard,run);
+  assert.equal(calls,1);
+  assert.equal(db.prepare('SELECT state FROM atlas_batches').get().state,'verify');
 });

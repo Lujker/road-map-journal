@@ -4,10 +4,11 @@ import { localState, resumeLocal, pauseLocal, acknowledgeLocal, recordReport } f
 import { launch, preflight } from './jobs.mjs';
 import { validTest } from './checks.mjs';
 import { sensitive, validPath, gitFor, readBase } from './checkout.mjs';
+import { initiativeCard } from './rmj.mjs';
 import { unit } from './units.mjs';
 import { linkLocalPlan } from './assignment.mjs';
 
-import { idleSchema, idleStatus, preference, idleAllowed, discover, collectIdle, notifyIdleResults, digest, idleBusy, formatLocal } from './idle-initiative.mjs';
+import { idleSchema, idleStatus, preference, trusted, idleAllowed, discover, collectIdle, notifyIdleResults, digest, idleBusy, formatLocal } from './idle-initiative.mjs';
 
 export function localSchema(db) {
   idleSchema(db);
@@ -192,7 +193,7 @@ export function localControl(db,config,owner,args,key) {
     'SELECT w.phase,w.reason,w.delivery,j.ref,j.state FROM local_work w LEFT JOIN jobs j ON w.job=j.id WHERE w.owner=? ORDER BY w.rowid DESC LIMIT 20').all(owner)};
   if (args.action==='localPause') return pauseLocal(db,owner);
   if (!config.fullAccess || !config.directLaunch || db.prepare('SELECT 1 FROM atlas_stop').get()) throw Error();
-  if (args.action==='localPreference') return preference(db,owner,args);
+  if (args.action==='localPreference') return preference(db,owner,args,config);
   if (args.action==='localResume') {
     if (s.state==='active' && s.expires-Date.now()>1800000) return s;
     db.prepare("UPDATE local_work SET delivery='uncertain' WHERE owner=? AND delivery='sending' AND next<=?").run(owner,Date.now());
@@ -369,14 +370,17 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
   const final=advancePlans(db,owner);
   const rows=final?.rows ?? db.prepare(`SELECT w.*,j.state,j.result,j.edit FROM local_work w LEFT JOIN jobs j ON w.job=j.id
     WHERE w.owner=? AND phase='done' AND delivery IS NULL AND NOT EXISTS(SELECT 1 FROM local_steps WHERE work=w.id) ORDER BY w.rowid LIMIT 4`).all(owner);
-  const canStart=s.expires-Date.now()>1800000 && (options.allowPlan ?? options.allowWork)!==false &&
+  const canStart=s.expires-Date.now()>1800000 &&
     (options.memory??freemem())>=1024**3 &&
     !db.prepare("SELECT 1 FROM jobs WHERE state IN ('starting','running','queued','applying','revising')").get();
   const ready=db.prepare("SELECT 1 FROM local_work WHERE owner=? AND phase='ready' AND next<=?").get(owner,Date.now());
-  const canGroup=!final && canStart && rows.length<4 && ready &&
+  const canGroup=!final && canStart && (options.allowPlan ?? options.allowWork)!==false && rows.length<4 && ready &&
     rows.every(row=>JSON.parse(row.args).snapshot && ['review','completed'].includes(row.state));
-  let note=enabled && deliver && !ready ? digest(db,owner,false) : null;
-  if (options.channel && !rows.length && note?.items?.length===1 && note.items[0].announced!=0) note=null;
+  const note=enabled && deliver && !ready ? digest(db,owner,false,project=>{
+    if (!project) return !db.prepare('SELECT focus FROM idle_preferences WHERE owner=?').get(owner)?.focus;
+    if (!idleAllowed(db,owner,{project,mode:'analysis'}) || (!trusted(config,project) && !config.projects[project]?.rmjProfile)) return false;
+    try { check(project); return true; } catch { return false; }
+  }) : null;
   if ((rows.length || note) && !canGroup && deliver) {
     const id=randomUUID();
     if (rows.length) check(JSON.parse(rows[0].args).project);
@@ -428,15 +432,18 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
   if (!canStart) return;
   const item=db.prepare("SELECT * FROM local_work WHERE owner=? AND phase='ready' AND next<=? ORDER BY CASE WHEN delivery='idle' THEN 1 ELSE 0 END,rowid LIMIT 1").get(owner,Date.now());
   if (!item) {
-    if (enabled && !db.prepare("SELECT 1 FROM local_work WHERE owner=? AND phase!='done'").get(owner))
-      discover(db,config,owner,check,scope);
+    if (enabled && !db.prepare("SELECT 1 FROM local_work WHERE owner=? AND phase!='done'").get(owner)) {
+      const id=await discover(db,config,owner,check,scope,options);
+      if (id) await notifyIdleResults(db,config,owner,[id],check,scope,options.channel,deliver);
+    }
     return;
   }
-  const {snapshot,...args}=JSON.parse(item.args);
+  const {snapshot,card,cardTitle,...args}=JSON.parse(item.args);
   const p=args.project;
   const idle=item.delivery==='idle';
+  if (!idle && (options.allowPlan ?? options.allowWork)===false) return;
   const occupied=()=>db.prepare("SELECT 1 FROM local_work WHERE owner=? AND phase!='done' AND id<>? AND (delivery IS NOT 'idle' OR phase IN ('bound','claim'))").get(owner,item.id);
-  const allowed=()=>enabled && idleAllowed(db,owner,args) && config.reviewedProjects.has(p) && scope(config,p)===item.scope;
+  const allowed=()=>enabled && idleAllowed(db,owner,args) && trusted(config,p) && scope(config,p)===item.scope;
   if (idle && (!enabled || idleBusy(db,owner,item.id,args.mode==='analysis',Date.now()))) return;
   if (idle && !allowed()) {
     db.prepare("UPDATE local_work SET phase='done',reason='Изменились настройки или доступ.' WHERE id=? AND phase='ready' AND delivery='idle'").run(item.id);
@@ -455,6 +462,11 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
   };
   if (scope(config,p)!==item.scope || !config.reviewedProjects.has(p)) return defer('Изменились условия проекта.');
   valid();
+  if (idle && card) {
+    const selected=await (options.selectCard??initiativeCard)(config);
+    if (selected?.project!==p || selected.id!==card || selected.title!==cardTitle) return defer('RMJ больше не подтверждает выбор карточки.');
+    valid();
+  }
   let probe;
   let expectedRevision=snapshot;
   try { probe=await (options.probe??preflight)(db,config,args,valid,options.budget,snapshot,owner); }

@@ -176,6 +176,8 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       const dispatch=(content,more={})=>hooks.before_dispatch({content,isGroup:false},{...incoming,...more});
       const query='На какой ты сейчас версии? Включена ли автономность и инициативность? Когда будут  запуски и отчёты самостоятельные?';
       assert.ok((await dispatch(query)).text.includes(JSON.parse(readFileSync('openclaw.plugin.json')).version));
+      assert.match((await dispatch('Когда следующий самостоятельный запуск?')).text,/Инициатива/);
+      assert.equal(await dispatch('Когда следующий запуск? Запусти сейчас.'),undefined);
       assert.match(await mode('now'),/Atlas Control/);
       const chat={...prompt,runId:'chat'};
       assert.match(hooks.before_prompt_build({currentUserMessage:'Объясни, зачем это нужно'},chat).prependContext,/Chat/);

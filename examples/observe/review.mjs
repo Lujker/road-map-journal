@@ -45,9 +45,9 @@ if (parentPort && workerData?.atlasRead) {
   }
 }
 
-function readSnapshot(atlasRead,args) {
+export function readSnapshot(atlasRead,args,url=import.meta.url) {
   return new Promise((resolve,reject) => {
-    const worker = new Worker(new URL(import.meta.url), {workerData:{atlasRead,args}, execArgv:[]});
+    const worker = new Worker(new URL(url), {workerData:{atlasRead,args}, execArgv:[]});
     const missing = () => reject(Error('Missing Git snapshot'));
     worker.once('exit',missing);
     worker.once('message',value=>{ worker.off('exit',missing); resolve(value); });

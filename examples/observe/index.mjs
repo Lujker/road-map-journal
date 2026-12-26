@@ -1,4 +1,4 @@
-import { idleWindow } from './idle-initiative.mjs';
+import { idleStatus, formatLocal } from './idle-initiative.mjs';
 import { replyToReport, localState } from './local-lease.mjs';
 import { localControl, localSchema, plans } from './local-run.mjs';
 const localActions=['persistentPlan','localGoal','localResume','localPlan','localPreference','localPause','localAck','localStatus'];
@@ -20,7 +20,7 @@ import { readFileSync } from 'node:fs';
 import { proposalSchema, propose } from './proposal.mjs';
 import { subscriptionStatus, recoverJob, savedWork, waitForJob, command, draft, launch, preflight, getJob, models, openJobs, status } from './jobs.mjs';
 import { trustedMerge } from './trusted-merge.mjs';
-import { allows, copyHints, ownerKey, registerTasks, registerWake } from './rmj.mjs';
+import { allows, routineStatus, workPolicy, copyHints, ownerKey, registerTasks, registerWake } from './rmj.mjs';
 import { workingDiff, sensitive, findPaths } from './checkout.mjs';
 
 const {version} = JSON.parse(readFileSync(new URL('./openclaw.plugin.json',import.meta.url)));
@@ -69,9 +69,8 @@ function policy(db,config,owner,project,cfg) {
         batch:db.prepare('SELECT state,expires,ids FROM atlas_batches WHERE owner=? AND project=?').get(owner,name)})) };
 }
 
-async function availability(config) {
-  const [work,notice,plan]=await Promise.all(['initiative','notice','plan'].map(a=>allows(config,a)));
-  return {work,notice,plan};
+function forecast(i,s,enabled) {
+  return enabled && s.state==='active' ? i.windows.filter(at=>at+1800000<s.expires) : [];
 }
 
 async function fastStatus(db,owner,topic,session) {
@@ -91,18 +90,23 @@ async function fastStatus(db,owner,topic,session) {
   }
   const config=local();
   if (!config.directLaunch) return;
-  const {work,notice,plan}=await availability(config);
+  const {work,notice,plan}=await workPolicy(config);
   localSchema(db);
   const s=localState(db,owner);
-  const i=idleWindow(db,owner,Date.now()), enabled=s.state==='active';
+  const i=idleStatus(db,owner), enabled=s.state==='active';
+  const windows=forecast(i,s,work), routines=await routineStatus(config);
+  const latest=i.history.find(h=>h.kind!=='SKIP');
   const date=ms=>new Date(ms).toLocaleString('ru-RU',{timeZone:'Europe/Moscow',day:'numeric',month:'long',hour:'2-digit',minute:'2-digit'});
   return ['Atlas Control '+version+(controller.revision?' · '+controller.revision.slice(0,7):''),
     'Автономность '+(enabled?'активна до '+date(s.expires)+' МСК':s.state==='paused'?'приостановлена':'выключена'),
     'Прямые локальные планы '+(enabled && plan?'разрешены':'сейчас недоступны'),
     'Инициатива '+(enabled && work?'разрешена':'сейчас недоступна')+' · попыток за 24 часа '+i.attempts24h+'/'+i.limit24h,
-    enabled && work && (i.earliestAttempt+1800000<s.expires
-      ? 'Следующая попытка возможна с '+date(i.earliestAttempt)+' МСК при наличии задачи и свободных ресурсов.'
+    enabled && work && (windows.length
+      ? 'Ближайшие окна по лимитам (МСК) · '+windows.map(date).join(', ')+'. Нужны свободные ресурсы и подходящая задача.'
       : 'До истечения допуска нового окна запуска нет.'),
+    i.focus ? 'Фокус · '+i.focus : 'Источники · RMJ, доступные проекты, окружение и инструменты.',
+    routines && ('Личные расписания RMJ · '+routines.total+(routines.routinesEnabled?' · отдельный планировщик':' · запуски на доске выключены')),
+    latest && ('Последний результат · '+date(latest.at)+' МСК\n'+formatLocal([latest],{summary:false})),
     notice?'Уведомления при запуске и по результату. Сводка возможна через 6 часов при накоплении результатов.':'Уведомления сейчас отложены.'
   ].filter(Boolean).join('\n');
 }
@@ -475,15 +479,19 @@ export default {
                   if (!globalAccess(db,owner) || assignmentKey || !ctx.runId || !ctx.sessionKey) throw Error();
                   result=localControl(db,config,owner,args,key);
                   if (args.action==='localStatus') {
-                    const {work,notice,plan}=await availability(config);
+                    const {work,notice,plan}=await workPolicy(config);
                     guard();
                     if (!globalAccess(db,owner)) throw Error();
                     result.version=version;
                     result.revision=controller.revision;
                     result.initiative.enabled=result.state==='active' && !stopped(db) && work;
+                    result.initiative.windows=forecast(result.initiative,result,result.initiative.enabled);
+                    result.routines=await routineStatus(config);
+                    guard();
+                    if (!globalAccess(db,owner)) throw Error();
                     result.initiative.noticesAllowed=notice;
                     result.planAllowed=plan && result.state==='active' && !stopped(db);
-                    result.initiative.earliestAttemptISO=new Date(result.initiative.earliestAttempt).toISOString();
+                    result.initiative.earliestAttemptISO=result.initiative.windows.length ? new Date(result.initiative.earliestAttempt).toISOString() : null;
                     result.initiative.reports='Start and result notices when allowed. A digest needs pending results and may follow after six hours. No fixed send time.';
                   }
                 } else if (args.action==='end') {
