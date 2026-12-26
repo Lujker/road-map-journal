@@ -5,7 +5,7 @@ import { send, deliveryId } from './notify.mjs';
 import { initiativeCard, workPolicy } from './rmj.mjs';
 import { goalSchema, reportLimit, ownsRun, claimUnsent, linkedSteps, stepStatus, completionAssurance, successfulTestJob, jobFacts, revokeAll, gateway, discoverProgress, checklist, finishGoal, ownerQuestion, substantive, pendingDelivery } from './assignment.mjs';
 import { sourceProject } from './projects.mjs';
-import { active, globalAccess, pilotAction, restricted, useTrusted } from './host-access.mjs';
+import { active, globalAccess, grantClockWait, pilotAction, restricted, useTrusted } from './host-access.mjs';
 import { eligibleIds, queueControl } from './queue-control.mjs';
 import { trustedMerge } from './trusted-merge.mjs';
 import { ownerKey } from './rmj.mjs';
@@ -345,6 +345,14 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subs
     ORDER BY r.due,a.created`).all(owner,gateway,Date.now());
   for (const row of rows) {
     if ((!deliver && !row.inspection && !row.pending_tests) || (row.state==='active' && ownsRun(row.gateway))) continue;
+    // A clock correction must not consume a saved check before its grant is usable.
+    // Wait before reading the plan. The claim below still compares the original row.
+    if (allowPlan && config && row.pending_tests && row.pending_tests!=='{}') {
+      try {
+        const ready=grantClockWait(db,owner,signal);
+        if (ready) await ready;
+      } catch { continue; }
+    }
     const {assignment:id,binding:key}=row;
     const readFacts=()=>{
       if (signal.aborted || stopped(db)) return;

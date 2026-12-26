@@ -80,6 +80,16 @@ test('cache freshness includes five minutes but excludes the next millisecond', 
   ]);
 });
 
+test('cache rejects a measurement one millisecond in the future', async t => {
+  const measuredAt = at(now + 1);
+  const root = fixture(t, {
+    codex: { state: 'known', measured_at: measuredAt, windows: [{ name: 'five_hour', used_percent: 25, resets_at: null }] },
+  });
+  assert.deepEqual(await observeLimits(['codex'], { home: root, now }), [
+    { provider: 'codex', state: 'stale', source: 'cache', measuredAt, windows: [] },
+  ]);
+});
+
 test('liveCodex measures codex once through the installed module with the minimal env', async t => {
   const root = fixture(t,
     {

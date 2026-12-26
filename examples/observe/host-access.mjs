@@ -269,9 +269,11 @@ async function projectTests(check,signal,id,{settings,tests,expected}) {
   if (!Array.isArray(tests) || tests.length!==1 || !validTest(tests[0])) throw Error();
   const root=settings.root, base=readBase(root,tests,[],expected);
   const warnings=dependencyWarnings(root,base.revision,tests);
-  check();
+  const ready=check();
+  if (ready) await ready;
   return developInWorktree(root,id,base,async cwd=>{
-    check();
+    const ready=check();
+    if (ready) await ready;
     const result={revision:base.revision,warnings};
     try {
       const passedCount=await countChecks(cwd,tests,settings.testProfile==='rmj'?60000:15000,signal,settings.testProfile);
@@ -356,7 +358,13 @@ export async function pilotAction(db,owner,action,guard,signal,request) {
     .run(id,action,process.pid,startTime(process.pid),boot(),owner,token);
   if (!claimed.changes) return {ran:false,reason:'busy_or_revoked'};
   signal?.addEventListener('abort',abort,{once:true});
-  const watch=setInterval(()=>{try { check(); } catch { abort(); }},250);
+  // A read-only sandbox can wait for its original grant. Writes and shell
+  // commands keep synchronous revocation checks. Never rerun an operation.
+  const verify=action!=='hostTests'?check:()=>{
+    const ready=grantClockWait(db,owner,controller.signal);
+    return ready ? ready.then(check) : check();
+  };
+  const watch=setInterval(()=>{try { verify()?.catch(abort); } catch { abort(); }},250);
   try {
     check();
     if (action==='hostExec' && request.progressKey) {
@@ -380,8 +388,9 @@ export async function pilotAction(db,owner,action,guard,signal,request) {
     const runAction={hostExec,hostCheck:probe,hostService:gatewayState,hostSystem:systemInfo,hostTests:projectTests,hostTerminal:sessionRequest,hostPreview:sessionRequest}[action];
     const result=fileActions.includes(action)?await exchange(action,request,policy.roots,controller.signal)
       :native?await serviceAction(action,request.target,controller.signal,policy.services)
-      :await runAction(check,controller.signal,id,request,owner,token,action);
-    check();
+      :await runAction(verify,controller.signal,id,request,owner,token,action);
+    const ready=verify();
+    if (ready) { await ready; check(); }
     if (action==='hostExec' && request.receipt?.runner) {
       const row=db.prepare("SELECT project,revision FROM assignment_test_receipts WHERE id=?").get(id);
       const consistent=row && (!row.project || (row.revision && row.revision===testSnapshot(request.settings?.root)));
@@ -400,6 +409,7 @@ export async function pilotAction(db,owner,action,guard,signal,request) {
     throw Error('Pilot incomplete');
   } finally {
     clearInterval(watch);
+    if (action==='hostTests') controller.abort();
     signal?.removeEventListener('abort',abort);
     db.prepare('DELETE FROM host_operation WHERE id=?').run(id);
   }

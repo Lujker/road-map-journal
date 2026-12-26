@@ -823,10 +823,69 @@ test('after process loss the pending test runs once in isolation even without a 
   assert.equal(receipts().length,1);
   assert.equal(git('status','--porcelain','--untracked-files=no'),'');
 });
+test('recovery waits for the original grant before consuming a saved test',pinnedTest,async t=>{
+  const {wake,db,receipts}=interruptedTest(t,{fail:true});
+  const grant=()=>db.prepare('SELECT * FROM host_pilot').get();
+  const original=grant();
+  let now=original.issued-40;
+  t.mock.method(Date,'now',()=>now);
+  const a=wake(), b=wake();
+  assert.ok(JSON.parse(db.prepare('SELECT pending_tests FROM assignment_runs').get().pending_tests)[1]);
+  assert.equal(db.prepare("SELECT count(*) n FROM host_audit WHERE action='hostTests'").get().n,0);
+  now=original.issued;
+  await Promise.all([a,b]);
+  await wake();
+  assert.deepEqual(grant(),original);
+  assert.deepEqual(receipts().map(r=>r.passed),[0]);
+  assert.equal(db.prepare("SELECT count(*) n FROM host_audit WHERE action='hostTests' AND outcome='started'").get().n,1);
+});
+test('a clock correction during an isolated check preserves its one result but cannot mask revocation',pinnedTest,async t=>{
+  for (const change of ['same','replace','revoke']) {
+    const {wake,db,receipts}=interruptedTest(t,{fail:true});
+    const {issued}=db.prepare('SELECT issued FROM host_pilot').get();
+    let now=issued, correcting=false;
+    const time=t.mock.method(Date,'now',()=>{
+      if (now<issued && !correcting) {
+        correcting=true;
+        queueMicrotask(()=>{
+          if (change==='replace') db.exec("UPDATE host_pilot SET token='replacement'");
+          if (change==='revoke') db.exec('DELETE FROM host_pilot');
+          now=issued;
+        });
+      }
+      return now;
+    });
+    const running=wake();
+    assert.equal(db.prepare("SELECT count(*) n FROM host_audit WHERE action='hostTests' AND outcome='started'").get().n,1);
+    now=issued-60;
+    await running;
+    assert.ok(correcting);
+    await wake();
+    time.mock.restore();
+    assert.deepEqual(receipts().map(r=>r.passed),change==='same'?[0]:[],change);
+    assert.equal(db.prepare("SELECT count(*) n FROM host_audit WHERE action='hostTests' AND outcome='started'").get().n,1);
+  }
+});
+test('a changed grant or an excessive clock step cannot start a saved check',pinnedTest,async t=>{
+  const {wake,db,receipts}=interruptedTest(t);
+  const {issued}=db.prepare('SELECT issued FROM host_pilot').get();
+  let now=issued-2100;
+  t.mock.method(Date,'now',()=>now);
+  await wake();
+  assert.ok(JSON.parse(db.prepare('SELECT pending_tests FROM assignment_runs').get().pending_tests)[1]);
+  now=issued-50;
+  const waiting=wake();
+  db.exec("UPDATE host_pilot SET token='replacement'");
+  now=issued;
+  await waiting;
+  assert.ok(JSON.parse(db.prepare('SELECT pending_tests FROM assignment_runs').get().pending_tests)[1]);
+  assert.equal(receipts().length,0);
+  assert.equal(db.prepare("SELECT count(*) n FROM host_audit WHERE action='hostTests' AND outcome='started'").get().n,0);
+});
 test('failed automatic test is evidence of failure and is never rerun',pinnedTest,async t=>{
   const {wake,db,receipts}=interruptedTest(t,{fail:true});
   await wake();await wake();
-  assert.equal(receipts().length,1);
+  assert.equal(receipts().length,1,JSON.stringify(db.prepare('SELECT action,outcome FROM host_audit').all()));
   assert.equal(receipts()[0].passed,0);
   assert.equal(discoverProgress(db,'owner')[0].plans.length,0,'a failed required test must not turn into a source analysis');
   assert.equal(discoverProgress(db,'owner')[0].items[0].outcome,'pending');
