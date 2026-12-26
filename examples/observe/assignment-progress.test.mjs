@@ -437,3 +437,50 @@ test('routing depends on work and deliverables, not a particular repo or artifac
     'Только обсудим, как подготовить отчёт. Пока ничего не делай.'
   ]) assert.notEqual(initialMode(text),'persistent',text);
 });
+
+function progressFixture(t) {
+  const db=new DatabaseSync(':memory:');
+  db.exec('CREATE TABLE jobs(id TEXT PRIMARY KEY, ref TEXT, project TEXT, owner TEXT, state TEXT)');
+  t.after(()=>db.close());
+  return db;
+}
+
+test('the current ref is optional and never skips the review or selects a different run', t=>{
+  const db=progressFixture(t);
+  const key=JSON.stringify(['owner','s','r']), otherKey=JSON.stringify(['owner','s','other']);
+  const id=beginProgress(db,'owner',key,'goal',undefined,true,{criteria:['one']});
+  const other=beginProgress(db,'owner',otherKey,'other goal',undefined,true);
+  const foreign=beginProgress(db,'other','foreign','private',undefined,true);
+  const end=(ref,archive=false)=>finishGoal(db,'owner',key,ref,archive,'Verified answer');
+  const denied={closed:false,next:'inspect'};
+  assert.equal(end(id).item.item,1);
+  checklist(db,'owner',key,{ref:id,item:1,outcome:'done',evidence:'Verified 42 records'});
+  const review=end(id);
+  assert.equal(review.next,'continue');
+  assert.equal(review.item.item,2);
+  checklist(db,'owner',key,{item:2,outcome:'done',evidence:'Compared all 42 records to the source'});
+  for (const ref of [other,foreign,'',null,' '+id]) assert.deepEqual(end(ref),denied);
+  assert.deepEqual(end(id,true),denied);
+  assert.deepEqual(finishGoal(db,'other',key,id),denied);
+  assert.deepEqual(finishGoal(db,'owner',otherKey,id),denied);
+  assert.deepEqual(end(id),{closed:true,next:'ready'});
+  assert.equal(db.prepare("SELECT answer FROM assignment_runs WHERE assignment=?").get(id).answer,'Verified answer');
+  assert.deepEqual(end(id),denied);
+  assert.deepEqual(discoverProgress(db,'owner').map(a=>a.id),[other]);
+  assert.deepEqual(discoverProgress(db,'other').map(a=>a.id),[foreign]);
+});
+
+test('a stale checklist ref cannot read or update this run or implicitly start a new one', t=>{
+  const db=progressFixture(t);
+  const id=beginProgress(db,'me','key','goal',undefined,true,{criteria:['original']});
+  const stale=beginProgress(db,'me','other','old',undefined,true);
+  const update={item:1,outcome:'done',evidence:'checked 12 rows'};
+  for (const ref of [stale,'',null,id+' ']) {
+    assert.throws(()=>checklist(db,'me','key',{ref}));
+    assert.throws(()=>checklist(db,'me','key',{ref,...update}));
+  }
+  assert.throws(()=>checklist(db,'me','new',{ref:id,criteria:['stray']},undefined,'new goal'));
+  assert.equal(discoverProgress(db,'me').length,2);
+  assert.equal(checklist(db,'me','key',{ref:id}).items[0].outcome,'pending');
+  assert.equal(checklist(db,'me','key',{ref:id,...update}).items[0].outcome,'done');
+});

@@ -68,7 +68,10 @@ function progressText(db,owner,a,now,live=false) {
     count(*) FILTER (WHERE outcome='blocked') AS blocked
     FROM assignment_checklist WHERE assignment=? AND item IS NOT ?`).get(a.id,review?.item??null);
   const {done,total,partial,blocked}=counts;
-  if (review && !final && !busy && total===done && a.run_state==='active') stage='Сверяю итог с исходной целью';
+  if (!final && !busy && a.run_state==='active') {
+    if (review && total===done) stage='Сверяю итог с исходной целью';
+    else if (total && !done && !partial && !blocked) stage='План готов · в работе';
+  }
   if (review && result==='verified') stage='Итог готов · цель проверена';
   const details=[total && `Готово ${done}/${total}`,partial && 'Частично '+partial,blocked && 'Заблокировано '+blocked];
   // Each mark stands for one real criterion. Long lists use counts only.
@@ -129,7 +132,7 @@ export async function progressCard(db, owner, deliver, guard=() => true) {
     const exists = a.card_assignment != null;
     if (exists && (typeof a.message_id !== 'string' || !/^[1-9][0-9]*$/.test(a.message_id))) continue;
     if (a.busy && now-a.busy < 90000) continue;
-    if (!exists && (a.state!=='open' || now-a.created<30000)) continue;
+    if (!exists && (a.state!=='open' || now-a.created<15000)) continue;
     const card=progressText(db,owner,a,now);
     if (!card || (!exists && card.final)) continue;
     const text=copyHints({text:'📋 **Ход поручения**\n'+card.text},'telegram').text;

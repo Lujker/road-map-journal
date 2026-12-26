@@ -73,7 +73,7 @@ export const goalHelp = [
   'For multi-step work, development or hostExec, begin once with task (<=400 chars in the owner language, project, result and publication limits) and checklist criteria covering ALL requirements. TRUSTED needs fresh native approval per run. Stop on denial.',
   'On interruption discoverAssignments, resume the same goal via begin with ref only. Honor amendments. For read-only work on 1-4 committed files under an active FULL_ACCESS local lease, include project, files and resumeAnalysis=true in begin. Refresh via checklist after changes. Skip a separate plan for this analysis.',
   'Use checklist to add missing criteria or update item, outcome and evidence. Keep partial work pending. For required tests record testRequired=true with project and tests early. Link testReceipt (successful hostTests or plain hostExec test operation) or testJob (linked checked job ref). See discoverAssignments.testReceipts. After fixes in a new binding repeatTest can refer to a completed test command.',
-  'ALWAYS compare the final review to the owner request. Submit the verified answer via end.content. Follow plan, continue, inspect or wait until resolved. Never ask whether to continue. Only when no work remains possible mark blocked with evidence "Пробовал: <попытка>; Нужен владелец: <вопрос>?".'
+  'ALWAYS compare the final review to the owner request. Submit the verified answer via end.content. For checklist and end omit ref or use the exact current assignment ID. Follow plan, continue, inspect or wait until resolved. Never ask whether to continue. Only when no work remains possible mark blocked with evidence "Пробовал: <попытка>; Нужен владелец: <вопрос>?".'
 ].join(' ');
 
 function prepare(db) {
@@ -615,8 +615,8 @@ export const substantive = text => !!text?.trim() && !/^(проверено|го
 export function checklist(db, owner, key, args={}, inspection, goal) {
   if (!args || typeof args!=='object' || Array.isArray(args)) throw new TypeError('invalid arguments');
   return atomic(db,()=>{
-    const id=key && ensureProgress(db,owner,key,args.criteria===undefined?undefined:goal);
-    if (!id) throw Error('assignment not found');
+    const id=key && ensureProgress(db,owner,key,args.criteria===undefined || args.ref!==undefined ? undefined : goal);
+    if (!id || (args.ref!==undefined && args.ref!==id)) throw Error('assignment not found');
     if (args.criteria!==undefined) {
       if (!Array.isArray(args.criteria) || args.criteria.length<1 || args.criteria.length>40 ||
           args.criteria.some(title=>typeof title!=='string' || !title.trim() || Array.from(title).length>300)) throw new TypeError('invalid criteria');
@@ -1040,7 +1040,8 @@ export function finishGoal(db, owner, key, ref, archive=false, content, config) 
         if (changed.changes) return {closed:true,next:'archived'};
       }
     }
-    if (ref || archive) return {closed:false,next:'inspect'};
+    // A supplied ID only checks the current binding. It must never select or resume a run.
+    if (archive || (ref!==undefined && ref!==bound?.id)) return {closed:false,next:'inspect'};
     if (bound) {
       const [progress]=discoverProgress(db,owner,bound.id);
       const plan=progress.plans.find(p=>p.unfinished>0);

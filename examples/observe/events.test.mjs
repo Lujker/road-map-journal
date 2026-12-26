@@ -538,3 +538,23 @@ test('final verification is a stage and does not change the number of requested 
   assert.match(cards[1],/Итог готов · цель проверена[\s\S]*Готово 1\/1/);
   assert.doesNotMatch(cards.join(' '),/1\/2|2\/2|hidden|secret/);
 });
+
+test('a planned run shows one early private progress card and stays quiet without changes', async t=>{
+  const {progressCard,sessionProgress}=await import('./notify.mjs');
+  const {d}=fixture(t),sent=[];
+  const id=beginProgress(d,'me',JSON.stringify(['me','chat','run']),'private',undefined,true,{criteria:['secret','another']});
+  const tick=()=>progressCard(d,'me',async (text,msg)=>{sent.push({text,msg});return '9'});
+  await tick();
+  assert.equal(sent.length,0);
+  d.prepare('UPDATE assignment_progress SET created=? WHERE id=?').run(Date.now()-16000,id);
+  await tick(); await tick();
+  assert.equal(sent.length,1);
+  assert.match(sent[0].text,/План готов[\s\S]*0\/2/);
+  assert.match(sessionProgress(d,'me','chat'),/План готов[\s\S]*0\/2/);
+  assert.doesNotMatch(sent[0].text,/private|secret|another/);
+  d.prepare("UPDATE assignment_checklist SET evidence='secret result' WHERE assignment=? AND item=1").run(id);
+  await tick();
+  assert.equal(sent[1].msg,'9');
+  assert.match(sent[1].text,/Частично 1/);
+  assert.doesNotMatch(sent[1].text,/План готов|secret/);
+});
