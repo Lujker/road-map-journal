@@ -37,7 +37,8 @@ export async function unit(action, id, guard = () => {}, lowImpact = false) {
   if (action === 'start') {
     if (before.state !== 'absent') return before;
     try {
-      let limits = [];
+      // Atlas workers are sibling services, outside OpenClaw's agent-exec limits.
+      let limits = ['--property=Nice=5','--property=IOSchedulingClass=best-effort','--property=IOSchedulingPriority=6'];
       if (lowImpact) {
         const cpu = readFileSync('/proc/self/status', 'utf8').match(/^Cpus_allowed_list:\s*(\d+)/m)?.[1];
         if (cpu === undefined) return { state: 'unknown' };

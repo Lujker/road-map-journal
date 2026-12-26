@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { watchGateway } from './host-adapters.mjs';
 import { openJobs } from './jobs.mjs';
 import { capacityReason, reserve, reserveOrQueue } from './parallel.mjs';
 
@@ -191,6 +192,15 @@ test('two read-only jobs share capacity and only busy analysis may queue once', 
   const claim = job => reserveOrQueue(peer, job, job.id, 101, 100, projects);
   const a = add('1','a'), b = add('2','b'), c = add('3','alias');
   assert.equal(claim(a),'starting');
+  const service=new AbortController(), host={cpus:2,load:2,memory:3*1024**3};
+  t.after(()=>service.abort());
+  watchGateway(service.signal,new Map(),()=>0,()=>host);
+  assert.equal(capacityReason(db,b,projects),'busy');
+  const delayed=add('delayed','b');
+  assert.equal(claim(delayed),'queued');
+  host.load=0;
+  assert.equal(reserveOrQueue(peer,delayed,null,102,100,projects),'starting');
+  db.exec("UPDATE jobs SET state='completed' WHERE id='delayed'");
   assert.equal(capacityReason(db,b,projects),null);
   assert.equal(claim(b),'starting');
   assert.equal(capacityReason(db,c,projects),'busy');

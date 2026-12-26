@@ -609,6 +609,14 @@ and `worker.limits` report command availability on the launch PATH. The check
 never calls the model or queries a quota. Resolve `missing` or `unresolved` results.
 A detected executable still needs a working login and sufficient quota.
 
+Control staging, host initialization and `host-access.mjs doctor` inspect the
+running user Gateway. `/atlas policy` and `localStatus` report the observed
+resource groups and current worker limit. `isolated` means the Gateway and
+agent-exec subgroups have the expected CPU, I/O and memory configuration.
+`partial` means setup is incomplete, `shared` means there is no separate
+Gateway subgroup, and `unknown` means evidence was unavailable. These checks
+cannot verify where a future child will run or constrain file or network access.
+
 Before activation, review the diff locally without posting private settings. Check the dedicated worktree, current board, worker limits and permission scope. Confirm the worker is available on the restricted launch PATH, including its quota command. Check the old writer has stopped and the configuration is still current. The local job check cannot see external writers. Keep one trigger per duty. Resolve existing scheduling before staging. No new scheduled work is required for an explicit start.
 
 For a confirmed cutover, keep the original folder and a private backup of OpenClaw settings. Replace the old entry path in the existing host configuration, keep the same plugin ID and restart once. Never load both copies. Check one assignment ID against the RMJ run log. To roll back, reconcile outstanding work first, restore the previous entry path and restart. A path change cannot undo an external action.
@@ -897,6 +905,16 @@ final Git checks. If a job stays in `applying` after a crash or shows `verify`,
 inspect the checkout before doing anything else. An uncertain application is
 never replayed automatically. A hard kill or power loss can leave a temporary
 worktree registered. Inspect `git worktree list` before cleaning up.
+
+Atlas workers run in separate user services with lower CPU and I/O priority
+even when OpenClaw cannot delegate controllers. Local plans and initiatives
+retain their stricter limits. The Gateway admits up to two workers, or one
+on a single CPU, below 2 GiB available memory, at a one-minute load average
+at least equal to available CPU count, or for 60 seconds after a timer runs
+at least 250 ms late. Memory, load or timer pressure and active owner turns
+defer new initiatives. Running jobs, result delivery and explicit schedules
+continue. The timer measures local event-loop stalls, excluding network
+and model response time.
 
 Two analyses can share capacity. Analysis reads committed files even when
 a proposal for those files is awaiting review. Applying and uncertain writes

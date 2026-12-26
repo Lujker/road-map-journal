@@ -441,9 +441,10 @@ export async function command(db, config, owner, args, guard, manage = unit, bud
         db.exec('COMMIT');
       } catch (error) { db.exec('ROLLBACK'); throw error; }
     }
+    if (outcome === 'deferred') return 'Фоновый запуск отложен.';
     if (outcome === 'queued') return ref + ' · В очереди до ' + new Date(job.created+ttl).toISOString();
     if (outcome !== true && outcome !== 'starting')
-      return 'Запуск отклонён. Проверь срок, лимит двух задач и пересечения с активными или ожидающими проверки файлами.';
+      return 'Запуск отклонён. Проверь срок, текущий лимит исполнителей в /atlas policy и пересечения с активными или ожидающими проверки файлами.';
     const result = await manage('start', id, guard);
     const current = getJob(db, owner, ref).state;
     const label = pending.includes(current) ? (result.state === 'running' ? 'служба запущена' : 'старт не подтверждён') : current;

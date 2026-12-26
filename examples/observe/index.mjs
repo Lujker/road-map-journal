@@ -1,3 +1,4 @@
+import { gatewayIsolation, watchGateway, workerPolicy } from './host-adapters.mjs';
 import { idleStatus, formatLocal } from './idle-initiative.mjs';
 import { replyToReport, localState } from './local-lease.mjs';
 import { localControl, localSchema, plans } from './local-run.mjs';
@@ -58,9 +59,20 @@ const local = () => {
 };
 const refusal = 'Действие отклонено. Проверь канал, номер, срок подтверждения и состояние через /atlas.';
 
+function resources() {
+  return {gateway:gatewayIsolation(), ...workerPolicy()};
+}
+
+function resourceText({gateway,parallel,defer}) {
+  const levels={isolated:'раздельные группы',partial:'частичная изоляция',shared:'общая группа',unknown:'изоляция не проверена'};
+  const reasons={owner:'запрос владельца',gateway:'задержка Gateway',memory:'мало памяти',cpu:'занят процессор'};
+  return 'Ресурсы Gateway · '+levels[gateway.level]+(gateway.missing.length?' · без '+gateway.missing.join(', '):'')+
+    ' · исполнителей до '+parallel+(defer?' · новые инициативы отложены ('+reasons[defer]+')':'');
+}
+
 function policy(db,config,owner,project,cfg) {
-  const recovery=recoveryStatus(db,owner);
-  return { controller, recovery, update:updateStatus(), pushOwner:config.pushOwner, host:hostStatus(db,owner,cfg,true,config), stopped:stopped(db), analysis:{files:4,characters:40000,maxFileBytes:1048576,extraReads:2,parallel:2,queueMinutes:10},
+  const recovery=recoveryStatus(db,owner), limits=resources();
+  return { controller, recovery, resources:limits, update:updateStatus(), pushOwner:config.pushOwner, host:hostStatus(db,owner,cfg,true,config), stopped:stopped(db), analysis:{files:4,characters:40000,maxFileBytes:1048576,extraReads:2,parallel:limits.parallel,queueMinutes:10},
     recentFailures:db.prepare('SELECT code,at FROM launch_failures WHERE owner=? ORDER BY rowid DESC LIMIT 5').all(owner), nextBatchAfter:db.prepare('SELECT until_ms FROM atlas_break WHERE until_ms>?').get(Date.now())?.until_ms, subscriptions:['terra','glm'],
     projects:Object.entries(config.projects).filter(([name])=>!project || project===name)
       .map(([name,p])=>({name,fullAccessSource:p.fullAccessSource===true,managed:!!p.rmjProfile, edits:!p.rmjProfile && p.allowEdits===true,
@@ -98,6 +110,7 @@ async function fastStatus(db,owner,topic,session) {
   const latest=i.history.find(h=>h.kind!=='SKIP');
   const date=ms=>new Date(ms).toLocaleString('ru-RU',{timeZone:'Europe/Moscow',day:'numeric',month:'long',hour:'2-digit',minute:'2-digit'});
   return ['Atlas Control '+version+(controller.revision?' · '+controller.revision.slice(0,7):''),
+    resourceText(resources()),
     'Автономность '+(enabled?'активна до '+date(s.expires)+' МСК':s.state==='paused'?'приостановлена':'выключена'),
     'Прямые локальные планы '+(enabled && plan?'разрешены':'сейчас недоступны'),
     'Инициатива '+(enabled && work?'разрешена':'сейчас недоступна')+' · попыток за 24 часа '+i.attempts24h+'/'+i.limit24h,
@@ -214,7 +227,8 @@ export default {
     api.registerService?.({
       id: 'atlas-events', apiVersion: 2,
       start({scheduler}) {
-        registerWake(scheduler);
+        watchGateway(scheduler.signal,turns);
+        registerWake(scheduler,undefined,undefined,()=>workerPolicy().defer);
         if (api.logger?.info) {
           const cfg=api.runtime.config.current(), config=local(), db=openJobs();
           try {
@@ -223,7 +237,7 @@ export default {
               if (!owner) continue;
               const state=hostStatus(db,owner,cfg,config.directLaunch===true,config);
               api.logger.info('Atlas '+version+' '+channel+' '+state.profile+' projects='+(state.projectCount??0)+
-                ' reviewed='+ownerConfig(db,config,owner).reviewedProjects.size+' revision='+controller.revision);
+                ' reviewed='+ownerConfig(db,config,owner).reviewedProjects.size+' revision='+controller.revision+' gateway='+gatewayIsolation().level);
             }
           } finally { db.close(); }
         }
@@ -297,7 +311,7 @@ export default {
               }
             }
             const state=hostStatus(db,owner,api.runtime.config.current(),config.directLaunch===true,config);
-            const lines=[channel+' · '+state.profile];
+            const lines=[channel+' · '+state.profile,resourceText(resources())];
             if (state.fullAccess) lines.push('Bash · команды от имени пользователя, доступ к файлам и сети без sudo.','Новые проекты наследуют доступ. Локальное слияние после тестов и независимого ревью. Ветки указаны в /atlas policy.');
             if (state.mode==='projects') lines.push('Проектов · '+state.projectCount+' · без повышения прав','/atlas mode trusted — вернуться к TRUSTED');
             else if (state.projectsPrepared) lines.push('/atlas mode full — включить инструменты проектов');
@@ -354,7 +368,7 @@ export default {
               uncertain:'доставка не подтверждена',sending:'отправка'};
             const delays={quota_reserve:'резерв подписки',unverified:'лимит не подтверждён',retry:'повтор сверки'};
             return {text:['Atlas Control '+version+' · '+(controller.revision?.slice(0,10) ?? 'ревизия неизвестна'),info.host.profile==='RESTRICTED' ? 'Прямой запуск остановлен' : 'Прямой запуск по поручению владельца',
-              'Профиль · '+info.host.profile,
+              'Профиль · '+info.host.profile,resourceText(info.resources),
               ...info.recovery.filter(r=>states[r.state] || ['unverified','question'].includes(r.resultStatus)).map(r=>[r.assignment,
                 r.resultStatus==='question'?'нужен ответ':r.resultStatus==='unverified'?'требует внимания':states[r.state],
                 r.deliveryStatus==='confirmed'?'доставлено':states[r.deliveryStatus],delays[r.delayReason],
@@ -482,6 +496,7 @@ export default {
                     const {work,notice,plan}=await workPolicy(config);
                     guard();
                     if (!globalAccess(db,owner)) throw Error();
+                    result.resources=resources();
                     result.version=version;
                     result.revision=controller.revision;
                     result.initiative.enabled=result.state==='active' && !stopped(db) && work;

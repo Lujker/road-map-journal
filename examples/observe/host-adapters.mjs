@@ -1,3 +1,5 @@
+import { availableParallelism, loadavg } from 'node:os';
+import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, accessSync, statfsSync, constants } from 'node:fs';
 
 // Configuration is a prerequisite. Per-agent, channel and runtime policies can still deny access.
@@ -33,6 +35,7 @@ export async function adapterDoctor(cfg,signal) {
   const {promisify}=await import('node:util');
   const {browser}=await import('./visual.mjs');
   const status=adapterStatus(cfg);
+  status.gateway=installedIsolation();
   const executable = path => {
     try { accessSync(path, constants.X_OK); return true; } catch { return false; }
   };
@@ -77,4 +80,72 @@ export function environmentFindings(db, config = {}, owner) {
     if (row.n >= 2) findings.push({key:'launch-failures', text:'За последние сутки повторялись отказы запуска. Стоит сверить журнал исполнителей.'});
   } catch {}
   return findings;
+}
+
+// Reports observed cgroup configuration, not a guarantee of future process placement.
+export function gatewayIsolation(pid = process.pid, read = readFileSync) {
+  const unknown = {level:'unknown', missing:[]};
+  if (!Number.isSafeInteger(pid) || pid <= 0) return unknown;
+  try {
+    const relative = /^0::(.+)$/m.exec(read(`/proc/${pid}/cgroup`, 'utf8'))?.[1];
+    if (!relative || relative.split('/').includes('..')) return unknown;
+    const match = /^(\/.*\.service)(\/gateway)?$/.exec(relative);
+    if (!match) return {level:'shared', missing:[]};
+    const root = `/sys/fs/cgroup${match[1]}`;
+    const controllers = ['cpu','io','memory'];
+    const words = path => new Set(read(path, 'utf8').trim().split(/\s+/));
+    const available = words(`${root}/cgroup.controllers`);
+    const missing = controllers.filter(x => !available.has(x));
+    if (!match[2]) return {level:'shared', missing};
+    if (missing.length) return {level:'partial', missing};
+    const exec = `${root}/agent-exec`;
+    try {
+      const enabled = words(`${root}/cgroup.subtree_control`);
+      const delegated = words(`${exec}/cgroup.subtree_control`);
+      const missing = controllers.filter(x => !enabled.has(x) || !delegated.has(x));
+      const ready = !missing.length && !read(`${root}/cgroup.procs`, 'utf8').trim() &&
+        read(`${exec}/cpu.weight`, 'utf8').trim()==='10' && read(`${exec}/io.max`, 'utf8').trim();
+      return {level:ready?'isolated':'partial', missing};
+    } catch (e) {
+      return e.code==='ENOENT' ? {level:'partial',missing} : unknown;
+    }
+  } catch { return unknown; }
+}
+
+// The installer is outside the service. Never report its own cgroup as the Gateway's.
+export function installedIsolation() {
+  let pid;
+  try {
+    pid=Number(execFileSync('/usr/bin/systemctl',['--user','show','openclaw-gateway.service','-p','MainPID','--value'],
+      {timeout:1500,stdio:['ignore','pipe','ignore']}));
+  } catch { return gatewayIsolation(null); }
+  return gatewayIsolation(pid);
+}
+
+// Sample in the Gateway only. A delayed timer and a maintenance tick may wake in either order.
+let sample;
+const loadSample=()=>({memory:process.availableMemory(),cpus:availableParallelism(),load:loadavg()[0]});
+export function watchGateway(signal, turns, clock=()=>performance.now(), load=loadSample) {
+  if (signal.aborted) return;
+  let due=clock()+1000, until=0;
+  const read=()=>{
+    const now=clock();
+    if (now-due>=250) until=now+60000;
+    return now<until;
+  };
+  const current=()=>({...load(),lag:read(),owner:turns.size>0});
+  sample=current;
+  const timer=setInterval(()=>{ read(); due=clock()+1000; },1000);
+  timer.unref();
+  signal.addEventListener('abort',()=>{
+    clearInterval(timer);
+    if (sample===current) sample=undefined;
+  },{once:true});
+}
+
+export function workerPolicy() {
+  if (!sample) return {parallel:2,defer:null};
+  const {lag,owner,memory,cpus,load}=sample();
+  const pressure=lag?'gateway':memory<2*1024**3?'memory':load>=cpus?'cpu':null;
+  return {parallel:pressure || cpus<2 ? 1 : 2, defer:pressure || (owner?'owner':null)};
 }

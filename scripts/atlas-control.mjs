@@ -9,6 +9,7 @@ import { createRequire } from 'node:module';
 import { launchEnv, pendingEdit, valid, validateBehavior } from '../examples/observe/rmj.mjs';
 import { findBoard, hostOfAgent, loadRegistry, parseHours, providerTable, resolveTarget, splitCommand } from './roadctl.mjs';
 import { fingerprint } from './roadctl/fingerprint.mjs';
+import { installedIsolation } from '../examples/observe/host-adapters.mjs';
 import { executable } from '../examples/observe/host.mjs';
 import { profileCommand, readConductor } from './roadctl/launch.mjs';
 
@@ -76,7 +77,7 @@ function stage([source, project, profile, action, ...rest]) {
     conductor: conductor.state, profileFound: Object.hasOwn(conductor.conductor?.profiles ?? {}, profile),
     helperMatches: fingerprint(join(home, '.local/share/road-map-journal')).sha === fingerprint(import.meta.dirname).sha,
     worker: checkWorker(conductor, profile, env),
-    activated: false, mode: 'preview',
+    gateway:installedIsolation(), activated: false, mode: 'preview',
   };
   if (!action) return result;
 

@@ -4,7 +4,7 @@ import { validTest } from './checks.mjs';
 import { parentPort, workerData } from 'node:worker_threads';
 import { readSnapshot } from './review.mjs';
 import { initiativeCard, valid } from './rmj.mjs';
-import { environmentFindings } from './host-adapters.mjs';
+import { environmentFindings, workerPolicy } from './host-adapters.mjs';
 const clean = value => typeof value === 'string' && value.length <= 500 && !sensitive.test(value) && !/[\p{Cc}\p{Cf}]/u.test(value) ? value.trim() : '';
 const transaction = (db, fn) => {
   db.exec('BEGIN IMMEDIATE');
@@ -359,6 +359,7 @@ export function digest(db,owner,withReport,allow=()=>true) {
 }
 
 export function idleBusy(db,owner,id,analysis,now) {
+  if (workerPolicy().defer) return true;
   if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='assignment_runs'").get() &&
       db.prepare(`SELECT 1 FROM assignment_progress p JOIN assignment_runs r ON r.assignment=p.id AND r.binding=p.binding
         WHERE p.owner=? AND p.state='open' AND (r.state IN ('waiting','checking') OR (r.state='active' AND p.created>?)) LIMIT 1`).get(owner,now-86400000)) return true;
@@ -366,5 +367,6 @@ export function idleBusy(db,owner,id,analysis,now) {
   return !!db.prepare(`SELECT 1 FROM local_work WHERE owner=? AND phase!='done' AND id<>?
     AND (delivery IS NOT 'idle' OR phase IN ('bound','claim'))`).get(owner,id) ||
     !!db.prepare(`SELECT 1 FROM jobs WHERE id IS NOT ? AND (state IN ('starting','running','queued','applying','revising')
-      OR (? AND owner=? AND updated>?))`).get(job,Number(analysis),owner,now-1800000);
+      OR (? AND owner=? AND updated>? AND NOT EXISTS
+        (SELECT 1 FROM local_refusals WHERE job=jobs.id AND reason='deferred')))`).get(job,Number(analysis),owner,now-1800000);
 }

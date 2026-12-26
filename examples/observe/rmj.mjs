@@ -113,12 +113,12 @@ export async function initiativeCard(config, run=invoke) {
 }
 
 const sources = ['native', 'timer', 'hermes'];
-export async function wake(config, source, signal, run = invoke) {
+export async function wake(config, source, signal, run = invoke, defer) {
   if (!sources.includes(source)) throw Error('Invalid wake source');
   if (config.initiative !== undefined) {
     if (!sources.includes(config.initiative) || Object.values(config.projects).some(p => p.wake !== undefined))
       throw Error('Choose a single service wake source or per-project routine checks');
-    if (config.initiative !== source || !(await workPolicy(config)).work || signal?.aborted) return;
+    if (config.initiative !== source || !(await workPolicy(config)).work || signal?.aborted || defer?.()) return;
     try { await run(config, null, ['serve', '--once', '--json']); }
     catch (error) {
       // Busy and paused are normal outcomes. Never forward process output into gateway logs.
@@ -138,7 +138,7 @@ export async function wake(config, source, signal, run = invoke) {
   if (failed.length) throw Error('Check RMJ routine results for ' + failed.join(', '));
 }
 
-export function registerWake(scheduler, load = local, run = invoke) {
+export function registerWake(scheduler, load = local, run = invoke, defer) {
   const config = load();
   if (config.initiative !== 'native' && !Object.values(config.projects).some(p => p.wake === 'native')) return;
   if (typeof scheduler?.schedule !== 'function') throw Error('Native scheduling unavailable. Select timer and configure a system timer.');
@@ -146,7 +146,7 @@ export function registerWake(scheduler, load = local, run = invoke) {
   scheduler.schedule({ id: 'rmj-due', delayMs: 60000, everyMs: 60000, async run() {
     if (busy) return;
     busy = true;
-    try { await wake(load(), 'native', scheduler.signal, run); }
+    try { await wake(load(), 'native', scheduler.signal, run, defer); }
     finally { busy = false; }
   } });
 }

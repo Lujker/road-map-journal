@@ -6,6 +6,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
+import { watchGateway } from './host-adapters.mjs';
 import { openJobs } from './jobs.mjs';
 import { localControl, localTick } from './local-run.mjs';
 import { collectIdle, notifyIdleResults, digest, formatLocal } from './idle-initiative.mjs';
@@ -528,4 +529,49 @@ test('an attached goal waiting without a running worker blocks idle discovery wi
   f.db.prepare("UPDATE assignment_progress SET binding=NULL WHERE id=?").run(id);
   await f.tick();
   assert.equal(f.rows().length,1);
+});
+
+test('owner turn or Gateway stall defers discovery and a pending probe without spending retries',async t=>{
+  const f=fixture(t), service=new AbortController(), turns=new Map();
+  t.after(()=>service.abort());
+  let now=0;
+  watchGateway(service.signal,turns,()=>now,()=>({cpus:2,load:0,memory:3*1024**3}));
+  turns.set('owner',true);
+  await f.tick();
+  assert.equal(f.db.prepare('SELECT count(*) n FROM idle_attempts').get().n,0);
+  turns.clear();
+  const row=await analysisReady(f);
+  await localTick(f.db,f.config,'owner',()=>{},null,{allowWork:true,memory:2**31,
+    probe:async()=>{now=1500;return {ready:false,reason:'busy'};}});
+  assert.deepEqual(f.rows(),[row]);
+  assert.equal(f.db.prepare('SELECT count(*) n FROM jobs').get().n,0);
+  service.abort();
+  await f.tick();
+  assert.equal(f.probes(),1);
+});
+
+test('owner arrival at final reservation keeps the initiative ready for exactly one later start',async t=>{
+  const f=fixture(t), service=new AbortController(), turns=new Map();
+  t.after(()=>service.abort());
+  const row=await analysisReady(f);
+  watchGateway(service.signal,turns,()=>0,()=>({cpus:2,load:0,memory:3*1024**3}));
+  let starts=0, interrupt=true;
+  const run=()=>localTick(f.db,f.config,'owner',()=>{},null,{allowWork:true,memory:2**31,
+    budget:async()=>{
+      if (interrupt && f.rows()[0].phase==='bound') turns.set('request',true);
+      return true;
+    },
+    manage:async op=>{if (op==='start') starts++; return {state:'running'};}});
+  await run();
+  assert.equal(starts,0);
+  assert.equal(f.rows()[0].phase,'ready');
+  assert.equal(f.rows()[0].tries,row.tries);
+  assert.equal(f.db.prepare('SELECT reason FROM local_refusals').get().reason,'deferred');
+  interrupt=false;
+  turns.clear();
+  const next=f.rows()[0].next;
+  Date.now=()=>next;
+  await run();
+  await run();
+  assert.equal(starts,1);
 });

@@ -6,7 +6,7 @@ import { statfsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { dirname, isAbsolute, join } from 'node:path';
 import { homedir, uptime, loadavg, availableParallelism, release } from 'node:os';
 import { discoverProjects, sourceProject } from './projects.mjs';
-import { adapterDoctor, adapterStatus } from './host-adapters.mjs';
+import { adapterDoctor, adapterStatus, installedIsolation } from './host-adapters.mjs';
 import { readBase, sensitive } from './checkout.mjs';
 import { developInWorktree } from './worktree.mjs';
 import { runChecks, validTest, dependencyWarnings } from './checks.mjs';
@@ -452,7 +452,7 @@ async function main() {
       // Only a new installation. Preserve every existing local policy, including preview-only.
       writeFileSync(join(instance,'local.json'),JSON.stringify({workspace:duration,directLaunch:true,projects:{}},null,2)+'\n',
         {flag:'wx',mode:0o600});
-      console.log('TRUSTED · 0 projects · host off');
+      console.log('TRUSTED · 0 projects · host off · Gateway '+installedIsolation().level);
       return;
     }
     const granting=['pilot','terminal','preview'].includes(action);

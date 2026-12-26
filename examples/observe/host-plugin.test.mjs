@@ -14,14 +14,16 @@ test('new private installation defaults to TRUSTED, respects live identity and l
         copyFileSync(join(import.meta.dirname,file),join(cwd,file));
     const node=(...args)=>execFileSync(process.execPath,args,{cwd,env:{HOME:cwd,PATH:'/usr/bin:/bin'},encoding:'utf8',stdio:'pipe',timeout:15000});
     const cli=(...args)=>node('host-access.mjs',...args);
-    assert.match(cli('init',cwd),/TRUSTED/);
+    assert.match(cli('init',cwd),/TRUSTED.*Gateway/);
     assert.throws(()=>cli('init',cwd));
     mkdirSync(join(cwd,'.openclaw'));
     const config=join(cwd,'.openclaw/openclaw.json');
     writeFileSync(config,JSON.stringify({tools:{elevated:{enabled:false}},channels:{telegram:{allowFrom:['7'],dmPolicy:'allowlist',groupPolicy:'disabled'}},
       commands:{ownerAllowFrom:['telegram:7']}}));
     assert.equal(JSON.parse(cli('status')).mode,'off');
-    assert.equal(typeof JSON.parse(cli('doctor')).sandbox,'boolean');
+    const doctor=JSON.parse(cli('doctor'));
+    assert.equal(typeof doctor.sandbox,'boolean');
+    assert.ok(doctor.gateway.level);
     assert.deepEqual(JSON.parse(cli('pilot','1')).operations,['hostCheck','hostService']);
     node('--input-type=module','-e',`
       import assert from 'node:assert/strict';
@@ -77,9 +79,9 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       import {dirname} from 'node:path';
       import {execFileSync} from 'node:child_process';
       const config=JSON.parse(readFileSync('.openclaw/openclaw.json'));
-      let tool,cmd;
+      let tool,cmd,service;
       const hooks={}, turn={sessionKey:'telegram:private',runId:crypto.randomUUID()};
-      plugin.register({on(name,fn){hooks[name]=fn},registerTool(f,n){if(n.name==='atlas_task')tool=f},registerCommand(c){if(c.name==='atlas')cmd=c},runtime:{config:{current:()=>config}}});
+      plugin.register({registerService(s){service=s},on(name,fn){hooks[name]=fn},registerTool(f,n){if(n.name==='atlas_task')tool=f},registerCommand(c){if(c.name==='atlas')cmd=c},runtime:{config:{current:()=>config}}});
       const api=tool.create({...turn,config,messageChannel:'telegram',requesterSenderId:'7',senderIsOwner:true,assertInvocationCurrent(){}});
       const args={action:'hostTerminal',project:'demo',files:['demo.test.mjs'],command:'node --version; wc -l demo.test.mjs; test ! -e /home && test ! -e /run/user && test ! -e /mnt/c'};
       const call=async (a,id='check')=>JSON.parse((await api.execute(id,a)).content[0].text);
@@ -166,6 +168,8 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.match(await mode('mode full-access'),/FULL_ACCESS/);
       assert.equal((await call(args)).exitCode,0);
       assert.equal((await call({action:'policy'})).projects[0].mergeBranch,'main');
+      const stop=new AbortController();
+      service.start({scheduler:{signal:stop.signal,schedule(){}}});
       const prompt={...turn,trigger:'user',senderId:'7',channel:'telegram'};
       hooks.before_prompt_build({currentUserMessage:'Чужое поручение'},{...prompt,senderId:'8'});
       assert.equal((await call({action:'hostExec',command:'exit 0'})).next,'begin');
@@ -176,7 +180,7 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       const dispatch=(content,more={})=>hooks.before_dispatch({content,isGroup:false},{...incoming,...more});
       const query='На какой ты сейчас версии? Включена ли автономность и инициативность? Когда будут  запуски и отчёты самостоятельные?';
       assert.ok((await dispatch(query)).text.includes(JSON.parse(readFileSync('openclaw.plugin.json')).version));
-      assert.match((await dispatch('Когда следующий самостоятельный запуск?')).text,/Инициатива/);
+      assert.match((await dispatch('Когда следующий самостоятельный запуск?')).text,/Ресурсы Gateway[\\s\\S]*Инициатива/);
       assert.equal(await dispatch('Когда следующий запуск? Запусти сейчас.'),undefined);
       assert.match(await mode('now'),/Atlas Control/);
       const chat={...prompt,runId:'chat'};
@@ -196,6 +200,9 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.throws(()=>readFileSync('status-command'));
       const info=await readStatus({action:'localStatus'});
       assert.equal(info.version,JSON.parse(readFileSync('openclaw.plugin.json')).version);
+      assert.ok(info.resources.gateway.level);
+      assert.ok(info.resources.defer);
+      stop.abort();
       assert.equal(info.initiative.enabled,false);
       assert.equal(hooks.before_agent_finalize({},statusTurn),undefined);
       assert.equal(hooks.reply_payload_sending({kind:'final',payload:{text:'status'}},statusTurn),undefined);
@@ -235,6 +242,7 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       const id=beginProgress(db,owner,JSON.stringify([owner,'s','r']),'private goal',undefined,true);
       db.prepare("UPDATE assignment_runs SET state='waiting',delay_reason='unverified',due=? WHERE assignment=?").run(Date.now()+60000,id);
       const policy=await mode('policy');
+      assert.match(policy,/Ресурсы Gateway/);
       assert.match(policy,/лимит не подтверждён.*МСК/);
       assert.doesNotMatch(policy,/private goal/);
       assert.equal((await call({action:'policy'})).recovery[0].assignment,id);

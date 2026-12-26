@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { adapterStatus, environmentFindings } from './host-adapters.mjs';
+import { adapterStatus, environmentFindings, gatewayIsolation, watchGateway, workerPolicy } from './host-adapters.mjs';
 
 test('adapter inventory reports config boundaries without disclosing service names or credentials', () => {
   const status = adapterStatus({browser:{enabled:false}, tools:{allow:['read'], fs:{workspaceOnly:true}, elevated:{enabled:false}},
@@ -34,4 +34,54 @@ test('environment findings omit private configuration and report repeated owner 
   assert.ok(findings.some(x => x.key === 'launch-failures'));
   assert.doesNotMatch(JSON.stringify(findings), /private/);
   assert.ok(!environmentFindings(db, {mcp:{servers:{x:{enabled:false,command:'/nonexistent-private-tool'}}}}, 'other').some(x => x.key === 'local-tool-unavailable' || x.key === 'launch-failures'));
+});
+
+test('gateway isolation requires observed delegated controllers and exec policy', () => {
+  const files = {'/proc/42/cgroup':'0::/user.slice/openclaw.service/gateway',
+    '/sys/fs/cgroup/user.slice/openclaw.service/cgroup.controllers':'cpu io memory',
+    '/sys/fs/cgroup/user.slice/openclaw.service/cgroup.subtree_control':'cpu io memory',
+    '/sys/fs/cgroup/user.slice/openclaw.service/cgroup.procs':'',
+    '/sys/fs/cgroup/user.slice/openclaw.service/agent-exec/cgroup.subtree_control':'cpu io memory',
+    '/sys/fs/cgroup/user.slice/openclaw.service/agent-exec/cpu.weight':'10',
+    '/sys/fs/cgroup/user.slice/openclaw.service/agent-exec/io.max':'8:0 rbps=100'};
+  const read = path => { if (!(path in files)) throw Error('missing'); return files[path]; };
+  assert.deepEqual(gatewayIsolation(42, read), {level:'isolated',missing:[]});
+  const absent=()=>{throw Object.assign(Error(),{code:'ENOENT'});};
+  assert.equal(gatewayIsolation(42,path=>path.includes('/agent-exec/')?absent():read(path)).level,'partial');
+  files['/sys/fs/cgroup/user.slice/openclaw.service/cgroup.subtree_control']='cpu memory';
+  assert.deepEqual(gatewayIsolation(42, read), {level:'partial',missing:['io']});
+  files['/sys/fs/cgroup/user.slice/openclaw.service/cgroup.controllers']='memory pids';
+  files['/proc/42/cgroup']='0::/user.slice/openclaw.service';
+  assert.deepEqual(gatewayIsolation(42, read), {level:'shared',missing:['cpu','io']});
+  assert.equal(gatewayIsolation(null, read).level, 'unknown');
+  assert.equal(gatewayIsolation(41, read).level, 'unknown');
+});
+
+test('Gateway limits new work on pressure and recovers after a quiet minute', t=>{
+  const service=new AbortController(), turns=new Map();
+  t.after(()=>service.abort());
+  const host={memory:3*1024**3,cpus:2,load:0};
+  let now=0;
+  t.mock.timers.enable({apis:['setInterval']});
+  watchGateway(service.signal,turns,()=>now,()=>host);
+  assert.deepEqual(workerPolicy(),{parallel:2,defer:null});
+  host.load=2;
+  assert.deepEqual(workerPolicy(),{parallel:1,defer:'cpu'});
+  host.load=0;
+  host.memory=1024**3;
+  assert.deepEqual(workerPolicy(),{parallel:1,defer:'memory'});
+  host.memory*=3;
+  now=1300;
+  assert.deepEqual(workerPolicy(),{parallel:1,defer:'gateway'});
+  t.mock.timers.tick(1000);
+  for (let i=0;i<60;i++) {
+    assert.equal(workerPolicy().defer,'gateway');
+    now+=1000;
+    t.mock.timers.tick(1000);
+  }
+  assert.deepEqual(workerPolicy(),{parallel:2,defer:null});
+  turns.set('request',true);
+  assert.deepEqual(workerPolicy(),{parallel:2,defer:'owner'});
+  service.abort();
+  assert.equal(workerPolicy().defer,null);
 });

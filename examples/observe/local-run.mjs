@@ -1,5 +1,4 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { freemem } from 'node:os';
 import { localState, resumeLocal, pauseLocal, acknowledgeLocal, recordReport } from './local-lease.mjs';
 import { launch, preflight } from './jobs.mjs';
 import { validTest } from './checks.mjs';
@@ -371,7 +370,7 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
   const rows=final?.rows ?? db.prepare(`SELECT w.*,j.state,j.result,j.edit FROM local_work w LEFT JOIN jobs j ON w.job=j.id
     WHERE w.owner=? AND phase='done' AND delivery IS NULL AND NOT EXISTS(SELECT 1 FROM local_steps WHERE work=w.id) ORDER BY w.rowid LIMIT 4`).all(owner);
   const canStart=s.expires-Date.now()>1800000 &&
-    (options.memory??freemem())>=1024**3 &&
+    (options.memory??process.availableMemory())>=1024**3 &&
     !db.prepare("SELECT 1 FROM jobs WHERE state IN ('starting','running','queued','applying','revising')").get();
   const ready=db.prepare("SELECT 1 FROM local_work WHERE owner=? AND phase='ready' AND next<=?").get(owner,Date.now());
   const canGroup=!final && canStart && (options.allowPlan ?? options.allowWork)!==false && rows.length<4 && ready &&
@@ -464,6 +463,7 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
   valid();
   if (idle && card) {
     const selected=await (options.selectCard??initiativeCard)(config);
+    if (idleBusy(db,owner,item.id,args.mode==='analysis',Date.now())) return;
     if (selected?.project!==p || selected.id!==card || selected.title!==cardTitle) return defer('RMJ больше не подтверждает выбор карточки.');
     valid();
   }
@@ -471,7 +471,7 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
   let expectedRevision=snapshot;
   try { probe=await (options.probe??preflight)(db,config,args,valid,options.budget,snapshot,owner); }
   catch { return defer('Не удалось проверить материалы проекта.'); }
-  if (idle && (occupied() || !allowed() || state().state!=='active')) return;
+  if (idle && (idleBusy(db,owner,item.id,args.mode==='analysis',Date.now()) || !allowed() || state().state!=='active')) return;
   valid();
   if (!idle && !probe.ready && probe.reason==='conflict' && item.job==null && item.tries===0 &&
       !db.prepare('SELECT 1 FROM local_steps WHERE work=?').get(item.id) &&
@@ -512,7 +512,6 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
   }
   if (expectedRevision && probe.revision!==expectedRevision) return defer('Ветка изменилась. Нужен свежий план.');
   if (probe.warnings?.length) return defer('Нужна сверка зависимостей тестов.');
-  if (idle && idleBusy(db,owner,item.id,args.mode==='analysis',Date.now())) return;
   if (!db.prepare("UPDATE local_work SET phase='claim',next=?,reason='' WHERE id=? AND phase='ready' AND tries=? AND next=?").run(Date.now()+120000,item.id,item.tries,item.next).changes) return;
   try {
     await launch(db,config,owner,args,valid,options.manage??((op,id,guard)=>unit(op,id,guard,true)),options.budget,undefined,item.id,expectedRevision);
