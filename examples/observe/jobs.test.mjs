@@ -726,12 +726,19 @@ test('queued analysis survives reopen but a changed HEAD or revoked grant preven
   git('add','a.txt'); git('commit','-qm','initial');
   cfg.directLaunch=true;
   const guard=()=>{}, budget=async()=>true, manage=async()=>({state:'running'});
+  const created=Date.now();
+  t.mock.timers.enable({apis:['Date'],now:created});
   for (const name of ['one','two','three','four'])
     await launch(db,cfg,'owner',{...task,task:name,files:['a.txt']},guard,manage,budget);
   const reopened=openJobs(join(root,'.local/state/rmj-atlas'));
   t.after(()=>reopened.close());
   reopened.exec("UPDATE jobs SET state='completed' WHERE state='starting'");
   git('commit','--allow-empty','-qm','advance');
+  // A backwards host-clock correction defers both requests until creation time.
+  t.mock.timers.setTime(created-1158);
+  await resumeQueued(reopened,cfg,'owner',guard,()=>assert.fail('early'),budget);
+  assert.equal(reopened.prepare("SELECT count(*) n FROM jobs WHERE state='queued'").get().n,2);
+  t.mock.timers.tick(1158);
   await resumeQueued(reopened,cfg,'owner',guard,()=>assert.fail('stale'),budget);
   const {revoke}=await import('./autonomy.mjs');
   revoke(reopened);

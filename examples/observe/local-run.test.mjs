@@ -622,7 +622,7 @@ test('after a lost wait the verifier sees the full analysis and the actual wait 
   db.prepare("INSERT INTO assignment_jobs VALUES(?,'job','abcd','demo')").run(id);
   assert.equal(finishGoal(db,'owner',key).next,'wait');
   for (const ref of ['','unrelated','abcd','abcd']) recordWait(db,'owner',key,ref);
-  db.prepare("UPDATE jobs SET state='completed',result=?").run('proof '.repeat(200)+'uncertain prevents duplicates');
+  db.prepare("UPDATE jobs SET state='completed',result=?,revision=?").run('proof '.repeat(200)+'uncertain prevents duplicates','a'.repeat(40));
   db.exec("UPDATE assignment_runs SET gateway='previous'");
   let facts;
   const ask=async(_,prompt)=>{
@@ -631,6 +631,7 @@ test('after a lost wait the verifier sees the full analysis and the actual wait 
   };
   await resumeGoals(db,'owner',()=>{},async()=> 'telegram:7',new AbortController().signal,{ask,budget:async()=>({ready:true})});
   assert.match(facts.jobs[0].result,/uncertain prevents duplicates/);
+  assert.equal(facts.jobs[0].revision,'a'.repeat(40));
   assert.equal(facts.endReturnedWait,true);
   assert.deepEqual(facts.waitRefs,['abcd']);
   assert.equal(discoverProgress(db,'owner').length,0);
@@ -778,6 +779,8 @@ test('an interrupted signed-in read resumes from pinned files, even during quiet
     const facts=JSON.parse(prompt.split('\n').at(-1));
     assert.equal(facts.steps[0].state,'inspected');
     assert.equal(facts.steps[0].result,result);
+    assert.equal(facts.steps[0].revision,job.revision);
+    assert.deepEqual(facts.steps[0].files,files);
     return {state:'completed',text:JSON.stringify({approve:true,reason:result,
       proof:[[2,'step:1','Было 2, стало 3'],[3,'step:1','Прирост 1 строка']]})};
   };
@@ -1076,4 +1079,37 @@ test('unavailable reviewer quota gets an earlier bounded retry without occupying
   db.exec('UPDATE local_work SET next=0');await tick(blocked);
   assert.equal(state().phase,'done');
   assert.deepEqual(starts,[]);
+});
+test('analysis worker knows the Git source, verifier keeps the full approved report and rejects duplicate keys before parsing',async t=>{
+  const {db,config,git}=fixture(t), owner='owner', key=JSON.stringify([owner,'s','r']);
+  const revision=git('rev-parse','HEAD');
+  const id=beginProgress(db,owner,key,'Read one.md and explain in detail',undefined,true,{criteria:['Explain the contents']});
+  db.prepare(`INSERT INTO jobs(id,ref,owner,project,state,agent,files,task,revision)
+    VALUES('job','abcd','owner','demo','starting','terra','["one.md"]','Explain one.md',?)`).run(revision);
+  db.prepare("INSERT INTO assignment_jobs VALUES(?,'job','abcd','demo')").run(id);
+  writeFileSync(join(config.workspace,'one.md'),'uncommitted source');
+  const {work}=await import('./worker.mjs');
+  let prompt;
+  const report='Commit contents are confirmed. '+Array.from({length:45},(_,i)=>'Detail '+i+' with context.').join('\n');
+  await work(db,'job',config.projects,async(_,input)=>{
+    prompt=input;
+    return {state:'completed',text:report};
+  },async()=>true);
+  assert.ok(prompt.includes(revision));
+  assert.ok(prompt.includes('--- one.md ---\none'));
+  assert.ok(!prompt.includes('uncommitted source'));
+  db.exec("UPDATE assignment_runs SET gateway='previous'");
+  const sent=[];
+  const recover=text=>resumeGoals(db,owner,()=>{},async answer=>{sent.push(answer);return 'receipt'},new AbortController().signal,
+    {budget:async()=>({ready:true}),ask:async()=>({state:'completed',text})});
+  const proof=[[1,'job:abcd','Commit contents are confirmed.']];
+  await recover('{"approve":false,"approve":true,"reason":"looks good","proof":'+JSON.stringify(proof)+'}');
+  assert.deepEqual(sent,[]);
+  assert.equal(discoverProgress(db,owner)[0].items[0].outcome,'pending');
+  db.exec('UPDATE assignment_runs SET due=0');
+  await recover(JSON.stringify({approve:true,reason:report,proof}));
+  assert.deepEqual(sent,['Атлас · '+id+'\n'+report]);
+  assert.equal(savedAnswer(db,owner,id).answer,report);
+  assert.equal(recoveryStatus(db,owner)[0].resultStatus,'verified');
+  assert.ok(db.prepare('SELECT max(length(evidence)) n FROM assignment_checklist').get().n<=600);
 });

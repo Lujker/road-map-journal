@@ -66,13 +66,15 @@ try {
   assert.equal(job.edit,null);
   assert.equal(job.revision,revision);
   assert.equal(db.prepare('SELECT merge_allowed FROM direct_jobs').get().merge_allowed,0);
-  for (let attempt=0;attempt<4;attempt++) {
+  // A host clock correction can wake the timer before the durable due time.
+  // Count verifier runs, not wakeups. The shared signal bounds the pilot.
+  for (;;) {
     await wake();
     const [status]=recoveryStatus(db,'pilot');
-    console.log(JSON.stringify({attempt:attempt+1,state:status.state,reason:status.delayReason,result:status.resultStatus,delivery:status.deliveryStatus}));
-    if (status.state!=='waiting' || status.delayReason!=='retry') break;
+    console.log(JSON.stringify({attempt:status.attempts,state:status.state,reason:status.delayReason,result:status.resultStatus,delivery:status.deliveryStatus}));
+    if (status.state!=='waiting' || !['retry','unverified'].includes(status.delayReason) || !status.nextCheck) break;
     const {setTimeout:delay}=await import('node:timers/promises');
-    await delay(Math.max(0,status.nextCheck-Date.now()+10),undefined,{signal});
+    await delay(Math.max(100,status.nextCheck-Date.now()+10),undefined,{signal});
   }
   await wake();
   const [status]=recoveryStatus(db,'pilot');

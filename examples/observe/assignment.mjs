@@ -633,7 +633,7 @@ export function checklist(db, owner, key, args={}, inspection, goal) {
     if (args.item!==undefined || args.outcome!==undefined || args.evidence!==undefined || args.testRequired!==undefined || args.testReceipt!==undefined || args.testJob!==undefined) {
       if (!Number.isInteger(args.item) || args.item<1 || args.item>41 || !['done','blocked','pending'].includes(args.outcome) ||
           (args.outcome!=='pending' && (typeof args.evidence!=='string' || !args.evidence.trim())) ||
-          (args.evidence!==undefined && (typeof args.evidence!=='string' || Array.from(args.evidence).length>600))) throw new TypeError('invalid outcome');
+          (args.evidence!==undefined && (typeof args.evidence!=='string' || Array.from(args.evidence).length>goalSchema.evidence.maxLength))) throw new TypeError('invalid outcome');
       const previous=db.prepare('SELECT title,outcome,evidence FROM assignment_checklist WHERE assignment=? AND item=?').get(id,args.item);
       if (!previous) throw Error('item not found');
       if ((args.testRequired!==undefined && typeof args.testRequired!=='boolean') ||
@@ -691,7 +691,7 @@ export function linkLocalPlan(db, owner, key, planId) {
 // Keep every result, but don't repeat the same task and files on each revision.
 // Only a later, linked merge on the same inputs can resolve a failed attempt.
 export function jobFacts(db,owner,jobs) {
-  const read=db.prepare(`SELECT j.task,j.agent,j.files,j.result,p.ref AS source
+  const read=db.prepare(`SELECT j.task,j.agent,j.files,j.revision,j.result,p.ref AS source
     FROM jobs j LEFT JOIN revisions r ON r.child=j.id
     LEFT JOIN jobs p ON p.id=coalesce(r.source,j.parent) AND p.owner=j.owner AND p.project=j.project
       AND p.revision=j.revision AND p.task=j.task AND p.files=j.files
@@ -912,7 +912,7 @@ const blockedReasons=new Map([
 // Read all linked steps in stable plan order. Only the verifier consumes
 // the private job fields. Never expose command input or edits in status.
 export function linkedSteps(db,owner,id) {
-  return db.prepare(`SELECT p.id AS plan,p.project,p.initiative,s.position,w.args,w.phase,w.reason,j.ref,j.state,j.edit,j.result
+  return db.prepare(`SELECT p.id AS plan,p.project,p.initiative,s.position,w.args,w.phase,w.reason,j.ref,j.state,j.edit,j.result,j.revision,j.files
     FROM assignment_local_plans a JOIN local_plans p ON p.id=a.plan AND p.owner=?
     JOIN local_steps s ON s.plan=p.id LEFT JOIN local_work w ON w.id=s.work AND w.owner=p.owner
     LEFT JOIN jobs j ON j.id=w.job AND j.owner=w.owner
@@ -986,11 +986,12 @@ export function completionAssurance(db,owner,id,progress,review,proof=new Map(),
 
 // A direct reply is handed to OpenClaw only after end. Arm recovery in
 // that same transaction; an older complete row has no such proof.
+export const reportLimit=3200;
 function finalText(content,items) {
   const clean=text=>typeof text==='string' && !sensitive.test(text) && !text.includes('\0') && text.trim();
   const result=clean(content) || items.map(i=>clean(i.evidence)).filter(Boolean).join('\n');
   if (!result) return 'Проверка завершена. Подробности скрыты из-за возможных конфиденциальных данных.';
-  return result.length<=3200?result:result.slice(0,3140)+'\nЧасть отчёта сокращена.';
+  return result.length<=reportLimit?result:result.slice(0,reportLimit-60)+'\nЧасть отчёта сокращена.';
 }
 
 export function savedAnswer(db,owner,id) {

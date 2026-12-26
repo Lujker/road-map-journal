@@ -20,3 +20,18 @@ test('verdict accepts a 400-character reason and rejects 401', () => {
   assert.deepEqual(verdict('{"approve":true,"reason":"' + 'a'.repeat(400) + '"}'), {approve:true,reason:'a'.repeat(400)});
   assert.throws(() => verdict('{"approve":true,"reason":"' + 'a'.repeat(401) + '"}'), error => error.code === 'REVIEW_SCHEMA');
 });
+
+test('review verdict stays small, a complete approved owner report can use the chat limit',()=>{
+  const report={reportLimit:3200};
+  const reason='x'.repeat(3200);
+  const response=JSON.stringify({approve:true,reason,proof:[[1,'step:1','complete result']]});
+  assert.equal(verdict(response,report).reason,reason);
+  for (const text of [
+    JSON.stringify({approve:true,reason:reason+'x'}),
+    JSON.stringify({approve:false,reason:'x'.repeat(401)}),
+    '{"approve":false,"approve":true,"reason":"checked","proof":[]}',
+    '{"approve":true,"reason":"checked","proof":[],"proof":[]}',
+    '{"approve":true,"reason":"checked","other":[]}'
+  ]) assert.throws(()=>verdict(text,report));
+  assert.throws(()=>verdict(response));
+});
