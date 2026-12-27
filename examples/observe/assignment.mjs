@@ -239,9 +239,28 @@ export function hasLiteral(answer,literal) {
   return new RegExp('(?<![\\p{L}\\p{N}_-])'+escaped+'(?![\\p{L}\\p{N}_-])','u').test(answer);
 }
 
-export function missingReplyText({goal,items},answer) {
-  const constraints=[...(goal??'').split(amendment),...items.map(i=>i.title)];
-  return constraints.map(replyLiteral).find(literal=>literal && !hasLiteral(answer,literal));
+// Read output constraints from the owner's request even if a planner never
+// copied them into the checklist. Sentence fragments are never work evidence.
+export function requiredReplyText({goal,items}) {
+  const literals=new Set();
+  for (const part of (goal??'').split(amendment)) {
+    const whole=replyLiteral(part);
+    if (whole) { literals.add(whole); continue; }
+    for (const line of part.trim().split(/(?<=[.!?])\s+|\n\s*/u)) {
+      const label=line.match(/^метка(?: (?:задачи|поручения))?:? ([\p{L}][\p{L}\d_-]{0,46}[-_]\d{1,8})[.!]?$/iu)?.[1];
+      const literal=label??replyLiteral(line);
+      if (literal && !sensitive.test(literal)) literals.add(literal);
+    }
+  }
+  for (const item of items) {
+    const literal=replyLiteral(item.title);
+    if (literal) literals.add(literal);
+  }
+  return [...literals];
+}
+
+export function missingReplyText(progress,answer) {
+  return requiredReplyText(progress).find(literal=>!hasLiteral(answer,literal));
 }
 
 export function amendGoal(db,owner,key,note) {

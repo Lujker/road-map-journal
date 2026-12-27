@@ -9,7 +9,7 @@ import { openJobs } from './jobs.mjs';
 import { inspectionCheckpoint, localControl, localTick } from './local-run.mjs';
 import { recordReport, localState } from './local-lease.mjs';
 import { revoke, resumeGoals } from './autonomy.mjs';
-import { savedAnswer, recoveryStatus, request, decide, registerConsent, beginProgress, checklist, finishGoal, discoverProgress, recordWait } from './assignment.mjs';
+import { savedAnswer, recoveryStatus, request, decide, registerConsent, beginProgress, amendGoal, checklist, finishGoal, discoverProgress, recordWait, missingReplyText } from './assignment.mjs';
 
 function fixture(t) {
   const root=mkdtempSync(join(tmpdir(),'atlas-local-'));
@@ -806,7 +806,7 @@ test('identical answers need a run ID when the Telegram session alone is ambiguo
   assert.equal(db.prepare('SELECT count(receipt) n FROM assignment_runs').get().n,1);
 });
 
-function interruptedTest(t,{fail=false}={}) {
+function interruptedTest(t,{fail=false,goal='Проверить тест и сообщить результат.'}={}) {
   const f=fixture(t), {action,config,db,git}=f;
   action('localResume');
   const tests=['one.test.mjs'];
@@ -819,17 +819,17 @@ function interruptedTest(t,{fail=false}={}) {
     import {beginProgress,checklist} from './assignment.mjs';
     import {inspectionCheckpoint} from './local-run.mjs';
     import {grantPilot} from './host-access.mjs';
-    const {config,key,tests}=JSON.parse(process.argv[1]);
+    const {config,key,tests,goal}=JSON.parse(process.argv[1]);
     config.reviewedProjects=new Set(['demo']);
     const db=openJobs(config.workspace+'/state');
     grantPilot(db,'owner',2,{project:'demo',settings:config.projects.demo});
     const pin=inspectionCheckpoint(db,config,'owner',{project:'demo',files:tests});
-    beginProgress(db,'owner',key,'Проверить тест и сообщить результат.',undefined,true,{criteria:['Проверить one.test.mjs'],inspection:pin});
+    beginProgress(db,'owner',key,goal,undefined,true,{criteria:['Проверить one.test.mjs'],inspection:pin});
     checklist(db,'owner',key,{item:1,outcome:'pending',testRequired:true,project:'demo',tests},
       undefined,undefined,pin);
     db.close();
   `;
-  execFileSync(process.execPath,['--input-type=module','-e',initial,JSON.stringify({config,key,tests})],{cwd:new URL('.',import.meta.url)});
+  execFileSync(process.execPath,['--input-type=module','-e',initial,JSON.stringify({config,key,tests,goal})],{cwd:new URL('.',import.meta.url)});
   const receipts=()=>db.prepare('SELECT * FROM assignment_test_receipts').all();
   const wake=(extra={},deliver=null,guard=()=>true)=>resumeGoals(db,'owner',guard,deliver,new AbortController().signal,
     {config,allowPlan:true,budget:async()=>({ready:true}),ask:assert.fail,...extra});
@@ -882,6 +882,36 @@ test('an unfinished reply instruction survives a restart without holding or repe
   assert.equal(discoverProgress(db,'owner').length,0);
   assert.equal(receipts().length,1);
 });
+test('a restart validates the original task label and a later reply requirement against the same answer',pinnedTest,async t=>{
+  const goal='Проверь тест. Метка Ветка-205. Не меняй исходники.';
+  const {wake,key,db,receipts}=interruptedTest(t,{goal});
+  assert.equal(amendGoal(db,'owner',key,'Уточнение к Ветка-205. В ответе укажи фразу «План принят».'),true);
+  const sent=[],prompts=[];
+  const deliver=async text=>{sent.push(text);return 'telegram:4';};
+  const approve=reason=>async(_,prompt)=>{
+    prompts.push(prompt);
+    return {state:'completed',text:JSON.stringify({approve:true,proof:[],reason})};
+  };
+  await wake();
+  assert.deepEqual(receipts().map(x=>x.passed),[1]);
+  await wake({ask:approve('План принят. Один тест пройден.')},deliver);
+  assert.deepEqual(sent,[],'an amendment cannot replace the original task label');
+  assert.equal(discoverProgress(db,'owner').length,1);
+  assert.ok(prompts[0].includes('"includeInReply":["Ветка-205","План принят"]'));
+  db.exec('UPDATE assignment_runs SET due=0');
+  await wake({ask:approve('План принят. Ветка-205. Один тест пройден.')},deliver);
+  await wake({},deliver);
+  assert.equal(sent.length,1);
+  assert.match(sent[0],/План принят\. Ветка-205\./u);
+  assert.equal(discoverProgress(db,'owner').length,0);
+  assert.equal(receipts().length,1);
+  const missing=(goal,answer='')=>missingReplyText({goal,items:[]},answer);
+  assert.equal(missing('Проверь. Метка задачи: Файл-57.','Файл-578'), 'Файл-57');
+  assert.equal(missing('В ответе укажи фразу «Сверка проведена». Ничего не применяй.'),'Сверка проведена');
+  for(const text of ['Есть метка Ветка-205.', 'Метка Ветка-205 отсутствует.', 'Смени метку Ветка-205.', 'Метка Ветка-205?', 'Найди «Метка Ветка-205».', 'Уточнение к Ветка-205. Проверь оба задания.'])
+    assert.equal(missing(text),undefined,text);
+});
+
 test('recovery waits for the original grant before consuming a saved test',pinnedTest,async t=>{
   const {wake,db,receipts}=interruptedTest(t,{fail:true});
   const grant=()=>db.prepare('SELECT * FROM host_pilot').get();
