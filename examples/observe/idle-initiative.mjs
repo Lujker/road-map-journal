@@ -490,7 +490,7 @@ export function collectIdle(db, config, owner, check, scope) {
       if (permit) {
         const idea=match[1]==='IDEA';
         const goal=idea
-          ? 'Улучши один исходник ИЛИ добавь один тест блоком новых строк без изменения старых. Тест должен ловить граничную ошибку, которую пропускают прежние. Сохрани внешнее поведение.'
+          ? 'Улучши один исходник ИЛИ добавь один тест блоком новых строк без изменения старых. Сохрани контракт. Новый тест должен выявлять пропущенную ошибку. Меняй поведение только для подтверждённого дефекта.'
           : 'Проверь независимо и исправь только указанный дефект в исходнике.';
         const spec={project:args.project,...(args.card?{card:args.card,cardTitle:args.cardTitle}:{}),mode:'develop',agent:'auto',
           files:idea?args.files:[args.files[0]],tests:[args.files[1]],snapshot:args.snapshot,

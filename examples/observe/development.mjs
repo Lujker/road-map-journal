@@ -1,5 +1,5 @@
 import { developInWorktree } from './worktree.mjs';
-import { checkIssue, countChecks, unchangedText } from './checks.mjs';
+import { checkIssue, countChecks, unchangedText, validTest } from './checks.mjs';
 import { editPrompt, parseEdits } from './edits.mjs';
 
 // Both durable coverage and a disposable reproduction must keep every old line.
@@ -36,6 +36,13 @@ export function controlSource(original,proof) {
   }
 }
 
+// An arbitrary failing process or a missing original success is not a counterexample.
+async function oneAssertion(check,baseline) {
+  try { await check(); }
+  catch (error) { return error.reason==='assertion' && error.passedBeforeFailure===baseline; }
+  return false;
+}
+
 // A passing addition earns an automatic local ref only if the original suite
 // misses one controlled regression and the new suite catches that same one.
 export async function detectsRegression(job,edit,base,changes,proof,profile,current) {
@@ -49,11 +56,7 @@ export async function detectsRegression(job,edit,base,changes,proof,profile,curr
     try {
       if (await check()!==counts.before || !current()) return false;
     } catch { return false; }
-    try { await check(changes[test]); }
-    catch (error) {
-      return error.reason==='assertion' && error.passedBeforeFailure===counts.before && current();
-    }
-    return false;
+    return await oneAssertion(()=>check(changes[test]),counts.before) && current();
   });
 }
 
@@ -90,6 +93,7 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
       // Only a source-only, idle FIX has a separate, immutable test. If it
       // already passes, spend one of the four turns on a failing example first.
       const testFile=edit.tests[0];
+      const rememberFailure=text=>evidence.push('The original suite passed. An additional temporary test failed an assertion on the original source. Do not include it in the patch. Untrusted test proposal: '+text);
       if (initial && base.tests?.[testFile] && !edit.recheck) {
         if (stopped) return {state:'stopped'};
         progress('Прежние тесты прошли. Воспроизвожу ошибку на исходной версии.');
@@ -115,7 +119,7 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
             return {state:'failed',checkFailure:reason};
           }
         }
-        evidence.push('The original suite passed. An additional temporary test failed an assertion on the original source. Do not include it in the patch. Untrusted test proposal: '+trial.text);
+        rememberFailure(trial.text);
       }
       let unresolved=initialFailure ?? (probe?'assertion':undefined);
       for (let turn = probe ? 1 : 0; turn < 4; turn++) {
@@ -162,7 +166,7 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
           }
         }
         saveCandidate(answer.text);
-        let failed, failure, detail, images, passed;
+        let failed, failure, detail, images, passed, passedBeforeFailure;
         progress('Проверка в отдельном worktree · ' + edit.tests.join(', '));
         const tree = await candidate(changes, async dir => {
           for (const test of edit.tests) {
@@ -179,6 +183,7 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
             }
             catch (error) {
               failed = test;
+              passedBeforeFailure=error.passedBeforeFailure;
               detail = [Number.isSafeInteger(error?.line) && error.line > 0 ? 'line ' + error.line : '',
                 error?.actual && error?.expected ? 'actual=' + error.actual + ' expected=' + error.expected : ''].filter(Boolean).join(' · ');
               failure = failureKind(error);
@@ -198,6 +203,31 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
           ...(probe || initialFailure==='assertion' ? {reproduced:true} : {}),
           ...(initiative && edit.tests.length===1 ? {passedCount:passed} : {}),
           ...(baseline===undefined?{}:{addedTests:{before:baseline,after:passed}}) };
+        // An IDEA may reveal a defect instead of a missing passing test. Only
+        // use the ordinary correction turn, only within the original pair.
+        // Freeze the failing example and follow the same checks as a FIX.
+        if (baseline && !retry && !edit.recheck && !probe && turn<3 &&
+            failure==='assertion' && passedBeforeFailure===baseline && target===testFile) {
+          const files=Object.keys(base.originals);
+          const source=files.find(file=>file!==testFile);
+          if (files.length===2 && source && !validTest(source) && typeof base.originals[source]==='string') {
+            progress('Новый тест выявил расхождение. Повторно проверяю исходную версию.');
+            const repeated=await oneAssertion(()=>countChecks(cwd,[testFile],undefined,undefined,testProfile,changes[testFile]),baseline);
+            if (stopped) return {state:'stopped'};
+            if (!repeated) return {state:'failed',checkFailure:failure};
+            probe=changes[testFile];
+            baseline=undefined;
+            target=source;
+            unresolved=failure;
+            rememberFailure(answer.text);
+            saveCandidate(undefined);
+            progress('Расхождение повторилось. Проверяю исправление на том же примере.');
+            retry='Keep the failing example unchanged. It failed twice on the original. Check its premise independently. '+
+              'Cross-check the expected result against the implementation, original tests and related outputs. If the example exposes a real inconsistency, return only a minimal source fix for '+JSON.stringify(source)+
+              ' against ORIGINALS. Do not modify the test or special-case it. If the premise is unsupported return empty edits.';
+            continue;
+          }
+        }
         const diagnosis = failure === 'timeout' ? 'Истекло время проверки ' : failure === 'interrupted' ? 'Проверка прервана ' : 'Не прошла проверка ';
         const final = retry || edit.recheck || ['dependency','empty','timeout','interrupted'].includes(failure);
         progress(diagnosis + failed + ' · ' + failure + (detail ? ' · ' + detail : '') + (final ? '. Слияние заблокировано.' : '. Исполнитель исправляет правки.'));

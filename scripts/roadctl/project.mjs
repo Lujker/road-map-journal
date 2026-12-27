@@ -15,7 +15,7 @@ import { reviewContinuity } from './review-continuity.mjs';
 import { readReviewSource, savedReviewPath, reviewBoardIdentity, reviewSettings, setReviewSettings } from './review-settings.mjs';
 import planModule, { planPackageHash } from './plan.mjs';
 import { readReviewQueue } from './review-scheduler.mjs';
-import { explicitReviewAnalysis } from './review-analysis.mjs';
+import { dependencyIds, explicitReviewAnalysis } from './review-analysis.mjs';
 
 export const PROJECT_SNAPSHOT_VERSION = 1;
 const sha = (value) => `sha256-v1:${crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex')}`;
@@ -59,7 +59,7 @@ export function projectSnapshot(board, { api, env, consumer = 'session', since, 
   const now = api.nowMs(env), generated = new Date(now).toISOString(), after = seen ? since : iso(since, new Date(now - 2 * 864e5).toISOString());
   const course = readCourse(board)?.current ?? null;
   const mandate = readMandate(board, api);
-  const cards = board.cards.map((card) => ({ id: card.header.id, title: card.header.title, status: statusOf(board, card), depends_on: String(card.header.depends_on ?? '').split(',').map((x) => x.trim()).filter(Boolean), blocked: card.header.blocked ?? null, as_of: card.header.as_of ?? null, claim: api.delegationInfo(card).claim ?? null }));
+  const cards = board.cards.map((card) => ({ id: card.header.id, title: card.header.title, status: statusOf(board, card), depends_on: dependencyIds(card), blocked: card.header.blocked ?? null, as_of: card.header.as_of ?? null, claim: api.delegationInfo(card).claim ?? null }));
   const active = cards.filter((card) => ['doing', 'blocked', 'review'].includes(card.status));
   const completed = new Set(cards.filter((card) => card.status === 'done').map((card) => card.id));
   const next = cards.filter((card) => card.status === 'ready' && card.depends_on.every((id) => completed.has(id))).slice(0, 10);

@@ -14,3 +14,21 @@ test('deep review identifies dependency bottlenecks and compares only named peer
   assert.deepEqual(seen, [b.dir]);
   assert.throws(() => explicitReviewAnalysis(a, { compare: 'missing' }, {}, api), /unknown/);
 });
+
+test('deep review lists each prerequisite once in first-seen order and excludes completed ones', () => {
+  const board = { dir: '/projects/alpha/board', project: '/projects/alpha', config: { status_map: { shipped: 'done' } },
+    cards: [
+      { header: { id: 'A', status: 'ready' } },
+      { header: { id: 'B', status: 'ready', depends_on: 'A, A' } },
+      { header: { id: 'C', status: 'ready', depends_on: 'B, A, B, D,, A' } },
+      { header: { id: 'D', status: 'shipped' } },
+    ] };
+  const { deep } = explicitReviewAnalysis(board, { deep: true }, {}, {});
+  assert.deepEqual(deep.dependencies, [
+    { card: 'B', waiting_for: ['A'], reason: null },
+    { card: 'C', waiting_for: ['B','A'], reason: null },
+  ]);
+  assert.equal(deep.waiting, 2);
+  assert.deepEqual(deep.bottlenecks, [{ id: 'A', blocks: ['B','C'] }, { id: 'B', blocks: ['C'] }]);
+  assert.equal(board.cards[1].header.depends_on, 'A, A');
+});

@@ -326,3 +326,15 @@ test('review batch retains distinct problems and their matching report evidence'
     ['disk', ['r-123456789ab2']], ['network', ['r-123456789ab3']],
   ]);
 });
+
+test('a project snapshot counts one edge per prerequisite without rewriting the card', (t) => {
+  const r = rig();
+  t.after(() => fs.rmSync(r.dir, { recursive: true, force: true }));
+  const file = path.join(r.board, 'cards', 'B.md');
+  const body = card('B', 'ready', 'depends_on: C, C\n');
+  fs.writeFileSync(file, body);
+  const snapshot = r.json(['project', 'snapshot', '--consumer', 'session', '--json']);
+  assert.equal(snapshot.graph.edges, 1);
+  assert.deepEqual(snapshot.next.find(c => c.id === 'B').depends_on, ['C']);
+  assert.equal(fs.readFileSync(file, 'utf8'), body);
+});

@@ -934,7 +934,7 @@ test('short notifications end at a complete finding before a clipped sentence in
 
 const isolated={skip:process.platform!=='linux' || !existsSync('/usr/bin/bwrap')};
 // Real scheduler, checks, isolated Git worktree, ledger and worker. Only model and channel are doubles.
-async function exerciseIdea(t,{after,changeSource=false,approve=true,channel='telegram',python=false,noop=false,missing=false,fix,proof=['n >= 2','n > 2'],empty=false}={}) {
+async function exerciseIdea(t,{after,changeSource=false,approve=true,channel='telegram',python=false,noop=false,missing=false,fix,found,proof=['n >= 2','n > 2'],empty=false}={}) {
   const {work}=await import('./worker.mjs');
   const f=fixture(t), root=f.config.workspace;
   const git=(...args)=>execFileSync('git',args,{cwd:root,encoding:'utf8'}).trim();
@@ -944,7 +944,7 @@ async function exerciseIdea(t,{after,changeSource=false,approve=true,channel='te
     :missing?'import unavailable_private_module\n':python?"import unittest\nfrom api import accepts\nclass Test(unittest.TestCase):\n    def test_a(self): self.assertTrue(accepts(3))\n":
     "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport {accepts} from './api.mjs';\ntest('first',()=>assert.ok(accepts(3)));\n";
   if (python) { git('rm','-q','src/api.mjs','src/api.test.mjs'); mkdirSync(join(root,'src'),{recursive:true}); }
-  writeFileSync(join(root,source),fix?'export const value=x=>x;':python?'def accepts(n): return n >= 2\n':'// fixture\nexport const accepts=n=>n >= 2;\n');
+  writeFileSync(join(root,source),fix?'export const value=x=>x;':found?'// Accept quantities of two or more.\nexport const accepts=n=>n > 2;\n':python?'def accepts(n): return n >= 2\n':'// fixture\nexport const accepts=n=>n >= 2;\n');
   writeFileSync(join(root,testFile),original);
   git('add','src');git('-c','user.name=Test','-c','user.email=test@example.org','commit','-qm','tests');
   const revision=git('rev-parse','HEAD'), seen=[], messages=[], pending=[], developers=[];
@@ -961,16 +961,26 @@ async function exerciseIdea(t,{after,changeSource=false,approve=true,channel='te
     await work(f.db,id,f.config.projects,async(agent,prompt)=>{
       if (!row.edit) return {state:'completed',text:fix?'FIX: Минус один должен давать ноль.':'IDEA: Добавить тест на границу.'};
       if (agent!==row.agent) {
-        if (fix && fix!=='existing') {
+        if (found || (fix && fix!=='existing')) {
           assert.match(prompt,/same temporary test passed/i);
           assert.match(prompt,/extra-boundary/);
         }
         seen.push(agent);
-        const coverage=!fix && !changeSource && approve;
+        const coverage=!fix && !found && !changeSource && approve;
         if (coverage) assert.match(prompt,/proof.*comparison/);
         return {state:'completed',text:JSON.stringify({approve,reason:'Проверил граничный случай.',...(coverage && proof!==null?{proof}:{})})};
       }
       developers.push(agent);
+      if (found) {
+        const proposal=edits=>({state:'completed',text:JSON.stringify({summary:'Исправлена проверка точного порога.',edits})});
+        const added="test('extra-boundary',()=>assert.ok(accepts(2)));\n";
+        if (developers.length===1)
+          return proposal([{file:testFile,before:original,after:original+added}]);
+        assert.match(prompt,/Keep the failing example unchanged/);
+        if (found==='empty') return proposal([]);
+        if (found==='weaken') return proposal([{file:testFile,before:original,after:original+added.replace('accepts(2)','accepts(3)')}]);
+        return proposal([{file:source,before:'n > 2',after:found==='wrong'?'n > 2.5':found==='regression'?'n === 2':'n >= 2'}]);
+      }
       if (fix) {
         const proposal=edits=>({state:'completed',text:JSON.stringify({summary:'Исправлен расчёт при отрицательном значении.',edits})});
         if (prompt.startsWith('Reproduce')) {
@@ -1151,6 +1161,35 @@ test('the first empty correction can recover with the same test and one ordinary
   assert.equal(messages.length,1);
   assert.match(messages[0],/Исправление проверено[\s\S]+До правки ошибка повторилась, после — нет/);
 });
+test('a failing extra test can lead to one verified source proposal without changing any test',isolated,async t=>{
+  const {last,seen,messages,git,revision,testFile,developers}=await exerciseIdea(t,{found:'boundary'});
+  assert.equal(last.state,'review',last.result);
+  const edit=JSON.parse(last.edit);
+  assert.equal(edit.reproduced,true);
+  assert.equal(edit.passedCount,1);
+  assert.equal(edit.addedTests,undefined);
+  assert.equal(edit.localCommit,undefined);
+  assert.equal(developers.length,2);
+  assert.equal(seen.length,1);
+  assert.equal(git('diff','--name-only',revision,edit.tree),'src/api.mjs');
+  assert.equal(git('rev-parse',revision+':'+testFile),git('rev-parse',edit.tree+':'+testFile));
+  assert.equal(git('for-each-ref','--format=%(refname)','refs/atlas/initiatives/'),'');
+  assert.equal(messages.length,1);
+  assert.match(messages[0],/Исправление проверено[\s\S]+До правки ошибка повторилась, после — нет/);
+  assert.doesNotMatch(messages[0],/extra-boundary|Коммит|Добавлен тест/);
+});
+for (const found of ['wrong','empty','weaken','regression','reject'])
+  test('a failed example cannot be hidden or weakened on the correction turn · '+found,isolated,async t=>{
+    const {last,seen,messages,developers,git}=await exerciseIdea(t,{found,approve:found!=='reject'});
+    assert.equal(developers.length,2);
+    assert.equal(last.state,'failed',last.result);
+    assert.equal(seen.length,found==='reject'?1:0);
+    if (found==='empty' || found==='weaken') assert.equal(JSON.parse(last.edit).candidate,undefined);
+    assert.equal(messages.length,1);
+    assert.doesNotMatch(messages[0],/Исправление проверено|Ревью пройдено|Коммит/);
+    assert.equal(git('for-each-ref','--format=%(refname)','refs/atlas/initiatives/'),'');
+  });
+
 test('a source improvement can only use unchanged tests',isolated,async t=>{
   const {last,messages}=await exerciseIdea(t,{changeSource:true,after:null});
   assert.equal(last.state,'review',last.result);assert.match(messages[0],/Пройдено тестов · 1\nРевью пройдено/);

@@ -1,5 +1,8 @@
 import path from 'node:path';
 
+// A prerequisite contributes one edge, preserving its first position on the card.
+export const dependencyIds = card => [...new Set(String(card.header.depends_on ?? '').split(',').map(id => id.trim()).filter(Boolean))];
+
 function analyze(board, deep) {
   const status = card => board.config.status_map?.[card.header.status] ?? card.header.status;
   const completed = new Set(board.cards.filter(card => status(card) === 'done').map(card => card.header.id));
@@ -9,7 +12,7 @@ function analyze(board, deep) {
     const state = status(card);
     counts[state] = (counts[state] ?? 0) + 1;
     if (completed.has(card.header.id)) continue;
-    const waiting = (card.header.depends_on ?? '').split(',').map(id => id.trim()).filter(id => id && !completed.has(id));
+    const waiting = dependencyIds(card).filter(id => !completed.has(id));
     if (waiting.length || card.header.blocked || state === 'blocked') dependencies.push({ card: card.header.id, waiting_for: waiting, reason: card.header.blocked ?? null });
   }
   const sources = [...new Set(dependencies.flatMap(row => row.waiting_for))];
