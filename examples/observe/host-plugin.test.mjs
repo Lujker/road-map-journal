@@ -574,7 +574,25 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.equal(await dispatch('Что с задачей?',{isGroup:true}),undefined);
       assert.equal(await dispatch('Что с задачей? Внеси исправление.'),undefined);
       assert.equal(sent.length,1);
+      for(const [text,match] of [
+        ['Сколько попыток осталось для инициатив?',/Осталось попыток/],
+        ['Версия Atlas?',/Atlas Control/],
+        ['Какие проекты доступны для инициатив?',/Проекты для инициатив/],
+        ['Что с последней инициативой?',/инициатив пока нет/],
+        ['Статус Atlas?',/Автономность/]
+      ]){
+        const at=sent.length;
+        assert.deepEqual(await dispatch(text,{messageId:String(120+at)}),{handled:true},text);
+        assert.equal(sent.length,at+1);
+        assert.deepEqual(sent[at].slice(0,3),['telegram','7',turn.sessionKey]);
+        assert.match(sent[at][3],match);
+      }
+      assert.equal(await dispatch('Когда следующая инициатива?',{isGroup:true}),undefined);
+      assert.equal(await dispatch('Когда следующая инициатива?',{senderId:'8'}),undefined);
+      assert.ok((await dispatch('Версия Atlas?',{sessionKey:'other'})).text.includes('Atlas Control'));
+      assert.equal(sent.length,6);
       runtime.channel.outbound.loadAdapter=async()=>{throw Error('offline')};
+      assert.match((await dispatch('Сколько попыток осталось для инициатив?',{messageId:'161'})).text,/Осталось попыток/);
       assert.ok((await dispatch('Что с задачей?',{messageId:'104'})).text.includes(progress.id));
       delete runtime.channel;
       assert.equal(await dispatch('Какой статус?',{sessionKey:'other'}),undefined);

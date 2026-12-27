@@ -194,8 +194,9 @@ export default {
       for (const turn of turns.values()) if (turn.key===key && turn.reads)
         return {files:turn.reads.files.size,pages:turn.reads.pages.size};
     };
+    const runningTurn=(owner,session)=>[...turns.values()].find(t=>t.owner===owner && t.session===session);
     function progressReply(db,owner,session,at) {
-      const running=[...turns.values()].find(t=>t.owner===owner && t.session===session);
+      const running=runningTurn(owner,session);
       const current=sessionProgress(db,owner,session,at,!running,activity);
       if (current) return '📋 Ход поручения\n'+current;
       if (running?.initial==='persistent' && !running.registered && running.goal)
@@ -316,36 +317,34 @@ export default {
         const allowed=()=>ownerKey(api.runtime.config.current(),ctx.channelId,ctx.senderId)===owner &&
           full===globalAccess(db,owner) && !restricted(db,owner) && !stopped(db);
         if (!allowed() || (!full && topic!=='progress')) return;
-        const progress=at=>progressReply(db,owner,ctx.sessionKey,at);
+        // A queued reply also stalls the next inbound message in the same chat.
+        // Keep exact read-only questions off a running turn's delivery queue.
+        let adapter;
+        if (full && (topic==='progress' || runningTurn(owner,ctx.sessionKey))) {
+          try { adapter=await api.runtime.channel?.outbound?.loadAdapter?.(ctx.channelId); }
+          catch { /* No send attempted. Normal delivery is still available. */ }
+          if (!allowed()) return {handled:true};
+        }
+        const at=Date.now(), progress=()=>progressReply(db,owner,ctx.sessionKey,at);
         const text=!full ? channelStatus(db,owner,true)
           : topic==='progress' ? progress() : await fastStatus(db,owner,ctx.channelId,topic);
         if (!text || !allowed()) return;
+        const reply=copyHints({handled:true,text},ctx.channelId);
         try {
           recordTurn(db,owner,JSON.stringify([owner,ctx.sessionKey,'message',ctx.messageId]),
             {initial:'quick',mode:'quick',...timings(since),calls:0});
         } catch { /* Preserve the reply when diagnostics are unavailable. */ }
-        // A normal handled reply is queued behind the running agent. Answer an
-        // exact progress question now, after rechecking the live owner and state.
-        if (topic==='progress' && full && api.runtime.channel?.outbound?.loadAdapter) {
-          let adapter;
-          try { adapter=await api.runtime.channel.outbound.loadAdapter(ctx.channelId); }
-          catch { /* No send attempted. Normal delivery is still available. */ }
-          if (adapter?.sendText) {
-            // Refresh facts before handoff, keeping the display clock stable at minute boundaries.
-            const at=Date.now(),current=progress(at);
-            if (!current || !allowed()) return {handled:true};
-            const guard=()=>{
-              if (!allowed() || current!==progress(at)) throw Error('Progress expired');
-            };
-            try {
-              await adapter.sendText({cfg:api.runtime.config.current(),to:String(ctx.senderId).replace(/^(?:telegram|vk):/,''),
-                accountId:ctx.accountId??'default',sessionKey:ctx.sessionKey,text:current,
-                signal:AbortSignal.timeout(10000),assertDirectAdapterHandoff:guard});
-            } catch { /* An uncertain channel send must never be repeated. */ }
-            return {handled:true};
-          }
-        }
-        return allowed()?copyHints({handled:true,text},ctx.channelId):{handled:true};
+        if (!adapter?.sendText) return allowed()?reply:{handled:true};
+        const guard=()=>{
+          if (!allowed() || (topic==='progress' && text!==progress())) throw Error('Status expired');
+        };
+        try {
+          guard();
+          await adapter.sendText({cfg:api.runtime.config.current(),to:String(ctx.senderId).replace(/^(?:telegram|vk):/,''),
+            accountId:ctx.accountId??'default',sessionKey:ctx.sessionKey,text:reply.text,
+            signal:AbortSignal.timeout(10000),assertDirectAdapterHandoff:guard});
+        } catch { /* Never duplicate a reply after an uncertain channel handoff. */ }
+        return {handled:true};
       } catch { return; }
       finally { db?.close(); }
     });
