@@ -116,10 +116,10 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       import {dirname} from 'node:path';
       import {execFileSync} from 'node:child_process';
       const config=JSON.parse(readFileSync('.openclaw/openclaw.json'));
-      let tool,cmd,service;
+      let tool,cmd,service,interactive;
       const runtime={config:{current:()=>config}};
       const hooks={}, turn={sessionKey:'telegram:private',runId:crypto.randomUUID()};
-      plugin.register({registerService(s){service=s},agent:{events:{registerAgentEventSubscription(s){hooks.settled=s.handle}}},on(name,fn){hooks[name]=fn},registerTool(f,n){if(n.name==='atlas_task')tool=f},registerCommand(c){if(c.name==='atlas')cmd=c},runtime});
+      plugin.register({registerInteractiveHandler(handler){interactive=handler},registerService(s){service=s},agent:{events:{registerAgentEventSubscription(s){hooks.settled=s.handle}}},on(name,fn){hooks[name]=fn},registerTool(f,n){if(n.name==='atlas_task')tool=f},registerCommand(c){if(c.name==='atlas')cmd=c},runtime});
       const api=tool.create({...turn,config,messageChannel:'telegram',requesterSenderId:'7',senderIsOwner:true,assertInvocationCurrent(){}});
       const args={action:'hostTerminal',project:'demo',files:['demo.test.mjs'],command:'node --version; wc -l demo.test.mjs; test ! -e /home && test ! -e /run/user && test ! -e /mnt/c'};
       const call=async (a,id='check')=>JSON.parse((await api.execute(id,a)).content[0].text);
@@ -653,6 +653,50 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       const leaseDb=(await import('./jobs.mjs')).openJobs();
       const {recordReport}=await import('./local-lease.mjs');
       const {owner,generation}=leaseDb.prepare("SELECT owner,generation FROM local_leases WHERE state='active'").get();
+      {
+        const replies=[];
+        const tap=()=>interactive.handler({channel:'telegram',accountId:'default',callbackId:'cb',conversationId:'7',senderId:'7',
+          auth:{isAuthorizedSender:true},callback:{payload:'now',namespace:'atlas',chatId:'7',messageId:12},
+          respond:{reply:async r=>replies.push(r),clearButtons:async()=>{}}});
+        await tap();
+        assert.match(replies[0].text,/^🧭 Atlas Control/);
+        assert.doesNotMatch(replies[0].text,/не определён|нет активного поручения|undefined/);
+        assert.equal(replies[0].buttons[0][0].callback_data,'atlas:now');
+        const status=async()=> (await hooks.before_dispatch({content:'Сколько попыток осталось для инициатив?',isGroup:false},
+          {channelId:'telegram',conversationId:'7',senderId:'7',sessionKey:turn.sessionKey,messageId:'987'})).text;
+        const now=Math.floor(Date.now()/1000)*1000+120;
+        const first=now-23*3600000;
+        const expect=new Date(first+86400000+880).toLocaleTimeString('ru-RU',{timeZone:'Europe/Moscow'});
+        for (const at of [first,first+4*3600000,first+9*3600000])
+          leaseDb.prepare("INSERT INTO idle_attempts(owner,at) VALUES(?,?)").run(owner,at);
+        const snapshot=()=>leaseDb.prepare("SELECT at FROM idle_attempts WHERE owner=? ORDER BY at").all(owner);
+        const before=snapshot();
+        const schedule=await status();
+        assert.match(schedule,/Лимит использован.*3 из 3/);
+        assert.ok(schedule.includes(expect),schedule);
+        assert.doesNotMatch(schedule,/Ресурсы|Предыдущий|Задания|разрешена|начну/);
+        await tap();
+        assert.ok(replies[1].text.includes(schedule));
+        assert.doesNotMatch(replies[1].text,/Инициатива разрешена/);
+        assert.deepEqual(snapshot(),before);
+        leaseDb.prepare("DELETE FROM idle_attempts WHERE owner=? AND at=?").run(owner,first);
+        assert.match(await status(),/Осталось попыток.*1 из 3/);
+        leaseDb.prepare("DELETE FROM idle_attempts WHERE owner=?").run(owner);
+        const {beginProgress,revokeOwner}=await import('./assignment.mjs');
+        const open=(who,ses)=>beginProgress(leaseDb,who,JSON.stringify([who,ses,'run']),'private selection',undefined,true);
+        const firstGoal=open(owner,'first');
+        const foreign=open('other','other');
+        await tap();
+        assert.ok(replies[2].text.includes(firstGoal));
+        assert.ok(!replies[2].text.includes(foreign));
+        const second=open(owner,'second');
+        await tap();
+        const ambiguous=replies[3].text;
+        assert.match(ambiguous,/в нескольких диалогах/);
+        for (const hidden of [firstGoal,second,foreign,'private selection']) assert.ok(!ambiguous.includes(hidden));
+        revokeOwner(leaseDb,owner);
+        revokeOwner(leaseDb,'other');
+      }
       const due=Date.now()+3600000;
       leaseDb.prepare("INSERT INTO local_work(id,owner,scope,args,phase,delivery,next,tries,reason) VALUES('pending',?,'scope','{}','ready','idle',?,1,'Резерв подписки не подтверждён.')").run(owner,due);
       const pending=(await call({action:'localStatus'})).initiative;

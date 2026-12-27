@@ -84,6 +84,30 @@ function forecast(i,s,enabled) {
   return enabled && s.state==='active' ? i.windows.filter(at=>at+1800000<s.expires) : [];
 }
 
+// Render the scheduler's rolling window without reserving work or promising a start.
+// Never round a not-before time down to a minute that has already started.
+function scheduleText(i,s,work) {
+  const count=i.attempts24h, limit=i.limit24h, windows=forecast(i,s,work);
+  const quota=count>=limit ? '⏳ Лимит использован · '+count+' из '+limit : 'Осталось попыток · '+(limit-count)+' из '+limit;
+  const lines=[quota+' за 24 часа'];
+  if (s.state!=='active' || !work) {
+    lines.push(s.state==='paused'?'Инициативы на паузе.':s.state!=='active'?'Автономность выключена.':'Запуск инициатив сейчас недоступен.');
+  } else if (!windows.length) lines.push('До истечения допуска нового окна запуска нет.');
+  else {
+    const days=new Map();
+    for (const ms of windows) {
+      const at=new Date(Math.ceil(ms/1000)*1000);
+      const day=at.toLocaleDateString('ru-RU',{timeZone:'Europe/Moscow',day:'numeric',month:'long'});
+      if (!days.has(day)) days.set(day,[]);
+      days.get(day).push(at.toLocaleTimeString('ru-RU',{timeZone:'Europe/Moscow'}));
+    }
+    lines.push('Ближайшие окна для новых инициатив (МСК)',
+      ...[...days].map(([day,times])=>day+' · '+times.join(', ')),
+      'Для запуска нужны свободные ресурсы и подходящая задача.');
+  }
+  return lines.join('\n');
+}
+
 function directChat(ctx,channel) {
   const numeric=value=>String(value).replace(new RegExp('^'+channel+':'),'');
   return !ctx.isGroup && !ctx.backgroundRun && ctx.senderIsOwner!==false &&
@@ -136,7 +160,9 @@ async function fastStatus(db,owner,channel,topic) {
     : recent && recent!==latest ? 'По последней инициативе пока нет подтверждённого итога.' : '');
   if (topic==='initiative') return attempt || (latest ? result(latest,'Последний результат') : 'Локальных инициатив пока нет.');
   const {work,notice,plan}=await workPolicy(config);
-  const windows=forecast(i,s,work), routines=await routineStatus(config);
+  const schedule=scheduleText(i,s,work);
+  if (topic==='schedule') return schedule;
+  const routines=await routineStatus(config);
   return [
     heading,
     'Автономность '+(enabled?'активна до '+date(s.expires)+' МСК':s.state==='paused'?'приостановлена':'выключена'),
@@ -145,17 +171,14 @@ async function fastStatus(db,owner,channel,topic) {
         : i.retry.retryAt>Date.now() ? '⏳ Повторная проверка не раньше '+date(i.retry.retryAt)+' МСК.' : '⏳ Повторная проверка ожидает свободного окна.',
       i.retry.reason
     ].filter(Boolean).join(' '),
-    enabled && work && (windows.length
-      ? 'Ближайшие окна для новых инициатив (МСК) · '+windows.slice(0,3).map(date).join(', ')+'. Нужны свободные ресурсы и подходящая задача.'
-      : 'До истечения допуска нового окна запуска нет.'),
+    '\n'+schedule,
     attempt && '\n'+attempt,
     latest && '\n'+result(latest,attempt?'Предыдущий результат':'Последний результат'),
     '\n'+resourceText(resources()),
-    'Инициатива '+(enabled && work?'разрешена':'сейчас недоступна')+' · попыток за 24 часа '+i.attempts24h+' · лимит '+i.limit24h,
     i.focus && 'Фокус · '+i.focus,
     'Прямые планы '+(enabled && plan?'разрешены':'сейчас недоступны'),
     routines && ('Расписания RMJ · '+routines.total+(routines.routinesEnabled?' · /tasks расписание':' · запуски на доске выключены')),
-    notice?'🔔 По инициативам — итог. Сводка через 6 ч, если есть новые результаты.':'🔕 Уведомления сейчас отложены.'
+    notice?'🔔 Инициатива · сообщу об итоге. Сводка через 6 ч, если есть новые результаты.':'🔕 Инициатива · уведомления отложены.'
   ].filter(Boolean).join('\n');
 }
 
@@ -451,14 +474,18 @@ export default {
               guard();
               return {text,...commandControls(channel,[['Обновить','now','primary'],['Режим','mode']])};
             }
-            let session=ctx.sessionKey;
+            let session=ctx.sessionKey, multiple=false;
             if (button && !session && db.prepare("SELECT 1 FROM sqlite_master WHERE name='assignment_progress'").get()) {
               const sessions=db.prepare(`SELECT DISTINCT json_extract(binding,'$[1]') AS key FROM assignment_progress
-                WHERE owner=? AND state='open' AND json_valid(binding) LIMIT 2`).all(owner);
+                WHERE owner=? AND state='open' AND json_valid(binding) AND json_extract(binding,'$[0]')=owner
+                  AND json_type(binding,'$[1]')='text' LIMIT 2`).all(owner);
               if (sessions.length===1) session=sessions[0].key;
+              multiple=sessions.length>1;
             }
-            const progress=progressReply(db,owner,session);
-            const text=progress || (session?'Сейчас в диалоге нет активного поручения.':'Диалог для проверки цели не определён.')+'\n\n'+(await fastStatus(db,owner,channel) || refusal);
+            const progress=session && progressReply(db,owner,session);
+            const hint=multiple?'Есть поручения в нескольких диалогах. Спросите «Как идёт работа?» в нужном чате.'
+              : session?'Сейчас в диалоге нет активного поручения.':'';
+            const text=progress || [hint,await fastStatus(db,owner,channel) || refusal].filter(Boolean).join('\n\n');
             guard();
             if (!globalAccess(db,owner) || restricted(db,owner) || stopped(db)) throw Error();
             return {text,...commandControls(channel,[['Обновить','now','primary'],['Задания','list']])};

@@ -88,3 +88,44 @@ test('Telegram direct reply must match this owner, channel and lease; duplicate 
   assert.equal(localState(db,'a').state,'paused');
   db.close();
 });
+
+test('one Telegram receipt must agree with the channel, recipient and nested transport evidence',async()=>{
+  const {deliveryId}=await import('./notify.mjs');
+  const raw={messageId:'71',chatId:'7'};
+  const receipt={primaryPlatformMessageId:'71',platformMessageIds:['71'],parts:[{platformMessageId:'71',raw}],raw:[raw]};
+  const result={channel:'telegram',target:{kind:'chat',id:'7'},messageId:'71',receipt};
+  const payload={channel:'telegram',to:'telegram:7',result,deliveryStatus:'sent',payloadOutcomes:[{status:'sent',resultCount:1}]};
+  const cli={action:'send',channel:'telegram',dryRun:false,handledBy:'plugin',messageId:'71',payload};
+  const read=r=>deliveryId('telegram','7',{stdout:JSON.stringify(r)});
+  assert.equal(read(cli),'telegram:71');
+  for(const patch of [
+    {channel:'vk'},{to:'telegram:8'},{deliveryStatus:'failed'},{deliveryStatus:'pending'},
+    {payloadOutcomes:[{status:'sent'},{status:'failed'}]},
+    ...[{channel:'vk'},{messageId:'76'},{target:{kind:'chat',id:'9'}},{target:{kind:'thread',id:'7'}},{sentBeforeError:true},
+      ...[{primaryPlatformMessageId:'72'},{raw:[{...raw,chatId:8}]},{parts:[{raw:{chatId:9}}]}].map(r=>({receipt:{...receipt,...r}}))
+    ].map(p=>({result:{...result,...p}}))
+  ]) assert.throws(()=>read({...cli,payload:{...payload,...patch}}),/unconfirmed/i,JSON.stringify(patch));
+  assert.throws(()=>read({...cli,chatId:'8'}));
+  // A text can span several platform messages. The CLI can identify the last part while the primary is first.
+  const second={platformMessageId:'72',raw:{messageId:'72',chatId:'7'}};
+  const split={...receipt,platformMessageIds:['71','72'],parts:[...receipt.parts,second],raw:[raw,second.raw]};
+  const parts=r=>read({...cli,payload:{...payload,result:{...result,receipt:r}}});
+  assert.equal(parts(split),'telegram:71');
+  const actual={...cli,messageId:'72',payload:{...payload,result:{...result,messageId:'72',receipt:split}}};
+  assert.equal(read(actual),'telegram:72');
+  for(const bad of [{primaryPlatformMessageId:'77'}, {sourceResults:[{messageId:71},{messageId:99}]},
+        {parts:split.parts.slice(0,1)}, {platformMessageIds:['71','74']},
+        {raw:[raw,{...second.raw,receipt:{raw:[{messageId:'72',chatId:'8'}]}}]}]) {
+    const changed={...actual.payload.result,receipt:{...split,...bad}};
+    assert.throws(()=>read({...actual,payload:{...actual.payload,result:changed}}),/unconfirmed/i);
+  }
+  const plain={action:'send',channel:'telegram',dryRun:false,messageId:'72',payload:{ok:true,messageId:72,chatId:7,receipt:{}}};
+  assert.equal(read(plain),'telegram:72');
+  assert.throws(()=>read({...plain,messageId:['72']}));
+  for (const bad of [{platformMessageIds:['72','72']},{raw:[{error:'failed',messageId:'72'}]},'pending'])
+    assert.throws(()=>read({...plain,payload:{...plain.payload,receipt:bad}}),/unconfirmed/i);
+  assert.equal(deliveryId('vk','7',{stdout:JSON.stringify({...plain,channel:'vk'})}),'vk:72');
+  assert.throws(()=>parts({...split,parts:[...receipt.parts,{...second,raw:{...second.raw,chatId:'8'}}]}));
+  assert.throws(()=>parts({...split,parts:[...receipt.parts,{...second,raw:{...second.raw,messageId:'75'}}]}));
+  assert.throws(()=>parts({...split,platformMessageIds:['71','74']}));
+});

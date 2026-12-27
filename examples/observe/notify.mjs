@@ -34,17 +34,45 @@ export const send = (channel,target,message,signal,actions) => promisify(execFil
   ...(actions?.length && channel==='telegram'?['--presentation',JSON.stringify(telegramPresentation(actions))]:[]),
   '--json'], {timeout:30000,signal,maxBuffer:65536});
 
+// The CLI can return the last message ID for a split report while the
+// transport names its first part as primary. Both must belong to this send.
+function telegramReceipt(p,target,id) {
+  const matches=(value,expected)=>value==null || String(value)===expected;
+  const validId=value=>(typeof value==='string' || typeof value==='number') && /^[1-9]\d*$/.test(value);
+  function valid(proof,message) {
+    if (proof==null) return true;
+    if (typeof proof!=='object' || Array.isArray(proof)) return false;
+    const ids=proof.platformMessageIds ?? [message];
+    if (!Array.isArray(ids) || !ids.every(validId) || new Set(ids.map(String)).size!==ids.length ||
+        !ids.some(value=>String(value)===message) ||
+        !matches(proof.primaryPlatformMessageId,String(ids[0]))) return false;
+    const each=(list,check)=>list==null || (Array.isArray(list) && list.length===ids.length &&
+      list.every((part,i)=>part && check(part,String(ids[i]))));
+    const direct=(row,part)=>typeof row==='object' && !row.error && row.ok!==false && matches(row.channel,'telegram') && matches(row.chatId,target) &&
+      matches(row.messageId,part) && valid(row.receipt,part);
+    return each(proof.raw,direct) && each(proof.sourceResults,direct) &&
+      each(proof.parts,(row,part)=>String(row.platformMessageId)===part && (!row.raw || direct(row.raw,part)));
+  }
+  const to=p?.result?.target, outcomes=p?.payloadOutcomes;
+  return validId(id) && (p?.to==null || [target,'telegram:'+target].includes(String(p.to))) &&
+    (!to || (to.kind==='chat' && String(to.id)===target)) &&
+    (outcomes==null || (Array.isArray(outcomes) && outcomes.length && outcomes.every(row=>row?.status==='sent'))) &&
+    valid(p?.result?.receipt,id) && valid(p?.receipt,id);
+}
+
 export function deliveryId(channel,target,{stdout},editId) {
   const r=JSON.parse(stdout);
   const p=r.payload;
-  const id=String(r.messageId??p?.messageId??'');
+  const rawId=r.messageId??p?.messageId;
+  const id=typeof rawId==='string' || typeof rawId==='number' ? String(rawId) : '';
   if (editId!==undefined && (channel!=='telegram' || r.handledBy!=='plugin' || p?.ok!==true ||
       String(r.messageId)!==editId || String(p.messageId)!==editId || String(p.chatId)!==target)) throw Error('Edit unconfirmed');
-  if (r.action!==(editId===undefined?'send':'edit') || r.channel!==channel || r.dryRun!==false || r.ok===false || r.error ||
-      p?.ok===false || p?.error || r.sentBeforeError || p?.deliveryStatus==='partial_failed' ||
-      (p?.chatId!=null && String(p.chatId)!==target) ||
-      (p?.messageId!=null && String(p.messageId)!==id) ||
-      (channel==='telegram' ? !/^[1-9]\d*$/.test(id) : !id)) throw Error('Delivery unconfirmed');
+  const conflict=v=>v!=null && (v.ok===false || v.error || v.sentBeforeError ||
+    (v.channel!=null && v.channel!==channel) || (v.chatId!=null && String(v.chatId)!==target) ||
+    (v.messageId!=null && String(v.messageId)!==id) || (v.deliveryStatus!=null && v.deliveryStatus!=='sent'));
+  if (r.action!==(editId===undefined?'send':'edit') || r.channel!==channel || r.dryRun!==false || !id ||
+      [r,p,p?.result].some(conflict) || (channel==='telegram' && !telegramReceipt(p,target,id)))
+    throw Error('Delivery unconfirmed');
   return channel+':'+id;
 }
 
