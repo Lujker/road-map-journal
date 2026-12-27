@@ -873,18 +873,20 @@ test('short notifications end at a complete finding before a clipped sentence in
 
 const isolated={skip:process.platform!=='linux' || !existsSync('/usr/bin/bwrap')};
 // Real scheduler, checks, isolated Git worktree, ledger and worker. Only model and channel are doubles.
-async function exerciseIdea(t,{after,changeSource=false,approve=true,channel='telegram',python=false,noop=false}={}) {
+async function exerciseIdea(t,{after,changeSource=false,approve=true,channel='telegram',python=false,noop=false,missing=false,fix}={}) {
   const {work}=await import('./worker.mjs');
   const f=fixture(t), root=f.config.workspace;
   const git=(...args)=>execFileSync('git',args,{cwd:root,encoding:'utf8'}).trim();
   const testFile=python?'src/test_api.py':'src/api.test.mjs',source=python?'src/api.py':'src/api.mjs';
-  const original=python?"import unittest\nclass Test(unittest.TestCase):\n    def test_a(self): self.assertEqual(1,1)\n":
+  const original=fix ? "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport {value} from './api.mjs';\n"+
+    (fix==='existing'?"test('old',()=>assert.equal(value(-1),0));\n":"test('old',()=>assert.equal(value(1),1));\n")
+    :missing?'import unavailable_private_module\n':python?"import unittest\nclass Test(unittest.TestCase):\n    def test_a(self): self.assertEqual(1,1)\n":
     "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('first',()=>assert.ok(true));\n";
   if (python) { git('rm','-q','src/api.mjs','src/api.test.mjs'); mkdirSync(join(root,'src'),{recursive:true}); }
-  writeFileSync(join(root,source),python?'# fixture':'// fixture');
+  writeFileSync(join(root,source),fix?'export const value=x=>x;':python?'# fixture':'// fixture');
   writeFileSync(join(root,testFile),original);
   git('add','src');git('-c','user.name=Test','-c','user.email=test@example.org','commit','-qm','tests');
-  const revision=git('rev-parse','HEAD'), seen=[], messages=[], pending=[];
+  const revision=git('rev-parse','HEAD'), seen=[], messages=[], pending=[], developers=[];
   await f.tick(); f.advance();
   const tick=()=>localTick(f.db,f.config,'owner',()=>{},async msg=>{messages.push(msg);return 'received';},
     {channel,allowWork:true,memory:2**31,budget:async()=>true,
@@ -896,10 +898,25 @@ async function exerciseIdea(t,{after,changeSource=false,approve=true,channel='te
     const row=f.db.prepare('select * from jobs join direct_jobs using(id) where id=?').get(id);
     assert.equal(row.local_only,1);assert.equal(row.merge_allowed,0);assert.equal(row.revision,revision);
     await work(f.db,id,f.config.projects,async(agent,prompt)=>{
-      if (!row.edit) return {state:'completed',text:'IDEA: Добавить тест на границу.'};
+      if (!row.edit) return {state:'completed',text:fix?'FIX: Минус один должен давать ноль.':'IDEA: Добавить тест на границу.'};
       if (agent!==row.agent) {
+        if (fix && fix!=='existing') {
+          assert.match(prompt,/same temporary test passed/i);
+          assert.match(prompt,/extra-boundary/);
+        }
         seen.push(agent);
         return {state:'completed',text:JSON.stringify({approve,reason:'Проверил граничный случай.'})};
+      }
+      developers.push(agent);
+      if (fix) {
+        const proposal=edits=>({state:'completed',text:JSON.stringify({summary:'Исправлен расчёт при отрицательном значении.',edits})});
+        if (prompt.startsWith('Reproduce')) {
+          if (fix==='empty') return proposal([]);
+          const probe=fix==='missing'?"import 'unavailable_private_module';\n":
+            "test('extra-boundary',()=>assert.equal(value(-1),"+(fix==='irrelevant'?'-1':'0')+"));\n";
+          return proposal([{file:testFile,before:original,after:fix==='rewrite'?probe:original+probe}]);
+        }
+        return proposal([{file:source,before:'x=>x',after:fix==='wrong'?'x=>Number(x)':'x=>Math.max(0,x)'}]);
       }
       const extra=python?'    def test_b(self): self.assertEqual(2,2)\n':"test('second',()=>assert.equal(2,2));\n";
       const edits=after===null?[]:[{file:testFile,before:original,after:after??original+extra}];
@@ -916,7 +933,7 @@ async function exerciseIdea(t,{after,changeSource=false,approve=true,channel='te
   assert.equal(git('rev-parse','HEAD'),revision);assert.equal(git('status','--porcelain','--untracked-files=no'),'');
   assert.equal(digest(f.db,'owner',true),null);
   const last=f.db.prepare("select * from jobs where edit is not null").get();
-  return {last,seen,messages,git,f,revision,testFile};
+  return {last,seen,messages,git,f,revision,testFile,developers};
 }
 test('idea becomes an independently reviewed local change with one receipt and no premature message',isolated,async t=>{
   const {last,seen,messages}=await exerciseIdea(t);
@@ -971,9 +988,53 @@ test('Python unittest detects an added case and VK shows a plain-text receipt',i
   assert.equal(last.state,'review',last.result);
   assert.equal(messages.length,1);assert.match(messages[0],/Тесты 1 → 2/);assert.doesNotMatch(messages[0],/[\x60*]/);
 });
+for (const channel of ['telegram','vk']) test('the baseline stops a missing dependency before development and sends one private reason · '+channel,isolated,async t=>{
+  const {last,seen,messages,git,revision,developers}=await exerciseIdea(t,{python:true,channel,missing:true});
+  assert.equal(last.state,'failed');
+  assert.deepEqual(developers,[]);
+  assert.deepEqual(seen,[]);
+  assert.equal(JSON.parse(last.edit).checkFailure,'dependency');
+  assert.equal(git('rev-parse','HEAD'),revision);
+  assert.equal(git('for-each-ref','refs/atlas/initiatives/'),'');
+  assert.equal(messages.length,1);
+  const [text]=messages;
+  assert.match(text,/Проверка остановлена/);
+  assert.match(text,/Для тестов в изоляции не хватает библиотеки\. Правка не начата\. Ветка не изменена\./);
+  assert.ok(text.includes('/atlas status '+last.ref) && text.length<=240);
+  assert.doesNotMatch(text,/unavailable_private_module|\.py|\/work|Traceback|Проверено локально|Отложено/);
+  assert.equal(text.includes('**'),channel==='telegram');
+});
+for (const fix of ['existing','new']) test('an idle fix proves the failure and keeps only the source in the proposal · '+fix,isolated,async t=>{
+  const {last,seen,messages,developers,git,revision,testFile}=await exerciseIdea(t,{fix});
+  assert.equal(last.state,'review',last.result);
+  const edit=JSON.parse(last.edit);
+  assert.equal(edit.reproduced,true);
+  assert.equal(edit.passedCount,1);
+  assert.equal(developers.length,fix==='new'?2:1);
+  assert.equal(seen.length,1);
+  assert.equal(edit.localCommit,undefined);
+  assert.deepEqual(JSON.parse(last.files),['src/api.mjs']);
+  assert.equal(git('diff','--name-only',revision,edit.tree),'src/api.mjs');
+  assert.equal(git('rev-parse',revision+':'+testFile),git('rev-parse',edit.tree+':'+testFile));
+  assert.equal(messages.length,1);
+  assert.match(messages[0],/До правки ошибка повторилась, после — нет/);
+  assert.doesNotMatch(messages[0],/extra-boundary|api\.mjs/);
+});
+for (const fix of ['empty','irrelevant','missing','rewrite','wrong']) test('a spurious or unsuccessful reproduction cannot reach review · '+fix,isolated,async t=>{
+  const {last,seen,messages,developers,git}=await exerciseIdea(t,{fix});
+  const noop=fix==='empty' || fix==='irrelevant';
+  assert.equal(last.state,noop?'completed':'failed',last.result);
+  assert.equal(developers.length,fix==='wrong'?3:1);
+  assert.deepEqual(seen,[]);
+  assert.equal(messages.length,noop?0:1);
+  assert.doesNotMatch(messages.join(''),/Проверено локально|extra-boundary|unavailable_private_module/);
+  assert.equal(git('for-each-ref','refs/atlas/initiatives/'),'');
+  if (fix==='wrong') assert.match(messages[0],/не совпал.+Правка сохранена локально/);
+});
 test('a source improvement can only use unchanged tests',isolated,async t=>{
   const {last,messages}=await exerciseIdea(t,{changeSource:true,after:null});
-  assert.equal(last.state,'review',last.result);assert.match(messages[0],/Тесты и ревью/);
+  assert.equal(last.state,'review',last.result);assert.match(messages[0],/Пройдено тестов · 1 · Ревью пройдено/);
+  assert.equal(JSON.parse(last.edit).passedCount,1);
   assert.equal(JSON.parse(last.edit).localCommit,undefined);
 });
 for (const [label,opts] of [

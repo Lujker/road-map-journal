@@ -867,8 +867,32 @@ Switching shares the active context with the selected provider.
 
 Select one to four explicit test paths. Node tests use `*.test.mjs`,
 `*.test.js` or `*.test.cjs`. Python uses standard-library `unittest` in `test_*.py` or `*_test.py`.
-Each file has a 60-second timeout. There is no dependency installation,
-pytest, shell command or project-specific virtual environment.
+Each file has a 60-second timeout. Checks never install dependencies, use the
+project's virtual environment, run pytest or accept shell commands.
+The default Python is `/usr/bin/python3`. An operator can provision a separate
+offline runtime for a reviewed, locked dependency set. The directory is
+`~/.local/share/rmj-atlas/python/<key>`. Compute `key` in a clean copy of the
+approved revision with `{ cat pyproject.toml; printf '\0'; cat uv.lock; } | sha256sum`
+and take the hex digest. Both files must be regular, nonempty and at most
+2 MiB each. A changed pair gets a different key. An absent pack falls back to
+system Python. An unsafe matching pack blocks the run.
+
+Prepare the pack outside the project in a private staging directory. It needs
+`bin/python3` (a trusted relocatable CPython executable), `lib` (its standard
+library) and `packages` (only compatible third-party modules). For a trusted
+registry-only lock, export hashes with `uv export --offline --locked --no-dev
+--no-emit-workspace --no-build --no-python-downloads`. Review the pins and
+reject editable, path, VCS or URL sources. Use the same interpreter to populate
+`packages` from verified cached wheels with `uv pip install --offline --no-config
+--no-python-downloads --require-hashes --only-binary :all: --no-deps --link-mode copy
+--target packages -r requirements.txt`. Do not include scripts, editable links,
+site customizations, credentials or cache directories. Validate the pack
+without network access, then rename it into place. Keep it private, owned by
+the operator and free of symlinks. Only those three entries are exposed
+read-only. CPython runs with `-IBS` and an explicit packages directory.
+Move the pack out to revoke it for future runs. Projects with byte-identical
+manifests share the same runtime.
+
 Existing tests outside the edit targets are read-only input. Include a new
 test in both `create` and `tests`. Editable originals and read-only tests each have a separate 40,000-character limit.
 For RMJ integration tests only, set `testProfile` to `rmj` in the local project entry.
@@ -892,6 +916,15 @@ or access to the owner's home. Use trusted projects. Test output stays out of
 the chat and model prompts. Missing dependencies, failed checks, an unavailable
 reviewer, an invalid verdict or objections block the merge. A passing run and
 a positive review still require the owner's decision. An empty proposal finishes without a merge.
+
+For idle initiatives, the controller runs the original tests before asking
+for a change. When a proposed defect is not caught by those tests, one of the
+existing four developer turns supplies a temporary regression case. Atlas
+checks the inserted lines, overlays the case only in the isolated test process
+and requires an assertion failure on the original. The unchanged suite and
+the same extra case must pass on the candidate. The reviewer sees the probe.
+Only the source change reaches the proposal. An unconfirmed hypothesis does
+not justify a success notification.
 
 The controller removes the temporary checkout after checks and retains the
 proposed edits and Git tree ID. At merge it rebuilds the exact tree and checks

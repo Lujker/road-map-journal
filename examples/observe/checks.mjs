@@ -1,5 +1,7 @@
 import { spawn } from 'node:child_process';
-import { closeSync, existsSync, lstatSync, mkdtempSync, openSync, realpathSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { homedir } from 'node:os';
+import { closeSync, existsSync, lstatSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { isAbsolute as absolute, join } from 'node:path';
 import { gitFor, validPath } from './checkout.mjs';
 
@@ -8,6 +10,18 @@ const timeout = 60000;
 
 export const validTest = file => validPath(file) && !file.startsWith('-') &&
   (/\.test\.(?:mjs|js|cjs)$/.test(file) || /(?:^|\/)test_[\w.-]*\.py$/.test(file) || /_test\.py$/.test(file));
+
+// Never copy worker output, dependency names or model text into a channel.
+const issues=new Map([
+  ['dependency','Для тестов в изоляции не хватает библиотеки.'],
+  ['timeout','Время на тесты истекло.'],
+  ['interrupted','Запуск тестов прервался.'],
+  ['empty','Тесты не подтвердили результат.'],
+  ['syntax','При запуске тестов обнаружена синтаксическая ошибка.'],
+  ['assertion','Результат не совпал с ожидаемым в тесте.'],
+  ['failed','Тесты завершились с ошибкой.']
+]);
+export const checkIssue=reason=>issues.get(reason);
 
 // These are hints about the sandbox, not evidence that a test will fail.
 export function dependencyWarnings(root, revision, tests) {
@@ -37,11 +51,35 @@ export function testWarnings(file,source) {
   return warnings;
 }
 
+// A host operator can stage an offline CPython + wheels for an exact lock.
+// Neither the project nor the worker supplies a host path or runs an installer.
+function pythonRuntime(cwd) {
+  const sha=createHash('sha256');
+  for (const name of ['pyproject.toml','uv.lock']) {
+    const file=join(cwd,name), stat=lstatSync(file,{throwIfNoEntry:false});
+    if (!stat?.isFile() || !stat.size || stat.size>2*1024*1024) return;
+    if (name==='uv.lock') sha.update('\0');
+    sha.update(readFileSync(file));
+  }
+  const dir=join(homedir(),'.local/share/rmj-atlas/python',sha.digest('hex'));
+  if (!lstatSync(dir,{throwIfNoEntry:false})) return;
+  const paths=['','bin','bin/python3','lib','packages'];
+  for (const name of paths) {
+    const file=join(dir,name), stat=lstatSync(file,{throwIfNoEntry:false});
+    if (!stat || stat.uid!==process.getuid() || (stat.mode & 0o022) || realpathSync(file)!==file ||
+        !(name==='bin/python3' ? stat.isFile() && (stat.mode & 0o100) : stat.isDirectory()))
+      throw Object.assign(error(),{reason:'dependency'});
+  }
+  return dir;
+}
+
 // Running a Python file directly can exit successfully without collecting any tests.
 const unittest = `
 import os, sys, importlib.util, unittest
 path = os.path.abspath(sys.argv[1])
 sys.path[:0] = [os.path.dirname(path), '/work']
+if sys.flags.no_site:
+    sys.path.append('/runtime/packages')
 spec = importlib.util.spec_from_file_location('atlas_check', path)
 module = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = module
@@ -62,20 +100,24 @@ sys.exit(0 if result.wasSuccessful() and result.passed > 0 else 1)
 `;
 
 // Hide the linked checkout's Git metadata and expose only a read-only project snapshot.
-const argv = (cwd, dotgit, file, profile) => {
+const argv = (cwd, dotgit, file, profile, overlay) => {
   const python = file.endsWith('.py');
+  const runtime=python && pythonRuntime(cwd);
+  const executable=runtime ? '/runtime/bin/python3' : python ? '/runtime/python3' : '/runtime/node';
   return ['--die-with-parent', '--new-session', '--unshare-all', '--clearenv',
     '--setenv', 'PATH', '/usr/bin:/bin', '--setenv', 'HOME', '/tmp', '--setenv', 'LANG', 'C.UTF-8',
     '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp',
     '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib64', '/lib64',
     '--ro-bind', realpathSync('/usr/lib'), '/usr/lib', '--ro-bind', realpathSync('/usr/lib64'), '/usr/lib64',
-    '--ro-bind', python ? realpathSync('/usr/bin/python3') : realpathSync(process.execPath),
-    python ? '/runtime/python3' : '/runtime/node',
+    ...(runtime ? ['bin/python3','lib','packages'].flatMap(name=>['--ro-bind',join(runtime,name),'/runtime/'+name])
+      : ['--ro-bind', realpathSync(python ? '/usr/bin/python3' : process.execPath), executable]),
     // RMJ integration tests run local Git repositories and shell-backed transport fakes.
     ...(profile==='rmj' && !python ? ['/usr/bin/git','/usr/bin/python3','/bin/sh']
       .flatMap(path=>['--ro-bind',realpathSync(path),path]) : []),
-    '--ro-bind', cwd, '/work', '--ro-bind', dotgit, '/work/.git', '--chdir', '/work', '--',
-    python ? '/runtime/python3' : '/runtime/node', ...(python ? ['-I', '-B', '-c', unittest] : ['--test', '--test-reporter=tap', '--']), file];
+    '--ro-bind', cwd, '/work', '--ro-bind', dotgit, '/work/.git',
+    ...(overlay ? ['--ro-bind',overlay,'/work/'+file] : []),
+    '--remount-ro', '/', '--chdir', '/work', '--',
+    executable, ...(python ? [runtime ? '-IBS' : '-IB', '-c', unittest] : ['--test', '--test-reporter=tap', '--']), file];
 };
 
 const run = (args, ms, signal) => new Promise((resolve, reject) => {
@@ -148,7 +190,7 @@ export async function runChecks(cwd, tests, ms = timeout, signal, profile) {
   return true;
 }
 
-export async function countChecks(cwd, tests, ms = timeout, signal, profile) {
+export async function countChecks(cwd, tests, ms = timeout, signal, profile, probe) {
   if (typeof cwd !== 'string' || !absolute(cwd) || realpathSync(cwd) !== cwd || !Array.isArray(tests) ||
       tests.length < 1 || tests.length > 4 || !tests.every(validTest) || new Set(tests).size !== tests.length ||
       !Number.isSafeInteger(ms) || ms <= 0) throw error();
@@ -157,8 +199,17 @@ export async function countChecks(cwd, tests, ms = timeout, signal, profile) {
   const scratch = mkdtempSync('/tmp/atlas-checks-');
   closeSync(openSync(join(scratch, 'git'), 'wx'));
   try {
+    // A counterexample is visible only in a separate test process, never in a Git tree.
+    let overlay;
+    if (probe!==undefined) {
+      const target=join(cwd,tests[0]);
+      if (tests.length!==1 || typeof probe!=='string' || !probe || probe.length>60000 ||
+          !lstatSync(target).isFile() || realpathSync(target)!==target) throw error();
+      overlay=join(scratch,'probe');
+      writeFileSync(overlay,probe,{flag:'wx',mode:0o600});
+    }
     let passed=0;
-    for (const file of tests) passed+=await run(argv(cwd, join(scratch, 'git'), file, profile), ms, signal);
+    for (const file of tests) passed+=await run(argv(cwd, join(scratch, 'git'), file, profile, overlay), ms, signal);
     return passed;
   } finally { rmSync(scratch, { recursive: true, force: true }); }
 }

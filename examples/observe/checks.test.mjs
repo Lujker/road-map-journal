@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import { execFileSync, spawnSync } from 'node:child_process';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { countChecks, dependencyWarnings, runChecks, validTest } from './checks.mjs';
@@ -42,6 +43,8 @@ assert.equal(existsSync('/bin/sh'), false);
 assert.deepEqual(Object.keys(networkInterfaces()).filter(n => n !== 'lo'), []);
 assert.throws(() => writeFileSync('/work/forbidden', 'x'), {code:'EROFS'});
 assert.equal(process.env.HOME, '/tmp');
+assert.throws(() => writeFileSync('/runtime/forbidden', 'x'), {code:'EROFS'});
+writeFileSync('/tmp/allowed','ok');
 assert.ok(Object.keys(process.env).every(k => ['HOME', 'LANG', 'NODE_TEST_CONTEXT', 'NODE_TEST_WORKER_ID', 'PATH', 'PWD'].includes(k)));
 assert.equal(readFileSync('.git', 'utf8'), '');
 assert.ok(spawnSync('git', ['status']).error);
@@ -145,6 +148,63 @@ class Cases(unittest.TestCase):
   assert.equal(await countChecks(wt,['test_good.py','test_mixed.py']),2);
   for(const name of ['test_no_pass.py','test_expected.py','test_unexpected.py'])
     await assert.rejects(countChecks(wt,[name]),fail);
+});
+
+// Install a tiny synthetic pack under an isolated HOME. No host venv, cache or network.
+function pythonFixture(t) {
+  const file='test_locked.py', project='[project]\nname="example"\n', lock='version = 1\n';
+  const dir=worktree(t,{'pyproject.toml':project,'uv.lock':lock,[file]:selfPy+`
+    def test_dependency(self):
+        import sys, fixture_only
+        self.assertEqual(fixture_only.value, 41)
+        self.assertTrue(sys.flags.no_site and sys.flags.isolated)
+        self.assertFalse(os.path.exists('/runtime/unrelated'))
+        for path in ('/runtime','/runtime/bin','/runtime/lib','/runtime/packages','/work'):
+            with self.assertRaises(OSError):
+                open(path+'/attempt','w')
+        with open('/tmp/allowed','w') as f:
+            f.write('ok')
+`});
+  const home=dirname(dir), old=process.env.HOME;
+  t.after(()=>{ if (old===undefined) delete process.env.HOME; else process.env.HOME=old; });
+  process.env.HOME=home;
+  const digest=createHash('sha256').update(project+'\0'+lock).digest('hex');
+  const root=join(home,'.local/share/rmj-atlas/python',digest);
+  const run=()=>countChecks(dir,[file],10000);
+  return {dir,root,run};
+}
+
+test('a pinned Python pack supplies dependencies read-only for this exact manifest and lock only', {skip:skip || !python}, async t=>{
+  const {dir,root,run}=pythonFixture(t);
+  await assert.rejects(run(),{reason:'dependency'});
+  for (const name of ['bin','lib','packages']) mkdirSync(join(root,name),{recursive:true,mode:0o700});
+  // A group-writable umask on the calling system must not invalidate this fixture.
+  chmodSync(root,0o700);
+  const exe=join(root,'bin/python3');
+  copyFileSync(realpathSync('/usr/bin/python3'),exe);
+  chmodSync(exe,0o700);
+  writeFileSync(join(root,'unrelated'),'must stay invisible');
+  writeFileSync(join(root,'packages/fixture_only.py'),'value=41');
+  assert.equal(await run(),2);
+  for (const name of ['pyproject.toml','uv.lock']) {
+    writeFileSync(join(dir,name),'# drift\n',{flag:'a'});
+    await assert.rejects(run(),{reason:'dependency'});
+    execFileSync('/usr/bin/git',['restore','--',name],{cwd:dir,stdio:'ignore'});
+  }
+  assert.equal(await run(),2);
+  chmodSync(root,0o770);
+  await assert.rejects(run(),{reason:'dependency'});
+});
+
+test('a dependency pack cannot redirect a host mount through a symlink', {skip:skip || !python},async t=>{
+  const {root,run}=pythonFixture(t);
+  for (const name of ['bin','lib']) mkdirSync(join(root,name),{recursive:true,mode:0o700});
+  copyFileSync(realpathSync('/usr/bin/python3'),join(root,'bin/python3'));
+  const other=join(dirname(root),'elsewhere');
+  mkdirSync(other,{mode:0o700});
+  writeFileSync(join(other,'fixture_only.py'),'value=41');
+  symlinkSync(other,join(root,'packages'));
+  await assert.rejects(run(),{reason:'dependency'});
 });
 
 test('missing dependency reports only a fixed classification', {skip:skip || !python}, async t=>{

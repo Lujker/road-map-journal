@@ -11,6 +11,7 @@ import { renderDiff, sensitive } from './checkout.mjs';
 import { meter } from './accounting.mjs';
 import { checkedCommit } from './worktree.mjs';
 import { develop } from './development.mjs';
+import { checkIssue } from './checks.mjs';
 import { deepseekModels } from './dsh.mjs';
 import { dshInstall, deepseekKey } from './deepseek.mjs';
 import { cleanText, editPrompt, parseEdits } from './edits.mjs';
@@ -151,6 +152,8 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
       : edit ? await ask(job.agent,prompt) : await analyze(job,project.root,files,prompt,ask,budget,progress);
     if (!edit || answer.state !== 'completed') {
       state = answer.state;
+      if (edit && state==='failed' && checkIssue(answer.checkFailure))
+        db.prepare("UPDATE jobs SET edit=json_set(edit,'$.checkFailure',?) WHERE id=? AND state='running'").run(answer.checkFailure,id);
       if (!edit && state==='blocked') progress('Недостаточно резерва подписки для продолжения анализа.');
       return;
     }
@@ -158,7 +161,9 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
     if (Object.keys(changes).length && edit.tests) {
       if (!answer.tree) throw Error();
       edit.tree = answer.tree;
+      if (initiative && answer.reproduced===true) edit.reproduced=true;
       if (initiative && answer.addedTests) edit.addedTests=answer.addedTests;
+      else if (initiative && Number.isSafeInteger(answer.passedCount) && answer.passedCount>0) edit.passedCount=answer.passedCount;
       if (edit.page) {
         const { storeScreens } = await import('./visual.mjs');
         edit.screens = storeScreens(id, answer.images);
