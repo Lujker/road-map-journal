@@ -853,14 +853,16 @@ test('reading activity belongs to a single binding; a running isolated check is 
   const reads=key=>key===k ? {files:2,pages:4} : undefined;
   const status=()=>sessionProgress(d,'me','chat',Date.now(),true,reads);
   assert.equal(d.prepare('SELECT created FROM assignment_progress').get().created,start);
-  assert.match(status(),/Открыто файлов · 2 · фрагментов · 4/);
+  assert.match(status(),/Изучаю материалы[\s\S]*Открыто файлов · 2 · фрагментов · 4/);
+  assert.ok(status().endsWith('Код поручения · '+id));
   assert.doesNotMatch(sessionProgress(d,'me','chat'),/файлов/);
   const out=[];
   const tick=()=>progressCard(d,'me',async text=>{out.push(text);return '37'},()=>true,'telegram',reads);
   await tick();
   assert.equal(out.length,1);
   assert.match(out[0],/Открыто файлов · 2/);
-  assert.doesNotMatch(out[0],/фрагментов|private/);
+  assert.match(out[0],/Изучаю материалы/);
+  assert.doesNotMatch(out[0],/Код поручения|фрагментов|private/);
   d.prepare("INSERT INTO assignment_test_receipts VALUES('x',?,'hostTests','demo','private file','private revision',NULL,NULL)").run(id);
   d.exec("INSERT INTO host_operation VALUES(1,'other','x','hostTests',1,'0','old')");
   assert.match(status(),/без итога 1/);

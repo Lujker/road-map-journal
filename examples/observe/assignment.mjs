@@ -161,7 +161,7 @@ export function initialMode(input) {
 export const guidance={
   chat:'Chat. Use context for discussion. Never act on an example or a quoted command. Check current facts narrowly (discoverAssignments for work, localStatus for Atlas). If actually asked to do multi-step or deferred work, begin with task and criteria.',
   quick:'Quick. Use the narrowest relevant read (localStatus for Atlas, discoverAssignments for ongoing work). Avoid unrelated scans. If the owner also requests investigation or follow-up, begin with task and criteria.',
-  action:'Action. For a single explicit action, resolve its target and check authorization. Clarify an ambiguous target. Respect channel and time limits. Do not substitute a broader or permanent operation. Use the control once and verify. Do not replay an uncertain result.',
+  action:'Action. For a single explicit action, resolve its target and check authorization. Clarify an ambiguous target. Respect channel and time limits. Do not substitute a broader or permanent operation. Use the control once and verify. For localPause and localResume the returned state confirms the committed change or current state. If it confirms the requested state, answer directly. If it does not, check localStatus. Do not replay an uncertain result.',
   persistent:'Persistent. Begin with task and criteria in one call. Update the checklist and use end for a verified answer. Resume by ref. Respect stop and genuine blockers.'
 };
 

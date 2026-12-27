@@ -124,7 +124,7 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
       let unresolved=initialFailure ?? (probe?'assertion':undefined);
       for (let turn = probe ? 1 : 0; turn < 4; turn++) {
         if (stopped) return {state:'stopped'};
-        if (turn && !await budget(job.agent)) return {state:'blocked'};
+        if (turn && !await budget(job.agent)) return {state:'blocked',checkFailure:unresolved};
         const options = !retry && sources.length && evidence.length < 2
           ? ['Alternatively return one JSON object to inspect read-only context: {"action":"search","query":"literal"} or {"action":"read","file":"path","start":1}.',
             'Only these context paths may be queried: ' + JSON.stringify(sources)]

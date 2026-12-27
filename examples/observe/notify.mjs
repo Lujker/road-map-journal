@@ -91,9 +91,10 @@ function progressText(db,owner,a,now,live=false,activity) {
     count(*) FILTER (WHERE outcome='blocked') AS blocked
     FROM assignment_checklist WHERE assignment=? AND item IS NOT ?`).get(a.id,review?.item??null);
   const {done,total,partial,blocked}=counts;
+  const read=!final && activity?.(a.binding);
   if (!final && !busy && a.run_state==='active') {
     if (total && total===done) stage=review?'Сверяю итог с исходной целью':'План выполнен · впереди итоговая сверка';
-    else if (total && !done && !partial && !blocked) stage='План готов · в работе';
+    else if (total && !done && !partial && !blocked) stage=read?.files?'Изучаю материалы':'План готов · в работе';
   }
   if (review && result==='verified') stage='Итог готов · цель проверена';
   const details=[total && `Готово ${done}/${total} по плану`,partial && 'Частично '+partial,blocked && 'Заблокировано '+blocked];
@@ -104,7 +105,6 @@ function progressText(db,owner,a,now,live=false,activity) {
   if (total) lines.push(meter+details.filter(Boolean).join(' · '));
   // Count accepted pages from this turn only. The quiet card changes once per
   // new file, never once per page. Reading is not proof of completion.
-  const read=!final && activity?.(a.binding);
   if (read?.files) lines.push('📄 Открыто файлов · '+read.files+(live && read.pages>read.files?' · фрагментов · '+read.pages:''));
   // Launches and successful test cases are different quantities. Only show a
   // total when every successful run reported a count, including after upgrades.
@@ -144,7 +144,7 @@ function progressText(db,owner,a,now,live=false,activity) {
     if (live) {
       const minutes=Math.max(0,Math.floor((now-a.created)/60000));
       const elapsed=minutes>=60?Math.floor(minutes/60)+' ч '+minutes%60+' мин.':minutes?minutes+' мин.':'меньше минуты';
-      lines.push('Прошло '+elapsed+' · '+a.id);
+      lines.push('Прошло '+elapsed,'Код поручения · '+a.id);
     } else {
       // A fixed start time keeps long waits quiet and remains correct offline.
       const start=new Date(a.created).toLocaleString('ru-RU',{timeZone:'Europe/Moscow',day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'});

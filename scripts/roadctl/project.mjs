@@ -15,11 +15,10 @@ import { reviewContinuity } from './review-continuity.mjs';
 import { readReviewSource, savedReviewPath, reviewBoardIdentity, reviewSettings, setReviewSettings } from './review-settings.mjs';
 import planModule, { planPackageHash } from './plan.mjs';
 import { readReviewQueue } from './review-scheduler.mjs';
-import { dependencyIds, explicitReviewAnalysis } from './review-analysis.mjs';
+import { dependencyIds, explicitReviewAnalysis, statusOf } from './review-analysis.mjs';
 
 export const PROJECT_SNAPSHOT_VERSION = 1;
 const sha = (value) => `sha256-v1:${crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex')}`;
-const statusOf = (board, card) => board.config.status_map?.[card.header.status] ?? card.header.status;
 const projectOf = (board) => path.basename(board.project);
 const clean = (value, limit = 500) => String(value ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, limit);
 const iso = (value, fallback) => {

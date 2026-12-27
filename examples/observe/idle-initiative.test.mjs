@@ -934,7 +934,7 @@ test('short notifications end at a complete finding before a clipped sentence in
 
 const isolated={skip:process.platform!=='linux' || !existsSync('/usr/bin/bwrap')};
 // Real scheduler, checks, isolated Git worktree, ledger and worker. Only model and channel are doubles.
-async function exerciseIdea(t,{after,changeSource=false,approve=true,channel='telegram',python=false,noop=false,missing=false,fix,found,proof=['n >= 2','n > 2'],empty=false}={}) {
+async function exerciseIdea(t,{after,changeSource=false,approve=true,channel='telegram',python=false,noop=false,missing=false,fix,found,reserve=async()=>true,proof=['n >= 2','n > 2'],empty=false}={}) {
   const {work}=await import('./worker.mjs');
   const f=fixture(t), root=f.config.workspace;
   const git=(...args)=>execFileSync('git',args,{cwd:root,encoding:'utf8'}).trim();
@@ -997,7 +997,7 @@ async function exerciseIdea(t,{after,changeSource=false,approve=true,channel='te
       const edits=after===null?[]:[{file:testFile,before:original,after:after??original+extra}];
       if (changeSource) edits.push({file:source,before:'// fixture',after:'// updated'});
       return {state:'completed',text:JSON.stringify({summary:'Добавлена проверка границы.',edits:noop?[]:edits})};
-    },async()=>true);
+    },reserve);
   };
   await run();await tick();await tick();
   assert.equal(messages.length,0);
@@ -1189,6 +1189,50 @@ for (const found of ['wrong','empty','weaken','regression','reject'])
     assert.doesNotMatch(messages[0],/Исправление проверено|Ревью пройдено|Коммит/);
     assert.equal(git('for-each-ref','--format=%(refname)','refs/atlas/initiatives/'),'');
   });
+
+test('a local reserve check repeats only a missing measurement and respects a stop',async()=>{
+  const { initiativeReserve }=await import('./worker.mjs');
+  for(const [first,again,ready,n,stopped] of [
+    ['unverified','ok',true,2],['stale','ok',true,2],['stale','stale',false,2],
+    ['quota_reserve','ok',false,1],['ok','quota_reserve',true,1],['unverified','quota_reserve',false,2],
+    ['adapter_missing','ok',false,1],['ok','ok',false,1,true]
+  ]) {
+    let calls=0;
+    const result=await initiativeReserve('astra',()=>!(stopped && calls>0),async agent=>{
+      assert.equal(agent,'terra');
+      const reason=calls++?again:first;
+      return {ready:reason==='ok',reason};
+    });
+    assert.equal(result.ready,ready,first+'/'+again);
+    assert.equal(calls,n);
+  }
+  let active=true;
+  const cancelled=await initiativeReserve('terra',()=>active,async()=>{
+    assert.ok(active); active=false; return {ready:false,reason:'unverified'};
+  });
+  assert.equal(cancelled.ready,false);
+  const names=[];
+  const glm=await initiativeReserve('glm',()=>true,async agent=>{
+    names.push(agent); return {ready:false,reason:'quota_reserve'};
+  });
+  assert.equal(glm.ready,false);
+  assert.deepEqual(names,['glm']);
+});
+
+for (const stage of ['correction','review']) test('one useful notice after a reserve refusal during '+stage,isolated,async t=>{
+  let checks=0;
+  const {last,messages,seen,developers,f}=await exerciseIdea(t,{found:'boundary',reserve:async()=>++checks<(stage==='review'?2:1)});
+  assert.equal(last.state,'blocked');
+  assert.equal(seen.length,0);
+  assert.equal(developers.length,stage==='review'?2:1);
+  assert.equal(messages.length,1);
+  assert.match(messages[0],/резерв подписки/i);
+  assert.match(messages[0],stage==='review'?/ревью/i:/расхождение/i);
+  assert.match(messages[0],/Ветка не изменена/);
+  assert.doesNotMatch(messages[0],/Ревью пройдено|Исправление проверено|extra-boundary|Пройдено тестов/);
+  assert.equal(f.db.prepare('select count(*) n from local_refusals').get().n,0);
+  assert.equal(idleStatus(f.db,'owner').history[0].reason,last.result);
+});
 
 test('a source improvement can only use unchanged tests',isolated,async t=>{
   const {last,messages}=await exerciseIdea(t,{changeSource:true,after:null});

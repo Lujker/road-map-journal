@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { openJobs, context, models, reviewModels, quota } from './jobs.mjs';
+import { openJobs, context, models, reviewModels, quota, subscriptionStatus } from './jobs.mjs';
 import { editBase } from './review.mjs';
 import { renderDiff, sensitive } from './checkout.mjs';
 import { meter } from './accounting.mjs';
@@ -91,6 +91,17 @@ export function verdict(text,{reportLimit=0,coverage=false}={}) {
   return v;
 }
 
+// A missing reading is not a low balance. One new reading is allowed inside
+// the same local job, never a repeated model call or a change of reviewer.
+export async function initiativeReserve(agent,current,read=subscriptionStatus) {
+  const account=agent==='astra'?'terra':agent;
+  if (!current()) return {ready:false,reason:'inactive'};
+  let status=await read(account);
+  if (!status.ready && ['stale','unverified'].includes(status.reason) && current())
+    status=await read(account);
+  return current()?status:{ready:false,reason:'inactive'};
+}
+
 export async function work(db, id, projects, ask = invoke, budget = quota) {
   const job = db.prepare("SELECT * FROM jobs WHERE id=? AND state='starting'").get(id);
   if (!job || !db.prepare("UPDATE jobs SET state='running',updated=? WHERE id=? AND state='starting'").run(Date.now(), id).changes) return;
@@ -131,6 +142,26 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
     if (edit?.feedback) goal.push('Correction requested within this same scope: '+JSON.stringify(edit.feedback));
     const initiative=edit?.tests && db.prepare('SELECT 1 FROM direct_jobs WHERE id=? AND local_only=1 AND merge_allowed=0').get(id) &&
       db.prepare("SELECT 1 FROM local_work WHERE job=? AND owner=? AND delivery='idle'").get(id,job.owner);
+    const current=()=>!!db.prepare(`SELECT 1 FROM jobs j JOIN local_work w ON w.job=j.id AND w.owner=j.owner
+      JOIN local_leases l ON l.owner=j.owner WHERE j.id=? AND j.state='running' AND w.delivery='idle'
+      AND l.state='active' AND l.expires>? AND NOT EXISTS(SELECT 1 FROM atlas_stop)`).get(id,Date.now());
+    let reserveReason;
+    if (initiative && budget===quota) budget=async agent=>{
+      const status=await initiativeReserve(agent,current);
+      reserveReason=status.reason;
+      return status.ready;
+    };
+    const pauseForReserve=stage=>{
+      if (reserveReason==='inactive') { state='stopped'; return; }
+      state='blocked';
+      const reason=stage+(reserveReason==='quota_reserve'
+        ? ' Резерв подписки не превышает 30%.' : ' Не удалось подтвердить резерв подписки.')+' Ветка не изменена.';
+      progress(reason);
+      // A started job must not be requeued as a preflight refusal. Store only
+      // controller text in the existing delivery row, never model output.
+      db.prepare("UPDATE local_work SET reason=? WHERE job=? AND owner=? AND phase='bound' AND delivery='idle' AND reason=''")
+        .run(reason,id,job.owner);
+    };
     if (edit?.tests) {
       if (edit.reviewer === job.agent || !Object.hasOwn(reviewModels, edit.reviewer)) throw Error();
       if (edit.reviewer==='astra' && (!initiative || job.agent!=='terra')) throw Error('Not an idle review');
@@ -155,6 +186,8 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
       if (edit && state==='failed' && checkIssue(answer.checkFailure))
         db.prepare("UPDATE jobs SET edit=json_set(edit,'$.checkFailure',?) WHERE id=? AND state='running'").run(answer.checkFailure,id);
       if (!edit && state==='blocked') progress('Недостаточно резерва подписки для продолжения анализа.');
+      if (initiative && state==='blocked') pauseForReserve(answer.checkFailure==='assertion'
+        ? 'Тест показал расхождение. Исправление не проверено.' : 'Работа над правкой остановлена.');
       return;
     }
     const { summary, changes } = parseEdits(answer.text, base.originals);
@@ -175,8 +208,11 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
       delete edit.recheck;
       progress('Проверки прошли. Ожидается ревью ' + reviewModels[edit.reviewer] + '.');
       if (!await budget(edit.reviewer)) {
-        progress('Нет подтверждённого резерва для ревью. Слияние заблокировано.');
-        state = 'blocked';
+        if (initiative) pauseForReserve('Тесты прошли. Ревью не началось.');
+        else {
+          progress('Нет подтверждённого резерва для ревью. Слияние заблокировано.');
+          state = 'blocked';
+        }
         return;
       }
       const coverage=!!(initiative && answer.addedTests);
@@ -217,9 +253,6 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
       }
       if (coverage) {
         progress('Проверяю новый тест на контрольной ошибке.');
-        const current=()=>!!db.prepare(`SELECT 1 FROM jobs j JOIN local_work w ON w.job=j.id AND w.owner=j.owner
-          JOIN local_leases l ON l.owner=j.owner WHERE j.id=? AND j.state='running' AND w.delivery='idle'
-          AND l.state='active' AND l.expires>? AND NOT EXISTS(SELECT 1 FROM atlas_stop)`).get(id,Date.now());
         const detected=await detectsRegression(job,edit,base,changes,v.proof,project.testProfile,current);
         if (!current()) { state='stopped'; return; }
         if (!detected) {

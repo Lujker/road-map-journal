@@ -3,11 +3,17 @@ import path from 'node:path';
 // A prerequisite contributes one edge, preserving its first position on the card.
 export const dependencyIds = card => [...new Set(String(card.header.depends_on ?? '').split(',').map(id => id.trim()).filter(Boolean))];
 
+export function statusOf(board, card) {
+  const { status } = card.header;
+  const map = board.config.status_map;
+  return map && Object.hasOwn(map, status) ? map[status] ?? status : status;
+}
+
 function analyze(board, deep) {
-  const status = card => board.config.status_map?.[card.header.status] ?? card.header.status;
+  const status = card => statusOf(board, card);
   const completed = new Set(board.cards.filter(card => status(card) === 'done').map(card => card.header.id));
   const dependencies = [];
-  const counts = {};
+  const counts = Object.create(null);
   for (const card of board.cards) {
     const state = status(card);
     counts[state] = (counts[state] ?? 0) + 1;
@@ -16,7 +22,7 @@ function analyze(board, deep) {
     if (waiting.length || card.header.blocked || state === 'blocked') dependencies.push({ card: card.header.id, waiting_for: waiting, reason: card.header.blocked ?? null });
   }
   const sources = [...new Set(dependencies.flatMap(row => row.waiting_for))];
-  return { project: path.basename(board.project), board: board.dir, counts, waiting: dependencies.length, ...(deep ? {
+  return { project: path.basename(board.project), board: board.dir, counts: { ...counts }, waiting: dependencies.length, ...(deep ? {
     dependencies, bottlenecks: sources.map(id => ({ id, blocks: dependencies.filter(row => row.waiting_for.includes(id)).map(row => row.card) }))
       .sort((a, b) => b.blocks.length - a.blocks.length || a.id.localeCompare(b.id)),
   } : {}) };

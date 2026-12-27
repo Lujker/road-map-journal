@@ -32,3 +32,15 @@ test('deep review lists each prerequisite once in first-seen order and excludes 
   assert.deepEqual(deep.bottlenecks, [{ id: 'A', blocks: ['B','C'] }, { id: 'B', blocks: ['C'] }]);
   assert.equal(board.cards[1].header.depends_on, 'A, A');
 });
+
+test('status labels are data in counts and in the project status map', () => {
+  const values = ['constructor','__proto__','toString','constructor','ready'];
+  const board = { dir: '/projects/a/board', project: '/projects/a', config: { status_map: {} },
+    cards: values.map((status, i) => ({ header: { id: String(i), status } })) };
+  const measure = () => explicitReviewAnalysis(board, { deep: true }, {}, {}).deep.counts;
+  const counts = measure();
+  assert.deepEqual(counts, { constructor: 2, ['__proto__']: 1, toString: 1, ready: 1 });
+  assert.deepEqual(JSON.parse(JSON.stringify(counts)), counts);
+  board.config.status_map = { constructor: 'done', ['__proto__']: 'done' };
+  assert.deepEqual(measure(), { done: 3, toString: 1, ready: 1 });
+});
