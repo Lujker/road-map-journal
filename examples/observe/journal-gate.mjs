@@ -3,18 +3,30 @@ import { randomBytes } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { homedir, uptime } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { previewLog, recordLog } from './journal.mjs';
 
 const random = () => randomBytes(12).toString('hex');
-function withDrafts(fn) {
+const clockLimit=2000;
+function withDrafts(fn,key,guard,waited=false) {
   const dir = join(homedir(), '.local/state/rmj-atlas');
   mkdirSync(dir, {recursive:true, mode:0o700});
   const db = new DatabaseSync(join(dir,'journal.sqlite'), {timeout:2000});
   try {
     db.exec('CREATE TABLE IF NOT EXISTS proposals(ref TEXT PRIMARY KEY, proposal TEXT, created INTEGER, owner TEXT, nonce TEXT UNIQUE, grantId TEXT UNIQUE)');
     const now = Date.now();
-    db.prepare('DELETE FROM proposals WHERE created<=? OR created>?').run(now - Math.min(600000, uptime()*1000), now);
-    return fn(db);
+    db.prepare('DELETE FROM proposals WHERE created<=? OR created>?').run(now - Math.min(600000, uptime()*1000), now+clockLimit);
+    // A small backward clock step must neither erase a fresh draft nor
+    // authorize it early. Close the database while waiting, then recheck.
+    if (key) {
+      const future=db.prepare('SELECT created FROM proposals WHERE created>? AND (ref=? OR nonce=? OR grantId=?)').get(now,key,key,key);
+      if (future) {
+        if (waited) throw Error('Draft time unavailable');
+        return delay(future.created-now+1).then(()=>withDrafts(fn,key,guard,true));
+      }
+    }
+    if (waited && guard?.()===false) throw Error('Access revoked');
+    return fn(db,now);
   } finally { db.close(); }
 }
 
@@ -31,9 +43,11 @@ export async function propose(config, {project, card, text}) {
 // The MCP model receives a preview reference only. The native owner command
 // mints a separate one-use grant and passes it directly to the private stdio server.
 export function consume(config, grantId) {
-  const row = withDrafts(db => db.prepare('DELETE FROM proposals WHERE grantId=? RETURNING proposal').get(grantId));
-  if (!row) throw Error();
-  return recordLog(config, JSON.parse(row.proposal));
+  return withDrafts((db,now)=>{
+    const row=db.prepare('DELETE FROM proposals WHERE grantId=? AND created<=? RETURNING proposal').get(grantId,now);
+    if (!row) throw Error();
+    return recordLog(config, JSON.parse(row.proposal));
+  },grantId);
 }
 
 async function submit(config, grantId, guard) {
@@ -50,11 +64,11 @@ async function submit(config, grantId, guard) {
 
 export async function journalCommand(config, owner, action, key, guard, send = submit) {
   if (!config.journalServer || !/^[a-f0-9]{24}$/.test(key)) throw Error();
-  guard();
+  if (guard()===false) throw Error('Access revoked');
   if (action === 'journal') {
     const nonce = random();
-    const row = withDrafts(db => db.prepare(`UPDATE proposals SET owner=?, nonce=? WHERE ref=? AND
-      (owner IS NULL OR owner=?) AND grantId IS NULL RETURNING proposal`).get(owner, nonce, key, owner));
+    const row = await withDrafts((db,now) => db.prepare(`UPDATE proposals SET owner=?, nonce=? WHERE ref=? AND
+      (owner IS NULL OR owner=?) AND grantId IS NULL AND created<=? RETURNING proposal`).get(owner, nonce, key, owner,now),key,guard);
     if (!row) throw Error();
     const p = JSON.parse(row.proposal);
     return [p.project + ' · ' + p.card, JSON.stringify(p.text),
@@ -62,7 +76,10 @@ export async function journalCommand(config, owner, action, key, guard, send = s
   }
   if (action !== 'record') throw Error();
   const grant = random();
-  if (!withDrafts(db => db.prepare('UPDATE proposals SET grantId=?,nonce=NULL WHERE nonce=? AND owner=?').run(grant,key,owner).changes)) throw Error();
+  const issued=await withDrafts((db,now)=>db.prepare(
+    'UPDATE proposals SET grantId=?,nonce=NULL WHERE nonce=? AND owner=? AND created<=?'
+  ).run(grant,key,owner,now).changes,key,guard);
+  if (!issued) throw Error();
   try {
     const { state } = await send(config, grant, guard);
     return ({ saved:'Запись подтверждена в origin.', duplicate:'Такая запись уже есть.',
