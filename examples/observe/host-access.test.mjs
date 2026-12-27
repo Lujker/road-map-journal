@@ -161,3 +161,60 @@ test('a short clock rollback cannot start a temporary pilot early or extend it',
     }
   }
 });
+
+test('clock rollback after claim delays dispatch exactly once and checks the original access', {skip},async t=>{
+  for (const change of ['none','revoke','replace','expired','abort','stopped','large','guard']) {
+    const db=fixture(t), owner='owner';
+    const controller=new AbortController();
+    grantPilot(db,owner,2);
+    const original=db.prepare('SELECT * FROM host_pilot').get();
+    const claimed=()=>db.prepare('SELECT count(*) n FROM host_operation').get().n;
+    const started=()=>db.prepare("SELECT count(*) n FROM host_audit WHERE action='hostCheck' AND outcome='started'").get().n;
+    let ready=false,authorized=true;
+    const now=t.mock.method(Date,'now',()=>original.issued-(claimed() && !ready ? (change==='large'?2101:24) : 0));
+    const work=pilotAction(db,owner,'hostCheck',()=>{if (!authorized) throw Error();},controller.signal);
+    assert.equal(started(),0);
+    if (change!=='large') assert.equal(claimed(),1);
+    if (change==='revoke') db.exec('DELETE FROM host_pilot');
+    if (change==='replace') db.exec("UPDATE host_pilot SET token='other'");
+    if (change==='expired') db.exec('UPDATE host_pilot SET expires=0');
+    if (change==='stopped') revoke(db);
+    if (change==='guard') authorized=false;
+    if (change==='abort') controller.abort();
+    ready=true;
+    if (change==='none') {
+      assert.equal((await work).cleanup,'ok');
+      assert.deepEqual(db.prepare('SELECT * FROM host_pilot').get(),original);
+    } else await assert.rejects(work);
+    now.mock.restore();
+    assert.equal(started(),Number(change==='none'),change);
+    assert.equal(claimed(),0);
+  }
+});
+
+test('snapshot delivery checks the original grant even when wall time recovers', {skip},async t=>{
+  const {pinReadGrant}=await import('./host-access.mjs');
+  for(const change of ['none','replace','revoke','change-scope','cancel','expired','large']) {
+    const db=fixture(t);
+    grantPilot(db,'owner',1);
+    const original=db.prepare('SELECT * FROM host_pilot').get();
+    const controller=new AbortController();
+    const check=pinReadGrant(db,'owner',controller.signal);
+    let clock=original.issued-(change==='large'?2101:12);
+    const now=t.mock.method(Date,'now',()=>clock);
+    if (change==='replace') db.exec("UPDATE host_pilot SET token='other'");
+    const pending=check();
+    if (change==='revoke') revokePilot(db,'owner');
+    if (change==='change-scope') db.exec("UPDATE host_pilot SET scope='unrelated'");
+    if (change==='cancel') controller.abort();
+    if (change==='expired') db.exec('UPDATE host_pilot SET expires=0');
+    clock=original.issued;
+    if (change==='none') {
+      await pending;
+      assert.deepEqual(db.prepare('SELECT * FROM host_pilot').get(),original);
+      grantPilot(db,'owner',1);
+      await assert.rejects(check());
+    } else await assert.rejects(pending);
+    now.mock.restore();
+  }
+});

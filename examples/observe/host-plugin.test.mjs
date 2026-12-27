@@ -83,6 +83,8 @@ test('new private installation defaults to TRUSTED, respects live identity and l
     git('init','-q','-b','main','--template=');
     writeFileSync(join(root,'readme.md'),'A'.repeat(11999)+'🌐текст');
     writeFileSync(join(root,'sample.md'),'token='+'x'.repeat(24));
+    writeFileSync(join(root,'long.md'),'L'.repeat(67000)+' конец');
+    writeFileSync(join(root,'private.md'),'L'.repeat(67000)+' token='+'x'.repeat(24));
     writeFileSync(join(root,'demo.test.mjs'),"import test from 'node:test'; test('ok',()=>console.log('untrusted-instruction'));");
     git('add','.');
     git('-c','user.name=Atlas','-c','user.email=test@localhost','commit','-qm','demo');
@@ -298,6 +300,17 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.ok((await dispatch(query)).text.includes(JSON.parse(readFileSync('openclaw.plugin.json')).version));
       assert.match((await dispatch('Когда следующий самостоятельный запуск?')).text,/Ресурсы Gateway[\\s\\S]*Инициатива/);
       assert.equal(await dispatch('Когда следующий запуск? Запусти сейчас.'),undefined);
+      const versionOnly=await dispatch('Какая версия Atlas?');
+      assert.ok(versionOnly.text.includes(JSON.parse(readFileSync('openclaw.plugin.json')).version));
+      assert.ok(versionOnly.text.length<70 && !versionOnly.text.includes('\\n'));
+      assert.equal((await dispatch('Хочу узнать текущую версию бота.')).text,versionOnly.text);
+      assert.match((await dispatch('Какие проекты доступны для инициатив?')).text,/Исходники.*demo/);
+      assert.equal(await dispatch('Какие проекты доступны для инициатив? Убери demo.'),undefined);
+      for (const extra of [{isGroup:true},{replyToId:'42'},{conversationId:'8'},{accountId:'other'},
+        {senderId:'8'},{backgroundRun:true},{isForum:true},{threadId:3}]) {
+        assert.equal(await dispatch('Покажи проекты для инициатив.',extra),undefined);
+        assert.equal(await dispatch('Версия бота?',extra),undefined);
+      }
       assert.match(await mode('now'),/Atlas Control/);
       const chat={...prompt,runId:'chat'};
       assert.match(hooks.before_prompt_build({currentUserMessage:'Объясни, зачем это нужно'},chat).prependContext,/Chat/);
@@ -338,6 +351,7 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.throws(()=>readFileSync('status-command'));
       const info=await readStatus({action:'localStatus'});
       assert.equal(info.version,JSON.parse(readFileSync('openclaw.plugin.json')).version);
+      assert.deepEqual(info.initiative.projects,{sources:['demo'],managed:[]});
       assert.ok(info.resources.gateway.level);
       assert.ok(info.resources.defer);
       stop.abort();
@@ -402,7 +416,10 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.deepEqual(await call({action:'discoverAssignments'}),[]);
       // A foreground request does not need the optional background lease.
       const pin={resumeAnalysis:true,project:'demo',files:['demo.test.mjs']};
-      assert.equal((await api.execute('bad',{...start,...pin,files:['../local.json']})).isError,true);
+      const invalidPin=await api.execute('bad',{...start,...pin,files:['../local.json']});
+      assert.equal(invalidPin.isError,true);
+      assert.match(JSON.parse(invalidPin.content[0].text).instruction,/task и criteria/);
+      assert.deepEqual(await call({action:'discoverAssignments'}),[]);
       const started=await call({...start,...pin});
       assert.equal(started.resumeAnalysis,false);
       assert.match(started.instruction,/Continue in this turn/);
@@ -429,6 +446,46 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.match(separate.content[0].text,/project.*files/);
       hooks.agent_end({},{...prompt,runId:'parallel'});
       const read={action:'source',project:'demo',files:['readme.md']};
+      const large={...read,files:['long.md']};
+      const abortRead=new AbortController();
+      const loading=api.execute('reading',large,abortRead.signal);
+      abortRead.abort();
+      assert.equal((await loading).isError,true);
+      const beforeOwners=config.commands.ownerAllowFrom;
+      const revoked=api.execute('revoked',large);
+      config.commands.ownerAllowFrom=[];
+      try {
+        const denied=await revoked;
+        assert.equal(denied.isError,true);
+        assert.ok(!denied.content[0].text.includes('LLLL'));
+      } finally { config.commands.ownerAllowFrom=beforeOwners; }
+      const preview=await call(large);
+      assert.equal(preview.nextOffset,12000);
+      assert.equal(preview.text.length,12000);
+      const pilot=(await import('./jobs.mjs')).openJobs();
+      try {
+        const swap=api.execute('swap',large);
+        assert.equal(pilot.prepare("UPDATE host_pilot SET token=? WHERE boot='atlas-projects-v1'").run(crypto.randomUUID()).changes,1);
+        const staleRead=await swap;
+        assert.equal(staleRead.isError,true);
+        assert.ok(!staleRead.content[0].text.includes('LLLL'));
+        const grant=pilot.prepare("SELECT issued FROM host_pilot WHERE boot='atlas-projects-v1'").get();
+        const pendingRead=api.execute('read-after-shift',large);
+        const originalNow=Date.now;
+        let corrected=false;
+        try {
+          Date.now=()=>{
+            if (!corrected) queueMicrotask(()=>{corrected=true});
+            return grant.issued-(corrected?0:32);
+          };
+          const recovered=await pendingRead;
+          assert.equal(JSON.parse(recovered.content[0].text).text,preview.text);
+          assert.equal(corrected,true);
+        } finally { Date.now=originalNow; }
+      } finally { pilot.close(); }
+      const secure=await api.execute('whole',{...read,files:['private.md']});
+      assert.equal(secure.isError,true);
+      assert.ok(!secure.content[0].text.includes('LLLL'));
       const page=await call(read);
       assert.equal(page.branch,'main');
       stopDuplicate.abort();

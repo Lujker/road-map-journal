@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { localState, resumeLocal, pauseLocal, acknowledgeLocal, recordReport } from './local-lease.mjs';
 import { launch, preflight } from './jobs.mjs';
 import { validTest } from './checks.mjs';
+import { readSnapshot } from './review.mjs';
 import { sensitive, validPath, gitFor, readBase } from './checkout.mjs';
 import { initiativeCard } from './rmj.mjs';
 import { unit } from './units.mjs';
@@ -71,7 +72,7 @@ function enqueuePlan(db,config,owner,project,goal,base,steps,initiative=false,ke
 
 // Optional checkpoint for unfinished analysis. Save paths and a revision,
 // never file contents, a command, credentials or a reusable access grant.
-export function inspectionCheckpoint(db,config,owner,{project,files,task},optional=false) {
+function checkpointScope(db,config,owner,{project,files,task},optional) {
   if (!config.fullAccess || !config.directLaunch || !config.reviewedProjects.has(project) ||
       !Object.hasOwn(config.projects,project) || !Array.isArray(files) || !files.length ||
       files.length>4 || new Set(files).size!==files.length || !files.every(validPath) ||
@@ -84,24 +85,44 @@ export function inspectionCheckpoint(db,config,owner,{project,files,task},option
     if (optional) return;
     throw Error('Inactive plan');
   }
-  const {revision,branch}=readBase(settings.root,files);
-  if (branch!==settings.trustedBranch) throw Error('Branch changed');
-  return JSON.stringify({project,files,task,revision,generation:lease.generation,scope:scopeDigest(scope(config,project))});
+  const expected=scope(config,project);
+  return ({revision,branch})=>{
+    const current=localState(db,owner);
+    if (current.state!=='active' || current.generation!==lease.generation || current.expires<=Date.now()+1800000 ||
+        !config.reviewedProjects.has(project) || branch!==settings.trustedBranch || scope(config,project)!==expected)
+      throw Error('Checkpoint changed');
+    return JSON.stringify({project,files,task,revision,generation:lease.generation,scope:scopeDigest(expected)});
+  };
 }
 
-export function resumeInspection(db,config,owner,row,guard,goal,items,allowPlan) {
+export async function inspectionCheckpoint(db,config,owner,request,optional=false) {
+  const save=checkpointScope(db,config,owner,request,optional);
+  if (!save) return;
+  return save(await readSnapshot('inspection',[config.projects[request.project].root,request.files]));
+}
+
+// Test recovery must claim the saved operation before yielding. Keep the executable input limit.
+export function checkpointTest(db,config,owner,{project,tests}) {
+  if (!Array.isArray(tests) || tests.length!==1 || !validTest(tests[0])) throw Error('Invalid test');
+  const save=checkpointScope(db,config,owner,{project,files:tests});
+  return save(readBase(config.projects[project].root,tests));
+}
+
+export async function resumeInspection(db,config,owner,row,guard,goal,items,allowPlan) {
   const request=JSON.parse(row.inspection);
   const {project,files,revision,generation}=request;
   if (!config || !allowPlan) return {deferred:true};
-  if (!config.fullAccess || !config.directLaunch || !config.reviewedProjects.has(project) ||
-      guard(project)===false || scopeDigest(scope(config,project))!==request.scope)
-    return {reason:'изменились права или настройки сохранённого анализа'};
+  const permitted=()=>config.fullAccess && config.directLaunch && config.reviewedProjects.has(project) &&
+    guard(project)!==false && scopeDigest(scope(config,project))===request.scope;
+  const revoked={reason:'изменились права или настройки сохранённого анализа'};
+  if (!permitted()) return revoked;
   const lease=localState(db,owner);
   if (lease.state==='paused' && lease.reason==='paused') return {deferred:true};
   if (lease.state!=='active' || lease.generation!==generation || lease.expires<=Date.now()+1800000)
     return {reason:'истёк допуск к сохранённому анализу'};
   const settings=config.projects[project];
-  const base=readBase(settings.root,files,[],{revision,branch:settings.trustedBranch});
+  const base=await readSnapshot('inspection',[settings.root,files,{revision,branch:settings.trustedBranch}]);
+  if (!permitted()) return revoked;
   const task=(request.task || goal).replace(/\s+/gu,' ').trim();
   const remaining=items.map(i=>i.title.replace(/\s+/gu,' ').trim()).join(' · ');
   const instruction=task+' · Проверить по файлам и привести конкретные результаты по каждому пункту: '+remaining;
@@ -225,7 +246,7 @@ export function localControl(db,config,owner,args,key) {
   const s=localState(db,owner);
   if (args.action==='localStatus') return {...s,
     stopDelivery:db.prepare(`SELECT coalesce(d.state,'uncertain') state,d.receipt FROM local_stop_notice n
-      LEFT JOIN local_stop_delivery d USING(owner,generation) WHERE n.owner=? AND n.generation=?`).get(owner,s.generation),initiative:idleStatus(db,owner),lastConfirmedAt:s.expires == null ? null : s.expires-7*24*60*60*1000,plans:plans(db,owner,args.ref),
+      LEFT JOIN local_stop_delivery d USING(owner,generation) WHERE n.owner=? AND n.generation=?`).get(owner,s.generation),initiative:idleStatus(db,owner,config),lastConfirmedAt:s.expires == null ? null : s.expires-7*24*60*60*1000,plans:plans(db,owner,args.ref),
     notice:['reports','expired'].includes(s.reason) ? stopText(s) : undefined,items:db.prepare(
     'SELECT w.phase,w.reason,w.delivery,j.ref,j.state FROM local_work w LEFT JOIN jobs j ON w.job=j.id AND j.owner=w.owner WHERE w.owner=? ORDER BY w.rowid DESC LIMIT 20').all(owner)};
   if (args.action==='localPause') return pauseLocal(db,owner);

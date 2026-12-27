@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { readAnalysisFile } from './analysis-context.mjs';
 import { openJobs } from './jobs.mjs';
-import { inspectionCheckpoint, localControl, localTick } from './local-run.mjs';
+import { checkpointTest, inspectionCheckpoint, localControl, localTick } from './local-run.mjs';
 import { recordReport, localState } from './local-lease.mjs';
 import { revoke, resumeGoals } from './autonomy.mjs';
 import { savedAnswer, recoveryStatus, request, decide, registerConsent, beginProgress, amendGoal, checklist, finishGoal, discoverProgress, recordWait, missingReplyText } from './assignment.mjs';
@@ -822,13 +822,13 @@ function interruptedTest(t,{fail=false,goal='Проверить тест и со
   const initial=`
     import {openJobs} from './jobs.mjs';
     import {beginProgress,checklist} from './assignment.mjs';
-    import {inspectionCheckpoint} from './local-run.mjs';
+    import {checkpointTest} from './local-run.mjs';
     import {grantPilot} from './host-access.mjs';
     const {config,key,tests,goal}=JSON.parse(process.argv[1]);
     config.reviewedProjects=new Set(['demo']);
     const db=openJobs(config.workspace+'/state');
     grantPilot(db,'owner',2,{project:'demo',settings:config.projects.demo});
-    const pin=inspectionCheckpoint(db,config,'owner',{project:'demo',files:tests});
+    const pin=checkpointTest(db,config,'owner',{project:'demo',tests});
     beginProgress(db,'owner',key,goal,undefined,true,{criteria:['Проверить one.test.mjs'],inspection:pin});
     checklist(db,'owner',key,{item:1,outcome:'pending',testRequired:true,project:'demo',tests},
       undefined,undefined,pin);
@@ -1026,7 +1026,7 @@ test('an interrupted signed-in read resumes from pinned files, even during quiet
     config.reviewedProjects=new Set(['demo']);
     const db=openJobs(config.workspace+'/state');
     beginProgress(db,owner,key,'Сравнить две выгрузки и посчитать прирост.',undefined,true);
-    const checkpoint=inspectionCheckpoint(db,config,owner,{project:'demo',files});
+    const checkpoint=await inspectionCheckpoint(db,config,owner,{project:'demo',files});
     checklist(db,owner,key,{criteria:['Проверить выгрузки','Сравнить размеры','Посчитать прирост'],
       item:1,outcome:'done',evidence:'Два файла в текущей ревизии'},checkpoint);
     await resumeGoals(db,owner,()=>true,null,new AbortController().signal,{config,allowPlan:true});
@@ -1089,21 +1089,70 @@ test('an interrupted signed-in read resumes from pinned files, even during quiet
   assert.equal(db.prepare('SELECT count(*) n FROM jobs').get().n,1);
 });
 
-test('optional analysis never grants background access or loses direct work',t=>{
+test('large read-only inputs survive a restart and never enter an edit or a saved checkpoint',async t=>{
+  const {config,db,action,git}=fixture(t), owner='owner', key=JSON.stringify([owner,'test','old']);
+  const root=config.workspace, files=['big.test.mjs','one.md','one.test.mjs'];
+  const content='Q'.repeat(104000);
+  writeFileSync(join(root,files[0]),content);
+  git('add',files[0]);
+  git('-c','user.name=Test','-c','user.email=test@example.org','commit','-qm','large');
+  action('localResume');
+  const snapshot=await inspectionCheckpoint(db,config,owner,{project:'demo',files},true);
+  assert.deepEqual(JSON.parse(snapshot).files,files);
+  assert.throws(()=>checkpointTest(db,config,owner,{project:'demo',tests:[files[0]]}),/Unsafe file/);
+  assert.equal(JSON.parse(snapshot).revision,git('rev-parse','HEAD'));
+  assert.ok(!snapshot.includes('Q'.repeat(100)));
+  beginProgress(db,owner,key,'Сравни три файла',undefined,true,{criteria:['Проверить файлы'],inspection:snapshot});
+  db.exec("UPDATE assignment_runs SET gateway='prior'");
+  const resume=()=>resumeGoals(db,owner,()=>true,null,new AbortController().signal,
+    {config,allowPlan:true,ask:assert.fail});
+  await Promise.all([resume(),resume()]);
+  const rows=db.prepare('SELECT args FROM local_work').all();
+  assert.equal(rows.length,1);
+  const spec=JSON.parse(rows[0].args);
+  assert.deepEqual(spec.files,files);
+  assert.equal(spec.mode,'analysis');
+  assert.equal(spec.snapshot,git('rev-parse','HEAD'));
+  assert.equal(db.prepare('SELECT inspection FROM assignment_runs').get().inspection,null);
+  assert.ok(!rows[0].args.includes('Q'.repeat(100)));
+});
+
+test('revoking a lease during a read prevents a checkpoint, even if the owner resumes it',async t=>{
+  const {config,db,action}=fixture(t);
+  action('localResume');
+  const pin=inspectionCheckpoint(db,config,'owner',{project:'demo',files:['one.md']});
+  action('localPause');
+  action('localResume');
+  await assert.rejects(pin,/Checkpoint changed/);
+  assert.equal(db.prepare('SELECT count(*) n FROM local_work').get().n,0);
+});
+
+test('read-only checkpoints reject secrets outside the first page and oversized files',async t=>{
+  const {config,db,action,git}=fixture(t);
+  action('localResume');
+  for (const text of ['L'.repeat(66000)+' token='+'x'.repeat(24),'L'.repeat(1024*1024+1)]) {
+    writeFileSync(join(config.workspace,'one.md'),text);
+    git('-c','user.name=Test','-c','user.email=test@example.org','commit','-qam','invalid');
+    await assert.rejects(async()=>inspectionCheckpoint(db,config,'owner',{project:'demo',files:['one.md']},true));
+  }
+  assert.equal(db.prepare('SELECT count(*) n FROM local_work').get().n,0);
+});
+
+test('optional analysis never grants background access or loses direct work',async t=>{
   const {config,db,action}=fixture(t),req={project:'demo',files:['one.md']};
   const pin=()=>inspectionCheckpoint(db,config,'owner',req,true);
-  assert.equal(pin(),undefined);
-  assert.throws(()=>inspectionCheckpoint(db,config,'owner',req));
+  assert.equal(await pin(),undefined);
+  await assert.rejects(()=>inspectionCheckpoint(db,config,'owner',req));
   for (const files of [['../file.md'],['one.md','one.md'],['private_key.md']])
-    assert.throws(()=>inspectionCheckpoint(db,config,'owner',{...req,files},true));
+    await assert.rejects(()=>inspectionCheckpoint(db,config,'owner',{...req,files},true));
   action('localResume');
-  assert.equal(JSON.parse(pin()).project,'demo');
+  assert.equal(JSON.parse(await pin()).project,'demo');
   db.prepare('UPDATE local_leases SET expires=?').run(Date.now()+300000);
-  assert.equal(pin(),undefined);
+  assert.equal(await pin(),undefined);
   action('localPause');
-  assert.equal(pin(),undefined);
+  assert.equal(await pin(),undefined);
   config.reviewedProjects.clear();
-  assert.throws(pin);
+  await assert.rejects(pin);
   assert.equal(db.prepare('SELECT count(*) n FROM local_work').get().n,0);
 });
 
@@ -1111,12 +1160,12 @@ test('read-only recovery rejects a changed revision, missing scope, expired or c
   for (const change of ['revision','dirty','access','lease','pause','block','disabled','stop']) {
     const {config,git,db,action}=fixture(t), key=JSON.stringify(['owner','s','r']);
     const req={project:'demo',files:['one.md']};
-    assert.throws(()=>inspectionCheckpoint(db,config,'owner',req));
+    await assert.rejects(()=>inspectionCheckpoint(db,config,'owner',req));
     action('localResume');
     for (const path of ['../oops.md','private_key.md','not-found.md'])
-      assert.throws(()=>inspectionCheckpoint(db,config,'owner',{...req,files:[path]}));
+      await assert.rejects(()=>inspectionCheckpoint(db,config,'owner',{...req,files:[path]}));
     beginProgress(db,'owner',key,'Сравни две строки',undefined,true);
-    const checkpoint=inspectionCheckpoint(db,config,'owner',req);
+    const checkpoint=await inspectionCheckpoint(db,config,'owner',req);
     checklist(db,'owner',key,{criteria:['Сравни строки']},checkpoint);
     db.exec("UPDATE assignment_runs SET gateway='prior'");
     if (['revision','dirty'].includes(change)) {

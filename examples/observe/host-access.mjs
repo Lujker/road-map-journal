@@ -163,14 +163,30 @@ export function grantClockWait(db,owner,signal) {
     WHERE owner=? AND instance=? AND issued>?`)
     .get(owner,instance,Date.now());
   if (!grant || (grant.boot!==projectGrant && grant.boot!==pendingGrant && grant.boot!==boot())) return null;
-  const wait=grant.issued-Date.now();
-  if (wait>2000 || db.isTransaction || blocked(db)) throw Error('Grant time unavailable');
+  return verifyGrantTime(db,owner,signal,grant);
+}
+
+function verifyGrantTime(db,owner,signal,grant) {
   const confirm=()=>{
     if (signal?.aborted || blocked(db) || Date.now()<grant.issued || !db.prepare(
       'SELECT 1 FROM host_pilot WHERE owner=? AND instance=? AND boot=? AND issued=? AND token IS ? AND scope IS ? AND expires IS ? AND deadline IS ?'
     ).get(owner,instance,grant.boot,grant.issued,grant.token,grant.scope,grant.expires,grant.deadline)) throw Error('Grant or clock changed');
   };
-  return delay(Math.max(0,wait)+1,undefined,{signal}).then(()=>{ confirm(); return confirm; });
+  const wait=grant.issued-Date.now();
+  if (wait<=0) { confirm(); return null; }
+  if (wait>2000 || db.isTransaction || blocked(db)) throw Error('Grant time unavailable');
+  return delay(wait+1,undefined,{signal}).then(()=>{ confirm(); return confirm; });
+}
+
+// A worker can finish after a correction or a permission change. Never disclose
+// its snapshot under a replacement grant. The caller also rechecks live policy.
+export function pinReadGrant(db,owner,signal) {
+  const grant=db.prepare('SELECT * FROM host_pilot WHERE owner=? AND instance=?').get(owner,instance);
+  if (!grant) throw Error('Missing grant');
+  return async ()=>{
+    const ready=verifyGrantTime(db,owner,signal,grant);
+    if (ready) (await ready)();
+  };
 }
 
 function lease(db,owner,key) {
@@ -364,9 +380,14 @@ export async function pilotAction(db,owner,action,guard,signal,request) {
     const ready=grantClockWait(db,owner,controller.signal);
     return ready ? ready.then(check) : check();
   };
-  const watch=setInterval(()=>{try { verify()?.catch(abort); } catch { abort(); }},250);
+  let watch;
   try {
+    // A clock step can occur between authorizing and claiming the operation.
+    // Wait only before dispatch, keep the original slot and never retry a command.
+    const pending=verifyGrantTime(db,owner,signal,grant);
+    if (pending) (await pending)();
     check();
+    watch=setInterval(()=>{try { verify()?.catch(abort); } catch { abort(); }},250);
     if (action==='hostExec' && request.progressKey) {
       const binding=request.progressKey;
       const trusted=key && key===binding && approved(db,key);

@@ -2,7 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { Worker, parentPort, workerData } from 'node:worker_threads';
 import { context } from './analysis-context.mjs';
 import { uptime } from 'node:os';
-import { readBase, renderDiff, applyChanges } from './checkout.mjs';
+import { readBase, readSource, readSourceBase, renderDiff, applyChanges } from './checkout.mjs';
 import { cleanText, parseEdits } from './edits.mjs';
 import { validTest } from './checks.mjs';
 import { forgetLocal, mergeWorktree } from './worktree.mjs';
@@ -40,6 +40,12 @@ export function editBase(project, files, create, expected, tests = expected?.tes
 if (parentPort && workerData?.atlasRead) {
   const {atlasRead,args}=workerData;
   if (atlasRead==='edit') parentPort.postMessage(editBase(...args));
+  if (atlasRead==='source') parentPort.postMessage(readSource(...args));
+  if (atlasRead==='inspection') {
+    const [root,files,expected]=args;
+    const {revision,branch}=readSourceBase(root,files,expected);
+    parentPort.postMessage({revision,branch});
+  }
   if (atlasRead==='analysis') {
     const [root,files,expected,task,limit]=args;
     const {text,...meta}=context(root,files,expected,task);
@@ -59,7 +65,7 @@ export function readSnapshot(atlasRead,args,url=import.meta.url) {
     worker.once('error',error=>{
       worker.off('exit',missing);
       // Node serializes Error.message across threads, but can omit custom fields.
-      if (/^ATLAS_CONTEXT_[A-Z]+$/.test(error.message)) error.code=error.message;
+      if (/^ATLAS_(?:CONTEXT_[A-Z]+|SOURCE_PAGE)$/.test(error.message)) error.code=error.message;
       reject(error);
     });
   });

@@ -2,7 +2,7 @@ import { gatewayIsolation, watchGateway, workerPolicy } from './host-adapters.mj
 import { idleStatus, formatLocal } from './idle-initiative.mjs';
 import { replyToReport, localState } from './local-lease.mjs';
 import { validTest } from './checks.mjs';
-import { inspectionCheckpoint, localControl, localSchema, plans } from './local-run.mjs';
+import { checkpointTest, inspectionCheckpoint, localControl, localSchema, plans } from './local-run.mjs';
 const localActions=['persistentPlan','localGoal','localResume','localPlan','localPreference','localPause','localAck','localStatus'];
 const directActions=[...localActions,...systemActions,'begin','end','checklist','discoverAssignments','wait','setMode','journalLog','agents','hostStatus','hostCheck','hostService','hostSystem','hostTests','hostExec','hostTerminal','hostPreview','workingDiff','source','controller','recover','board','candidate','revise','recheck','preflight','propose','launch','overview','next','batch','halt','policy','mandate','integrate','merge','finish','push','rollback'];
 import { correction, amendGoal, savedAnswer, referencedGoal, beginProgress, ensureProgress, discoverProgress, trackLaunch, checklist, finishGoal, goalSchema, goalHelp } from './assignment.mjs';
@@ -13,7 +13,7 @@ import { resultStatus, runLabels, quickTopic, initialMode, advanceMode, guidance
 import { previewLog, recordLog } from './journal.mjs';
 import { publish, requestRollback, updateStatus } from './release.mjs';
 import { createHash } from 'node:crypto';
-import { globalAccess, grantClockWait, localPath, restricted, systemActions, activateProjects, hostStatus, pilotAction, pilotOwner, revokePilot, useTrusted } from './host-access.mjs';
+import { globalAccess, grantClockWait, pinReadGrant, localPath, restricted, systemActions, activateProjects, hostStatus, pilotAction, pilotOwner, revokePilot, useTrusted } from './host-access.mjs';
 import { boardRead } from './board-read.mjs';
 import { ownerConfig, setAccess, maintain, planBatch, stopped, revoke } from './autonomy.mjs';
 import { discoverProjects } from './projects.mjs';
@@ -24,7 +24,8 @@ import { proposalSchema, propose } from './proposal.mjs';
 import { subscriptionStatus, recoverJob, savedWork, waitForJob, command, draft, launch, preflight, getJob, models, openJobs, status } from './jobs.mjs';
 import { trustedMerge } from './trusted-merge.mjs';
 import { allows, routineStatus, workPolicy, copyHints, ownerKey, registerTasks, registerWake } from './rmj.mjs';
-import { workingDiff, sensitive, findPaths, readBase } from './checkout.mjs';
+import { workingDiff, sensitive, findPaths, sourcePage } from './checkout.mjs';
+import { readSnapshot } from './review.mjs';
 
 const {version} = JSON.parse(readFileSync(new URL('./openclaw.plugin.json',import.meta.url)));
 const controller = {version, source:import.meta.dirname};
@@ -42,13 +43,6 @@ function controlSource({module,offset=0}) {
   const data = readFileSync(new URL('./'+module,import.meta.url));
   if (createHash('sha256').update(data).digest('hex')!==sources[module]) throw Error();
   return {version,revision:controller.revision,module,...sourcePage(data.toString('utf8'),offset)};
-}
-
-function sourcePage(text,offset=0,limit=6000) {
-  if (sensitive.test(text) || !Number.isSafeInteger(offset) || offset<0 || offset>text.length || /[\uDC00-\uDFFF]/u.test(text[offset])) throw Error();
-  let end = Math.min(text.length,offset+limit);
-  if (end<text.length && /[\uD800-\uDBFF]/.test(text[end-1])) end--;
-  return {offset,text:text.slice(offset,end),nextOffset:end<text.length ? end:null};
 }
 
 const local = () => {
@@ -101,18 +95,36 @@ function progressReply(db,owner,session,now,recent=false) {
   return current && '📋 Ход поручения\n'+current;
 }
 
-async function fastStatus(db,owner,channel) {
+function projectStatus({task,projects,focus},channel,state) {
+  if (!projects) return;
+  const show=name=>sensitive.test(name) || name.length>64 ? '[скрыто]' : channel==='telegram' ? '`'+name+'`' : name;
+  const line=(label,list)=>label+' · '+list.length+(list.length ? '  '+list.slice(0,12).map(show).join(', ')+(list.length>12?' …':'') : '');
+  return [
+    '🧭 Проекты для инициатив',
+    line('Исходники',projects.sources),
+    line('Карточки RMJ',projects.managed),
+    focus && (projects.sources.length || projects.managed.length ? 'Фокус на одном проекте.' : 'Выбранный проект недоступен. Остальные не подключены.'),
+    task==='ideas' ? 'Режим · только идеи' : 'Режим · анализ и локальные правки',
+    state==='active' ? 'Перед запуском проверю условия и ресурсы.' :
+      state==='paused' ? 'Очередь на паузе.' : 'Автономность выключена.'
+  ].filter(Boolean).join('\n');
+}
+
+async function fastStatus(db,owner,channel,topic) {
   const config=local();
   if (!config.directLaunch) return;
-  const {work,notice,plan}=await workPolicy(config);
+  const heading='🧭 Atlas Control '+version+(controller.revision?' · '+controller.revision.slice(0,7):'');
+  if (topic==='version') return heading;
   localSchema(db);
+  if (topic==='projects') return projectStatus(idleStatus(db,owner,ownerConfig(db,config,owner)),channel,localState(db,owner).state);
+  const {work,notice,plan}=await workPolicy(config);
   const s=localState(db,owner);
   const i=idleStatus(db,owner), enabled=s.state==='active';
   const windows=forecast(i,s,work), routines=await routineStatus(config);
   const latest=i.history.find(h=>h.kind!=='SKIP' && h.delivery!=='internal');
   const date=ms=>new Date(ms).toLocaleString('ru-RU',{timeZone:'Europe/Moscow',day:'numeric',month:'long',hour:'2-digit',minute:'2-digit'});
   return [
-    '🧭 Atlas Control '+version+(controller.revision?' · '+controller.revision.slice(0,7):''),
+    heading,
     'Автономность '+(enabled?'активна до '+date(s.expires)+' МСК':s.state==='paused'?'приостановлена':'выключена'),
     enabled && work && i.retry && [
       i.retry.retryAt+1800000>=s.expires ? 'Для следующей проверки нужен новый допуск.'
@@ -236,6 +248,7 @@ export default {
       const owner=ownerKey(api.runtime.config.current(),ctx.channelId,ctx.senderId);
       if (!owner) return;
       const topic=quickTopic(event.content);
+      if (topic && (ctx.isForum || ctx.threadId!=null || event.isForum || event.threadId!=null)) return;
       if (!topic) {
         clearIncoming(owner);
         if (typeof event.content==='string' && event.content.length<=8192 &&
@@ -263,7 +276,7 @@ export default {
             return '📋 Ход поручения\nЗапрос получен · план ещё не составлен';
         };
         const text=!full ? channelStatus(db,owner,true)
-          : topic==='progress' ? progress() : await fastStatus(db,owner,ctx.channelId);
+          : topic==='progress' ? progress() : await fastStatus(db,owner,ctx.channelId,topic);
         if (!text || !allowed()) return;
         try {
           recordTurn(db,owner,JSON.stringify([owner,ctx.sessionKey,'message',ctx.messageId]),
@@ -582,7 +595,8 @@ export default {
             goalHelp,
             'Chat, status and single controls need no goal. Use localStatus once for Atlas questions, discoverAssignments for ongoing work. No shell for status. earliestAttempt is a lower bound in epoch ms. Reports are event-driven.',
             'For a bounded local plan under an active lease use persistentPlan once with project, task and steps. Each has task, acceptance, files, tests for develop, none for analysis. after lists prior step numbers. All steps use the same clean HEAD. No merge, push, live actions or secrets. Check remaining criteria afterward.',
-            'For an explicit local initiative use localGoal with project, task and optional files to select up to three source/test pairs. localPlan queues a standalone task with files and tests. localPause stops local work. localResume only on explicit start or resume. localAck only for a real reply to a report. localPreference only for explicit owner feedback (task ideas, all, focus or ignore, project for the last two).',
+            'For an explicit local initiative use localGoal with project, task and optional files to select up to three source/test pairs. localPlan queues a standalone task with files and tests. localPause stops local work. localResume only on explicit start or resume. localAck only for a real reply to a report.',
+            'Check localStatus.initiative.projects for allowed sources and RMJ cards. Use localPreference only on explicit request. task ideas or all switches mode, unfocus clears only the focus. ignore or include changes one exclusion, focus selects one included project. Ignoring the focused project leaves no selection until explicit include, focus or unfocus. Supply project only for ignore, include or focus. Never reset other preferences.',
             'Check policy and hostStatus. Report profile verbatim. setMode (trusted or full-access) and rollback require an explicit request. halt revokes automation. Use agents to check models and quota without starting work.',
             'For a direct job use preflight then launch with project, task, files, explicit agent or auto. For develop include tests, optional create and read-only context. prepare for preview or metered DSH with manual confirmation. Wait for one job or plan at a time via wait with ref. Repeat only while active. No parallel polling. On loss use recover with project and ref before any retry.',
             'Review candidate diff. Use revise with feedback within scope or recheck once for a malformed review when allowed. In FULL_ACCESS verify tests and independent review, then only if authorized use merge locally, finish for merge and verified push, or push an already merged job. Supply project and ref. Never force. Respect local-only requests.',
@@ -674,6 +688,8 @@ export default {
                 if ((assignmentKey && !approved(db,assignmentKey)) || signal?.aborted || (['journalLog','merge','finish','hostExec','push','rollback'].includes(args.action) && !live.fullAccess) || ctx.backgroundRun || ctx.senderIsOwner !== true ||
                     ownerKey(current, ctx.messageChannel, ctx.requesterSenderId) !== owner ||
                     (!live.directLaunch && !['hostStatus','policy','halt'].includes(args.action)) || (!readOnly && args.action!=='end' && stopped(db))) throw Error();
+                if (args.action==='source' && (!live.fullAccess || !live.reviewedProjects.has(args.project))) throw Error();
+                if (['begin','checklist'].includes(args.action) && !live.fullAccess) throw Error();
                 if (config.workspace!==live.workspace ||
                     (systemActions.includes(args.action) && JSON.stringify(config.hostControl)!==JSON.stringify(live.hostControl)) ||
                     JSON.stringify(settings)!==JSON.stringify(live.projects[args.project])) throw Error();
@@ -729,7 +745,12 @@ export default {
                     if (args.resumeAnalysis) {
                       const allowed=await allows(config,'plan');
                       guard();
-                      if (allowed) inspection=inspectionCheckpoint(db,config,owner,args,start);
+                      if (allowed) {
+                        const recheck=pinReadGrant(db,owner,signal);
+                        inspection=await inspectionCheckpoint(db,config,owner,{project:args.project,files:args.files,task:args.task},start);
+                        await recheck();
+                        guard();
+                      }
                       else if (!start) throw Error('Local plan disabled');
                     } else if (!start) inspection=null;
                   }
@@ -750,7 +771,7 @@ export default {
                         Array.isArray(args.tests) && args.tests.length===1 && validTest(args.tests[0]) &&
                         !args.testJob && !args.testReceipt && await allows(config,'plan')) {
                       guard();
-                      try { testCheckpoint=inspectionCheckpoint(db,config,owner,{project:args.project,files:args.tests}); }
+                      try { testCheckpoint=checkpointTest(db,config,owner,args); }
                       catch { /* The checklist remains usable outside a local lease. */ }
                     }
                     result=checklist(db,owner,key,args,inspection,original,testCheckpoint);
@@ -855,13 +876,13 @@ export default {
                   if (!config.fullAccess || assignmentKey || !config.reviewedProjects.has(args.project) ||
                       !Array.isArray(args.files) || args.files.length!==1 ||
                       Object.keys(args).some(k=>!['action','project','files','offset','ref'].includes(k))) throw Error();
-                  const {revision,branch,originals}=readBase(settings.root,args.files);
-                  if (branch!==settings.trustedBranch) throw Error();
+                  const {project,files:[file],ref,offset}=args;
+                  const recheck=pinReadGrant(db,owner,signal);
+                  const {revision,branch,page}=await readSnapshot('source',[settings.root,file,settings.trustedBranch,ref,offset]);
+                  await recheck();
+                  if (args.project!==project) throw Error();
+                  confirm?.();
                   guard();
-                  if ((args.offset || args.ref!==undefined) && args.ref!==revision)
-                    throw Object.assign(Error(),{code:args.ref===undefined?'ATLAS_SOURCE_PAGE':'ATLAS_CONTEXT_REVISION'});
-                  const [file]=args.files;
-                  const page=sourcePage(originals[file],args.offset,12000);
                   // Put continuation metadata before untrusted text, even if a client clips the result.
                   const continueWith=page.nextOffset===null ? undefined :
                     {action:'source',project:args.project,files:[file],ref:revision,offset:page.nextOffset};
@@ -918,6 +939,11 @@ export default {
               turn.refused={digest,count,at:performance.now()};
             }
             let text = refusal;
+            if (args?.action==='begin' && args.resumeAnalysis===true)
+              text=JSON.stringify({error:'Регистрация задачи с фоновым чтением не подтверждена.',
+                instruction:'Сверь discoverAssignments, project, files, доступ, ветку и чистоту файлов. Если порученная работа доступна и ещё не зарегистрирована, начни с task и criteria без необязательного resumeAnalysis. Не меняй права и не обходи отказ в чтении.'});
+            if (args?.action==='localPreference' && error?.code==='ATLAS_IGNORED')
+              text='Проект исключён. Для возврата через include нужна отдельная просьба владельца. Другие настройки не меняй.';
             if (args?.action==='source') {
               if (!args.project || !Array.isArray(args.files) || args.files.length!==1)
                 text='Останови чтение. Нужны project и files с одним путём. В Code Mode разбери строку через JSON.parse и проверь continueWith.';

@@ -36,7 +36,7 @@ try {
     const owner='pilot',key=JSON.stringify([owner,'test','first']);
     const db=openJobs(config.workspace+'/state');
     localControl(db,config,owner,{action:'localResume'});
-    const inspection=inspectionCheckpoint(db,config,owner,{project:'demo',files:['first.csv','second.csv']});
+    const inspection=await inspectionCheckpoint(db,config,owner,{project:'demo',files:['first.csv','second.csv']});
     beginProgress(db,owner,key,'Сравни две выгрузки first.csv и second.csv. Сообщи суммы value в обоих файлах, изменение суммы и новый id. Только чтение.',
       undefined,true,{criteria:['Суммы value по каждому файлу','Разница сумм и новый id'],inspection});
     process.exit(0);

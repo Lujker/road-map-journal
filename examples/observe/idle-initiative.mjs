@@ -25,20 +25,29 @@ function settings(db, owner) {
 }
 export function preference(db, owner, args, config) {
   idleSchema(db);
-  const current = settings(db,owner);
-  const action = args.task;
-  const ignored = new Set((current.ignore ?? '').split(',').filter(Boolean));
-  if (action === 'ideas' || action === 'all') {
-    current.task = action;
-    if (action === 'all') { current.focus=null; ignored.clear(); }
-  } else if (action === 'focus' || action === 'ignore') {
-    if (!permitted(config,args.project)) throw Error('Invalid project');
-    if (action==='focus') { current.focus=args.project; ignored.delete(args.project); }
-    else { ignored.add(args.project); if (current.focus===args.project) current.focus=null; }
-  } else throw Error('Invalid preference');
-  current.ignore=[...ignored].join(',') || null;
-  db.prepare('INSERT INTO idle_preferences(owner,task,focus,ignore) VALUES(?,?,?,?) ON CONFLICT(owner) DO UPDATE SET task=excluded.task,focus=excluded.focus,ignore=excluded.ignore').run(owner,current.task,current.focus,current.ignore);
-  return idleStatus(db,owner);
+  transaction(db,()=>{
+    const current = settings(db,owner);
+    const action = args.task;
+    const ignored = new Set((current.ignore ?? '').split(',').filter(Boolean));
+    // A mode change is not consent to re-enable projects.
+    if (action==='ideas' || action==='all' || action==='unfocus') {
+      if (args.project!==undefined) throw Error('Unexpected project');
+      if (action==='unfocus') current.focus=null;
+      else current.task=action;
+    } else {
+      const {project}=args;
+      if (!permitted(config,project)) throw Error('Invalid project');
+      if (action==='ignore') ignored.add(project);
+      else if (action==='include') ignored.delete(project);
+      else if (action==='focus' && (trusted(config,project) || config.projects[project]?.rmjProfile)) {
+        if (ignored.has(project)) throw Object.assign(Error(),{code:'ATLAS_IGNORED'});
+        current.focus=project;
+      } else throw Error('Invalid preference');
+    }
+    current.ignore=[...ignored].join(',') || null;
+    db.prepare('INSERT INTO idle_preferences(owner,task,focus,ignore) VALUES(?,?,?,?) ON CONFLICT(owner) DO UPDATE SET task=excluded.task,focus=excluded.focus,ignore=excluded.ignore').run(owner,current.task,current.focus,current.ignore);
+  });
+  return idleStatus(db,owner,config);
 }
 // The status query and the scheduler share one rolling window. Reading it never reserves a turn.
 export function idleWindow(db,owner,now) {
@@ -68,7 +77,7 @@ const reviewFields=Object.entries({
   testsBefore:'addedTests.before',testsAfter:'addedTests.after'
 }).map(([name,path])=>
   `CASE WHEN j.state='review' AND json_valid(j.edit) THEN json_extract(j.edit,'$.${path}') END AS ${name}`).join(', ');
-export function idleStatus(db, owner) {
+export function idleStatus(db, owner, config) {
   idleSchema(db);
   const retry=db.prepare(`SELECT next AS retryAt,tries AS retries,reason FROM local_work
     WHERE owner=? AND phase='ready' AND delivery='idle' AND tries>0 ORDER BY next,rowid LIMIT 1`).get(owner);
@@ -81,12 +90,27 @@ export function idleStatus(db, owner) {
     LEFT JOIN jobs j ON j.id=w.job AND j.owner=w.owner
     LEFT JOIN local_refusals r ON r.job=j.id AND j.state='blocked' AND h.kind='BLOCKED'
     WHERE h.owner=? ORDER BY h.at DESC,h.rowid DESC LIMIT 10`).all(refusalReasons.quota,refusalReasons.conflict,owner);
-  return {...settings(db,owner),...idleWindow(db,owner,Date.now()),retry,history};
+  const status={...settings(db,owner),...idleWindow(db,owner,Date.now()),retry,history};
+  if (config?.fullAccess && config.directLaunch) status.projects=initiativeProjects(config,status);
+  return status;
 }
 export function idleAllowed(db, owner, args) {
   idleSchema(db);
   const p=settings(db,owner);
-  return valid(args.project) && (!p.focus || p.focus===args.project) && !(p.ignore??'').split(',').includes(args.project) && !(p.task==='ideas' && args.mode==='develop');
+  return valid(args.project) && selected(p,args.project) && !(p.task==='ideas' && args.mode==='develop');
+}
+function selected(p,name) {
+  return (!p.focus || p.focus===name) && !(p.ignore??'').split(',').includes(name);
+}
+// One projection for discovery and status. It never grants access or reserves a turn.
+function initiativeProjects(config,p) {
+  const sources=[], managed=[];
+  for (const name of Object.keys(config.projects).sort()) {
+    if (!selected(p,name)) continue;
+    if (trusted(config,name)) sources.push(name);
+    else if (permitted(config,name) && config.projects[name]?.rmjProfile) managed.push(name);
+  }
+  return {sources,managed};
 }
 function permitted(config,project) {
   return valid(project) && Object.hasOwn(config.projects,project) && !config.excludedProjects?.includes(project);
@@ -221,7 +245,7 @@ export async function discover(db, config, owner, check, scope, options={}) {
       return id;
     }
   }
-  const projects=Object.keys(config.projects).filter(p=>trusted(config,p) && allowed(p)).sort();
+  const {sources:projects}=initiativeProjects(config,settings(db,owner));
   if (!projects.length) return;
   const seen=new Set(db.prepare('SELECT hash FROM idle_pairs WHERE owner=?').all(owner).map(r=>r.hash));
   const order=[...projects.slice(turn%projects.length),...projects.slice(0,turn%projects.length)];

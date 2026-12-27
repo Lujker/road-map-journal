@@ -27,6 +27,36 @@ function repo(t) {
   return { root, git };
 }
 
+test('paged inspection checks the entire blob and preserves the smaller edit limit', async t=>{
+  const {readSnapshot}=await import('./review.mjs');
+  const {root,git}=repo(t);
+  const large='x'.repeat(11999)+'🌐'+'y'.repeat(1048576-12003);
+  const secret='a'.repeat(62000)+' token='+'s'.repeat(24);
+  for (const [file,text] of [['large.md',large],['sensitive.txt',secret],['oversize.txt',large+'z']])
+    writeFileSync(join(root,file),text);
+  git('add','.');git('commit','-qm','large files');
+  const branch=git('branch','--show-current').toString().trim(),ref=git('rev-parse','HEAD').toString().trim();
+  const read=(file='large.md',offset=0,revision,expected=branch)=>
+    readSnapshot('source',[root,file,expected,revision,offset]);
+  assert.throws(()=>readBase(root,['large.md']));
+  const first=await read();
+  assert.equal(first.branch,branch);
+  assert.equal(first.revision,ref);
+  assert.equal(first.page.text,'x'.repeat(11999));
+  assert.equal(first.page.nextOffset,11999);
+  const next=await read('large.md',11999,ref);
+  assert.equal(next.page.text,large.slice(11999,23999));
+  assert.equal((await read('large.md',large.length-2,ref)).page.nextOffset,null);
+  await assert.rejects(read('large.md',12000,ref));
+  await assert.rejects(read('large.md',11999),{code:'ATLAS_SOURCE_PAGE'});
+  await assert.rejects(read('large.md',11999,'0'.repeat(40)),{code:'ATLAS_CONTEXT_REVISION'});
+  await assert.rejects(read('large.md',0,ref,'other-branch'));
+  await assert.rejects(read('oversize.txt'));
+  await assert.rejects(read('sensitive.txt'));
+  writeFileSync(join(root,'large.md'),large.slice(0,-1)+'a');
+  await assert.rejects(read());
+});
+
 test('combined index and flag check still rejects hidden changes', t => {
   const {root,git}=repo(t);
   for (const flag of ['assume-unchanged','skip-worktree']) {

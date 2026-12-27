@@ -32,6 +32,32 @@ export function findPaths(project, match = '') {
 }
 
 export function readBase(root, files, create = [], expected) {
+  return checkedBase(root, files, create, expected, 49152);
+}
+
+export function sourcePage(text,offset=0,limit=6000) {
+  if (sensitive.test(text) || !Number.isSafeInteger(offset) || offset<0 || offset>text.length || /[\uDC00-\uDFFF]/u.test(text[offset])) throw Error();
+  let end = Math.min(text.length,offset+limit);
+  if (end<text.length && /[\uD800-\uDBFF]/.test(text[end-1])) end--;
+  return {offset,text:text.slice(offset,end),nextOffset:end<text.length ? end:null};
+}
+
+// Only a single page can leave the read worker. Edits retain their own bound.
+// Interactive pages and recovery checkpoints must accept the same clean input.
+// This path is read-only. Edits and executable test inputs still use readBase.
+export function readSourceBase(root,files,expected) {
+  return checkedBase(root,files,[],expected,1024*1024);
+}
+
+export function readSource(root, file, expectedBranch, ref, offset) {
+  const {revision,branch,originals}=readSourceBase(root,[file]);
+  if (branch!==expectedBranch) throw Error('Unexpected branch');
+  if ((offset || ref!==undefined) && ref!==revision)
+    throw Error(ref===undefined?'ATLAS_SOURCE_PAGE':'ATLAS_CONTEXT_REVISION');
+  return {revision,branch,page:sourcePage(originals[file],offset,12000)};
+}
+
+function checkedBase(root, files, create, expected, maxBytes) {
   if (typeof root !== 'string' || !isAbsolute(root) || realpathSync(root) !== root || !Array.isArray(files) || !Array.isArray(create)) throw Error('Invalid input');
   const paths = [...files, ...create];
   if (paths.length > 4 || !paths.every(validPath) || new Set(paths).size !== paths.length) throw Error('Invalid path');
@@ -72,10 +98,10 @@ export function readBase(root, files, create = [], expected) {
     const match = /^(100644|100755) blob ([a-f0-9]+)\t(.+)$/.exec(tree);
     if (!match || match[3] !== file || index !== `H ${match[1]} ${match[2]} 0\t${file}`) throw Error('Unsafe tracked file');
     const stat = lstatSync(full);
-    if (!stat.isFile() || (stat.mode & 0o111 ? '100755' : '100644') !== match[1]) throw Error('Unsafe file');
+    if (!stat.isFile() || stat.size>maxBytes || (stat.mode & 0o111 ? '100755' : '100644') !== match[1]) throw Error('Unsafe file');
     const blob = git('cat-file', 'blob', match[2]);
     const original = text(blob);
-    if (blob.length > 49152 || stat.size !== blob.length || stat.nlink !== 1 || Buffer.byteLength(original) !== blob.length || sensitive.test(original) || !readFileSync(full).equals(blob)) throw Error('Dirty or sensitive file');
+    if (blob.length > maxBytes || stat.size !== blob.length || stat.nlink !== 1 || Buffer.byteLength(original) !== blob.length || sensitive.test(original) || !readFileSync(full).equals(blob)) throw Error('Dirty or sensitive file');
     originals[file] = original;
   }
   return { revision, branch, originals };

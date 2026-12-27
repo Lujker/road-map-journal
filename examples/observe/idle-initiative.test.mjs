@@ -211,6 +211,67 @@ test('ideas preference forbids FIX from becoming development work',async t=>{
   assert.equal(f.rows().filter(r=>JSON.parse(r.args).mode==='develop').length,0);
 });
 
+test('changing initiative mode never clears focus or restores ignored projects',async t=>{
+  const f=fixture(t);
+  const c=f.config;
+  c.projects.extra={...c.projects.atlas};
+  c.reviewedProjects.add('extra');
+  const set=(task,project)=>f.control({action:'localPreference',task,...(project?{project}:{})});
+  set('ignore','extra');
+  set('focus','atlas');
+  for(const mode of ['ideas','all','all']) {
+    const changed=set(mode);
+    assert.deepEqual([changed.task,changed.focus,changed.ignore],[mode,'atlas','extra']);
+  }
+  assert.throws(()=>set('focus','extra'));
+  assert.throws(()=>set('all','extra'));
+  assert.throws(()=>set('include'));
+  assert.throws(()=>set('unfocus','atlas'));
+  assert.equal(set('unfocus').ignore,'extra');
+  set('ignore','atlas');
+  set('ideas');set('all');
+  await f.tick();f.advance();await f.tick();
+  assert.equal(f.rows().length,0);
+  assert.equal(f.probes(),0);
+  assert.equal(set('include','atlas').ignore,'extra');
+  assert.equal(set('focus','atlas').focus,'atlas');
+  assert.equal(set('include','extra').focus,'atlas');
+  const none=set('ignore','atlas');
+  assert.equal(none.focus,'atlas');
+  assert.deepEqual(none.projects,{sources:[],managed:[]});
+  assert.deepEqual(set('all').projects,none.projects);
+  assert.throws(()=>set('focus','atlas'),{code:'ATLAS_IGNORED'});
+  const more=set('unfocus');
+  assert.equal(more.focus,null);
+  assert.deepEqual(more.projects,{sources:['extra'],managed:[]});
+  assert.throws(()=>set('include','missing'));
+});
+
+test('owner status describes the actual source and RMJ filters without consuming an attempt',t=>{
+  const {db,config,control}=fixture(t);
+  const set=(task,project)=>control({action:'localPreference',task,project});
+  const read=()=>control({action:'localStatus'}).initiative;
+  const demo={...config.projects.atlas};
+  Object.assign(config.projects,{beta:demo,manual:demo,excluded:demo,readOnly:{...demo,allowDevelop:false},
+    rmj:{rmjProfile:'test'},invalid:{...demo,trustedBranch:null},'../other':demo});
+  config.excludedProjects=['excluded'];
+  for(const name of ['excluded','beta','invalid','readOnly','../other'])config.reviewedProjects.add(name);
+  assert.deepEqual(read().projects,{sources:['atlas','beta'],managed:['rmj']});
+  set('ignore','beta');
+  assert.deepEqual(read().projects,{sources:['atlas'],managed:['rmj']});
+  set('focus','rmj');
+  set('ideas');
+  assert.deepEqual(read().projects,{sources:[],managed:['rmj']});
+  assert.equal(read().attempts24h,0);
+  assert.throws(()=>set('include','excluded'));
+  assert.throws(()=>set('focus','excluded'));
+  assert.throws(()=>set('focus','manual'));
+  assert.deepEqual(read().projects,{sources:[],managed:['rmj']});
+  const others=localControl(db,config,'other',{action:'localStatus'});
+  assert.deepEqual(others.initiative.projects,{sources:['atlas','beta'],managed:['rmj']});
+  assert.equal(db.prepare('SELECT count(*) n FROM idle_attempts').get().n,0);
+});
+
 test('ignore preference excludes the project from idle initiative',async t=>{
   const f=fixture(t);
   f.control({action:'localPreference',task:'ignore',project:'atlas'});

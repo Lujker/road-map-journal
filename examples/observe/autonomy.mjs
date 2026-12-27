@@ -1,6 +1,6 @@
 import { InitiativeDeferred } from './idle-initiative.mjs';
 import { unit } from './units.mjs';
-import { inspectionCheckpoint, localTick, resumeInspection } from './local-run.mjs';
+import { checkpointTest, localTick, resumeInspection } from './local-run.mjs';
 import { send, deliveryId } from './notify.mjs';
 import { initiativeCard, workPolicy } from './rmj.mjs';
 import { goalSchema, reportLimit, replyLiteral, requiredReplyText, missingReplyText, ownsRun, claimUnsent, linkedSteps, stepStatus, completionAssurance, successfulTestJob, jobFacts, revokeAll, gateway, discoverProgress, checklist, finishGoal, ownerQuestion, substantive, pendingDelivery } from './assignment.mjs';
@@ -307,8 +307,8 @@ async function resumeTest(db,owner,row,items,config,guard,signal,allowPlan) {
       JSON.stringify(tests)!==JSON.stringify(saved.files) || guard(project)===false) throw Error();
   const lease=()=>db.prepare('SELECT * FROM local_leases WHERE owner=?').get(owner);
   if (lease()?.state==='paused' && lease()?.reason==='paused') return true;
-  const fresh=inspectionCheckpoint(db,config,owner,{project,files:tests});
-  if (JSON.stringify(saved)!==fresh) throw Error('Changed test snapshot');
+  const fresh=checkpointTest(db,config,owner,{project,tests});
+  if (signal.aborted || guard(project)===false || JSON.stringify(saved)!==fresh) throw Error('Changed test snapshot');
   const due=Date.now()+180000;
   delete checks[item.item];
   const remaining=JSON.stringify(checks);
@@ -420,7 +420,7 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subs
     if (!problem && row.inspection && unread?.length && !facts.uncertain && !facts.steps.length &&
         !facts.items.some(i=>i.outcome==='blocked') && !facts.jobs.length) {
       try {
-        const queued=resumeInspection(db,config,owner,row,guard,facts.goal,unread,allowPlan);
+        const queued=await resumeInspection(db,config,owner,row,guard,facts.goal,unread,allowPlan);
         if (queued.deferred) continue;
         problem=queued.reason;
       } catch {

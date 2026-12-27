@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { request, decide, current, finishGoal, revokeAll } from './assignment.mjs';
+import { request, decide, current, finishGoal, revokeAll, initialMode, quickTopic } from './assignment.mjs';
 
 test('consent is exclusive, owner scoped, and persistent', () => {
   const dir = mkdtempSync(join(tmpdir(), 'assignment-'));
@@ -40,4 +40,57 @@ test('pending requests expire and cannot be decided', () => {
   assert.equal(current(db, 'alice'), null);
   assert.equal(request(db, 'alice', 'new').state, 'pending');
   db.close();
+});
+
+test('short fact requests keep nouns distinct from a sequence of instructions',()=>{
+  for (const q of ['Какая версия Atlas?','Подскажи версию Атласа.','Версия бота?',
+    'Какая у тебя сейчас версия?','Хочу узнать текущую версию бота','На какой ты сейчас версии?']) {
+    assert.equal(quickTopic(q),'version',q);
+    assert.equal(initialMode(q),'quick',q);
+  }
+  for (const q of ['Какие проекты доступны для инициатив?', 'Покажи список проектов для инициатив.',
+    'В каких проектах ты можешь проявлять инициативу?']) assert.equal(quickTopic(q),'projects',q);
+  for (const q of ['Какая версия?','Покажи список проектов.', 'Покажи проекты для инициатив в VK.',
+    'Какая версия Atlas? Проверь, есть ли новая.', 'Процитируй «Версия бота?»',
+    'Версия бота в проекте demo?', 'На какой ты версии и когда выпустишь обновление?',
+    'Какие проекты доступны для инициатив? Убери demo.','Покажи версию приложения.',
+    'Какая у вас версия Python?', 'Расскажи о списке проектов для инициатив.'])
+    assert.equal(quickTopic(q),undefined,q);
+  assert.equal(quickTopic('Какая версия Atlas? Включена ли автономность?'),'atlas');
+  for (const q of ['Есть ли изменения и новости?', 'Автономность и инициативность включены?',
+    'Есть ли тесты и есть ли отчёты?', 'Есть ли новости об очереди и доступности?',
+    'Какие проекты доступны для инициатив?', 'Активность и доступность бота сейчас?'])
+    assert.equal(initialMode(q),'quick',q);
+  for (const q of ['Настроить сборку и проверить результат.', 'Найти сбой и провести проверку.',
+    'Есть ли изменения? Сравни обе версии и исправь ошибку.', 'Внести правку и дождаться проверки.'])
+    assert.equal(initialMode(q),'persistent',q);
+});
+
+test('one control keeps its target, timing and exclusions without swallowing extra work',()=>{
+  for (const q of ['В настройках инициатив верни режим с локальными правками вместо одних идей. Сохрани текущий фокус и исключения. Сейчас никаких заданий не запускай.',
+    'Сними фокус с одного проекта в инициативах, сохрани исключения.',
+    'Снова разреши инициативы в проекте archive. Фокус не меняй.',
+    'Сними фокус с проекта archive.', 'Верни очередь из паузы.', 'Приостанови уведомления прямо сейчас.',
+    'Переключи инициативы в режим только идей.', 'Убери demo из проектов для инициатив.',
+    'Отклони предложенное изменение.', 'Сохрани запись в журнале.', 'Запусти один раз тест smoke.test.mjs.',
+    'Установи фокус на проект demo. Сохрани список исключений.']) {
+    assert.equal(initialMode(q),'action',q);
+    assert.equal(quickTopic(q),undefined,q);
+  }
+  for (const q of ['Просто повтори фразу «Включи archive обратно в инициативы» без выполнения.',
+    'Как думаешь, стоит ли включить уведомления?', 'Я хочу, чтобы ты объяснил, что означает фокус.',
+    'Что проще для нового проекта, очередь или таймер?', 'Почему ты исключил проект archive?'])
+    assert.equal(initialMode(q),'chat',q);
+});
+
+test('status, follow-up work and deferred reports remain distinct from controls',()=>{
+  for (const q of ['Ты сейчас на паузе?', 'Удалось уже закончить?', 'Тесты ещё идут?',
+    'Быстро скажи, чем завершилась сборка.', 'Мне бы узнать, что сейчас в очереди.'])
+    assert.equal(initialMode(q),'quick',q);
+  for (const q of ['Отключи уведомления, пока не завершится проверка.',
+    'Сними фокус, потом проверь все проекты и составь сводку.',
+    'Установи фокус на demo и исправь ошибку в тестах.', 'Запусти тест smoke.test.mjs, дождись результата и сообщи итог.',
+    'Хочу, чтобы ты разобрал проблему и проверил исправление на обоих примерах.',
+    'Напиши мне после того, как закончится проверка.', 'Посмотри несколько вариантов и предложи лучший.'])
+    assert.equal(initialMode(q),'persistent',q);
 });
