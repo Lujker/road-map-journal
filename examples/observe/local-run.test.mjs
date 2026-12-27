@@ -754,6 +754,41 @@ test('only an exact streamed answer for this closed run can get a Telegram recei
   block(answer);ack(6);
   assert.equal(read().receipt,'telegram:5');
 });
+test('an exact private final handoff keeps the checked wording if a rewrite drops mandatory text',t=>{
+  const {db,config}=fixture(t), owner='owner', hooks={};
+  let allowed=true;
+  const identify=(_,channel,sender)=>['telegram','vk'].includes(channel) && sender==='7'?owner:null;
+  registerConsent({on:(n,fn)=>hooks[n]=fn,runtime:{config:{current:()=>({})}}},()=>openJobs(join(config.workspace,'state')),
+    identify,()=>allowed,()=>false);
+  const answer='Резерв-723. Оба файла проверены.',short='Оба файла проверены.';
+  for (const kind of ['telegram','vk','unchanged','not-owner','denied','media','other-run','group','account','unknown-target','other-recipient','unconfirmed','replaced']) {
+    const ctx={sessionKey:kind,runId:'direct',channelId:kind==='vk'?'vk':'telegram',senderId:'7',conversationId:'7'};
+    const key=JSON.stringify([owner,ctx.sessionKey,ctx.runId]);
+    beginProgress(db,owner,key,'Сравни файлы',undefined,true,{criteria:['Проверить файлы','В ответе укажи метку "Резерв-723"']});
+    for(const item of [1,2]) checklist(db,owner,key,{item,outcome:'done',evidence:item===1?'Файлы совпали':'Резерв-723'});
+    const {item}=finishGoal(db,owner,key);
+    checklist(db,owner,key,{item:item.item,outcome:'done',evidence:'Проверены оба условия'});
+    assert.ok(finishGoal(db,owner,key,undefined,false,answer).closed);
+    const payload={text:kind==='unchanged'?'Готово. '+answer:short};
+    if(kind==='not-owner')ctx.senderId='8';
+    if(kind==='group')ctx.isGroup=true;
+    if(kind==='account')ctx.accountId='other';
+    if(kind==='other-run')ctx.runId='unrelated';
+    if(kind==='unknown-target')ctx.conversationId='8';
+    if(kind==='media')payload.mediaUrl='image';
+    if(kind==='unconfirmed')ctx.senderId=undefined;
+    if(kind==='replaced')db.prepare('UPDATE assignment_runs SET direct_ready=NULL WHERE binding=?').run(key);
+    allowed=kind!=='denied';
+    const result=hooks.reply_payload_sending({kind:'final',payload,to:kind==='other-recipient'?'8':'7'},ctx);
+    if(!['telegram','vk'].includes(kind)) { assert.equal(result,undefined,kind); continue; }
+    assert.equal(result?.payload.text,answer);
+    const receipt=()=>db.prepare('SELECT receipt FROM assignment_runs WHERE binding=?').get(key).receipt;
+    hooks.message_sent({success:true,messageId:8,content:short},ctx);
+    assert.equal(receipt(),null);
+    hooks.message_sent({success:true,messageId:9,content:answer},ctx);
+    assert.equal(receipt(),kind+':9');
+  }
+});
 test('identical answers need a run ID when the Telegram session alone is ambiguous',t=>{
   const {db,config}=fixture(t), hooks={}, ctx={sessionKey:'s',channelId:'telegram'};
   registerConsent({on:(n,fn)=>hooks[n]=fn},()=>openJobs(join(config.workspace,'state')));

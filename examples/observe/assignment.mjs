@@ -361,6 +361,26 @@ export function registerConsent(api,openJobs,identify,isFull,blocked,onEnd,onSto
       return {action:'revise',reason:'Поручение ещё открыто.',retry:{instruction:'Продолжи поручение через checklist и end после промежуточного отчёта, сбоя или пустого патча до достижения цели или вопроса владельцу, не запуская дублирующие задачи.',idempotencyKey:'atlas-goal',maxAttempts:3}};
     });
   });
+  // A model may paraphrase the reviewed answer. Restore missing required text
+  // only in a plain final reply to the current private owner, never in a block,
+  // media, an ambiguous handoff or a different account.
+  function checkedReply(db,row,event,ctx) {
+    const {payload}=event, {assignment,answer,state}=row;
+    if (event.kind!=='final' || state!=='complete' || !answer || answer===payload.text || sensitive.test(answer) ||
+        payload.mediaUrl || payload.mediaUrls?.length || payload.presentation || payload.delivery || payload.isStatusNotice ||
+        ctx.isGroup || ctx.senderIsOwner===false || (ctx.accountId??'default')!=='default' ||
+        !ctx.senderId || !ctx.conversationId || !identify || !isFull || !blocked ||
+        (event.runId && event.runId!==ctx.runId) || (event.sessionKey && event.sessionKey!==ctx.sessionKey)) return;
+    const cfg=api.runtime.config.current();
+    const account=id=>identify(cfg,ctx.channelId,id);
+    const owner=account(ctx.senderId);
+    if (!owner || row.binding!==binding(owner,ctx) || account(ctx.conversationId)!==owner ||
+        (event.to && account(event.to)!==owner) || !isFull(db,owner) || blocked(db,owner)) return;
+    const goal=db.prepare("SELECT goal FROM assignment_progress WHERE id=? AND owner=? AND state='closed'").get(assignment,owner);
+    if (!goal) return;
+    const progress={...goal,items:checklistItems(db,assignment)};
+    if (missingReplyText(progress,payload.text) && !missingReplyText(progress,answer)) return answer;
+  }
   // Telegram can omit runId. Match receipts by digest and the original binding.
   api.on?.('reply_payload_sending',(event,ctx)=>{
     const session=ctx.sessionKey??event.sessionKey, run=ctx.runId??event.runId;
@@ -404,16 +424,23 @@ export function registerConsent(api,openJobs,identify,isFull,blocked,onEnd,onSto
       // A streaming provider can deliver the entire accepted answer as a block.
       // Only arm its receipt for an exact, closed answer in this run.
       const block=event.kind==='block';
-      if (event.kind==='final' || block) atomic(db,()=>{
-        const rows=db.prepare(`SELECT binding,answer FROM assignment_runs WHERE state IN ('complete','question')
+      if (event.kind==='final' || block) return atomic(db,()=>{
+        const rows=db.prepare(`SELECT assignment,binding,answer,state FROM assignment_runs WHERE state IN ('complete','question')
           AND json_extract(binding,'$[1]')=? AND json_extract(binding,'$[2]')=? LIMIT 2`).all(session,run);
         if (rows.length!==1 || (block && (!rows[0].answer || event.payload?.text!==rows[0].answer))) return;
         const key=rows[0].binding;
         // A missing receipt after this boundary is ambiguous, including media.
-        db.prepare(`UPDATE assignment_runs SET state='sending',direct_ready=NULL,due=?
+        const claimed=db.prepare(`UPDATE assignment_runs SET state='sending',direct_ready=NULL,due=?
           WHERE binding=? AND direct_ready=1 AND receipt IS NULL`).run(Date.now()+180000,key);
-        if (typeof event.payload?.text==='string' && event.payload.text)
-          pendingDelivery(db,key,event.payload.text);
+        const {payload}=event;
+        if (typeof payload?.text!=='string' || !payload.text) return;
+        let text=payload.text;
+        if (claimed.changes) {
+          try { text=checkedReply(db,rows[0],event,ctx)??text; }
+          catch { /* Preserve the original payload and the committed attempt. */ }
+        }
+        pendingDelivery(db,key,text);
+        if (text!==payload.text) return {payload:{...payload,text}};
       });
     });
   });
