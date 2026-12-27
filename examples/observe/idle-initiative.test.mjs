@@ -941,7 +941,7 @@ test('idea becomes an independently reviewed local change with one receipt and n
   assert.equal(last.state,'review',last.result);
   assert.deepEqual(seen,[JSON.parse(last.edit).reviewer]);
   assert.equal(messages.length,1);
-  assert.match(messages[0],/Проверено локально.*\nДобавлена проверка границы\.\nТесты 1 → 2 · Ревью пройдено/);
+  assert.match(messages[0],/Проверено локально.*\nДобавлена проверка границы\.\nТесты 1 → 2\nРевью пройдено/);
   assert.ok(messages[0].includes('/atlas status '+last.ref) && messages[0].length<=180);
 });
 test('a saved local test keeps the checked tree and only the owner can release it',isolated,async t=>{
@@ -1057,7 +1057,7 @@ test('the first empty correction can recover with the same test and one ordinary
 });
 test('a source improvement can only use unchanged tests',isolated,async t=>{
   const {last,messages}=await exerciseIdea(t,{changeSource:true,after:null});
-  assert.equal(last.state,'review',last.result);assert.match(messages[0],/Пройдено тестов · 1 · Ревью пройдено/);
+  assert.equal(last.state,'review',last.result);assert.match(messages[0],/Пройдено тестов · 1\nРевью пройдено/);
   assert.equal(JSON.parse(last.edit).passedCount,1);
   assert.equal(JSON.parse(last.edit).localCommit,undefined);
 });

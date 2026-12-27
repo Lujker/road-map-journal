@@ -223,6 +223,51 @@ test('notify sends and edits Telegram progress without a watch and respects revo
   assert.equal(calls.length,2);
 });
 
+for (const state of ['ok','stale','denied','ambiguous','foreign']) test('direct progress handoff · '+state, async t => {
+  const {notify}=await import('./notify.mjs');
+  const {ownerKey}=await import('./index.mjs');
+  const cfg={commands:{ownerAllowFrom:['telegram:7']},channels:{telegram:{allowFrom:['7'],dmPolicy:'allowlist',groupPolicy:'disabled'}}};
+  const owner=ownerKey(cfg,'telegram','7'), {d,root}=fixture(t);
+  const binding=JSON.stringify([owner,'s','r']);
+  const id=beginProgress(d,owner,binding,'secret',undefined,true);
+  d.exec('UPDATE assignment_progress SET created=0');
+  let authorized=true, calls=0, sent=0, cli=0;
+  const opts={access:(_db,o,b)=>authorized && o===owner && b===binding,
+    exec:async()=>{cli++;throw Error('no fallback');},
+    outbound:{async loadAdapter(channel) {
+      assert.equal(channel,'telegram');
+      return {sendText:async ctx=>{
+        calls++;
+        assert.equal(ctx.cfg,cfg);assert.equal(ctx.to,'7');assert.equal(ctx.silent,true);
+        assert.ok(!ctx.signal.aborted && !ctx.text.includes('secret'));
+        if(state==='stale') d.prepare("UPDATE assignment_runs SET state='sent' WHERE assignment=?").run(id);
+        if(state==='denied') authorized=false;
+        ctx.assertDirectAdapterHandoff();
+        sent++;
+        if(state==='ambiguous') throw Error('lost receipt');
+        return {messageId:'41',channel,target:{kind:'chat',id:state==='foreign'?'8':'7'}};
+      }};
+    }}};
+  const tick=()=>notify(()=>cfg,ownerKey,new AbortController().signal,undefined,root,()=>true,opts);
+  await tick();await tick();
+  assert.equal(calls,1);
+  assert.equal(sent,['stale','denied'].includes(state)?0:1);
+  assert.equal(cli,0);
+  assert.equal(d.prepare('SELECT message_id FROM progress_cards').get()?.message_id??null,state==='ok'?'41':null);
+});
+
+test('first automatic card never trails completed work during final review', async t=>{
+  const {progressCard,sessionProgress}=await import('./notify.mjs');
+  const {d}=fixture(t);
+  const id=beginProgress(d,'me',JSON.stringify(['me','chat','run']),'private',undefined,true,{criteria:['one','two']});
+  d.exec("UPDATE assignment_progress SET created=0;UPDATE assignment_checklist SET outcome='done' WHERE item=1");
+  d.prepare("INSERT INTO assignment_goal_reviews(assignment,item) VALUES(?,2)").run(id);
+  const out=[];
+  await progressCard(d,'me',async msg=>{out.push(msg);return '74';});
+  assert.deepEqual(out,[]);
+  assert.match(sessionProgress(d,'me','chat'),/Сверяю итог/);
+});
+
 test('lost progress card send is never repeated', async t => {
   const {progressCard}=await import('./notify.mjs');
   const {d}=fixture(t);
@@ -568,17 +613,21 @@ test('final verification is a stage and does not change the number of requested 
   const {d}=fixture(t),id=beginProgress(d,'me',JSON.stringify(['me','s','r']),'secret goal',undefined,true);
   d.exec('UPDATE assignment_progress SET created=0');
   const add=d.prepare('INSERT INTO assignment_checklist VALUES(?,?,?,?,?)');
-  add.run(id,1,'goal','done','proof');
+  const cards=[];
+  const deliver=async (text,mid)=>{cards.push([text,mid]);return '123';};
+  add.run(id,1,'goal','pending',null);
+  await progressCard(d,'me',deliver);
+  d.prepare("UPDATE assignment_checklist SET outcome='done', evidence='proof' WHERE assignment=?").run(id);
   add.run(id,2,'hidden review','pending',null);
   d.prepare('INSERT INTO assignment_goal_reviews VALUES(?,2)').run(id);
   const status=sessionProgress(d,'me','s');
   assert.match(status,/Сверяю итог с исходной целью[\s\S]*Готово 1\/1/);
-  const cards=[];
-  const deliver=async text=>{cards.push(text);return '123';};
   await progressCard(d,'me',deliver);
+  assert.match(cards[1][0],/Сверяю итог с исходной целью[\s\S]*Готово 1\/1/);
   d.exec("UPDATE assignment_checklist SET outcome='done';UPDATE assignment_progress SET state='closed',binding=NULL;UPDATE assignment_runs SET state='complete',answer='ok'");
   await progressCard(d,'me',deliver);
-  assert.match(cards[1],/Итог готов · цель проверена[\s\S]*Готово 1\/1/);
+  assert.deepEqual(cards.map(c=>c[1]),[undefined,'123','123']);
+  assert.match(cards[2][0],/Итог готов · цель проверена[\s\S]*Готово 1\/1/);
   assert.doesNotMatch(cards.join(' '),/1\/2|2\/2|hidden|secret/);
 });
 
@@ -713,7 +762,11 @@ test('cards report confirmed case totals separately from launches, even on an up
   const id=beginProgress(d,'me',JSON.stringify(['me','chat','run']),'private',undefined,true,{criteria:['secret']});
   d.exec("UPDATE assignment_progress SET created=0;UPDATE assignment_checklist SET outcome='done'");
   const add=d.prepare("INSERT INTO assignment_test_receipts VALUES(?,?,'hostTests','demo','private-file','rev',?,?)");
-  for (const [k,p,c] of [['first',1,19],['second',1,5],['failed',0,42]]) add.run(k,id,p,c);
+  add.run('first',id,1,19);
+  assert.match(sessionProgress(d,'me','chat'),/✓ 19 тестов за 1 запуск(?![а-я])/);
+  add.run('second',id,1,5);
+  assert.match(sessionProgress(d,'me','chat'),/✓ 24 теста за 2 запуска/);
+  add.run('failed',id,0,42);
   add.run('foreign','another',1,101);
   const current=()=>sessionProgress(d,'me','chat');
   assert.match(current(),/впереди итоговая сверка[\s\S]*успешно 2 · с ошибкой 1[\s\S]*Пройдено тестов в успешных запусках · 24/);

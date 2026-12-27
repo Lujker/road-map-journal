@@ -107,14 +107,23 @@ function progressText(db,owner,a,now,live=false) {
       count(*) FILTER (WHERE passed=1) AS ok, count(*) FILTER (WHERE passed=0) AS failed,
       count(*) FILTER (WHERE passed IS NULL) AS unknown
       FROM assignment_test_receipts WHERE assignment=?`).get(a.id);
-    if (ok || failed || unknown)
-      lines.push(['Запуски тестов',ok && 'успешно '+ok,failed && 'с ошибкой '+failed,unknown && 'без итога '+unknown].filter(Boolean).join(' · '));
+    let passed;
     if (ok && db.prepare("SELECT 1 FROM pragma_table_info('assignment_test_receipts') WHERE name='passed_count'").get()) {
       const runs=db.prepare('SELECT passed_count AS count FROM assignment_test_receipts WHERE assignment=? AND passed=1').all(a.id);
       if (runs.every(r=>Number.isSafeInteger(r.count) && r.count>0)) {
-        const passed=runs.reduce((sum,r)=>sum+r.count,0);
-        if (Number.isSafeInteger(passed)) lines.push('Пройдено тестов в успешных запусках · '+passed);
+        const sum=runs.reduce((total,row)=>total+row.count,0);
+        if (Number.isSafeInteger(sum)) passed=sum;
       }
+    }
+    if (passed && !failed && !unknown) {
+      const ru=new Intl.PluralRules('ru');
+      const count=(n,one,few,many)=>n+' '+({one,few}[ru.select(n)] ?? many);
+      lines.push('✓ '+count(passed,'тест','теста','тестов')+' за '+count(ok,'запуск','запуска','запусков'));
+      if (!final && !busy && a.run_state==='active' && total && !done && !partial && !blocked)
+        lines[0]='Сверяю результаты с планом';
+    } else if (ok || failed || unknown) {
+      lines.push(['Запуски тестов',ok && 'успешно '+ok,failed && 'с ошибкой '+failed,unknown && 'без итога '+unknown].filter(Boolean).join(' · '));
+      if (passed) lines.push('Пройдено тестов в успешных запусках · '+passed);
     }
   }
   if (!final) {
@@ -133,7 +142,7 @@ function progressText(db,owner,a,now,live=false) {
     const label=result==='verified'?'Открыть итог':result==='question'?'Открыть вопрос':'Подробности';
     lines.push(label+' · /atlas result '+a.id);
   }
-  return {text:lines.join('\n'),final};
+  return {text:lines.join('\n'),final,finishing:!!review && !!total && done===total && !busy && a.run_state==='active'};
 }
 
 export function sessionProgress(db,owner,session,now=Date.now(),recent=false) {
@@ -192,28 +201,31 @@ export async function progressCard(db, owner, deliver, guard=() => true,channel=
     if (a.busy && now-a.busy < 90000) continue;
     if (!exists && (a.state!=='open' || now-a.created<(snapshot?60000:15000))) continue;
     const card=progressText(db,owner,a,now);
-    if (!card || (!exists && card.final)) continue;
+    if (!card || (!exists && (card.final || card.finishing))) continue;
     const text=snapshot
       ? '📋 Ход поручения на '+new Date(now).toLocaleTimeString('ru-RU',{timeZone:'Europe/Moscow',hour:'2-digit',minute:'2-digit'})+' МСК\n'+
         card.text+'\nОбновить · /atlas now'
       : copyHints({text:'📋 **Ход поручения**\n'+card.text},'telegram').text;
     if (exists && a.attempted === text) continue;
-    if (!await guard(a.binding)) continue;
-    const current = db.prepare(`SELECT a.id,a.created,a.state,a.binding,r.state AS run_state,
-      r.binding AS run_binding,r.answer FROM assignment_progress a
-      LEFT JOIN assignment_runs r ON r.assignment=a.id WHERE a.id=? AND a.owner=?`).get(a.id,owner);
-    if (!current || current.state !== a.state || current.binding !== a.binding ||
-        current.run_state !== a.run_state || current.run_binding !== a.run_binding) continue;
-    // The guard can yield while checklist items, jobs or evidence change.
-    const fresh=progressText(db,owner,current,now);
-    if (!fresh || fresh.final!==card.final || fresh.text!==card.text) continue;
+    if (!await guard(a.binding,exists)) continue;
+    // Both loading the transport and formatting a send can yield to the final answer.
+    const fresh=()=>{
+      const current=db.prepare(`SELECT a.id,a.created,a.state,a.binding,r.state AS run_state,
+        r.binding AS run_binding,r.answer FROM assignment_progress a
+        LEFT JOIN assignment_runs r ON r.assignment=a.id WHERE a.id=? AND a.owner=?`).get(a.id,owner);
+      if (!current || current.state!==a.state || current.binding!==a.binding ||
+          current.run_state!==a.run_state || current.run_binding!==a.run_binding) return false;
+      const latest=progressText(db,owner,current,now);
+      return latest?.final===card.final && latest.text===card.text;
+    };
+    if (!fresh()) continue;
     const claim = Math.max(1, Date.now());
     const claimed = exists
       ? db.prepare('UPDATE progress_cards SET busy=?, attempted=? WHERE owner=? AND assignment=? AND busy=? AND message_id=? AND rendered=? AND attempted=?').run(claim,text,owner,a.id,a.busy,a.message_id,a.rendered,a.attempted).changes
       : db.prepare("INSERT OR IGNORE INTO progress_cards(owner,assignment,rendered,attempted,busy) VALUES(?,?,'',?,?)").run(owner,a.id,text,claim).changes;
     if (!claimed) continue;
     try {
-      const id = await deliver(text,exists ? a.message_id : undefined);
+      const id = await deliver(text,exists ? a.message_id : undefined,fresh,a.binding);
       if (typeof id !== 'string' || !/^[1-9][0-9]*$/.test(id) || (exists && id !== a.message_id)) throw Error('Delivery unconfirmed');
       db.prepare('UPDATE progress_cards SET message_id=?, rendered=?, busy=0 WHERE owner=? AND assignment=? AND busy=? AND attempted=?').run(id,text,owner,a.id,claim,text);
     } catch {
@@ -235,8 +247,25 @@ export async function notify(current, ownerKey, signal, deliver=send, dir=join(h
       if (!owner) continue;
       if (channel === 'telegram' || watching.get(owner)) {
         try {
-          await progressCard(db,owner,async (text,id) => {
+          let adapter;
+          const access=opts.access ?? globalAccess;
+          const active=()=>!signal.aborted && ownerKey(current(),channel,target)===owner &&
+            !db.prepare('SELECT 1 FROM atlas_stop').get() && !restricted(db,owner) &&
+            (channel==='telegram' || !!watching.get(owner));
+          await progressCard(db,owner,async (text,id,fresh,binding) => {
             if (channel==='vk') return deliveryId(channel,target,await deliver(channel,target,text,signal)).slice(channel.length+1);
+            // Prefer the already connected transport. Once invoked, a missing
+            // or mismatched receipt is uncertain and must not trigger a retry.
+            if (!id && adapter?.sendText) {
+              const assertDirectAdapterHandoff=()=>{
+                if (!active() || access(db,owner,binding)!==true || !fresh()) throw Error('Progress expired');
+              };
+              const receipt=await adapter.sendText({cfg:current(),to:target,text,silent:true,
+                signal:AbortSignal.any([signal,AbortSignal.timeout(10000)]),assertDirectAdapterHandoff});
+              if (receipt?.channel!==channel || receipt.outcome || receipt.target?.kind!=='chat' ||
+                  String(receipt.target.id)!==target) throw Error('Delivery unconfirmed');
+              return receipt.messageId;
+            }
             const run=opts.exec ?? promisify(execFile);
             const args=['message',id ? 'edit' : 'send','--channel',channel,'--target',target];
             if (id) args.push('--message-id',id);
@@ -245,11 +274,13 @@ export async function notify(current, ownerKey, signal, deliver=send, dir=join(h
             args.push('--json');
             const result=await run(process.execPath,[join(homedir(),'.local/bin/openclaw'),...args],{timeout:30000,signal,maxBuffer:65536});
             return deliveryId(channel,target,result,id).slice(channel.length+1);
-          },async binding => {
-            if (!await allowNotice() || !await (opts.access ?? globalAccess)(db,owner,binding)) return false;
-            return !signal.aborted && ownerKey(current(),channel,target)===owner &&
-              !db.prepare('SELECT 1 FROM atlas_stop').get() && !restricted(db,owner) &&
-              (channel==='telegram' || !!watching.get(owner));
+          },async (binding,exists) => {
+            if (!await allowNotice() || !active()) return false;
+            if (channel==='telegram' && !exists && opts.outbound?.loadAdapter && !adapter) {
+              try { adapter=await opts.outbound.loadAdapter(channel); }
+              catch { return false; } // Nothing sent or claimed. Wait for a healthy transport.
+            }
+            return await access(db,owner,binding) && active();
           },channel);
         } catch { /* Progress delivery must not interrupt ordinary notices. */ }
       }

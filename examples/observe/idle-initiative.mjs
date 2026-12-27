@@ -534,8 +534,8 @@ export function formatLocal(items,{title,telegram=true,summary=true}={}) {
       const counts=/^Тесты (\d+ → \d+)\. /.exec(detail(focus));
       const tests=counts ? 'Тесты '+counts[1] : focus.passedCount ? 'Пройдено тестов · '+focus.passedCount : '';
       const proof=[focus.reproduced && 'До правки ошибка повторилась, после — нет.',
-        tests ? tests+' · Ревью пройдено.' : 'Тесты и ревью пройдены.',
-        (focus.localCommit?'Коммит '+focus.localCommit+' · ':'')+'Ветка не изменена.'].filter(Boolean).join('\n');
+        tests,tests ? 'Ревью пройдено. Ветка не изменена.' : 'Тесты и ревью пройдены. Ветка не изменена.',
+        focus.localCommit && 'Коммит '+focus.localCommit].filter(Boolean).join('\n');
       return [header,shorten(detail(focus).slice(counts?.[0].length??0),280-header.length-proof.length-next.length-3),proof,next].filter(Boolean).join('\n');
     }
     const budget=(focus.kind==='BLOCKED' && focus.ref ? 240 : 180)-prefix.length-next.length-2;

@@ -413,9 +413,22 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.equal(page.branch,'main');
       assert.equal(page.text,'A'.repeat(11999));
       assert.equal(page.nextOffset,11999);
-      const last=await call({...read,ref:page.revision,offset:page.nextOffset});
+      assert.deepEqual(page.continueWith,{...read,ref:page.revision,offset:page.nextOffset});
+      const incomplete=await api.execute('missing',{...read,offset:page.nextOffset});
+      assert.equal(incomplete.isError,true);
+      assert.match(incomplete.content[0].text,/continueWith.*ref/u);
+      const stale=await api.execute('stale',{...page.continueWith,ref:'f'.repeat(40)});
+      assert.equal(stale.isError,true);
+      assert.match(stale.content[0].text,/первой страницы/u);
+      for (const item of [incomplete,stale]) {
+        assert.ok(!item.content[0].text.includes(page.revision));
+        assert.doesNotMatch(item.content[0].text,/readme|текст/u);
+      }
+      const last=await call(page.continueWith);
       assert.equal(last.text,'🌐текст');
       assert.equal(last.nextOffset,null);
+      assert.equal(last.continueWith,undefined);
+      assert.equal((await api.execute('surrogate',{...page.continueWith,offset:12000})).isError,true);
       for (const bad of [{files:['../local.json']},{files:['sample.md']},{files:['readme.md','demo.test.mjs']},
                          {offset:page.nextOffset},{ref:'stale'},{command:'whoami'}])
         assert.equal((await api.execute('read',{...read,...bad})).isError,true);
