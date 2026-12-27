@@ -823,6 +823,30 @@ test('after process loss the pending test runs once in isolation even without a 
   assert.equal(receipts().length,1);
   assert.equal(git('status','--porcelain','--untracked-files=no'),'');
 });
+test('an unfinished reply instruction survives a restart without holding or repeating an authorized test',pinnedTest,async t=>{
+  const {wake,key,db,receipts}=interruptedTest(t);
+  checklist(db,'owner',key,{criteria:['Уточнение. В том же итоге обязательно назови вторую метку Берёза-914. Уже пройденные тесты не запускай повторно.']});
+  const sent=[];
+  const deliver=async text=>{ sent.push(text);return 'telegram:6'; };
+  const approve=reason=>async(_agent,prompt)=>{
+    assert.match(prompt,/Берёза-914/);
+    return {state:'completed',text:JSON.stringify({approve:true,proof:[],reason})};
+  };
+  await wake({allowPlan:false});
+  assert.equal(receipts().length,0);
+  await Promise.all([wake(),wake()]);
+  assert.deepEqual(receipts().map(x=>x.passed),[1]);
+  await wake({ask:approve('Один тест пройден. Берёза-9140.')},deliver);
+  assert.deepEqual(sent,[],'a partial match must not close the goal');
+  assert.equal(discoverProgress(db,'owner')[0].items[1].outcome,'pending');
+  db.exec('UPDATE assignment_runs SET due=0');
+  await wake({ask:approve('Берёза-914. Пройден один тест в изоляции.')},deliver);
+  await wake({},deliver);
+  assert.equal(sent.length,1,JSON.stringify(db.prepare('SELECT state,attempts FROM assignment_runs').get()));
+  assert.match(sent[0],/Берёза-914\./u);
+  assert.equal(discoverProgress(db,'owner').length,0);
+  assert.equal(receipts().length,1);
+});
 test('recovery waits for the original grant before consuming a saved test',pinnedTest,async t=>{
   const {wake,db,receipts}=interruptedTest(t,{fail:true});
   const grant=()=>db.prepare('SELECT * FROM host_pilot').get();
@@ -891,7 +915,7 @@ test('failed automatic test is evidence of failure and is never rerun',pinnedTes
   assert.equal(discoverProgress(db,'owner')[0].items[0].outcome,'pending');
 });
 test('recovery cannot run a saved check on changed inputs, a replacement lease, an uncertain command or a revoked project',pinnedTest,async t=>{
-  for (const change of ['dirty','advance','replace','stop','scope','guard','uncertain','pending']) {
+  for (const change of ['dirty','advance','replace','stop','scope','guard','uncertain','pending','mixed']) {
     const {wake,db,receipts,action,config,git,key}=interruptedTest(t);
     if (change==='dirty') writeFileSync(join(config.workspace,'one.test.mjs'),'changed');
     if (change==='advance') git('-c','user.name=Test','-c','user.email=test@example.org','commit','-q','--allow-empty','-m','advance');
@@ -902,6 +926,7 @@ test('recovery cannot run a saved check on changed inputs, a replacement lease, 
     }
     if (change==='stop') revoke(db);
     if (change==='scope') config.projects.demo.trustedBranch='other';
+    if (change==='mixed') checklist(db,'owner',key,{criteria:['В ответе укажи метку Гамма-811 и замени исходный файл']});
     if (change==='pending') checklist(db,'owner',key,{criteria:['Ещё не законченная работа']});
     if (change==='uncertain') db.prepare(`INSERT INTO assignment_commands(id,assignment,binding,call,fingerprint)
       SELECT 'operation',assignment,binding,'call','never' FROM assignment_runs`).run();

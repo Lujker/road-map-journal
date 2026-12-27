@@ -468,6 +468,16 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.deepEqual((await call({action:'discoverAssignments'}))[0],progress);
       assert.deepEqual(progress.commands,[{id:first.operation,exitCode:0}]);
       assert.ok(!JSON.stringify(progress).includes('ran-once'));
+      const note='Уточнение. В отчёте сравни оба журнала.';
+      for (const ctx of [{senderId:'8'},{sessionKey:'other'},{replyToId:'5'},{isGroup:true},{senderIsOwner:false}])
+        assert.equal(await dispatch(note,ctx),undefined);
+      for (const message of ['Уточнение к другому. Используй другой журнал.', 'Как идёт работа?', 'Новый вопрос про журнал', '«Уточнение. Смена задачи»'])
+        await dispatch(message);
+      assert.equal((await call({action:'discoverAssignments'}))[0].goal,original);
+      for (const messageId of ['107','108']) assert.equal(await dispatch(note,{messageId}),undefined);
+      const changed=(await call({action:'discoverAssignments'}))[0];
+      assert.equal(changed.id,progress.id);
+      assert.equal(changed.goal,original+'\\nДополнение владельца · '+note);
       assert.equal(hooks.before_agent_finalize({},turn).action,'revise');
       await call({action:'checklist',item:1,outcome:'done',evidence:'записана одна строка'});
       const review=await call({action:'end'});
@@ -643,6 +653,18 @@ test('new private installation defaults to TRUSTED, respects live identity and l
     assert.equal(projects.projectCount,1);
     assert.deepEqual(projects.operations,['hostCheck','hostService','hostSystem','hostTests','hostTerminal','hostPreview']);
     assert.equal(JSON.parse(cli('status')).mode,'projects');
+    // This CLI runs in a separate process with its own clock, without
+    // changing WSL time, project permissions or the grant in SQLite.
+    const rollback=`
+      const {openJobs}=await import('node:url').then(m=>import(m.pathToFileURL(process.cwd()+'/jobs.mjs')));
+      const db=openJobs();
+      const {issued}=db.prepare("SELECT issued FROM host_pilot WHERE boot='atlas-projects-v1'").get();
+      db.close();
+      let now=issued-350;
+      Date.now=()=>now;
+      setTimeout(()=>{now=issued;},160).unref();
+    `;
+    assert.equal(JSON.parse(node('--import','data:text/javascript,'+encodeURIComponent(rollback),'host-access.mjs','status')).mode,'projects');
     node('--input-type=module','-e',session+`
       assert.equal((await call(args)).exitCode,0);
       assert.equal((await call({action:'hostTests',project:'demo',tests:args.files})).passed,true);

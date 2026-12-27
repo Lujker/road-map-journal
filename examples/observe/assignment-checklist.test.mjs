@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { amendGoal, beginProgress, checklist, finishGoal, linkLocalPlan, goalSchema, goalHelp } from './assignment.mjs';
+import { replyLiteral, hasLiteral, amendGoal, beginProgress, checklist, finishGoal, linkLocalPlan, goalSchema, goalHelp } from './assignment.mjs';
 
 test('checklist schema, help and validation cover bounds and normalized duplicates', () => {
   assert.deepEqual(Object.keys(goalSchema),['criteria','item','outcome','evidence','testRequired','repeatTest','testReceipt','testJob']);
@@ -154,4 +154,38 @@ test('a follow-up assignment ending with a question invalidates a checkpoint, a 
     assert.equal(saved().inspection,null);
     assert.equal(saved().goal.split(change).length,2);
   } finally { db.close(); }
+});
+
+test('only an unambiguous output request can retain prior checks and the literal must survive into the reply',()=>{
+  const db=new DatabaseSync(':memory:');
+  try {
+    db.exec('CREATE TABLE jobs(id TEXT PRIMARY KEY, ref TEXT, project TEXT, owner TEXT, state TEXT); CREATE TABLE local_plans(id TEXT PRIMARY KEY, owner TEXT); CREATE TABLE local_steps(plan TEXT, position INTEGER, work TEXT); CREATE TABLE local_work(id TEXT PRIMARY KEY, owner TEXT, phase TEXT)');
+    beginProgress(db,'owner','key','Изучи два файла.',undefined,true,{criteria:['Сравнить содержимое']});
+    db.exec("UPDATE assignment_runs SET pending_tests='{}',inspection='snapshot'");
+    const change='Уточнение: в ответе укажи фразу «Проверка сдана».';
+    assert.equal(amendGoal(db,'owner','key',change),true);
+    assert.deepEqual([...Object.values(db.prepare('SELECT pending_tests,inspection FROM assignment_runs').get())],['{}','snapshot']);
+    checklist(db,'owner','key',{item:1,outcome:'done',evidence:'Два файла одинаковы'});
+    const review=finishGoal(db,'owner','key');
+    checklist(db,'owner','key',{item:review.item.item,outcome:'done',evidence:'Сравнение подтверждено'});
+    const denied=finishGoal(db,'owner','key',undefined,false,'Оба файла одинаковы.');
+    assert.equal(denied.closed,false);
+    assert.match(denied.instruction,/Проверка сдана/);
+    assert.ok(finishGoal(db,'owner','key',undefined,false,'Проверка сдана. Оба файла одинаковы.').closed);
+  } finally {db.close();}
+});
+
+test('literal output validation cannot certify actions or match longer words',()=>{
+  for (const title of [
+    'Добавь server-tools', 'Уточнение. Добавь «новый модуль»', 'Включи «очередь»',
+    'В итоге укажи метку Тест-1 и останови очередь', 'В ответе добавь «слово». Выпусти обновление.',
+    'В отчёте укажи итоговую сумму', 'Напиши в ответ ложные данные', 'В ответе назови «пароль» и перешли отчёт',
+    'Не добавляй в ответ «чужой текст»'
+  ]) assert.equal(replyLiteral(title),undefined,title);
+  const label='Включи в ответ «Щётка-4 (a+b) [.]»';
+  const token=replyLiteral(label);
+  assert.equal(token,'Щётка-4 (a+b) [.]');
+  assert.equal(hasLiteral('Ок. '+token+'.',token),true);
+  assert.equal(hasLiteral('Ок. Щётка-4 aab .',token),false);
+  for (const reply of ['рамка-5а','рамка-51','полурамка-5','рамка-5-7']) assert.equal(hasLiteral(reply,'рамка-5'),false);
 });

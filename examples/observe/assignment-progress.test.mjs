@@ -575,6 +575,20 @@ test('routing keeps polite controls atomic and distinguishes follow-up work from
   }
 });
 
+test('initial routing keeps events, requests, qualified controls and hypotheticals distinct',()=>{
+  const examples={
+    chat:['Если нажать на паузу, пропадут результаты?', 'Покажи пример фразы «Как только появятся результаты, сообщи».'],
+    quick:['На какой ветке сейчас работаем?', 'Какие проверки ещё идут?', 'Напомни, что из моего поручения готово.'],
+    action:['На полчаса приостанови очередь.', 'Отключи уведомления в Telegram на два часа.', 'Возобнови обработку очереди.'],
+    persistent:['Как только выйдет сборка, проверь два канала.', 'Сможешь закончить реализацию и проверить её?',
+      'Перезапусти gateway, затем выясни причины сбоя и исправь.', 'Хочу, чтобы ты сам нашёл причину пропусков.']
+  };
+  for (const [mode,phrases] of Object.entries(examples)) for (const text of phrases) {
+    assert.equal(initialMode(text),mode,text);
+    assert.equal(quickTopic(text),undefined,text);
+  }
+});
+
 test('owner corrections update the same active goal and invalidate the old review',()=>{
   const db=new DatabaseSync(':memory:');
   try {

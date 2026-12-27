@@ -5,7 +5,7 @@ import { validTest } from './checks.mjs';
 import { inspectionCheckpoint, localControl, localSchema, plans } from './local-run.mjs';
 const localActions=['persistentPlan','localGoal','localResume','localPlan','localPreference','localPause','localAck','localStatus'];
 const directActions=[...localActions,...systemActions,'begin','end','checklist','discoverAssignments','wait','setMode','journalLog','agents','hostStatus','hostCheck','hostService','hostSystem','hostTests','hostExec','hostTerminal','hostPreview','workingDiff','source','controller','recover','board','candidate','revise','recheck','preflight','propose','launch','overview','next','batch','halt','policy','mandate','integrate','merge','finish','push','rollback'];
-import { amendGoal, savedAnswer, referencedGoal, beginProgress, ensureProgress, discoverProgress, trackLaunch, checklist, finishGoal, goalSchema, goalHelp } from './assignment.mjs';
+import { correction, amendGoal, savedAnswer, referencedGoal, beginProgress, ensureProgress, discoverProgress, trackLaunch, checklist, finishGoal, goalSchema, goalHelp } from './assignment.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { channelStatus, recordTurn, turnStats } from './events.mjs';
 import { commandControls, isButton, notify, sessionProgress } from './notify.mjs';
@@ -214,6 +214,19 @@ export default {
       turn.ids.add(id);
       if (event.toolName!=='atlas_task' && turn.mode==='chat') turn.mode='quick';
     });
+    // A steering message can enter a running native turn without a second
+    // prompt hook. Only bind explicit corrections in one matching owner chat.
+    function recordAmendment(owner,session,text) {
+      if (!correction.test(text) || /[\x00-\x08\x0b\x0c\x0e-\x1f]/u.test(text)) return;
+      const active=[...turns.values()].filter(t=>t.owner===owner && t.session===session && t.mode==='persistent' && t.registered);
+      if (active.length!==1) return;
+      const [turn]=active;
+      const db=openJobs();
+      try {
+        if (globalAccess(db,owner) && !restricted(db,owner) && !stopped(db) &&
+            amendGoal(db,owner,turn.key,text.replace(/\s+/gu,' '))) turn.amended=true;
+      } finally {db.close();}
+    }
     // Exact read-only questions only. Mixed instructions, quotes and other chats go to the agent.
     api.on?.('before_dispatch',async (event,ctx)=>{
       if (!['telegram','vk'].includes(ctx.channelId) || ctx.conversationId==null || !directChat(ctx,ctx.channelId) || event.isGroup ||
@@ -227,6 +240,7 @@ export default {
         clearIncoming(owner);
         if (typeof event.content==='string' && event.content.length<=8192 &&
             event.content.trim() && !sensitive.test(event.content) && !event.content.trimStart().startsWith('/')) {
+          recordAmendment(owner,ctx.sessionKey,event.content.trim());
           const timer=setTimeout(()=>incoming.delete(owner),120000);
           timer.unref();
           incoming.set(owner,{session:ctx.sessionKey,text:event.content.trim(),timer});

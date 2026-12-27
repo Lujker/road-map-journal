@@ -585,8 +585,15 @@ async function main() {
               (project!==undefined && !Object.hasOwn(config.projects,project))) throw Error();
           grantPilot(db,owner,Number(duration),project===undefined?undefined:{project,settings:config.projects[project]},action);
         }
+        // A read just after granting access can observe an earlier wall time.
+        // Wait for this exact grant only, then read the current channel policy.
+        const pending=grantClockWait(db,owner);
+        const confirm=pending && await pending;
+        const current=pending?JSON.parse(readFileSync(join(homedir(),'.openclaw/openclaw.json'),'utf8')):cfg;
+        if (pilotOwner(current,channel)!==owner) throw Error();
         const local=JSON.parse(readFileSync(join(instance,'local.json'),'utf8'));
-        console.log(JSON.stringify(hostStatus(db,owner,cfg,local.directLaunch===true,local)));
+        confirm?.();
+        console.log(JSON.stringify(hostStatus(db,owner,current,local.directLaunch===true,local)));
       } finally { db.close(); }
     }
   } catch {
