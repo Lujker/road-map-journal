@@ -408,9 +408,34 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.match(started.instruction,/Continue in this turn/);
       assert.equal((await api.execute('pin',{action:'checklist',...pin})).isError,true);
       assert.equal((await call({action:'localStatus'})).state,'off');
+      // Generic Codex dynamic tools return JSON text. Missing arguments
+      // must not spin when a script mistakes a string for a page object.
+      assert.match(api.description,/JSON[.]parse/);
+      const refused=async(id,signal)=>api.execute(id,{action:'source'},signal);
+      const invalid=await refused('empty-1');
+      assert.equal(invalid.isError,true);
+      assert.match(invalid.content[0].text,/project.*files.*JSON[.]parse/);
+      assert.equal((await refused('empty-2')).isError,true);
+      const ctl=new AbortController(), repeated=refused('empty-3',ctl.signal);
+      const marker=Symbol();
+      assert.equal(await Promise.race([repeated,Promise.resolve(marker)]),marker);
+      ctl.abort();
+      assert.equal((await repeated).isError,true);
+      const stopDuplicate=new AbortController();
+      const duplicate=refused('empty-4',stopDuplicate.signal);
+      const otherCtx={...turn,runId:'parallel',config,messageChannel:'telegram',requesterSenderId:'7',senderIsOwner:true,assertInvocationCurrent(){}};
+      hooks.before_prompt_build({currentUserMessage:'Проверь файл.'},{...prompt,runId:'parallel'});
+      const separate=await tool.create(otherCtx).execute('fresh',{action:'source'});
+      assert.match(separate.content[0].text,/project.*files/);
+      hooks.agent_end({},{...prompt,runId:'parallel'});
       const read={action:'source',project:'demo',files:['readme.md']};
       const page=await call(read);
       assert.equal(page.branch,'main');
+      stopDuplicate.abort();
+      const blocked=await duplicate;
+      assert.equal(blocked.isError,true);
+      assert.match(blocked.content[0].text,/Останови цикл/);
+      assert.match((await refused('after-correction')).content[0].text,/project.*files/);
       assert.equal(page.text,'A'.repeat(11999));
       assert.equal(page.nextOffset,11999);
       assert.deepEqual(page.continueWith,{...read,ref:page.revision,offset:page.nextOffset});
