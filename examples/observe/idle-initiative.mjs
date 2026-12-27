@@ -63,8 +63,11 @@ export const refusalReasons=Object.freeze({
   conflict:'Возможно пересечение с другой работой. Нужна сверка условий запуска.'
 });
 // The worker is the only source of verification facts in presentation.
-const reviewFields=['localCommit','passedCount','reproduced'].map(name=>
-  `CASE WHEN j.state='review' AND json_valid(j.edit) THEN json_extract(j.edit,'$.${name}') END AS ${name}`).join(', ');
+const reviewFields=Object.entries({
+  localCommit:'localCommit',passedCount:'passedCount',reproduced:'reproduced',
+  testsBefore:'addedTests.before',testsAfter:'addedTests.after'
+}).map(([name,path])=>
+  `CASE WHEN j.state='review' AND json_valid(j.edit) THEN json_extract(j.edit,'$.${path}') END AS ${name}`).join(', ');
 export function idleStatus(db, owner) {
   idleSchema(db);
   const retry=db.prepare(`SELECT next AS retryAt,tries AS retries,reason FROM local_work
@@ -502,12 +505,20 @@ function localSafe(value,max=300) {
     .replace(/(?<![\p{L}\d_.-])(?!\d+\/\d+(?=[\s,.]|$))(?:[A-Za-z]:)?(?:[\p{L}\d_.-]*[\\/])+[^\s\\/]+|(?:^|(?<=\s))[\p{L}\d_.-]+\.(?:mjs|cjs|js|ts|tsx|py|rs|go|java|cpp|h|md|txt|csv|css|html|json|ya?ml|toml|sql|sh|ps1)(?=$|[^\p{L}\d_])/giu,'[путь скрыт]')
     .replace(/[\\`*_{}\[\]()<>!#|~]/g,' ').replace(/\s+/g,' ').trim(),max);
 }
+// Keep evidence independent of the model's wording and the locale of older reports.
+function reviewFacts(item) {
+  const {testsBefore:before,testsAfter:after,passedCount:passed}=item;
+  if (Number.isSafeInteger(before) && before>0 && Number.isSafeInteger(after) && after>before)
+    return {title:after-before===1?'Добавлен тест':'Добавлены тесты',tests:'Тесты '+before+' → '+after};
+  const reproduced=item.reproduced===1 || item.reproduced===true;
+  const tests=Number.isSafeInteger(passed) && passed>0 ? 'Пройдено тестов · '+passed : '';
+  return {title:reproduced?'Исправление проверено':tests?'Правка проверена':'Проверено локально',tests,reproduced};
+}
 export function formatLocal(items,{title,telegram=true,summary=true}={}) {
   const safe=(Array.isArray(items)?items:[]).slice(0,16).map(item=>({
     kind:Object.hasOwn(localLabels,item?.kind)?item.kind:'BLOCKED',
     jobState:item?.jobState,
-    passedCount:Number.isSafeInteger(item?.passedCount) && item.passedCount>0 ? item.passedCount : null,
-    reproduced:item?.reproduced===1 || item?.reproduced===true,
+    review:item?.kind==='REVIEW' && (!item.jobState || item.jobState==='review') ? reviewFacts(item) : null,
     localCommit:typeof item?.localCommit==='string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(item.localCommit) ? item.localCommit.slice(0,10) : null,
     ref:typeof item?.ref==='string' && /^[a-f0-9]{10}$/.test(item.ref)?item.ref:null,
     project:localSafe(item?.project,40),text:localSafe(item?.text,440),reason:localSafe(item?.reason,440)
@@ -516,8 +527,11 @@ export function formatLocal(items,{title,telegram=true,summary=true}={}) {
   const focus=blocker ?? safe.find(item=>item.kind==='REVIEW') ?? safe.find(item=>item.kind==='FIX') ?? safe[0];
   const bold=text=>telegram?'**'+text+'**':text;
   const name=item=>item.project==='atlas-control'?'Atlas Control':item.project==='atlas'?'Atlas':item.project || 'Окружение';
-  const label=item=>item.kind==='BLOCKED' && item.ref ? 'Проверка остановлена' : localLabels[item.kind];
-  const detail=item=>item.kind==='BLOCKED'?(item.reason || 'Нет проверенного результата. Нужно сверить состояние задания.'):item.text;
+  const label=item=>item.kind==='BLOCKED' && item.ref ? 'Проверка остановлена' : item.review?.title ?? localLabels[item.kind];
+  const detail=item=>{
+    if (item.kind==='BLOCKED') return item.reason || 'Нет проверенного результата. Нужно сверить состояние задания.';
+    return item.kind==='REVIEW' ? item.text.replace(/^(?:Тесты \d+(?: → \d+)?\. )+/u,'') : item.text;
+  };
   if (!summary) {
     if (!focus) return '🌙 Нет локальных инициатив';
     const prefix=localIcons[focus.kind]+' '+bold(label(focus)+' · '+name(focus));
@@ -530,13 +544,12 @@ export function formatLocal(items,{title,telegram=true,summary=true}={}) {
       const decided=focus.jobState==='merged'?'Применено локально':focus.jobState==='discarded'?'Отклонено':
         focus.jobState && focus.jobState!=='review'?'Состояние изменилось':'';
       if (decided) return [(focus.jobState==='merged'?'✅ ':'📋 ')+bold(name(focus)+' · '+decided),next].filter(Boolean).join('\n');
-      const header='✅ '+bold(name(focus)+' · Проверено локально');
-      const counts=/^Тесты (\d+ → \d+)\. /.exec(detail(focus));
-      const tests=counts ? 'Тесты '+counts[1] : focus.passedCount ? 'Пройдено тестов · '+focus.passedCount : '';
-      const proof=[focus.reproduced && 'До правки ошибка повторилась, после — нет.',
+      const header='✅ '+bold(name(focus)+' · '+label(focus));
+      const {tests,reproduced}=focus.review;
+      const proof=[reproduced && 'До правки ошибка повторилась, после — нет.',
         tests,tests ? 'Ревью пройдено. Ветка не изменена.' : 'Тесты и ревью пройдены. Ветка не изменена.',
-        focus.localCommit && 'Коммит '+focus.localCommit].filter(Boolean).join('\n');
-      return [header,shorten(detail(focus).slice(counts?.[0].length??0),280-header.length-proof.length-next.length-3),proof,next].filter(Boolean).join('\n');
+        focus.localCommit && 'Коммит '+focus.localCommit+' · локально'].filter(Boolean).join('\n');
+      return [header,shorten(detail(focus),280-header.length-proof.length-next.length-3),proof,next].filter(Boolean).join('\n');
     }
     const budget=(focus.kind==='BLOCKED' && focus.ref ? 240 : 180)-prefix.length-next.length-2;
     return [prefix,shorten(detail(focus) || '',budget),next].filter(Boolean).join('\n');
@@ -568,8 +581,8 @@ export function formatLocal(items,{title,telegram=true,summary=true}={}) {
   const headings=safe.map(item=>localIcons[item.kind]+' '+bold(label(item)+' · '+name(item)));
   let remaining=3800-[header,...headings,...tail].join('\n\n').length;
   const sections=safe.map((item,i)=>{
-    const value=item.kind==='REVIEW' && item.passedCount
-      ? [detail(item),item.reproduced && 'До правки ошибка повторилась, после — нет.','Пройдено тестов · '+item.passedCount].filter(Boolean).join('\n')
+    const value=item.review
+      ? [detail(item),item.review.reproduced && 'До правки ошибка повторилась, после — нет.',item.review.tests].filter(Boolean).join('\n')
       : detail(item);
     if (!value) return headings[i];
     const budget=Math.min(440,Math.max(0,Math.floor(remaining/(safe.length-i))-1));

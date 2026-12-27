@@ -941,7 +941,7 @@ test('idea becomes an independently reviewed local change with one receipt and n
   assert.equal(last.state,'review',last.result);
   assert.deepEqual(seen,[JSON.parse(last.edit).reviewer]);
   assert.equal(messages.length,1);
-  assert.match(messages[0],/Проверено локально.*\nДобавлена проверка границы\.\nТесты 1 → 2\nРевью пройдено/);
+  assert.match(messages[0],/Добавлен тест.*\nДобавлена проверка границы\.\nТесты 1 → 2\nРевью пройдено/);
   assert.ok(messages[0].includes('/atlas status '+last.ref) && messages[0].length<=180);
 });
 test('a saved local test keeps the checked tree and only the owner can release it',isolated,async t=>{
@@ -987,7 +987,7 @@ for (const moved of [false,true]) test('discard forgets only its own unmodified 
 test('Python unittest detects an added case and VK shows a plain-text receipt',isolated,async t=>{
   const {last,messages}=await exerciseIdea(t,{python:true,channel:'vk'});
   assert.equal(last.state,'review',last.result);
-  assert.equal(messages.length,1);assert.match(messages[0],/Тесты 1 → 2/);assert.doesNotMatch(messages[0],/[\x60*]/);
+  assert.equal(messages.length,1);assert.match(messages[0],/Добавлен тест[\s\S]+Тесты 1 → 2/);assert.doesNotMatch(messages[0],/[\x60*]/);
 });
 for (const channel of ['telegram','vk']) test('the baseline stops a missing dependency before development and sends one private reason · '+channel,isolated,async t=>{
   const {last,seen,messages,git,revision,developers}=await exerciseIdea(t,{python:true,channel,missing:true});
@@ -1018,7 +1018,7 @@ for (const fix of ['existing','new']) test('an idle fix proves the failure and k
   assert.equal(git('diff','--name-only',revision,edit.tree),'src/api.mjs');
   assert.equal(git('rev-parse',revision+':'+testFile),git('rev-parse',edit.tree+':'+testFile));
   assert.equal(messages.length,1);
-  assert.match(messages[0],/До правки ошибка повторилась, после — нет/);
+  assert.match(messages[0],/Исправление проверено[\s\S]+До правки ошибка повторилась, после — нет/);
   assert.doesNotMatch(messages[0],/extra-boundary|api\.mjs/);
 });
 for (const fix of ['empty','irrelevant','missing','rewrite','wrong']) test('a spurious or unsuccessful reproduction cannot reach review · '+fix,isolated,async t=>{
@@ -1053,7 +1053,7 @@ test('the first empty correction can recover with the same test and one ordinary
   assert.equal(seen.length,1);
   assert.equal(git('rev-parse',revision+':'+testFile),git('rev-parse',JSON.parse(last.edit).tree+':'+testFile));
   assert.equal(messages.length,1);
-  assert.match(messages[0],/До правки ошибка повторилась, после — нет/);
+  assert.match(messages[0],/Исправление проверено[\s\S]+До правки ошибка повторилась, после — нет/);
 });
 test('a source improvement can only use unchanged tests',isolated,async t=>{
   const {last,messages}=await exerciseIdea(t,{changeSource:true,after:null});
@@ -1115,10 +1115,32 @@ test('fallback reviewer requires missing GLM measurement, available Codex and an
 test('verified results keep the effect, counts and safe status command in both renderers',()=>{
   const text='Тесты 1 → 2. Добавлен тест для 61 минуты. Он проверяет оплату двух начатых часов и помогает обнаружить ошибку округления.';
   for (const telegram of [true,false]) {
-    const out=formatLocal([{project:'demo',kind:'REVIEW',text,ref:'1234abc567'}],{summary:false,telegram});
+    const out=formatLocal([{project:'demo',kind:'REVIEW',testsBefore:1,testsAfter:2,text,ref:'1234abc567'}],{summary:false,telegram});
     assert.ok(out.includes('двух начатых часов') && out.includes('Тесты 1 → 2') && out.includes('Ветка не изменена.'));
     assert.ok(out.length<=280 && out.includes('/atlas status 1234abc567'));
     if(!telegram) assert.doesNotMatch(out,/[\x60*]/);
+  }
+});
+
+test('initiative titles and counts use worker facts, including old and inconsistent summaries',()=>{
+  const base={kind:'REVIEW',project:'demo',text:'Тесты 42 → 99. Проверена передача исходного текста.',ref:'1a2b3c4d5e'};
+  for(const telegram of [true,false]) {
+    const render=(facts={},summary=false)=>formatLocal([{...base,...facts}],{telegram,summary});
+    const addition={testsBefore:2,testsAfter:3};
+    for (const summary of [false,true]) {
+      const result=render(addition,summary);
+      assert.match(result,/Добавлен тест/);assert.match(result,/Тесты 2 → 3/);
+      assert.match(result,/Проверена передача исходного текста/);assert.doesNotMatch(result,/42 → 99/);
+      if (!telegram) assert.doesNotMatch(result,/[\x60*]/);
+    }
+    assert.match(render({...addition,testsAfter:6}),/Добавлены тесты/);
+    assert.match(render({passedCount:4}),/Правка проверена[\s\S]+Пройдено тестов · 4/);
+    assert.doesNotMatch(render({passedCount:4}),/Исправление проверено|ошибка повторилась/);
+    for(const facts of [{},{testsBefore:-1,testsAfter:2},{testsBefore:3,testsAfter:3},{testsBefore:2,testsAfter:'4'},
+      {...addition,jobState:'discarded'},{...addition,jobState:'merged'}]) {
+      assert.doesNotMatch(render(facts),/Добавлен|→|42|99/);
+    }
+    assert.ok(render({...addition,localCommit:'a'.repeat(40)}).length<=280);
   }
 });
 
