@@ -773,10 +773,10 @@ test('queued analysis survives reopen but a changed HEAD or revoked grant preven
   reopened.exec("UPDATE jobs SET state='completed' WHERE state='starting'");
   git('commit','--allow-empty','-qm','advance');
   // A backwards host-clock correction defers both requests until creation time.
-  t.mock.timers.setTime(created-1158);
+  t.mock.timers.setTime(created-2135);
   await resumeQueued(reopened,cfg,'owner',guard,()=>assert.fail('early'),budget);
   assert.equal(reopened.prepare("SELECT count(*) n FROM jobs WHERE state='queued'").get().n,2);
-  t.mock.timers.tick(1158);
+  t.mock.timers.tick(2135);
   await resumeQueued(reopened,cfg,'owner',guard,()=>assert.fail('stale'),budget);
   const {revoke}=await import('./autonomy.mjs');
   revoke(reopened);
@@ -1031,6 +1031,45 @@ test('a short backward clock step waits for real draft time and rechecks consent
   assert.equal(getJob(db,'owner',ref).created,before);
   await assert.rejects(run(code,start));
   assert.equal(starts,1);
+});
+
+test('a clock correction just over two seconds holds the original draft and starts it exactly once',async t=>{
+  const {db,prepare,run,confirm}=fixture(t);
+  const ref=await prepare(), code=await confirm(ref), created=getJob(db,'owner',ref).created;
+  let now=created-2135, starts=0, probes=0;
+  t.mock.method(Date,'now',()=>now);
+  const start=async action=>{
+    assert.equal(action,'start');
+    assert.ok(now>=created);
+    starts++;
+    return {state:'running'};
+  };
+  const pending=run(code,start,async()=>{ probes++; return true; });
+  assert.equal(db.isTransaction,false);
+  assert.equal(probes,0);
+  assert.equal(starts,0);
+  assert.equal(getJob(db,'owner',ref).state,'draft');
+  now=created+1;
+  await pending;
+  assert.equal(getJob(db,'owner',ref).created,created);
+  await assert.rejects(run(code,start));
+  assert.equal(probes,1);
+  assert.equal(starts,1);
+});
+
+test('a draft cannot wait in a transaction or wait twice during one launch',async t=>{
+  const {db,prepare,run,confirm}=fixture(t);
+  const ref=await prepare(), code=await confirm(ref), created=getJob(db,'owner',ref).created;
+  let now=created-10;
+  t.mock.method(Date,'now',()=>now);
+  const start=()=>assert.fail('unexpected dispatch');
+  db.exec('BEGIN IMMEDIATE');
+  try { await assert.rejects(run(code,start),/Draft time unavailable/); }
+  finally { db.exec('ROLLBACK'); }
+  const pending=run(code,start,async()=>{now=created-12;return true;});
+  now=created+1;
+  await assert.rejects(pending,/Draft time unavailable/);
+  assert.equal(getJob(db,'owner',ref).state,'draft');
 });
 
 test('a nonce replaced during a clock correction cannot launch the earlier draft',async t=>{

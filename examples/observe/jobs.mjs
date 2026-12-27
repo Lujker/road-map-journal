@@ -315,9 +315,12 @@ export async function waitForJob(db,owner,ref,guard,signal,fullAccess,manage=uni
 // A small backward wall-clock correction can put a just-created draft
 // in the future. Wait once for actual time to catch up, outside SQLite.
 // Never change creation time, round up the claim time or extend a nonce.
-const clockTolerance = 2000;
+// WSL corrections can exceed two seconds. Only defer drafts and queued
+// work here. Access grants have their own, stricter validity checks.
+const clockTolerance = 2500;
 async function awaitDraftTime(db, job, now, guard) {
   const skew = job.created - now;
+  if (db.isTransaction) throw Error('Draft time unavailable');
   if (skew > clockTolerance) throw Error('Draft time is in the future');
   await delay(skew + 1);
   guard();
@@ -491,6 +494,7 @@ export async function command(db, config, owner, args, guard, manage = unit, bud
     guard();
     let now = Date.now();
     if (now < job.created) {
+      if (seen < job.created) throw Error('Draft time unavailable');
       await awaitDraftTime(db,job,now,guard);
       await validate();
       guard();
