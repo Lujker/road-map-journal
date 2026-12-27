@@ -35,6 +35,7 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
             progress(checkIssue(initialFailure)+' Правка не начата.');
             return {state:'failed',checkFailure:initialFailure};
           }
+          evidence.push('The original test suite failed ('+initialFailure+'). Preserve the test and fix only a demonstrated cause in the allowed source.');
         }
       }
       // Only a source-only, idle FIX has a separate, immutable test. If it
@@ -67,6 +68,7 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
         }
         evidence.push('The original suite passed. An additional temporary test failed an assertion on the original source. Do not include it in the patch. Untrusted test proposal: '+trial.text);
       }
+      let unresolved=initialFailure ?? (probe?'assertion':undefined);
       for (let turn = probe ? 1 : 0; turn < 4; turn++) {
         if (stopped) return {state:'stopped'};
         if (turn && !await budget(job.agent)) return {state:'blocked'};
@@ -88,8 +90,13 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
         }
         const { changes } = parseEdits(answer.text, base.originals);
         if (!Object.keys(changes).length) {
-          if (retry) return {state:'failed'};
-          return answer;
+          // An empty proposal cannot resolve a witnessed failure. Spend the
+          // ordinary correction attempt at most once, within the same budget.
+          if (!unresolved) return answer;
+          if (retry || edit.recheck || turn===3) return {state:'failed',checkFailure:unresolved};
+          progress('Проверка не прошла, исправления пока нет. Повторно сверяю причину.');
+          retry='The previous proposal was empty. Recheck the observed failure ('+unresolved+'). Only correct a proven cause. Keep tests unchanged. If unsupported, leave edits empty.';
+          continue;
         }
         if (initiative) {
           const paths=Object.keys(changes);
@@ -146,10 +153,11 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
         const final = retry || edit.recheck || ['dependency','empty','timeout','interrupted'].includes(failure);
         progress(diagnosis + failed + ' · ' + failure + (detail ? ' · ' + detail : '') + (final ? '. Слияние заблокировано.' : '. Исполнитель исправляет правки.'));
         if (final) return {state:'failed',checkFailure:failure};
+        unresolved=failure??'failed';
         retry = 'Check failed (' + failure + '): ' + failed + (detail ? ' · ' + detail : '') +
           '. Correct your previous candidate. Return the entire new proposal against ORIGINALS. Previous untrusted proposal: ' + answer.text;
       }
-      return {state:'failed'};
+      return {state:'failed',checkFailure:unresolved};
     });
   } catch (e) {
     if (stopped) return {state:'stopped'};

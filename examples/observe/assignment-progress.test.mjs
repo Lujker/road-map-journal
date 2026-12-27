@@ -321,6 +321,29 @@ test('routing preserves mixed requests, scoped controls and escalation',async()=
   assert.equal(advanceMode('persistent','status'),'persistent');
 });
 
+test('an informal request can specify a single action, sustained work or just discussion',()=>{
+  const examples={
+    chat:['Не хочу, чтобы ты сделал релиз.', 'Обсудим, как приостановить задачу.',
+      'Как включить оповещения в другом чате?', 'Если я попрошу «отмени задачу», что произойдёт?',
+      'Можешь пока не запускать проверки?', 'Нужен ли аудит?'],
+    quick:['Сборка уже завершилась?', 'А что с задачей?', 'На каком ты сейчас этапе?', 'На чём ты остановился?'],
+    action:['Атлас, можешь приостановить эту задачу?', 'Выключи автономность, пожалуйста.',
+      'Останови текущую работу', 'Повтори последний отчёт', 'Перезапусти локальный сервис monitor'],
+    persistent:['Можешь посмотреть документы, а потом сравнить?', 'Проверить сборку, исправить проблемы и повторить тесты.',
+      'В течение часа проверяй сервис и сообщи итог.', 'Пока не публикуй, сравни три варианта и составь таблицу.',
+      'Поставь на паузу очередь и проверь, что новые задачи не появились', 'Выясни причину, а затем исправь ошибку.']
+  };
+  for (const [mode,requests] of Object.entries(examples)) for (const request of requests) {
+    assert.equal(initialMode(request),mode,request);
+    if (mode!=='quick') assert.equal(quickTopic(request),undefined,request);
+  }
+  for (const q of ['Как идёт?', 'Покажи прогресс по задаче', 'На каком ты сейчас этапе?', 'Скажи, есть прогресс?']) {
+    assert.equal(quickTopic(q),'progress',q);
+    for (const more of [q+' Проверь ещё раз',q+' в группе', 'Напиши «'+q+'»',q+' И отправь ответ в другой чат'])
+      assert.equal(quickTopic(more),undefined,more);
+  }
+});
+
 test('same text after an error is a fresh goal and explicit ref retains previous receipt',()=>{
   const db=new DatabaseSync(':memory:');
   const start=(id,ref)=>beginProgress(db,'owner',JSON.stringify(['owner','s',id]),'check',ref,true);

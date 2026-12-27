@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { claimNotice, hasNotice, noticeText } from './events.mjs';
+import { claimNotice, hasNotice, noticeText, turnFinished } from './events.mjs';
 import { openJobs, status } from './jobs.mjs';
 import { restricted, globalAccess } from './host-access.mjs';
 
@@ -90,7 +90,7 @@ function progressText(db,owner,a,now,live=false) {
     FROM assignment_checklist WHERE assignment=? AND item IS NOT ?`).get(a.id,review?.item??null);
   const {done,total,partial,blocked}=counts;
   if (!final && !busy && a.run_state==='active') {
-    if (review && total===done) stage='Сверяю итог с исходной целью';
+    if (total && total===done) stage=review?'Сверяю итог с исходной целью':'План выполнен · впереди итоговая сверка';
     else if (total && !done && !partial && !blocked) stage='План готов · в работе';
   }
   if (review && result==='verified') stage='Итог готов · цель проверена';
@@ -100,8 +100,8 @@ function progressText(db,owner,a,now,live=false) {
     ? '●'.repeat(done)+'◐'.repeat(partial)+'×'.repeat(blocked)+'○'.repeat(total-done-partial-blocked)+'  ' : '';
   const lines=[stage+(busy>1?' · активных заданий '+busy:'')];
   if (total) lines.push(meter+details.filter(Boolean).join(' · '));
-  // Show launches, not test cases or checklist items. Keep commands, project
-  // names and evidence out of channel previews, including on legacy databases.
+  // Launches and successful test cases are different quantities. Only show a
+  // total when every successful run reported a count, including after upgrades.
   if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='assignment_test_receipts'").get()) {
     const {ok,failed,unknown}=db.prepare(`SELECT
       count(*) FILTER (WHERE passed=1) AS ok, count(*) FILTER (WHERE passed=0) AS failed,
@@ -109,6 +109,13 @@ function progressText(db,owner,a,now,live=false) {
       FROM assignment_test_receipts WHERE assignment=?`).get(a.id);
     if (ok || failed || unknown)
       lines.push(['Запуски тестов',ok && 'успешно '+ok,failed && 'с ошибкой '+failed,unknown && 'без итога '+unknown].filter(Boolean).join(' · '));
+    if (ok && db.prepare("SELECT 1 FROM pragma_table_info('assignment_test_receipts') WHERE name='passed_count'").get()) {
+      const runs=db.prepare('SELECT passed_count AS count FROM assignment_test_receipts WHERE assignment=? AND passed=1').all(a.id);
+      if (runs.every(r=>Number.isSafeInteger(r.count) && r.count>0)) {
+        const passed=runs.reduce((sum,r)=>sum+r.count,0);
+        if (Number.isSafeInteger(passed)) lines.push('Пройдено тестов в успешных запусках · '+passed);
+      }
+    }
   }
   if (!final) {
     const hint=waitHint(db,owner,a.id,live);
@@ -129,13 +136,28 @@ function progressText(db,owner,a,now,live=false) {
   return {text:lines.join('\n'),final};
 }
 
-export function sessionProgress(db,owner,session,now=Date.now()) {
+export function sessionProgress(db,owner,session,now=Date.now(),recent=false) {
   if (!session || !db.prepare("SELECT 1 FROM sqlite_master WHERE name='assignment_progress'").get()) return;
   const rows=db.prepare(`SELECT a.id,a.created,a.state,a.binding,r.binding AS run_binding,r.state AS run_state
     FROM assignment_progress a JOIN assignment_runs r ON r.assignment=a.id AND r.binding=a.binding
     WHERE a.owner=? AND a.state='open' AND json_valid(a.binding) AND json_extract(a.binding,'$[1]')=?
       AND r.state IN ('active','waiting','checking') ORDER BY a.created DESC LIMIT 4`).all(owner,session);
-  return rows.map(a=>progressText(db,owner,a,now,true)?.text).filter(Boolean).join('\n\n');
+  const current=rows.map(a=>progressText(db,owner,a,now,true)?.text).filter(Boolean).join('\n\n');
+  if (current || !recent) return current;
+
+  // A queued status question can arrive just after the answer. Only the latest
+  // run in this private session qualifies. Use insertion order here because
+  // a wall-clock correction must not hide a newer blocked run.
+  const last=db.prepare(`SELECT a.id,a.created,a.state,a.binding,r.binding AS run_binding,
+    r.state AS run_state,length(trim(r.receipt))>0 AS delivered,length(trim(r.answer))>0 AS answer
+    FROM assignment_progress a JOIN assignment_runs r ON r.assignment=a.id
+    WHERE a.owner=? AND json_valid(r.binding) AND json_extract(r.binding,'$[0]')=a.owner
+      AND json_extract(r.binding,'$[1]')=? ORDER BY a.rowid DESC LIMIT 1`).get(owner,session);
+  if (last?.state!=='closed' || last.binding!=null || last.run_state!=='sent' || !last.delivered || !last.answer) return '';
+  if (db.prepare("SELECT 1 FROM assignment_checklist WHERE assignment=? AND outcome<>'done' LIMIT 1").get(last.id)) return '';
+  const ended=turnFinished(db,owner,last.run_binding);
+  if (!ended || ended>now || now-ended>300000) return '';
+  return 'Последнее поручение в диалоге\n'+progressText(db,owner,last,now,true).text;
 }
 
 export async function progressCard(db, owner, deliver, guard=() => true,channel='telegram') {

@@ -396,7 +396,8 @@ export function collectIdle(db, config, owner, check, scope) {
           .replace(/^(?:Тесты \d+(?: → \d+)?\. )+/,'') : '';
         if (!reviewed && args.mode==='develop' && row.state!=='completed' && !row.reason) {
           const issue=pinned && row.job_project===args.project && row.state==='failed' && checkIssue(edit?.checkFailure);
-          const reason=issue ? issue+(edit.candidate?' Правка сохранена локально.':' Правка не начата.')+' Ветка не изменена.'
+          const reason=issue ? issue+(edit.candidate?' Правка сохранена локально.':
+            ['assertion','syntax'].includes(edit.checkFailure)?' Исправление не получено.':' Правка не начата.')+' Ветка не изменена.'
             : row.result?.startsWith('Ревью отклонило изменения') ? 'Ревью отклонило правку. Ветка не изменена.'
             : edit?.reviewErrors?.length ? 'Не удалось подтвердить ответ ревьюера. Правка сохранена локально.'
             : row.state==='blocked' ? 'Проверка приостановлена. Изменения не применены.'

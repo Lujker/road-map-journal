@@ -916,6 +916,7 @@ async function exerciseIdea(t,{after,changeSource=false,approve=true,channel='te
             "test('extra-boundary',()=>assert.equal(value(-1),"+(fix==='irrelevant'?'-1':'0')+"));\n";
           return proposal([{file:testFile,before:original,after:fix==='rewrite'?probe:original+probe}]);
         }
+        if (noop===true || (noop==='once' && !prompt.includes('previous proposal was empty'))) return proposal([]);
         return proposal([{file:source,before:'x=>x',after:fix==='wrong'?'x=>Number(x)':'x=>Math.max(0,x)'}]);
       }
       const extra=python?'    def test_b(self): self.assertEqual(2,2)\n':"test('second',()=>assert.equal(2,2));\n";
@@ -1030,6 +1031,29 @@ for (const fix of ['empty','irrelevant','missing','rewrite','wrong']) test('a sp
   assert.doesNotMatch(messages.join(''),/Проверено локально|extra-boundary|unavailable_private_module/);
   assert.equal(git('for-each-ref','refs/atlas/initiatives/'),'');
   if (fix==='wrong') assert.match(messages[0],/не совпал.+Правка сохранена локально/);
+});
+for (const fix of ['existing','new']) test('a reproduced failure without a correction remains unresolved · '+fix,isolated,async t=>{
+  const channel=fix==='new'?'telegram':'vk';
+  const {last,seen,messages,git,developers}=await exerciseIdea(t,{fix,noop:true,channel});
+  assert.equal(developers.length,fix==='new'?3:2);
+  assert.equal(last.state,'failed');
+  assert.equal(JSON.parse(last.edit).checkFailure,'assertion');
+  assert.deepEqual(seen,[]);
+  assert.equal(git('for-each-ref','refs/atlas/initiatives/'),'');
+  assert.equal(messages.length,1);
+  assert.match(messages[0],/Проверка остановлена[\s\S]*не совпал[\s\S]*Исправление не получено\. Ветка не изменена/);
+  assert.doesNotMatch(messages[0],/Проверено локально|Исправлен расчёт|Изменений не потребовалось|extra-boundary|Правка сохранена/);
+  assert.equal(messages[0].includes('**'),channel==='telegram');
+});
+test('the first empty correction can recover with the same test and one ordinary retry',isolated,async t=>{
+  const {last,seen,messages,developers,git,revision,testFile}=await exerciseIdea(t,{fix:'new',noop:'once'});
+  assert.equal(last.state,'review');
+  assert.equal(JSON.parse(last.edit).reproduced,true);
+  assert.equal(developers.length,3);
+  assert.equal(seen.length,1);
+  assert.equal(git('rev-parse',revision+':'+testFile),git('rev-parse',JSON.parse(last.edit).tree+':'+testFile));
+  assert.equal(messages.length,1);
+  assert.match(messages[0],/До правки ошибка повторилась, после — нет/);
 });
 test('a source improvement can only use unchanged tests',isolated,async t=>{
   const {last,messages}=await exerciseIdea(t,{changeSource:true,after:null});

@@ -17,71 +17,79 @@ export const goalSchema = {
   testJob: { type: 'string', minLength: 1, maxLength: 200 }
 };
 
-// Initial intent only selects guidance. Tool permissions and completion always come from the live run.
+// Only a whole, unambiguous status request can bypass the model. In particular,
+// never strip embedded quotes, a destination or a second clause on this path.
 export function quickTopic(input) {
   if (typeof input!=='string' || input.length>300) return;
-  const text=input.trim().toLowerCase().replace(/\s+/g,' ').replace(/[?!.]+$/,'');
-  if (/^(?:(?:ну,? (?:и )?)|а )?(?:какой |что за )?(?:сейчас |текущий )?(?:статус|прогресс)(?: сейчас| работы| задачи| поручения)?$/.test(text)) return 'progress';
-  if (/^(?:есть (?:ли )?прогресс|ты (?:ещ[её] |сейчас )?работаешь|что с (?:задачей|поручением|проверкой)|как (?:дела с (?:задачей|проверкой)|ид[её]т (?:работа|проверка))|на каком (?:ты )?этапе)$/u.test(text)) return 'progress';
-  if (/^когда (?:будет )?следующая инициатива$/u.test(text)) return 'atlas';
+  const text=normalizeRequest(input).replace(/[?!.]+$/u,'');
+  const ask=text.replace(/^(?:ну,? (?:и )?|а |скажи,? |покажи )/u,'');
+  if (/^(?:какой |что за )?(?:сейчас |текущий )?(?:статус|прогресс)(?: сейчас| работы| задачи| поручения| по (?:моей )?задаче)?$/u.test(ask)) return 'progress';
+  if (/^(?:есть (?:ли )?прогресс|ты (?:еще |сейчас )?работаешь|что с (?:задачей|поручением|проверкой)|на каком (?:ты )?(?:сейчас )?этапе(?: сейчас)?)$/u.test(ask)) return 'progress';
+  if (/^как (?:дела с (?:задачей|проверкой)|(?:идет|продвигается)(?: (?:моя )?(?:работа|проверка|задача))?)$/u.test(ask)) return 'progress';
   if (text==='какая версия' || text==='какая сейчас версия') return;
-  const parts=text.split(/[?.!]+\s*/);
-  if (parts.every(p=>/^(?:(?:какая|твоя) (?:у тебя )?(?:сейчас )?версия(?: atlas| атласа)?|версия (?:atlas|атласа)|на какой ты (?:сейчас )?версии|включена ли автономность(?: и инициативность)?|когда будут запуски и отч[её]ты(?: самостоятельные)?|когда (?:будет )?следующ(?:ая попытка|ий (?:самостоятельный )?запуск)|какие (?:ожидаются |будут )?(?:самостоятельные запуски|инициативы|запуски и инициативы)|статус (?:atlas|атласа))$/.test(p))) return 'atlas';
+  const parts=text.split(/[?.!]+\s*/u);
+  if (parts.every(p=>/^(?:(?:какая|твоя) (?:у тебя )?(?:сейчас )?версия(?: atlas| атласа)?|версия (?:atlas|атласа)|на какой ты (?:сейчас )?версии|включена ли автономность(?: и инициативность)?|когда будут запуски и отчеты(?: самостоятельные)?|когда (?:будет )?следующ(?:ая попытка|ая инициатива|ий (?:самостоятельный )?запуск)|какие (?:ожидаются |будут )?(?:самостоятельные запуски|инициативы|запуски и инициативы)|статус (?:atlas|атласа))$/u.test(p))) return 'atlas';
 }
 
-// Strip only a greeting and polite address. A separate condition, a second
-// action or another deliverable must not disappear into a single control.
-const address=/^(?:(?:атлас|atlas|привет|пожалуйста|please)[\s,!]+)+/u;
+function normalizeRequest(input) {
+  return input.trim().toLowerCase().replace(/ё/gu,'е').replace(/\s+/gu,' ').replace(/^(?:(?:атлас|atlas|привет|пожалуйста|please)[ ,!]+)+/u,'');
+}
+
+// Recognize a single control with its object and optional status check.
+// This is a hint, never permission to pick a target or perform the action.
 function controlOnly(text) {
-  const operation=text.replace(address,'').replace(/[.!?]+$/u,'').replace(/[, ]+пожалуйста$/u,'')
-    .replace(/^(?:можешь|прошу) (?:пожалуйста,? )?/u,'')
-    .replace(/[, ]+(?:а |и )?(?:затем |потом )?(?:проверь|проверить|покажи|показать|сообщи|сообщить) (?:его |е[её] |их )?статус$/u,'');
-  if (operation==='pause' || operation==='resume') return true;
-  if (/^(?:перезапуст|останов|запуст)(?:и|ить) (?:(?:службу|сервис) [\w.@-]+|gateway)$/u.test(operation)) return true;
-  if (/^(?:включ|выключ|отключ|останов|возобнов)(?:и|ить) (?:уведомления|оповещения)(?: в (?:telegram|телеграме?|vk|вк))?$/u.test(operation)) return true;
-  const control=operation.replace(/ (?:автономность|инициатив[уы])(?= |$)/u,' очередь');
-  return /^(?:(?:поставь|поставить) (?:на паузу очередь|очередь на паузу)|(?:сними|снять) очередь с паузы|(?:приостанов|останов|возобнов)(?:и|ить) очередь)(?: до следующей команды)?$/u.test(control);
+  const operation=text.replace(/[.!?]+$/u,'').replace(/[, ]+пожалуйста$/u,'')
+    .replace(/^(?:(?:можешь|прошу|пожалуйста|пока|временно)[, ]+)+/u,'')
+    .replace(/[, ]+(?:а |и )?(?:затем |потом )?(?:проверь|проверить|покажи|показать|сообщи|сообщить) (?:его |ее |их )?статус$/u,'')
+    .replace(/ (?:до следующей команды|в (?:telegram|телеграме?|vk|вк)|на (?:[\p{L}\d]+ )?(?:час\p{L}*|минут\p{L}*))$/u,'');
+  if (/^(?:pause|resume|стоп|stop)$/u.test(operation)) return true;
+  if (/[?,!;]| (?:если|потом|затем|и|а|но|не) /u.test(operation)) return false;
+  if (/^(?:перезапуст|останов|запуст)(?:и|ить) (?:[\p{L}-]+ )?(?:(?:службу|сервис) [\w.@-]+|gateway|бота)$/u.test(operation)) return true;
+  const command=operation.replace(/ на паузу| с паузы| еще раз/gu,'');
+  if (/^(?:поставь|поставить|сними|снять) /u.test(command) && command===operation) return false;
+  if (/^(?:повтори|отправь) (?:[\p{L}-]+ )?(?:результат|отчет)$/u.test(command)) return true;
+  return /^(?:(?:включ|выключ|отключ|приостанов|останов|возобнов|отмен|отлож)(?:и|ить)|поставь|поставить|сними|снять|верни|вернуть) (?:[\p{L}-]+ ){0,2}(?:задач[уи]|задани[ея]|поручени[ея]|проверк[уи]|работ[уы]|очередь|автономность|инициатив[уы]|уведомления|оповещения|запуски)$/u.test(command);
 }
 
-// An explanation can contain the same verbs as an instruction. Check each
-// independent clause again so a follow-up action is still recognized.
-const discussion=/^(?:объясни|расскажи|обсудим|давай (?:обсудим|подумаем)|что значит|что означает|(?:можешь|прошу|хочу|хотелось бы) (?:мне |пожалуйста,? )?(?:объяснить|рассказать|обсудить|подсказать|узнать|понять)|если я .+ (?:сможешь|можешь)|как (?:можно |мне )?[\p{L}-]+(?:ть|ти)(?:ся|сь)?)(?!\p{L})/u;
-const briefQuestion=/^(?:что по (?:задаче|поручению|проверке)|как дела с (?:задачей|проверкой|поручением)|на ч[её]м (?:мы )?остановились|готово|текущая стадия)(?!\p{L})|(?:^| )(?:в каком состоянии|есть ли (?:ошибки|сбои|обновления)|(?:прошли|готовы) ли тесты)(?!\p{L})/u;
-const stateQuestion=/(?:^| )(?:подключ[её]н|запущен|доступен|включ[её]н|отключ[её]н|активен|активн)[аы]?(?: [\p{L}-]+){0,4}\?+$/u;
+const discussion=/^(?:думаешь|почему|зачем|что (?:будет|такое)|чем|(?:можно|стоит|нуж(?:но|ен|на|ны)|надо) ли|объясни|расскажи|обсудим|давай (?:обсудим|подумаем)|что (?:значит|означает)|(?:можешь|прошу|хочу|хотелось бы) (?:мне |пожалуйста,? )?(?:объяснить|рассказать|обсудить|подсказать|узнать|понять)|если я (?:захочу|попрошу|.+ (?:сможешь|можешь))|как (?:можно |мне )?[\p{L}-]+(?:ть|ти)(?:ся|сь)?)(?!\p{L})/u;
+const briefQuestion=/^(?:что (?:по|с|сделал|сейчас|делаешь)|как (?:там|дела с|идет)|на каком (?:ты |сейчас )?этапе|на чем (?:мы |ты )?остановились|готово|текущая стадия|(?:ты |мы |бот )?(?:работаешь|закончил\p{L}*|живой|на связи)|какой (?:сейчас )?(?:режим|результат))(?!\p{L})/u;
+// A question about current state should use a narrow read, not a portfolio scan.
+const stateQuestion=/(?:^| )(?:подключен|запущен|доступен|включен|отключен|актив|отвечает|выполня|закончил|завершил|остановил|на связи|прошли|результат|сборк|последн|в очереди)\p{L}*(?!\p{L})/u;
+const instruction=/(?:^|[\s,])(?:исследуй|выясни|делай|исправь|исправим|подготовь|доработай|добавь|перепроверь|заверши|отремонтируй|собери|восстанови|выполни|доделай|реализуй|реализуем|опубликуй|публикуй|обнови|обновим|выпусти|внедри|почини|сделай|сделаем|разработай|продолжай|продолжи|запушь|устрани|добейся|разберись|разбери|следи|проследи|отслеживай|наблюдай|мониторь|жди|проверяй|установи|устанавливай|протестируй|тестируй|дождись|доведи|прогони|deploy|implement|fix|monitor|investigate)(?!\p{L})/u;
+const infinitive=/^[\p{L}-]{2,}(?:ть|ти)(?:ся|сь)?(?!\p{L})/u;
 
-// Route the request, not the domain. Quoted data is an operand, never a
-// command. Only exact status reads bypass the agent. Real calls can escalate.
+// Scope negation and discussion to their own clauses. A question can precede
+// a real assignment, and a negative constraint can limit one without cancelling it.
 export function initialMode(input) {
-  const text=input.trim().toLowerCase().replace(/\s+/gu,' ');
-  if (quickTopic(text)) return 'quick';
+  if (quickTopic(input)) return 'quick';
+  const text=normalizeRequest(input);
   if (controlOnly(text)) return 'action';
-  const intent=text.replace(/«[^»]*»|“[^”]*”|"[^"]*"|`[^`]*`/gu,' _ ').replace(address,'');
-  // Broader status questions go to the model. Only quickTopic bypasses it.
-  const status=briefQuestion.test(intent) || stateQuestion.test(intent);
-  const brief=!discussion.test(intent) && (status || /(?:^|[\s,])(?:проверь|посмотри|покажи|статус|прогресс|верси[яю]|инициативность|автономность|когда|сколько|проверить|какой (?:сейчас )?режим|(?:есть|остались) (?:ли )?(?:активные )?(?:задачи|поручения)|status|check)(?!\p{L})/u.test(intent))?'quick':'chat';
-  if (/(?:не сейчас|не (?:начинай|приступай)(?: сейчас| пока| ничего| к работе)?(?=$|[,;.!?])|не выполняй (?:эту работу|ничего)|ничего (?:пока )?не делай|не (?:надо|нужно) ничего делать|только (?:обсудим|обсуждение)|(?:если|когда) я (?:попрошу|скажу|разрешу|подтвержу)|not now|only discuss)(?!\p{L})/u.test(intent)) return brief;
-  const clauses=intent.replace(/\s+(?:но|а)\s+(?=(?:исследуй|изучи|проверь|посмотри|найди|сравни|сопоставь|сверь|подготовь|исправь|сделай|обнови|реализуй)(?!\p{L}))/gu,'; ')
-    .replace(/(?:^|[\s,])(?:не (?:надо |нужно |стоит )?|никогда не |do not |don't )[\p{L}-]+[^,;.!?]*/gu,' ')
-    .split(/(?:[?!.;]\s+|,\s*(?:а\s+)?(?:потом|затем)\s+)/u);
+  const intent=text.replace(/^(?:ну,? (?:и )?|а )/u,'').replace(/«[^»]*»|“[^”]*”|"[^"]*"|`[^`]*`/gu,' _ ');
+  if (/(?:завтра|позже|потом) попрошу|только (?:обсудим|обсуждение)|(?:если|когда) я (?:попрошу|скажу|разрешу|подтвержу)|only discuss/u.test(intent)) return 'chat';
+  const brief=!discussion.test(intent) && (briefQuestion.test(intent) || (intent.endsWith('?') && stateQuestion.test(intent)) ||
+    /(?:^|[\s,])(?:проверь|посмотри|покажи|уточни|статус|прогресс|верси[яю]|инициативность|автономность|когда|сколько|проверить|в как(?:ой ветке|ом состоянии)|есть ли (?:ошибки|сбои|обновления)|(?:прошли|готовы) ли тесты|(?:есть|остались) (?:ли )?(?:активные )?(?:задачи|поручения)|status|check)(?!\p{L})/u.test(intent))?'quick':'chat';
+  if (/(?:не сейчас|не (?:начинай|приступай)(?: сейчас| пока| ничего| к работе)?(?=$|[,;.!?])|не выполняй (?:эту работу|ничего)|ничего (?:пока )?не делай|не (?:надо|нужно) ничего делать|not now)(?!\p{L})/u.test(intent)) return brief;
+  const clauses=intent.replace(/(?<!не) (?=хочу,? чтобы? ты )/gu,'; ').replace(/(?:^|[\s,])(?:не (?:надо |нужно |стоит )?|do not |don't )[\p{L}-]+[^,;.!?]*/gu,' ')
+    .split(/(?:[?!.;]\s+|,\s*(?:а\s+)?(?:потом|затем)\s+|\s+(?:но|а)\s+)/u);
   let reading=false;
   for (const clause of clauses) {
-    const line=clause.trim().replace(/^[,\s]+/u,'').replace(/^(?:(?:атлас|atlas|привет|пожалуйста|please|и|а|но|затем|потом|сначала)[\s,!]+)+/u,'');
-    if (discussion.test(line) || /^(?:как|what|how|is it possible to)(?!\p{L})|(?:можно|стоит|нужно|надо) ли /u.test(line)) continue;
-    if (/^(?:(?:нам|мне) )?(?:нужен|требуется) (?:[\p{L}-]+ ){0,2}отч[её]т (?:по|с|об?) |^помоги (?:мне )?(?:разобраться|понять .+причин[уы])(?!\p{L})/u.test(line)) return 'persistent';
-    const request=line.replace(/^(?:(?:нам|мне) )?(?:нужно|надо|прошу|можешь) (?:(?:пожалуйста|тебя|сам|также|ещ[её]|теперь|сначала) )*/u,'');
-    if (request!==line && (/^(?!(?:объяснить|рассказать|обсудить|показать|сказать|подсказать|уточнить|ответить|узнать|проверить|посмотреть)(?!\p{L}))[\p{L}-]{3,}(?:ть|ти)(?:ся|сь)?(?!\p{L})/u.test(request) ||
-        /(?: и |, (?:затем |потом )?)(?:исправить|сделать|обновить|дождаться|починить|проверить|протестировать|запустить|сравнить|подготовить|реализовать)(?!\p{L})/u.test(request))) return 'persistent';
-    if (/^(?:давай )?(?:(?:начни|начинай|начн[её]м|провед[её]м|нужен|нужна|нужно) (?:[\p{L}-]+ ){0,3}(?:работ[уы]|исследовани|аудит|диагностик|проверк|разработк)|(?:найди|определи|выясни) (?:[\p{L}-]+ ){0,2}причин)/u.test(line)) return 'persistent';
-    if (/^(?:перезапусти|останови|запусти|подними) .*(?: и |, )(?:затем |потом )?(?:проверь|убедись|дождись|сообщи|покажи)(?!\p{L})/u.test(line)) return 'persistent';
-    if (reading && /^(?:что|сколько|где|како\p{L}*|верни|напиши|перечисли|what|which|report)(?!\p{L})/u.test(line)) return 'persistent';
-    if (/(?:^|[\s,])(?:сравни|сопоставь|сверь|compare|cross-check)(?:те)?\s+.*(?:\p{L}{2}|_)/u.test(line)) return 'persistent';
-    if (/(?:^|[\s,])(?:исследуй|исправь|исправим|подготовь|доработай|добавь|перепроверь|заверши|отремонтируй|собери|восстанови|выполни|доделай|реализуй|опубликуй|публикуй|обнови|обновим|выпусти|внедри|почини|сделай|сделаем|разработай|продолжай|продолжи|запушь|устрани|добейся|разберись|разбери|следи|проследи|отслеживай|наблюдай|мониторь|жди|установи|устанавливай|протестируй|тестируй|дождись|доведи|прогони|deploy|implement|fix|monitor|investigate)(?!\p{L})/u.test(line)) return 'persistent';
-    if (/(?:проведи|помоги|нужен|нужно|запусти|run) .*(?:анализ|аудит|исследование|разбор|тесты|тестирование|tests|pytest)|чтоб(?:ы)? ты (?:сам )?(?:исправил|сделал|обновил|выпустил|реализовал|доработал|проверил|исследовал|дов[её]л)/u.test(line)) return 'persistent';
-    if (!/^(?:проверь|посмотри|изучи|оцени|проанализируй|найди|check|review)(?!\p{L})/u.test(line)) continue;
+    const line=clause.trim().replace(/^[,\s]+/u,'').replace(/^(?:(?:атлас|atlas|привет|пожалуйста|please|и|а|но|теперь|затем|потом|после этого|сначала)[\s,!]+)+/u,'');
+    if (discussion.test(line) || /^(?:как|what|how|is it possible to)(?!\p{L})/u.test(line)) continue;
+    if (instruction.test(line) || /(?:^|[\s,])(?:сравни|сопоставь|сверь|compare|cross-check)(?:те)?\s+.*(?:\p{L}{2}|_)/u.test(line)) return 'persistent';
+    if (/^(?:(?:нам|мне) )?(?:нужен|требуется|(?:хочу|желаю) получить) (?:[\p{L}-]+ ){0,2}(?:отчет (?:по|с|об?) |аудит(?!\p{L}))|^помоги (?:мне )?(?:разобраться|понять .+причин[уы])(?!\p{L})/u.test(line)) return 'persistent';
+    if (/^(?:давай )?(?:(?:начни|начинай|начнем|проведем|нужен|нужна|нужно) (?:[\p{L}-]+ ){0,3}(?:работ[уы]|исследовани|аудит|диагностик|проверк|разработк)|(?:найди|определи|выясни) (?:[\p{L}-]+ ){0,2}причин)/u.test(line)) return 'persistent';
+    const request=line.replace(/^(?:(?:нам|мне|ты) )?(?:нужно|надо|прошу|разрешаю|можешь|можно (?:тебя )?попросить) (?:(?:пожалуйста|тебя|его|ее|сам|также|еще|теперь|сначала) )*/u,'');
+    if (infinitive.test(request) && !/^(?:подумать|объяснить|рассказать|обсудить|показать|сказать|подсказать|уточнить|ответить|узнать)(?!\p{L})/u.test(request)) {
+      if (request!==line && !/^(?:проверить|посмотреть)(?!\p{L})/u.test(request)) return 'persistent';
+      if (request!==line) reading=true;
+      if (request.split(/(?: и |, (?:и |затем |потом )?)/u).slice(1).some(part=>infinitive.test(part))) return 'persistent';
+    }
+    if (/(?:проведи|помоги|нужен|нужно|запусти|run) .*(?:анализ|аудит|исследование|разбор|тесты|тестирование|tests|pytest)|(?:^| )(?:хочу|прошу|нужно|надо),? чтобы? ты (?:сам )?(?:исправил|сделал|обновил|выпустил|реализовал|доработал|проверил|исследовал|довел|выяснил)/u.test(line)) return 'persistent';
+    if (reading && (infinitive.test(line) || /^(?:что|сколько|где|како\p{L}*|верни|напиши|перечисли|what|which|report)(?!\p{L})/u.test(line))) return 'persistent';
+    if (!/^(?:проверь|посмотри|изучи|оцени|проанализируй|найди|перезапусти|останови|запусти|подними|поставь|включи|выключи|check|review)(?!\p{L})/u.test(line)) continue;
     reading=true;
-    if (/(?:^| )(?:кажд(?:ый|ое|ую|ые|ого|ом)(?: из)?|через \d+|раз в|до (?:первого|конца|окончания))(?!\p{L})/u.test(line)) return 'persistent';
-    if (/(?:^|[\s,])(?:сравни|составь|посчитай|верни|напиши|дай|выдай|подтверди|предложи|подведи|перечисли|пересчитай|убедись|перезапусти|запусти|анализ|до завершения|compare|report|verify)(?!\p{L})|критическ\p{L}* оценк/u.test(line) ||
-        /(?:нескольк\p{L}*|разн\p{L}*|дв[аеух]|тр[иеёх]|[2-9])\s+(?:[\p{L}-]+\s+){0,2}источник/u.test(line)) return 'persistent';
+    if (/(?:^|[\s,])(?:составь|посчитай|верни|напиши|дай|выдай|подтверди|предложи|подведи|перечисли|пересчитай|убедись|анализ|до завершения|report|verify|кажд(?:ый|ое|ую|ые|ого|ом)|через \d+|раз в|до (?:первого|конца|окончания))(?!\p{L})|критическ\p{L}* оценк|нуж\p{L}* (?:рекомендации|отчет|выводы)/u.test(line) ||
+        /(?:нескольк\p{L}*|разн\p{L}*|дв[аеух]|тр[иех]|[2-9])\s+(?:[\p{L}-]+\s+){0,2}источник| (?:проверь|перезапусти|запусти|сообщи|покажи)(?!\p{L})/u.test(line)) return 'persistent';
   }
   return brief;
 }
@@ -89,7 +97,7 @@ export function initialMode(input) {
 export const guidance={
   chat:'Chat. Answer from context when sufficient. For questions about current state, verify with a narrow read first (discoverAssignments for ongoing work, localStatus for Atlas). State any missing evidence. Do not start work for a discussion.',
   quick:'Quick. Use the narrowest relevant read. For Atlas use localStatus, for current work discoverAssignments. Avoid portfolio scans and source inspection unless requested or needed.',
-  action:'Action. Use the dedicated control once within existing permissions, verify its result and answer. Do not replay an uncertain operation.',
+  action:'Action. For a single explicit action, resolve its target and check authorization. Ask if ambiguous. Use the dedicated control once, verify the result and answer. Do not replay an uncertain operation.',
   persistent:'Persistent. Begin with task and criteria in one call. Update the checklist and use end for a verified answer. Resume by ref. Respect stop and genuine blockers.'
 };
 

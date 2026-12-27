@@ -323,6 +323,15 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.equal(await dispatch('Какая версия?'),undefined);
       assert.equal(await dispatch('Какая версия? Обнови, если нужно.'),undefined);
       assert.equal(await dispatch('Какой статус?'),undefined);
+      const early={...prompt,runId:'early',sessionKey:'early-session'};
+      hooks.before_prompt_build({currentUserMessage:'Сравни две закрытые сметы, подготовь выводы'},early);
+      const askEarly=(q,extra={})=>dispatch(q,{sessionKey:early.sessionKey,messageId:'early-status',...extra});
+      assert.equal((await askEarly('Как идёт?')).text,'📋 Ход поручения\\nЗапрос получен · план ещё не составлен');
+      assert.equal(await askEarly('Как идёт? Добавь проверку.'),undefined);
+      assert.equal(await askEarly('Покажи прогресс',{senderId:'8'}),undefined);
+      assert.equal(await askEarly('Что с задачей?',{sessionKey:'elsewhere'}),undefined);
+      hooks.agent_end({},early);
+      assert.equal(await askEarly('Как идёт?'),undefined);
       hooks.before_prompt_build({currentUserMessage:'Какая версия? Когда будет следующий запуск?'},statusTurn);
       const probe=await readStatus({action:'hostExec',command:'echo unexpected > status-command'});
       assert.equal(probe.ran,false);

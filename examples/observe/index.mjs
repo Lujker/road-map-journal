@@ -96,13 +96,12 @@ function directChat(ctx,channel) {
     (ctx.accountId??'default')==='default' && (ctx.conversationId==null || numeric(ctx.conversationId)===numeric(ctx.senderId));
 }
 
-function progressReply(db,owner,session,now) {
-  const current=sessionProgress(db,owner,session,now);
+function progressReply(db,owner,session,now,recent=false) {
+  const current=sessionProgress(db,owner,session,now,recent);
   return current && '📋 Ход поручения\n'+current;
 }
 
-async function fastStatus(db,owner,topic,session,channel) {
-  if (topic==='progress') return progressReply(db,owner,session);
+async function fastStatus(db,owner,channel) {
   const config=local();
   if (!config.directLaunch) return;
   const {work,notice,plan}=await workPolicy(config);
@@ -188,7 +187,7 @@ export default {
         const initial=initialMode(goal??currentUserMessage.slice(0,4000).trim());
         const timer=setTimeout(()=>turns.delete(id),86400000);
         timer.unref();
-        const turn={key,owner,goal,initial,mode:'chat',since:performance.now(),ids:new Set(),timer};
+        const turn={key,owner,session:ctx.sessionKey,goal,initial,mode:'chat',since:performance.now(),ids:new Set(),timer};
         turn.expireGoal=setTimeout(()=>{turn.goal=undefined},1800000);
         turn.expireGoal.unref();
         turns.set(id,turn);
@@ -242,7 +241,15 @@ export default {
         const allowed=()=>ownerKey(api.runtime.config.current(),ctx.channelId,ctx.senderId)===owner &&
           full===globalAccess(db,owner) && !restricted(db,owner) && !stopped(db);
         if (!allowed() || (!full && topic!=='progress')) return;
-        const text=full ? await fastStatus(db,owner,topic,ctx.sessionKey,ctx.channelId) : channelStatus(db,owner,true);
+        const progress=at=>{
+          const running=[...turns.values()].find(t=>t.owner===owner && t.session===ctx.sessionKey);
+          const current=progressReply(db,owner,ctx.sessionKey,at,!running);
+          if (current) return current;
+          if (running?.initial==='persistent' && !running.registered && running.goal && running.mode!=='action')
+            return '📋 Ход поручения\nЗапрос получен · план ещё не составлен';
+        };
+        const text=!full ? channelStatus(db,owner,true)
+          : topic==='progress' ? progress() : await fastStatus(db,owner,ctx.channelId);
         if (!text || !allowed()) return;
         try {
           recordTurn(db,owner,JSON.stringify([owner,ctx.sessionKey,'message',ctx.messageId]),
@@ -256,10 +263,10 @@ export default {
           catch { /* No send attempted. Normal delivery is still available. */ }
           if (adapter?.sendText) {
             // Refresh facts before handoff, keeping the display clock stable at minute boundaries.
-            const at=Date.now(),current=progressReply(db,owner,ctx.sessionKey,at);
+            const at=Date.now(),current=progress(at);
             if (!current || !allowed()) return {handled:true};
             const guard=()=>{
-              if (!allowed() || current!==progressReply(db,owner,ctx.sessionKey,at)) throw Error('Progress expired');
+              if (!allowed() || current!==progress(at)) throw Error('Progress expired');
             };
             try {
               await adapter.sendText({cfg:api.runtime.config.current(),to:String(ctx.senderId).replace(/^(?:telegram|vk):/,''),
@@ -404,8 +411,8 @@ export default {
                 WHERE owner=? AND state='open' AND json_valid(binding) LIMIT 2`).all(owner);
               if (sessions.length===1) session=sessions[0].key;
             }
-            const progress=await fastStatus(db,owner,'progress',session,channel);
-            const text=progress || (session?'Сейчас в диалоге нет активного поручения.':'Диалог для проверки цели не определён.')+'\n\n'+(await fastStatus(db,owner,'atlas',ctx.sessionKey,channel) || refusal);
+            const progress=progressReply(db,owner,session);
+            const text=progress || (session?'Сейчас в диалоге нет активного поручения.':'Диалог для проверки цели не определён.')+'\n\n'+(await fastStatus(db,owner,channel) || refusal);
             guard();
             if (!globalAccess(db,owner) || restricted(db,owner) || stopped(db)) throw Error();
             return {text,...commandControls(channel,[['Обновить','now','primary'],['Задания','list']])};

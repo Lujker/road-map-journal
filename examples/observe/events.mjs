@@ -109,13 +109,20 @@ export function claimNotice(db, owner) {
     .sort((a,b) => a.at-b.at);
 }
 
+const turnHash=key=>createHash('sha256').update(key).digest('hex');
+
+export function turnFinished(db,owner,key) {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='turn_metrics'").get()) return;
+  return db.prepare("SELECT finished FROM turn_metrics WHERE owner=? AND binding_hash=? AND mode='persistent'").get(owner,turnHash(key))?.finished;
+}
+
 export function recordTurn(db, owner, key, {initial, mode, started, finished, calls, waitMs=0}) {
   const modes = ['chat','quick','action','persistent'];
   if (!modes.includes(initial) || !modes.includes(mode) || !Number.isSafeInteger(started) ||
       !Number.isSafeInteger(finished) || finished < started || !Number.isSafeInteger(calls) || calls < 0 ||
       typeof key !== 'string' || typeof owner !== 'string') throw Error('Invalid turn metrics');
   if (!Number.isSafeInteger(waitMs) || waitMs<0) throw Error('Invalid wait time');
-  const hash = createHash('sha256').update(key).digest('hex');
+  const hash = turnHash(key);
   db.prepare('INSERT OR IGNORE INTO turn_metrics VALUES(?,?,?,?,?,?,?)').run(owner,hash,initial,mode,started,finished,calls);
   if (waitMs) db.prepare(`INSERT INTO turn_wait VALUES(?,?,?)
     ON CONFLICT(owner,binding_hash) DO UPDATE SET ms=max(ms,excluded.ms)`).run(owner,hash,waitMs);
