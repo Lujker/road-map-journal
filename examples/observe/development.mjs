@@ -12,6 +12,51 @@ function requireInsertion(original,changed) {
     throw Error('Expected additional test lines');
 }
 
+// The reviewer points to one unique boundary. Reconstruct the alternative
+// from a closed set of token substitutions, never run reviewer-supplied code.
+const alternatives=new Map([
+  ['<',['<=','>=']],['<=',['<','>']],['>',['>=','<=']],['>=',['>','<']],
+  ['===',['!==']],['!==',['===']],['==',['!=']],['!=',['==']],
+  ['&&',['||']],['||',['&&']],['and',['or']],['or',['and']],
+  ['true',['false']],['false',['true']],['True',['False']],['False',['True']]
+]);
+export function controlSource(original,proof) {
+  if (typeof original!=='string' || !Array.isArray(proof) || proof.length!==2 ||
+      proof.some(s=>typeof s!=='string' || !s.trim() || s.length>180 || /[\r\n\0]/u.test(s))) return;
+  const [before,after]=proof, from=original.indexOf(before);
+  if (from<0 || original.includes(before,from+1)) return;
+  const end=from+before.length;
+  for (const {0:token,index} of original.matchAll(/=>|[!=]==?|[<>]=?|&&|\|\||\b(?:true|false|True|False|and|or|0|[1-9]\d{0,4})\b/g)) {
+    if (index<from || index+token.length>end) continue;
+    const replacements=alternatives.get(token) ?? (/^\d+$/.test(token)?[Number(token)+1,Number(token)-1].filter(n=>n>=0).map(String):[]);
+    for (const value of replacements) {
+      if (original.slice(from,index)+value+original.slice(index+token.length,end)===after)
+        return original.slice(0,index)+value+original.slice(index+token.length);
+    }
+  }
+}
+
+// A passing addition earns an automatic local ref only if the original suite
+// misses one controlled regression and the new suite catches that same one.
+export async function detectsRegression(job,edit,base,changes,proof,profile,current) {
+  const [test]=edit.tests, counts=edit.addedTests;
+  const sources=Object.keys(base.originals).filter(path=>path!==test);
+  if (sources.length!==1 || !changes[test] || counts.after!==counts.before+1) return false;
+  const [file]=sources, text=controlSource(base.originals[file],proof);
+  if (!text || !current()) return false;
+  return developInWorktree(edit.root,job.id,base,async cwd=>{
+    const check=probe=>countChecks(cwd,[test],15000,undefined,profile,probe,{file,text});
+    try {
+      if (await check()!==counts.before || !current()) return false;
+    } catch { return false; }
+    try { await check(changes[test]); }
+    catch (error) {
+      return error.reason==='assertion' && error.passedBeforeFailure===counts.before && current();
+    }
+    return false;
+  });
+}
+
 const failureKind=error=>checkIssue(error?.reason) ? error.reason : 'failed';
 
 // Each response is either one bounded controller request or a complete candidate.

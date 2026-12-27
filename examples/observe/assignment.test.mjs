@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { request, decide, current, finishGoal, revokeAll, initialMode, quickTopic } from './assignment.mjs';
+import { request, decide, current, finishGoal, revokeAll, initialMode, advanceMode, quickTopic } from './assignment.mjs';
 
 test('consent is exclusive, owner scoped, and persistent', () => {
   const dir = mkdtempSync(join(tmpdir(), 'assignment-'));
@@ -93,6 +93,23 @@ test('status, follow-up work and deferred reports remain distinct from controls'
     'Хочу, чтобы ты разобрал проблему и проверил исправление на обоих примерах.',
     'Напиши мне после того, как закончится проверка.', 'Посмотри несколько вариантов и предложи лучший.'])
     assert.equal(initialMode(q),'persistent',q);
+});
+
+test('a later task survives a control, a constraint or a question',()=>{
+  const prompts={
+    chat:['Какие преимущества у режима инициатив?', 'В чём принципиальное отличие задач от уведомлений?', 'Есть разница между очередью и инициативой?', 'Что поменяется, если поставить очередь на паузу?',
+      'Не трогай конфигурацию. Каким ты видишь процесс выпуска?', 'Давай обсудим следующие улучшения проекта.'],
+    quick:['Что вышло с утренней проверкой?', 'Что случилось с очередью?', 'Ничего не изменяй. Проверь версию.'],
+    action:['Восстанови отправку уведомлений.', 'Возобнови отправку отчётов.'],
+    persistent:['Посмотри отчёты и выбери лучший запуск.', 'Найди узкое место и оптимизируй запрос.', 'Изучи обе ветки и порекомендуй более быструю.', 'Давай сразу начнём следующие улучшения проекта.',
+      'Давай перейдём к следующему этапу и протестируем изменения.', 'Ничего не меняй. Найди ошибку в файле и объясни, что проверить.',
+      'Сначала приостанови инициативы. Проверь результат на двух версиях.', 'Поставь очередь на паузу, затем сравни два файла.',
+      'Что будет, если остановить службу? Изучи лог и предложи решение.']
+  };
+  for(const [mode,rows] of Object.entries(prompts))
+    for(const text of rows) assert.equal(initialMode(text),mode,text);
+  assert.equal(advanceMode('chat','hostTests'),'action');
+  assert.equal(advanceMode('persistent','hostTests'),'persistent');
 });
 
 test('preferences, facts and stops stay distinct from sequences of work',()=>{

@@ -588,6 +588,37 @@ test('one quiet card survives long waits and links only to a saved result',async
   assert.equal(sent.length,2);
 });
 
+test('late changes to final delivery edit only a known Telegram card with its own answer link',async t=>{
+  const {progressCard}=await import('./notify.mjs');
+  const {d,reopen}=fixture(t),seen=[];
+  const id=beginProgress(d,'me',JSON.stringify(['me','s','r']),'private',undefined,true,{criteria:['private']});
+  d.exec("UPDATE assignment_progress SET created=0");
+  const tick=db=>progressCard(db,'me',async (text,msg)=>{seen.push({text,msg});return '246'});
+  await tick(d);
+  d.exec("UPDATE assignment_checklist SET outcome='done'; UPDATE assignment_progress SET binding=NULL,state='closed'; UPDATE assignment_runs SET state='complete',answer='private'");
+  await tick(d);
+  assert.equal(seen.length,2);
+  assert.ok(seen[1].text.includes('/atlas result '+id));
+  const db=reopen();
+  db.exec("UPDATE assignment_runs SET state='uncertain'");
+  await tick(db);await tick(db);
+  assert.equal(seen.length,3);
+  assert.match(seen[2].text,/Итог готов[\s\S]*Доставка не подтверждена/);
+  db.exec("UPDATE assignment_runs SET state='sent',receipt='telegram:123'");
+  await tick(db);await tick(db);
+  assert.equal(seen.length,4);
+  assert.equal(seen[3].text,seen[1].text);
+  for(const {msg,text} of seen.slice(1)) {
+    assert.equal(msg,'246');
+    assert.doesNotMatch(text,/private|telegram:123/);
+  }
+  db.exec("UPDATE assignment_runs SET state='uncertain',receipt=NULL");
+  const legacy='📋 **Ход поручения**\nИтог готов';
+  db.prepare("UPDATE progress_cards SET rendered=?,attempted=?").run(legacy,legacy);
+  await tick(db);
+  assert.equal(seen.length,4);
+});
+
 test('VK notices are opt-in, plain, scoped, and skip Telegram progress edits',async t=>{
   const {notify}=await import('./notify.mjs');
   const {ownerKey}=await import('./rmj.mjs');
@@ -780,4 +811,71 @@ test('cards report confirmed case totals separately from launches, even on an up
   d.exec('ALTER TABLE assignment_test_receipts DROP COLUMN passed_count');
   assert.match(current(),/успешно 3 · с ошибкой 1/);
   assert.doesNotMatch(current(),/Пройдено тестов/);
+});
+
+test('the current chat keeps its next action after a question, pause or lost delivery; only a saved answer gets a link',async t=>{
+  const {sessionProgress}=await import('./notify.mjs');
+  const {d,reopen}=fixture(t),key=JSON.stringify(['me','chat','run']);
+  const id=beginProgress(d,'me',key,'private goal',undefined,true,{criteria:['private criterion']});
+  const state=(name,answer=null,receipt=null)=>d.prepare('UPDATE assignment_runs SET state=?,answer=?,receipt=?').run(name,answer,receipt);
+  const progress=(db=d,chat='chat',owner='me')=>sessionProgress(db,owner,chat,Date.now(),true);
+  d.exec("UPDATE assignment_progress SET binding=NULL");
+  state('paused');
+  assert.match(progress(),/приостановлен[\s\S]*возобнов/i);
+  assert.doesNotMatch(progress(),/итог готов|result|private/i);
+  state('local_resumed');
+  assert.match(progress(),/локальный план/);
+  state('sent','Какой private вариант выбрать?','telegram:325');
+  assert.match(progress(),/Нужен ответ/);
+  assert.ok(progress().includes('/atlas result '+id));
+  assert.doesNotMatch(progress(),/private|325|готово к проверке/i);
+  assert.equal(progress(d,'elsewhere'),'');
+  assert.equal(progress(d,'chat','other'),'');
+  state('sent','private ошибка','telegram:326');
+  assert.match(progress(),/Требует внимания/);
+  assert.doesNotMatch(progress(),/Итог готов|проверен|private/i);
+  state('uncertain','private вопрос?');
+  assert.match(progress(),/Нужен ответ[\s\S]*Доставка не подтверждена/);
+  state('uncertain','private отчёт');
+  d.exec("UPDATE assignment_progress SET state='closed'");
+  assert.equal(progress(),'','a missing proof cannot look complete');
+  d.exec("UPDATE assignment_checklist SET outcome='done'");
+  const saved=progress();
+  assert.match(saved,/Итог готов[\s\S]*Доставка не подтверждена[\s\S]*Открыть итог/);
+  assert.doesNotMatch(saved,/private|повторю/);
+  assert.equal(progress(reopen()),saved);
+});
+
+test('reading activity belongs to a single binding; a running isolated check is not a lost receipt',async t=>{
+  const {sessionProgress,progressCard}=await import('./notify.mjs');
+  const {d}=fixture(t),k=JSON.stringify(['me','chat','r']),start=Date.now()-22000;
+  const id=beginProgress(d,'me',k,'private',undefined,true,{criteria:['private requirement']},start);
+  const reads=key=>key===k ? {files:2,pages:4} : undefined;
+  const status=()=>sessionProgress(d,'me','chat',Date.now(),true,reads);
+  assert.equal(d.prepare('SELECT created FROM assignment_progress').get().created,start);
+  assert.match(status(),/Открыто файлов · 2 · фрагментов · 4/);
+  assert.doesNotMatch(sessionProgress(d,'me','chat'),/файлов/);
+  const out=[];
+  const tick=()=>progressCard(d,'me',async text=>{out.push(text);return '37'},()=>true,'telegram',reads);
+  await tick();
+  assert.equal(out.length,1);
+  assert.match(out[0],/Открыто файлов · 2/);
+  assert.doesNotMatch(out[0],/фрагментов|private/);
+  d.prepare("INSERT INTO assignment_test_receipts VALUES('x',?,'hostTests','demo','private file','private revision',NULL,NULL)").run(id);
+  d.exec("INSERT INTO host_operation VALUES(1,'other','x','hostTests',1,'0','old')");
+  assert.match(status(),/без итога 1/);
+  d.exec("UPDATE host_operation SET owner='me'");
+  assert.match(status(),/Запущена изолированная проверка/);
+  assert.doesNotMatch(status(),/без итога|пройден|private|успешно/i);
+  await tick();
+  assert.match(out[1],/Запущена изолированная проверка/);
+  d.exec("DELETE FROM host_operation");
+  assert.match(status(),/без итога 1/);
+});
+
+test('a malformed owner binding cannot surface even an active count or mask a later pause',async t=>{
+  const {sessionProgress}=await import('./notify.mjs');
+  const {d}=fixture(t);
+  beginProgress(d,'me',JSON.stringify(['other','chat','r']),'private',undefined,true);
+  assert.equal(sessionProgress(d,'me','chat',Date.now(),true),'');
 });

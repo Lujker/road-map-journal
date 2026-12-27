@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { controlSource } from './development.mjs';
 import { countChecks, dependencyWarnings, runChecks, validTest } from './checks.mjs';
 
 const fail = /^Error: Checks failed$/u;
@@ -246,4 +247,18 @@ test('failure diagnostics expose bounded test line and allowlisted statuses only
   await assert.rejects(runChecks(dir,['case.test.mjs']), e=>
     e.reason==='assertion' && e.line===3 && e.actual==='unknown' && e.expected==='failed' &&
     !JSON.stringify(e).includes('private-secret'));
+});
+
+test('the reviewer may select one unambiguous token, never supply executable source',()=>{
+  for (const [before,after] of [['n >= 2','n > 2'], ['n >= 2','n >= 3'],['true','false'],
+      ['a and b','a or b'],['n !== i','n === i'],['digits{8}','digits{7}']]) {
+    const s='return '+before+';';
+    assert.equal(controlSource(s,[before,after]),'return '+after+';');
+  }
+  for (const after of ['n >= 2','n >= -2','n >= 4','n <= 3','n > 2 || true','n > 2\nrun()','n >= 02','n >= 3;'])
+    assert.equal(controlSource('n >= 2',['n >= 2',after]),undefined,after);
+  for (const proof of [[], ['2','3'],['3','4'],['n >= 2','n > 2','extra'],[42,'a'],null,{}])
+    assert.equal(controlSource('n >= 2 && j < 2',proof),undefined);
+  assert.equal(controlSource('x=>x',['>','>=']),undefined);
+  assert.equal(controlSource('k >= 10',['1','2']),undefined);
 });

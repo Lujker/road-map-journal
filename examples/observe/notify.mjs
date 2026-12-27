@@ -48,15 +48,17 @@ export function deliveryId(channel,target,{stdout},editId) {
   return channel+':'+id;
 }
 
+const uncertainDelivery='Доставка не подтверждена · ответ сохранён';
+
 // Direct answers and background edits must agree. Keep the two terminal
 // prefixes stable so an upgrade never reopens a card from an older release.
-function progressText(db,owner,a,now,live=false) {
+function progressText(db,owner,a,now,live=false,activity) {
   let stage, busy=0, final=true;
   const result=resultStatus(db,a.id,a.state,a.run_state,a.answer);
   if (result==='verified') stage = 'Итог готов';
   else if (a.state === 'archived' || a.run_state === 'stopped') stage = 'Остановлено';
   else if (result==='question') stage = 'Нужен ответ';
-  else if (result==='unverified' && a.run_state!=='sending') stage = 'Требует внимания';
+  else if (result==='unverified') stage = a.run_state==='sending'?'Передаю ответ':'Требует внимания';
   else if (['paused','local_resumed'].includes(a.run_state)) stage=runLabels[a.run_state];
   else if (a.state === 'open' && a.binding != null && a.binding !== '' && a.binding === a.run_binding) {
     stage = runLabels[a.run_state];
@@ -100,13 +102,23 @@ function progressText(db,owner,a,now,live=false) {
     ? '●'.repeat(done)+'◐'.repeat(partial)+'×'.repeat(blocked)+'○'.repeat(total-done-partial-blocked)+'  ' : '';
   const lines=[stage+(busy>1?' · активных заданий '+busy:'')];
   if (total) lines.push(meter+details.filter(Boolean).join(' · '));
+  // Count accepted pages from this turn only. The quiet card changes once per
+  // new file, never once per page. Reading is not proof of completion.
+  const read=!final && activity?.(a.binding);
+  if (read?.files) lines.push('📄 Открыто файлов · '+read.files+(live && read.pages>read.files?' · фрагментов · '+read.pages:''));
   // Launches and successful test cases are different quantities. Only show a
   // total when every successful run reported a count, including after upgrades.
   if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='assignment_test_receipts'").get()) {
-    const {ok,failed,unknown}=db.prepare(`SELECT
+    let {ok,failed,unknown}=db.prepare(`SELECT
       count(*) FILTER (WHERE passed=1) AS ok, count(*) FILTER (WHERE passed=0) AS failed,
       count(*) FILTER (WHERE passed IS NULL) AS unknown
       FROM assignment_test_receipts WHERE assignment=?`).get(a.id);
+    const running=unknown && !final && db.prepare("SELECT 1 FROM sqlite_master WHERE name='host_operation'").get() &&
+      db.prepare("SELECT 1 FROM host_operation h JOIN assignment_test_receipts t ON t.id=h.id WHERE h.owner=? AND h.action='hostTests' AND t.assignment=? AND t.kind='hostTests' AND t.passed IS NULL").get(owner,a.id);
+    if (running) {
+      unknown--;
+      lines[0]='Запущена изолированная проверка';
+    }
     let passed;
     if (ok && db.prepare("SELECT 1 FROM pragma_table_info('assignment_test_receipts') WHERE name='passed_count'").get()) {
       const runs=db.prepare('SELECT passed_count AS count FROM assignment_test_receipts WHERE assignment=? AND passed=1').all(a.id);
@@ -119,7 +131,7 @@ function progressText(db,owner,a,now,live=false) {
       const ru=new Intl.PluralRules('ru');
       const count=(n,one,few,many)=>n+' '+({one,few}[ru.select(n)] ?? many);
       lines.push('✓ '+count(passed,'тест','теста','тестов')+' за '+count(ok,'запуск','запуска','запусков'));
-      if (!final && !busy && a.run_state==='active' && total && !done && !partial && !blocked)
+      if (!final && !busy && !running && a.run_state==='active' && total && !done && !partial && !blocked)
         lines[0]='Сверяю результаты с планом';
     } else if (ok || failed || unknown) {
       lines.push(['Запуски тестов',ok && 'успешно '+ok,failed && 'с ошибкой '+failed,unknown && 'без итога '+unknown].filter(Boolean).join(' · '));
@@ -138,38 +150,52 @@ function progressText(db,owner,a,now,live=false) {
       const start=new Date(a.created).toLocaleString('ru-RU',{timeZone:'Europe/Moscow',day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'});
       lines.push('Начало · '+start+' МСК');
     }
+  } else if (a.run_state==='paused') {
+    lines.push('Работа продолжится только после явного возобновления.');
   } else if (a.answer && /^[0-9a-f]{16}$/.test(a.id) && savedAnswer(db,owner,a.id)) {
+    if (a.run_state==='uncertain') lines.push(uncertainDelivery);
+    else if (live && a.run_state==='sending' && result!=='unverified') lines.push('Отправляю ответ');
     const label=result==='verified'?'Открыть итог':result==='question'?'Открыть вопрос':'Подробности';
     lines.push(label+' · /atlas result '+a.id);
   }
   return {text:lines.join('\n'),final,finishing:!!review && !!total && done===total && !busy && a.run_state==='active'};
 }
 
-export function sessionProgress(db,owner,session,now=Date.now(),recent=false) {
+export function sessionProgress(db,owner,session,now=Date.now(),recent=false,activity) {
   if (!session || !db.prepare("SELECT 1 FROM sqlite_master WHERE name='assignment_progress'").get()) return;
   const rows=db.prepare(`SELECT a.id,a.created,a.state,a.binding,r.binding AS run_binding,r.state AS run_state
     FROM assignment_progress a JOIN assignment_runs r ON r.assignment=a.id AND r.binding=a.binding
-    WHERE a.owner=? AND a.state='open' AND json_valid(a.binding) AND json_extract(a.binding,'$[1]')=?
-      AND r.state IN ('active','waiting','checking') ORDER BY a.created DESC LIMIT 4`).all(owner,session);
-  const current=rows.map(a=>progressText(db,owner,a,now,true)?.text).filter(Boolean).join('\n\n');
+    WHERE a.owner=? AND a.state='open' AND json_valid(a.binding) AND json_extract(a.binding,'$[0]')=a.owner AND json_extract(a.binding,'$[1]')=?
+      AND r.state IN ('active','waiting','checking') ORDER BY a.rowid DESC LIMIT 4`).all(owner,session);
+  const current=rows.map(a=>progressText(db,owner,a,now,true,activity)?.text).filter(Boolean).join('\n\n');
   if (current || !recent) return current;
 
   // A queued status question can arrive just after the answer. Only the latest
   // run in this private session qualifies. Use insertion order here because
   // a wall-clock correction must not hide a newer blocked run.
   const last=db.prepare(`SELECT a.id,a.created,a.state,a.binding,r.binding AS run_binding,
-    r.state AS run_state,length(trim(r.receipt))>0 AS delivered,length(trim(r.answer))>0 AS answer
+    r.state AS run_state,length(trim(r.receipt))>0 AS delivered,r.answer
     FROM assignment_progress a JOIN assignment_runs r ON r.assignment=a.id
     WHERE a.owner=? AND json_valid(r.binding) AND json_extract(r.binding,'$[0]')=a.owner
       AND json_extract(r.binding,'$[1]')=? ORDER BY a.rowid DESC LIMIT 1`).get(owner,session);
-  if (last?.state!=='closed' || last.binding!=null || last.run_state!=='sent' || !last.delivered || !last.answer) return '';
-  if (db.prepare("SELECT 1 FROM assignment_checklist WHERE assignment=? AND outcome<>'done' LIMIT 1").get(last.id)) return '';
-  const ended=turnFinished(db,owner,last.run_binding);
-  if (!ended || ended>now || now-ended>300000) return '';
+  if (!last || last.binding!=null || last.state==='archived') return '';
+  const answer=last.answer?.trim();
+  if (last.state==='open') {
+    // An unresolved question or pause remains actionable even after a restart.
+    if (!['paused','local_resumed'].includes(last.run_state) &&
+        (!answer || !['question','sent','sending','uncertain'].includes(last.run_state))) return '';
+  } else {
+    if (last.state!=='closed' || !answer ||
+        db.prepare("SELECT 1 FROM assignment_checklist WHERE assignment=? AND outcome<>'done' LIMIT 1").get(last.id)) return '';
+    if (last.run_state==='sent') {
+      const ended=turnFinished(db,owner,last.run_binding);
+      if (!last.delivered || !ended || ended>now || now-ended>300000) return '';
+    } else if (last.delivered || !['uncertain','sending'].includes(last.run_state)) return '';
+  }
   return 'Последнее поручение в диалоге\n'+progressText(db,owner,last,now,true).text;
 }
 
-export async function progressCard(db, owner, deliver, guard=() => true,channel='telegram') {
+export async function progressCard(db, owner, deliver, guard=() => true,channel='telegram',activity) {
   if (!['telegram','vk'].includes(channel)) return;
   const snapshot=channel==='vk';
   const required = ['assignment_progress','assignment_runs','assignment_checklist','assignment_jobs','jobs'];
@@ -190,8 +216,12 @@ export async function progressCard(db, owner, deliver, guard=() => true,channel=
     LEFT JOIN progress_cards c ON c.owner=a.owner AND c.assignment=a.id
     WHERE a.owner=? AND (a.state='open' OR (c.assignment IS NOT NULL AND
       (c.busy<>0 OR c.rendered<>c.attempted OR
-       (a.state='closed' AND c.rendered NOT LIKE '📋 **Ход поручения**' || char(10) || 'Итог готов%') OR
-       (a.state='archived' AND c.rendered NOT LIKE '📋 **Ход поручения**' || char(10) || 'Остановлено%'))))`).all(owner);
+       (a.state='closed' AND (c.rendered NOT LIKE '📋 **Ход поручения**' || char(10) || 'Итог готов%' OR
+         -- Only reconcile the receipt of a card already linked to this answer.
+         (instr(c.rendered,'/atlas result ' || a.id)>0 AND length(trim(r.answer))>0 AND
+          ((r.state='uncertain' AND instr(c.rendered,?)=0) OR
+           (r.state='sent' AND length(trim(r.receipt))>0 AND instr(c.rendered,?)>0))))) OR
+       (a.state='archived' AND c.rendered NOT LIKE '📋 **Ход поручения**' || char(10) || 'Остановлено%'))))`).all(owner,uncertainDelivery,uncertainDelivery);
   for (const a of rows) {
     const exists = a.card_assignment != null;
     // The VK plugin cannot edit a sent message. Offer a single dated
@@ -200,7 +230,7 @@ export async function progressCard(db, owner, deliver, guard=() => true,channel=
     if (exists && (typeof a.message_id !== 'string' || !/^[1-9][0-9]*$/.test(a.message_id))) continue;
     if (a.busy && now-a.busy < 90000) continue;
     if (!exists && (a.state!=='open' || now-a.created<(snapshot?60000:15000))) continue;
-    const card=progressText(db,owner,a,now);
+    const card=progressText(db,owner,a,now,false,activity);
     if (!card || (!exists && (card.final || card.finishing))) continue;
     const text=snapshot
       ? '📋 Ход поручения на '+new Date(now).toLocaleTimeString('ru-RU',{timeZone:'Europe/Moscow',hour:'2-digit',minute:'2-digit'})+' МСК\n'+
@@ -215,7 +245,7 @@ export async function progressCard(db, owner, deliver, guard=() => true,channel=
         LEFT JOIN assignment_runs r ON r.assignment=a.id WHERE a.id=? AND a.owner=?`).get(a.id,owner);
       if (!current || current.state!==a.state || current.binding!==a.binding ||
           current.run_state!==a.run_state || current.run_binding!==a.run_binding) return false;
-      const latest=progressText(db,owner,current,now);
+      const latest=progressText(db,owner,current,now,false,activity);
       return latest?.final===card.final && latest.text===card.text;
     };
     if (!fresh()) continue;
@@ -281,7 +311,7 @@ export async function notify(current, ownerKey, signal, deliver=send, dir=join(h
               catch { return false; } // Nothing sent or claimed. Wait for a healthy transport.
             }
             return await access(db,owner,binding) && active();
-          },channel);
+          },channel,opts.activity);
         } catch { /* Progress delivery must not interrupt ordinary notices. */ }
       }
       if (!watching.get(owner)) continue;

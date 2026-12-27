@@ -1,4 +1,4 @@
-import {approved,revokeOwner,digest,testSnapshot,recordHostTest} from './assignment.mjs';
+import {approved,revokeOwner,digest,testSnapshot,startHostTest} from './assignment.mjs';
 import { execFile, fork } from 'node:child_process';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -281,7 +281,7 @@ async function hostExec(check,signal,id,{settings,command,receipt}) {
   return {...result,output:sensitive.test(result.output)?'[sensitive output hidden]':result.output};
 }
 
-async function projectTests(check,signal,id,{settings,tests,expected}) {
+async function projectTests(check,signal,id,{settings,tests,expected,onStart}) {
   if (!Array.isArray(tests) || tests.length!==1 || !validTest(tests[0])) throw Error();
   const root=settings.root, base=readBase(root,tests,[],expected);
   const warnings=dependencyWarnings(root,base.revision,tests);
@@ -291,6 +291,7 @@ async function projectTests(check,signal,id,{settings,tests,expected}) {
     const ready=check();
     if (ready) await ready;
     const result={revision:base.revision,warnings};
+    onStart?.(base.revision);
     try {
       const passedCount=await countChecks(cwd,tests,settings.testProfile==='rmj'?60000:15000,signal,settings.testProfile);
       return {...result,passed:true,passedCount};
@@ -405,6 +406,9 @@ export async function pilotAction(db,owner,action,guard,signal,request) {
           VALUES(?,?,'hostExec',?,?,?)`).run(id,goal.id,request.project??null,JSON.stringify(test.tests),request.project?testSnapshot(request.settings?.root):null);
       request={...request,receipt:{id,path:db.location(),runner:test?.runner}};
     }
+    let finishTest;
+    if (action==='hostTests' && request.progressKey && !sensitive.test(JSON.stringify([request.project,request.tests])))
+      request={...request,onStart:revision=>{finishTest=startHostTest(db,owner,id,request,revision);}};
     log(db,owner,action,'started');
     const runAction={hostExec,hostCheck:probe,hostService:gatewayState,hostSystem:systemInfo,hostTests:projectTests,hostTerminal:sessionRequest,hostPreview:sessionRequest}[action];
     const result=fileActions.includes(action)?await exchange(action,request,policy.roots,controller.signal)
@@ -419,10 +423,7 @@ export async function pilotAction(db,owner,action,guard,signal,request) {
       db.prepare('UPDATE assignment_test_receipts SET passed=? WHERE id=?').run(Number(passed),id);
       result.testsPassed=passed;
     }
-    if (action==='hostTests' && request.progressKey && typeof result.passed==='boolean' &&
-        !sensitive.test(JSON.stringify([request.project,request.tests])) && db.prepare("SELECT 1 FROM sqlite_master WHERE name='assignment_test_receipts'").get()) {
-      recordHostTest(db,owner,id,request,result);
-    }
+    finishTest?.(result);
     log(db,owner,action,result.passed===false?'test_failed':['hostTerminal','hostExec'].includes(action)&&result.exitCode!==0?'command_failed':'ok');
     return action==='services'?{ran:true,services:result}:{ran:true,...result,...(request?.receipt?{operation:id}:{})};
   } catch {

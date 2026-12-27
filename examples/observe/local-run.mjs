@@ -8,7 +8,7 @@ import { initiativeCard } from './rmj.mjs';
 import { unit } from './units.mjs';
 import { digest as scopeDigest, linkLocalPlan, stepStatus } from './assignment.mjs';
 
-import { refusalReasons, idleSchema, idleStatus, preference, trusted, idleAllowed, discover, collectIdle, notifyIdleResults, digest, idleBusy, formatLocal, sourcePairs } from './idle-initiative.mjs';
+import { localScope as scope, refusalReasons, idleSchema, idleStatus, preference, trusted, idleAllowed, discover, collectIdle, notifyIdleResults, digest, idleBusy, formatLocal, sourcePairs } from './idle-initiative.mjs';
 
 export function localSchema(db) {
   idleSchema(db);
@@ -29,7 +29,6 @@ export function localSchema(db) {
 
 }
 
-const scope = (config,p) => JSON.stringify([config.workspace,config.projects[p]]);
 // Fixed scope from the owner, not instructions from repository text.
 // A single goal selects at most three source/test pairs from one snapshot.
 // The durable identity belongs to the plan, never to the chat turn or its permissions.

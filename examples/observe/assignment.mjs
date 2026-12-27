@@ -71,16 +71,16 @@ function controlOnly(text) {
   const command=operation.replace(/ на паузу| (?:с|из) паузы| в работу| еще раз/gu,'');
   if (/^(?:поставь|поставить|сними|снять) /u.test(command) && command===operation) return false;
   if (/^(?:повтори|отправь|пришли) (?:[\p{L}-]+ ){0,2}(?:результат|отчет)$/u.test(command)) return true;
-  return /^(?:(?:включ|выключ|отключ|приостанов|останов|возобнов|отмен|отлож)(?:и|ить|им)|прекрати|перестань (?:пока )?(?:запускать|выполнять|обрабатывать)|запусти|продолжи|переведи|поставь|поставить|сними|снять|верни|вернуть|прерви|прервать) (?:[\p{L}-]+ ){0,2}(?:задач[уи]?|задани[еяй]|поручени[еяй]|проверк[уи]|работ[уы]|очередь|выполнение|паузу|активность|автономност[ьи]|инициатив[уы]|инициативность|автообновление|уведомления|оповещения|запуски|действия|отправку (?:уведомлений|оповещений)|(?:очередь|обработку|выполнение) (?:[\p{L}-]+ )?(?:очереди|задач|заданий|сообщений|проверок|работ))$/u.test(command);
+  return /^(?:(?:включ|выключ|отключ|приостанов|останов|возобнов|восстанов|отмен|отлож)(?:и|ить|им)|прекрати|перестань (?:пока )?(?:запускать|выполнять|обрабатывать)|запусти|продолжи|переведи|поставь|поставить|сними|снять|верни|вернуть|прерви|прервать) (?:[\p{L}-]+ ){0,2}(?:задач[уи]?|задани[еяй]|поручени[еяй]|проверк[уи]|работ[уы]|очередь|выполнение|паузу|активность|автономност[ьи]|инициатив[уы]|инициативность|автообновление|уведомления|оповещения|запуски|действия|отправку (?:уведомлений|оповещений|отчетов)|(?:очередь|обработку|выполнение) (?:[\p{L}-]+ )?(?:очереди|задач|заданий|сообщений|проверок|работ))$/u.test(command);
 }
 
-const discussion=/^(?:с?можешь ли (?:ты )?вообще|умеешь ли ты|do (?:we|i) need to|should (?:we|i)|есть ли смысл|что (?:нужно|лучше|проще|если|будет|такое|значит|означает)|какие (?:есть )?(?:варианты|способы)|в чем (?:разница|отличие)|покажи пример|как (?:работает|устроен\p{L}*|ты считаешь|думаешь|оценишь|я|самому|лучше)|думаешь|почему|зачем|чем(?! (?:законч|заверш))|(?:можно|стоит|нуж(?:но|ен|на|ны)|надо) ли|объясни|расскажи|обсудим|давай (?:обсудим|подумаем)|(?:можешь|прошу|хочу|хотелось бы) (?:мне |пожалуйста,? )?(?:объяснить|пояснить|рассказать|обсудить|подсказать|узнать|понять)|если я (?:захочу|попрошу|.+ (?:сможешь|можешь))|как (?:можно |мне )?[\p{L}-]+(?:ть|ти)(?:ся|сь)?)(?!\p{L})/u;
-const briefQuestion=/^(?:(?:и |напомни,? |скажи,? )?(?:что (?:(?:там )?(?:у нас )?(?:сейчас )?с|из (?:моего )?(?:задания|поручения)|по|сделал|сейчас|делаешь|ты (?:делаешь|проверяешь)|известно о прогрессе)|на чем (?:мы |ты )?остановились|чем (?:закончил|завершил)(?:ся|ась|ось|ись))|(?:что,? )?как (?:там|дела с|идет|у (?:бота|атласа) дела)|ты (?:еще )?там|на каком (?:ты |сейчас )?этапе|готово|текущая стадия|(?:ты |мы |бот )?(?:сейчас |еще )?(?:работаешь|закончил\p{L}*|живой|на связи)|текущий режим|какой (?:сейчас )?(?:режим|результат))(?!\p{L})/u;
+const discussion=/^(?:с?можешь ли (?:ты )?вообще|умеешь ли ты|do (?:we|i) need to|should (?:we|i)|(?:есть|существует) (?:ли )?(?:смысл|разница)|(?:мне )?хочется (?:понять|узнать)|что (?:нужно|лучше|проще|если|будет|такое|значит|означает)|какие (?:есть )?(?:варианты|способы|плюсы|минусы|преимущества|недостатки)|в чем (?:[\p{L}-]+ )?(?:разница|отличие)|покажи пример|как (?:ты отличаешь|работает|устроен\p{L}*|ты считаешь|думаешь|оценишь|я|самому|лучше)|думаешь|почему|зачем|чем(?! (?:законч|заверш))|(?:можно|стоит|нуж(?:но|ен|на|ны)|надо) ли|объясни|расскажи|обсудим|давай (?:обсудим|подумаем)|(?:можешь|прошу|хочу|хотелось бы) (?:мне |пожалуйста,? )?(?:объяснить|пояснить|рассказать|обсудить|подсказать|узнать|понять)|если я (?:захочу|попрошу|.+ (?:сможешь|можешь))|как (?:можно |мне )?[\p{L}-]+(?:ть|ти)(?:ся|сь)?)(?!\p{L})/u;
+const briefQuestion=/^(?:(?:и |напомни,? |скажи,? )?(?:что (?:(?:там )?(?:у нас )?(?:сейчас |вышло |случилось |стало )?с|из (?:моего )?(?:задания|поручения)|по|сделал|сейчас|делаешь|ты (?:делаешь|проверяешь)|известно о прогрессе)|на чем (?:мы |ты )?остановились|чем (?:закончил|завершил)(?:ся|ась|ось|ись))|(?:что,? )?как (?:там|дела с|идет|у (?:бота|атласа) дела)|ты (?:еще )?там|на каком (?:ты |сейчас )?этапе|готово|текущая стадия|(?:ты |мы |бот )?(?:сейчас |еще )?(?:работаешь|закончил\p{L}*|живой|на связи)|текущий режим|какой (?:сейчас )?(?:режим|результат))(?!\p{L})/u;
 // A question about current state should use a narrow read, not a portfolio scan.
 const statusSubject=/(?:^|[ ,])(?:релиз|коммит|сборк|ветк|очеред|доступ|срок|времени|разрешение(?!\p{L})|бот(?!\p{L})|сервер|статус|проект|результат|инициатив|верси[яию]|проверен|режим|уведомлен|поручени|задани|загрузк|расследовани)\p{L}*(?!\p{L})/u;
 const stateQuestion=/(?:^| )(?:в сети|новости(?!\p{L})|жив(?!\p{L})|проверил|проверен|жд(?:ем|ешь)|идут|готов(?:[оыа]|(?!\p{L}))|занимаешься|занят|на паузе|свободен|тестируешь|получилось|удалось|этап|запланирован|прошел|прошл[аои]|пришл[ои]|получил|получен|идет|(?:проверки|тесты) (?:зелен|красн)|видишь|у тебя получа|running|pending|подключен|запущен|доступен|включен|отключен|актив|отвечает|выполня|закончил|завершил|остановил|на связи|последн|в работе|работа[ею]|делаешь|(?:он|она|бот) делает|выполнен|установлен|установил|открыт|на месте|остал[оаи]|доходят)\p{L}*(?!\p{L})/u;
 const recentQuestion=/(?:^| )(?:были|было|есть ли|за (?:день|ночь|час|неделю)|сегодня|вчера)(?!\p{L})/u;
-const instruction=/(?:^|[\s,])(?:воспроизведи|разберемся|займись|отследи|выяви|сверяй|проконтролируй|исследуй|выясни|обойди|построй|докажи|делай|исправь|исправим|подготовь|доработай|добавь|перепроверь|заверши|отремонтируй|собери|восстанови|выполни|доделай|реализуй|реализуем|опубликуй|публикуй|обнови|обновим|выпусти|внедри|почини|сделай|сделаем|разработай|продолжай|продолжи|запушь|устрани|добейся|разберись|разбери|(?:по|про)?следи|отслеживай|наблюдай|мониторь|жди|проверяй|установи|устанавливай|протестируй|тестируй|дождись|доведи|прогони|deploy|implement|fix|monitor|investigate|watch)(?!\p{L})/u;
+const instruction=/(?:^|[\s,])(?:воспроизведи|оптимизируй|разберемся|займись|отследи|выяви|сверяй|проконтролируй|исследуй|выясни|обойди|построй|докажи|делай|исправь|исправим|подготовь|доработай|добавь|перепроверь|заверши|отремонтируй|собери|восстанови|выполни|доделай|реализуй|реализуем|опубликуй|публикуй|обнови|обновим|выпусти|внедри|почини|сделай|сделаем|разработай|продолжай|продолжи|запушь|устрани|добейся|разберись|разбери|(?:по|про)?следи|отслеживай|наблюдай|мониторь|жди|проверяй|установи|устанавливай|протестируй|тестируй|дождись|доведи|прогони|deploy|implement|fix|monitor|investigate|watch)(?!\p{L})/u;
 // Bare -ть/-ти also match есть, новости and nouns ending in -ность.
 const infinitive=/^[\p{L}-]+(?:[аеиоуыя]ть|ести|[йз]ти)(?:ся|сь)?(?!\p{L})/u;
 
@@ -88,7 +88,7 @@ const infinitive=/^[\p{L}-]+(?:[аеиоуыя]ть|ести|[йз]ти)(?:ся|
 // the same object as a request for its current state.
 function asksForFacts(text) {
   const subject=text.replace(/^(?:(?:вообще|коротко|быстро|подскажи|напомни|скажи|можно спросить|мне бы узнать)[, ]+)+/u,'');
-  if (/(?:^|[.?!] )(?:как (?:тебе|бы|(?:ты )?(?:оценишь|думаешь|считаешь))|насколько (?:полезно|разумно|оправданно|правильно)|что (?:ты думаешь|выбрать)|како\p{L}* [\p{L}-]+ лучше)(?!\p{L})/u.test(subject)) return false;
+  if (/(?:^|[.?!] )(?:что (?:произойдет|изменится|поменяется|случится),? если|как(?:ой|им|ую|ие) (?:бы )?ты (?:видишь|представляешь)|как (?:тебе|бы|(?:ты )?(?:оценишь|думаешь|считаешь))|насколько (?:полезно|разумно|оправданно|правильно)|что (?:ты думаешь|выбрать)|како\p{L}* [\p{L}-]+ лучше)(?!\p{L})/u.test(subject)) return false;
   if (discussion.test(subject) || /(?:^| )(?:полезн|разумн|оправдан|правильн)\p{L}*\?$/u.test(subject)) return false;
   if (/^если (?:я |бы |[\p{L}-]+(?:ть|ти)(?:ся|сь)? )/u.test(subject)) return false;
   if (briefQuestion.test(subject)) return true;
@@ -111,22 +111,29 @@ export function initialMode(input) {
   if (/^пока не .+ не (?:останавливайся|прерывайся|завершай)(?!\p{L})/u.test(intent)) return 'persistent';
   const clauses=intent.replace(/(?<!не) (?=хочу,? чтобы? ты )/gu,'; ').replace(/(?:^|[\s,])(?:не (?:надо |нужно |стоит )?|do not |don't )[\p{L}-]+[^,;.!?]*/gu,' ')
     .split(/(?:[?!.;]\s+|,\s*(?:а\s+)?(?:потом|затем)\s+|\s+(?:но|а)\s+)/u);
-  let reading=false;
+  let reading=false, controlled=false;
   for (const clause of clauses) {
     const line=clause.trim().replace(/^[,\s]+/u,'').replace(/^(?:(?:атлас|atlas|привет|пожалуйста|please|и|а|но|теперь|затем|потом|после этого|сначала|сам|сама|самостоятельно)[\s,!]+)+/u,'');
     // Evaluate the condition before treating "как" as a question.
     if (/^(?:как закончишь,|(?:когда|как только|после того как) [^,?!.;]+,|после (?:выхода|установки|запуска|завершения|обновления|окончания) [^?!.;]+) (?:проверь|пришли|сообщи|зафиксируй|напомни|вернись|запусти)(?!\p{L})/u.test(line)) return 'persistent';
     if (discussion.test(line) || /^(?:как|what|how|is it possible to)(?!\p{L})/u.test(line)) continue;
     if (/^(?:напиши|уведоми|сообщи|пришли|дай знать)(?: [^.;!?]*)? (?:после того,? как|когда|как только|по завершении) /u.test(line)) return 'persistent';
+    // Distinguish one control followed by a status check (handled above)
+    // from a control followed by a second requested operation.
+    if (controlOnly(line)) {
+      if (reading || controlled) return 'persistent';
+      controlled=true;
+      continue;
+    }
     // An event or a second request extends a control beyond a single step.
     // The simple "and show status" case was already handled by controlOnly.
     const followup=line.search(/,? (?:пока|как только|когда|после того как|(?:и )?(?:проверь|запусти|покажи|пришли|сообщи|верни|проведи|включи|выключи)) /u);
     if (followup>0 && controlOnly(line.slice(0,followup))) return 'persistent';
     if (/^(?:вернись|веди|возьми на себя|контролируй) .*?(?:после|до|пока|когда) |^проверь,? почему /u.test(line)) return 'persistent';
-    if (/^(?:давай )?(?:проверим|исследуем|протестируем|изучим|сравним|выполним|проанализируем)(?!\p{L})/u.test(line)) return 'persistent';
+    if (/^(?:давай )?(?:(?:перейдем|приступим) к (?:следующему |новому )?этапу|проверим|исследуем|протестируем|изучим|сравним|выполним|проанализируем)(?!\p{L})/u.test(line)) return 'persistent';
     if (instruction.test(line) || /(?:^|[\s,])(?:сравни|сопоставь|сверь|compare|cross-check)(?:те)?\s+.*(?:\p{L}{2}|_)/u.test(line)) return 'persistent';
     if (/^(?:(?:нам|мне) )?(?:нужен|требуется|(?:хочу|желаю)(?: получить)?) (?:[\p{L}-]+ ){0,2}(?:отчет (?:по|с|об?) |(?:анализ|аудит|разбор|исследование)(?!\p{L}))|^помоги (?:мне )?(?:разобраться|понять .+причин[уы])(?!\p{L})/u.test(line)) return 'persistent';
-    if (/^(?:давай )?(?:(?:начни|начинай|начнем|выполним|веди|проведи|проведем|составь|напиши|нуж(?:ен|на|но)) (?:[\p{L}-]+ ){0,3}(?:наблюдени|замер|измерени|обзор|план(?!\p{L})|тест|скрипт|модул|программ|работ[уы]|исследовани|расследовани|аудит|диагностик|проверк|разработк)|(?:найди|определи|выясни)(?: (?:[\p{L}-]+ ){0,2}(?:причин|различи|отличи|расхождени)|,? (?:что|почему|где) ))/u.test(line)) return 'persistent';
+    if (/^(?:давай )?(?:сразу )?(?:(?:начни|начинай|начнем|выполним|веди|проведи|проведем|составь|напиши|нуж(?:ен|на|но)) (?:[\p{L}-]+ ){0,3}(?:наблюдени|улучшени|развити|доработк|замер|измерени|обзор|план(?!\p{L})|тест|скрипт|модул|программ|работ[уы]|исследовани|расследовани|аудит|диагностик|проверк|разработк)|(?:найди|определи|выясни)(?: (?:[\p{L}-]+ ){0,2}(?:ошибк|причин|различи|отличи|расхождени)|,? (?:что|почему|где) ))/u.test(line)) return 'persistent';
     const request=line.replace(/^(?:(?:нам|мне|ты) )?(?:нужно|надо|прошу|разрешаю|бы мог(?:ла)?|с?можешь(?: ли ты)?|можно (?:тебя )?попросить) (?:(?:пожалуйста|тебя|его|ее|сама?|самостоятельно|также|еще(?: раз)?|несколько раз|теперь|сначала) )*/u,'');
     // A stated preference alone is not an assignment. A chain of tasks can
     // also be expressed as a desired outcome, without imperative verbs.
@@ -137,10 +144,14 @@ export function initialMode(input) {
       if (aim.split(/(?: и |, (?:и |затем |потом )?)/u).slice(1).some(part=>infinitive.test(part.replace(/^(?:даже|также|самостоятельно|сразу|затем) /u,'')))) return 'persistent';
     }
     if (/(?:проведи|помоги|нужен|нужно|запусти|run) .*(?:анализ|аудит|исследование|разбор|тесты|тестирование|tests|pytest)|(?:^| )(?:хочу|прошу|нужно|надо|хотелось бы),? чтобы? ты (?:(?:сама?|самостоятельно) )?(?:нашел|разобрал|продолжил|продолжал|исправил|сделал|обновил|выпустил|реализовал|доработал|проверил|исследовал|довел|выяснил)/u.test(line)) return 'persistent';
-    if (reading && (infinitive.test(line) || controlOnly(line) || /^(?:что|сколько|где|како\p{L}*|верни|напиши|перечисли|what|which|report)(?!\p{L})/u.test(line))) return 'persistent';
+    if (reading && (infinitive.test(line) || /^(?:что|сколько|где|како\p{L}*|верни|напиши|перечисли|what|which|report)(?!\p{L})/u.test(line))) return 'persistent';
     if (!/^(?:проверь|посмотри|изучи|оцени|проанализируй|найди|перезапусти|останови|запусти|подними|поставь|включи|выключи|check|review)(?!\p{L})/u.test(line)) continue;
+    if (controlled) return 'persistent';
     reading=true;
-    if (/(?:^|[\s,])(?:составь|посчитай|помоги выбрать|верни|напиши|опиши|приведи|дай|выдай|подтверди|предложи|подведи|перечисли|пересчитай|убедись|анализ|до завершения|report|verify|кажд(?:ый|ое|ую|ые|ого|ом)|через \d+|раз в|до (?:первого|конца|окончания))(?!\p{L})|критическ\p{L}* оценк|нуж\p{L}* (?:рекомендации|отчет|выводы)/u.test(line) ||
+    // A request to reach a decision after examining alternatives is work,
+    // even if there is no write action and the final reply should be short.
+    if (/(?:^|[ ,])(?:выбери|обоснуй|посоветуй|порекомендуй|предложи|помоги выбрать|сформулируй|оцени риски)(?!\p{L})/u.test(line)) return 'persistent';
+    if (/(?:^|[\s,])(?:составь|посчитай|верни|напиши|опиши|приведи|дай|выдай|подтверди|подведи|перечисли|пересчитай|убедись|анализ|до завершения|report|verify|кажд(?:ый|ое|ую|ые|ого|ом)|через \d+|раз в|до (?:первого|конца|окончания))(?!\p{L})|критическ\p{L}* оценк|нуж\p{L}* (?:рекомендации|отчет|выводы)/u.test(line) ||
         /(?:нескольк\p{L}*|разн\p{L}*|дв[аеух]|тр[иех]|[2-9])\s+(?:[\p{L}-]+\s+){0,2}источник| (?:проверь|перезапусти|запусти|сообщи|покажи)(?!\p{L})/u.test(line)) return 'persistent';
   }
   return brief;
@@ -154,7 +165,7 @@ export const guidance={
 };
 
 const durableActions=new Set(['begin','checklist','launch','persistentPlan','localGoal','revise','recheck','integrate','finish','merge','push','hostExec','batch','next']);
-const singleActions=new Set(['localPause','localAck','localResume','localPreference','setMode','halt','rollback','journalLog','fileCreate','fileCopy','serviceStart','serviceStop','serviceRestart','prepare','localPlan']);
+const singleActions=new Set(['hostTests','localPause','localAck','localResume','localPreference','setMode','halt','rollback','journalLog','fileCreate','fileCopy','serviceStart','serviceStop','serviceRestart','prepare','localPlan']);
 export function advanceMode(mode,action) {
   if (mode==='persistent' || durableActions.has(action)) return 'persistent';
   if (mode==='action' || singleActions.has(action)) return 'action';
@@ -163,7 +174,7 @@ export function advanceMode(mode,action) {
 
 export const goalHelp = [
   'For multi-step work, development or hostExec, begin once with task (<=400 chars in the owner language, project, result and publication limits) and checklist criteria covering ALL requirements. TRUSTED needs fresh native approval per run. Stop on denial.',
-  'On interruption discoverAssignments, resume the same goal via begin with ref only. Honor amendments. For read-only work on 1-4 committed files under an active FULL_ACCESS local lease, include project, files and resumeAnalysis=true in begin. Refresh via checklist after changes. Skip a separate plan for this analysis.',
+  'On interruption discoverAssignments, resume the same goal via begin with ref only. Honor amendments. For reading 1-4 committed files under an active FULL_ACCESS local lease, include project, files and resumeAnalysis=true in begin, also when paired with isolated tests. List all criteria together, then pin the tests before starting work. Refresh via checklist after changes. Skip a separate plan for this analysis.',
   'Use checklist to add missing criteria or update item, outcome and evidence. Keep partial work pending. For each required test record a pending item with testRequired=true, project and tests:[file] before running it. resumeTest means the same isolated test can finish after interruption. Never assume a pass. Link testReceipt (successful hostTests or plain hostExec test operation) or testJob (linked checked job ref). An exact registered hostTests run can be linked automatically when marking done. Never invent a receipt. See discoverAssignments.testReceipts. After fixes in a new binding repeatTest can refer to a completed test command.',
   'Keep requested literal text separate from actions, using a checklist item such as В ответе укажи метку "..." with the exact requested words in double quotes. Never use a formatting item to represent work.',
   'ALWAYS compare the final review to the owner request. Submit the verified answer via end.content. For checklist and end omit ref or use the exact current assignment ID. Follow plan, continue, inspect or wait until resolved. Never ask whether to continue. Only when no work remains possible mark blocked with evidence "Пробовал: <попытка>; Нужен владелец: <вопрос>?".'
@@ -404,7 +415,7 @@ export function registerConsent(api,openJobs,identify,isFull,blocked,onEnd,onSto
         const [owner]=candidates;
         if (isFull(db,owner) && !blocked(db,owner) && missedGoal?.(ctx,owner))
           return {action:'revise',reason:'Уточни, осталось ли поручение без исполнения.',retry:{idempotencyKey:'atlas-start',maxAttempts:1,
-            instruction:'If this was an actionable assignment, begin it, record all requirements and do the work. For a question, refusal, missing permission or discussion just answer. Never infer consent from routing.'}};
+            instruction:'Check what was already done. Never replay a completed or uncertain action. Only if actionable work remains, begin, record all requirements and finish the remaining work. For a completed request, stop, question, refusal, missing permission or discussion just answer. Never infer consent from routing.'}};
       }
       if (matches.length!==1) return;
       const owner=matches[0], key=binding(owner,ctx);
@@ -676,9 +687,9 @@ export function ownsRun(value) {
   catch (error) { return !['ENOENT','ESRCH'].includes(error.code); }
 }
 
-export function beginProgress(db, owner, key, goal, id, persistent=false, initial) {
+export function beginProgress(db, owner, key, goal, id, persistent=false, initial, startedAt) {
   return atomic(db,()=>{
-    const assignment=attach(db,owner,key,goal,id);
+    const assignment=attach(db,owner,key,goal,id,startedAt);
     if (persistent) db.prepare(`INSERT INTO assignment_runs(assignment,binding,gateway,state) VALUES(?,?,?,'active')
       ON CONFLICT(assignment) DO UPDATE SET binding=excluded.binding,gateway=excluded.gateway,state='active',attempts=0,due=0,previous_receipt=coalesce(receipt,previous_receipt),receipt=NULL,anchor=NULL,answer=NULL,delay_reason=NULL,direct_ready=NULL,inspection=NULL,pending_tests=NULL
       WHERE binding<>excluded.binding`).run(assignment,key,gateway);
@@ -697,14 +708,14 @@ export function beginProgress(db, owner, key, goal, id, persistent=false, initia
   });
 }
 
-export function ensureProgress(db,owner,key,goal) {
+export function ensureProgress(db,owner,key,goal,startedAt) {
   return atomic(db,()=>{
     prepareProgress(db);
     const existing=db.prepare("SELECT id FROM assignment_progress WHERE owner=? AND binding=? AND state='open'").get(owner,key);
     if (existing) return existing.id;
     if (db.prepare('SELECT 1 FROM assignment_runs WHERE binding=?').get(key)) throw Error('Run ended');
     if (!goal) return;
-    return beginProgress(db,owner,key,goal,undefined,true);
+    return beginProgress(db,owner,key,goal,undefined,true,undefined,startedAt);
   });
 }
 
@@ -765,7 +776,7 @@ export function recoveryStatus(db,owner) {
   return rows;
 }
 
-function attach(db, owner, key, goal, id) {
+function attach(db, owner, key, goal, id, startedAt) {
   if (!key) throw Error();
   prepareProgress(db);
   const existing=db.prepare("SELECT id,goal FROM assignment_progress WHERE binding=? AND owner=? AND state='open'").get(key,owner);
@@ -786,7 +797,10 @@ function attach(db, owner, key, goal, id) {
     return result.id;
   }
   id=randomBytes(8).toString('hex');
-  db.prepare("INSERT INTO assignment_progress VALUES(?,?,?,?,'open',?)").run(id,owner,goal,key,Date.now());
+  // Include time spent planning before the first tool call. Reattaching never resets this clock.
+  const now=Date.now();
+  const created=Number.isSafeInteger(startedAt) && startedAt>0 && startedAt<=now ? startedAt : now;
+  db.prepare("INSERT INTO assignment_progress VALUES(?,?,?,?,'open',?)").run(id,owner,goal,key,created);
   return id;
 }
 
@@ -803,6 +817,16 @@ export const substantive = text => !!text?.trim() && !/^(проверено|го
 
 function missingTestProof() {
   return Object.assign(new TypeError('successful assignment test receipt required'),{code:'ATLAS_TEST_PROOF'});
+}
+
+// Pair an isolated test with the read-only work it was registered alongside.
+// Follow-up work or a changed snapshot must not inherit that pairing.
+export function pairedPlan(inspection,items,pin) {
+  if (!inspection) return;
+  let read;
+  try { read=JSON.parse(inspection); } catch { return; }
+  if (!['project','revision','scope','generation'].every(k=>pin[k]!=null && pin[k]===read?.[k])) return;
+  return digest(JSON.stringify([inspection,items.filter(i=>!replyLiteral(i.title)).map(i=>[i.item,i.title])]));
 }
 
 export function checklist(db, owner, key, args={}, inspection, goal, testCheckpoint) {
@@ -877,18 +901,20 @@ export function checklist(db, owner, key, args={}, inspection, goal, testCheckpo
       if (review && review.item!==args.item && (previous.outcome!==args.outcome || previous.evidence!==evidence || args.testReceipt!==undefined || args.testJob!==undefined))
         db.prepare("UPDATE assignment_checklist SET outcome='pending',evidence=NULL WHERE assignment=? AND item=?").run(id,review.item);
     }
+    const items=checklistItems(db,id);
     if (testCheckpoint) {
       // Only the controller can bind this test to a verified revision and lease.
       const saved=JSON.parse(testCheckpoint);
+      const read=inspection===undefined ? db.prepare('SELECT inspection FROM assignment_runs WHERE assignment=?').get(id)?.inspection : inspection;
+      saved.paired=pairedPlan(read,items,saved);
       if (args.outcome!=='pending' || !args.testRequired || !Number.isInteger(args.item) ||
           saved.project!==args.project || JSON.stringify(saved.files)!==JSON.stringify(args.tests) ||
           !db.prepare(`UPDATE assignment_runs SET pending_tests=json_set(coalesce(pending_tests,'{}'),?,json(?))
             WHERE assignment=? AND binding=? AND state='active' AND gateway=?`)
-            .run('$."'+args.item+'"',testCheckpoint,id,key,gateway).changes) throw Error('Inactive check');
+            .run('$."'+args.item+'"',JSON.stringify(saved),id,key,gateway).changes) throw Error('Inactive check');
     }
     if (inspection!==undefined && !db.prepare(`UPDATE assignment_runs SET inspection=? WHERE assignment=? AND binding=?
       AND state='active' AND gateway=?`).run(inspection,id,key,gateway).changes) throw Error('Inactive assignment');
-    const items=checklistItems(db,id);
     const next=items.some(item=>item.outcome==='pending')?'continue':items.some(item=>item.outcome==='blocked')?'blocked':items.length?'ready':'plan';
     return {items,next};
   });
@@ -937,14 +963,26 @@ export function jobFacts(db,owner,jobs) {
   return records;
 }
 
-// A resumed tool can run before the first checklist read after an upgrade.
-export function recordHostTest(db,owner,id,{project,tests,progressKey},result) {
+// Reserve the existing receipt at the last boundary before test execution.
+// A process loss or revocation leaves a known attempt with an unknown outcome.
+export function startHostTest(db,owner,id,{project,tests,progressKey},revision) {
   prepareProgress(db);
   const goal=db.prepare("SELECT id FROM assignment_progress WHERE owner=? AND binding=? AND state='open'").get(owner,progressKey);
   if (!goal) return;
-  db.prepare(`INSERT INTO assignment_test_receipts(id,assignment,kind,project,inputs,revision,passed,passed_count)
-    VALUES(?,?,'hostTests',?,?,?,?,?)`).run(id,goal.id,project,JSON.stringify(tests),result.revision,Number(result.passed),result.passedCount??null);
-  result.operation=id;
+  const inputs=JSON.stringify(tests);
+  if (!db.prepare(`INSERT INTO assignment_test_receipts(id,assignment,kind,project,inputs,revision)
+      SELECT ?,?,'hostTests',?,?,? WHERE NOT EXISTS (SELECT 1 FROM assignment_test_receipts
+        WHERE assignment=? AND kind='hostTests' AND project=? AND inputs=? AND passed IS NULL)`)
+      .run(id,goal.id,project,inputs,revision,goal.id,project,inputs).changes) throw Error('Unconfirmed test operation');
+  return result=>{
+    if (result.revision!==revision || typeof result.passed!=='boolean' ||
+        !db.prepare(`UPDATE assignment_test_receipts SET passed=?,passed_count=?
+          WHERE id=? AND assignment=? AND passed IS NULL AND revision=? AND
+          EXISTS(SELECT 1 FROM assignment_progress WHERE id=? AND owner=? AND binding=? AND state='open')`)
+          .run(Number(result.passed),result.passedCount??null,id,goal.id,revision,goal.id,owner,progressKey).changes)
+      throw Error('Test outcome cannot be confirmed');
+    result.operation=id;
+  };
 }
 
 function scopedRun(db,id,project,inputs) {
@@ -988,7 +1026,8 @@ export function discoverProgress(db, owner, id=null) {
       : [],
     commands:db.prepare(`SELECT id,exit_code AS exitCode FROM assignment_commands WHERE assignment=? ORDER BY rowid`).all(item.id),
     uncertain:db.prepare(`SELECT (SELECT count(*) FROM assignment_launches WHERE assignment=? AND ref IS NULL)
-      + (SELECT count(*) FROM assignment_commands WHERE assignment=? AND exit_code IS NULL) AS n`).get(item.id,item.id).n,
+      + (SELECT count(*) FROM assignment_commands WHERE assignment=? AND exit_code IS NULL)
+      + (SELECT count(*) FROM assignment_test_receipts WHERE assignment=? AND kind='hostTests' AND passed IS NULL) AS n`).get(item.id,item.id,item.id).n,
     next:'inspect',resume:'begin'
   }));
 }

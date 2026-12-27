@@ -90,14 +90,10 @@ function directChat(ctx,channel) {
     (ctx.accountId??'default')==='default' && (ctx.conversationId==null || numeric(ctx.conversationId)===numeric(ctx.senderId));
 }
 
-function progressReply(db,owner,session,now,recent=false) {
-  const current=sessionProgress(db,owner,session,now,recent);
-  return current && '📋 Ход поручения\n'+current;
-}
-
+const showProject=(name,channel)=>sensitive.test(name) || name.length>64 ? '[скрыто]' : channel==='telegram' ? '`'+name+'`' : name;
 function projectStatus({task,projects,focus},channel,state) {
   if (!projects) return;
-  const show=name=>sensitive.test(name) || name.length>64 ? '[скрыто]' : channel==='telegram' ? '`'+name+'`' : name;
+  const show=name=>showProject(name,channel);
   const line=(label,list)=>label+' · '+list.length+(list.length ? '  '+list.slice(0,12).map(show).join(', ')+(list.length>12?' …':'') : '');
   return [
     '🧭 Проекты для инициатив',
@@ -116,8 +112,9 @@ async function fastStatus(db,owner,channel,topic) {
   const heading='🧭 Atlas Control '+version+(controller.revision?' · '+controller.revision.slice(0,7):'');
   if (topic==='version') return heading;
   localSchema(db);
-  if (topic==='projects') return projectStatus(idleStatus(db,owner,ownerConfig(db,config,owner)),channel,localState(db,owner).state);
-  const i=idleStatus(db,owner);
+  const i=idleStatus(db,owner,ownerConfig(db,config,owner));
+  const s=localState(db,owner), enabled=s.state==='active';
+  if (topic==='projects') return projectStatus(i,channel,s.state);
   const recent=i.history[0];
   const quiet=['NO_CHANGE','SKIP'].includes(recent?.kind);
   const latest=i.history.find(h=>!['NO_CHANGE','SKIP'].includes(h.kind) && h.delivery!=='internal');
@@ -128,11 +125,17 @@ async function fastStatus(db,owner,channel,topic) {
     item.announced===-1 && 'Доставка результата не подтверждена. Повторно не отправляю.'
   ].filter(Boolean).join('\n');
   // Keep internal hypotheses out of owner reports, even while a check is running.
-  const attempt=quiet ? result(recent,'Последняя попытка')
-    : recent && recent!==latest ? 'По последней инициативе пока нет подтверждённого итога.' : '';
+  const stages={queued:'В очереди',starting:'Подготовка запуска',analysis:'Исследую проект',checking:'Проверяю изменение',
+    review:'Идёт независимое ревью',deferred:'Проверка отложена'};
+  const workNow=i.current && [
+    '🔎 Инициатива · '+showProject(i.current.project,channel),
+    enabled ? stages[i.current.stage] : 'Локальная работа приостановлена',
+    enabled && topic==='initiative' && i.current.retryAt>Date.now() && 'Следующая проверка не раньше '+date(i.current.retryAt)+' МСК'
+  ].filter(Boolean).join('\n');
+  const attempt=workNow || (quiet ? result(recent,'Последняя попытка')
+    : recent && recent!==latest ? 'По последней инициативе пока нет подтверждённого итога.' : '');
   if (topic==='initiative') return attempt || (latest ? result(latest,'Последний результат') : 'Локальных инициатив пока нет.');
   const {work,notice,plan}=await workPolicy(config);
-  const s=localState(db,owner), enabled=s.state==='active';
   const windows=forecast(i,s,work), routines=await routineStatus(config);
   return [
     heading,
@@ -164,6 +167,17 @@ export default {
   register(api) {
     // Routing hints are scoped to one admitted turn. A rebuild never resets an active goal.
     const turns=new Map();
+    const activity=key=>{
+      for (const turn of turns.values()) if (turn.key===key && turn.reads)
+        return {files:turn.reads.files.size,pages:turn.reads.pages.size};
+    };
+    function progressReply(db,owner,session,at) {
+      const running=[...turns.values()].find(t=>t.owner===owner && t.session===session);
+      const current=sessionProgress(db,owner,session,at,!running,activity);
+      if (current) return '📋 Ход поручения\n'+current;
+      if (running?.initial==='persistent' && !running.registered && running.goal)
+        return '📋 Ход поручения\nЗапрос получен · план ещё не составлен';
+    }
     // Some runtimes omit currentUserMessage. Keep at most one authenticated
     // direct message per owner briefly. Never use a rendered prompt as a goal.
     const incoming=new Map();
@@ -227,7 +241,7 @@ export default {
           }
         } finally {db.close();}
       }
-      const hint=turn.mode==='chat' || (turn.initial==='persistent' && turn.mode==='quick') ? turn.initial : turn.mode;
+      const hint=turn.mode==='chat' || turn.initial==='persistent' ? turn.initial : turn.mode;
       return {prependContext:guidance[hint]+(turn.amended?' Review the new owner constraints in discoverAssignments before continuing. Update affected criteria.':'')+' Codex Code Mode: atlas_task returns text. Parse JSON before field access. Stop on errors or missing fields. Guidance only. Follow the actual request. Escalate to Persistent for multi-step work in this turn. Never infer permission from a question.'};
     });
     api.on?.('after_tool_call',(event,ctx)=>{
@@ -279,13 +293,7 @@ export default {
         const allowed=()=>ownerKey(api.runtime.config.current(),ctx.channelId,ctx.senderId)===owner &&
           full===globalAccess(db,owner) && !restricted(db,owner) && !stopped(db);
         if (!allowed() || (!full && topic!=='progress')) return;
-        const progress=at=>{
-          const running=[...turns.values()].find(t=>t.owner===owner && t.session===ctx.sessionKey);
-          const current=progressReply(db,owner,ctx.sessionKey,at,!running);
-          if (current) return current;
-          if (running?.initial==='persistent' && !running.registered && running.goal && running.mode!=='action')
-            return '📋 Ход поручения\nЗапрос получен · план ещё не составлен';
-        };
+        const progress=at=>progressReply(db,owner,ctx.sessionKey,at);
         const text=!full ? channelStatus(db,owner,true)
           : topic==='progress' ? progress() : await fastStatus(db,owner,ctx.channelId,topic);
         if (!text || !allowed()) return;
@@ -338,7 +346,7 @@ export default {
     const consumeSwitch=registerConsent(api,openJobs,ownerKey,globalAccess,(db,owner)=>stopped(db)||restricted(db,owner),finishTurn,finishStopped,(ctx,owner)=>{
       const turn=turns.get(turnId(ctx));
       if (turn?.owner!==owner || turn.initial!=='persistent' || turn.registered || turn.askedToBegin ||
-          !turn.goal || turn.mode==='action') return false;
+          !turn.goal) return false;
       turn.askedToBegin=true;
       return true;
     });
@@ -374,7 +382,7 @@ export default {
         }});
         scheduler.schedule({id:'notify',delayMs:15000,everyMs:15000,async run() {
           await notify(() => api.runtime.config.current(), ownerKey, scheduler.signal,
-            undefined, undefined, () => allows(local(), 'notice'), {outbound:api.runtime.channel?.outbound});
+            undefined, undefined, () => allows(local(), 'notice'), {outbound:api.runtime.channel?.outbound,activity});
         }});
       },
     });
@@ -716,7 +724,7 @@ export default {
                 if (key && config.fullAccess && !assignmentKey &&
                     ['launch','persistentPlan','localGoal','hostExec'].includes(args.action)) {
                   const goal=turn?.goal ?? (['launch','persistentPlan','localGoal'].includes(args.action) ? args.task?.trim() : null);
-                  const attached=ensureProgress(db,owner,key,args.action!=='hostExec' && goal && goal.length<=8192 && !sensitive.test(goal) ? goal : null);
+                  const attached=ensureProgress(db,owner,key,args.action!=='hostExec' && goal && goal.length<=8192 && !sensitive.test(goal) ? goal : null,turn && timings(turn.since).started);
                   if (attached && turn) turn.registered=true;
                   if (!attached && args.action==='hostExec') {
                     const next={ran:false,next:'begin',instruction:'Для статуса Atlas вызови localStatus и ответь без поручения. Для работы вызови begin и выполни команду в этом же ходе.'};
@@ -772,7 +780,7 @@ export default {
                     if (!task || (requested && requested!==task) || sensitive.test(task) ||
                         (assignmentKey && current(db,key)?.goal!==task)) throw Error();
                     const initial=args.criteria===undefined?undefined:{criteria:args.criteria,inspection};
-                    const id=beginProgress(db,owner,key,(!args.ref && original)||task,args.ref,!assignmentKey,initial);
+                    const id=beginProgress(db,owner,key,(!args.ref && original)||task,args.ref,!assignmentKey,initial,turn && timings(turn.since).started);
                     if (args.ref && original && original!==task && amendGoal(db,owner,key,original)) turn.amended=true;
                     result={authorized:true,mode:assignmentKey?'TRUSTED':'FULL_ACCESS',scope:assignmentKey?'current_run':'owner',assignment:id,
                       next:initial?'continue':'checklist',...(args.ref?{goal:referencedGoal(db,owner,id)}:{})};
@@ -942,7 +950,18 @@ export default {
             }
             else throw Error();
             ctx.assertInvocationCurrent();
-            if (turn) { turn.refused=undefined; turn.mode=advanceMode(turn.mode,args.action); }
+            if (turn) {
+              turn.refused=undefined;
+              turn.mode=advanceMode(turn.mode,args.action);
+              if (args.action==='source' && result?.revision && result.file) {
+                // No file names or contents are stored in progress. Re-reading
+                // the same range does not advance even the transient counters.
+                const reads=turn.reads??={files:new Set(),pages:new Set()};
+                const file=createHash('sha256').update(JSON.stringify([result.project,result.file])).digest('hex');
+                reads.files.add(file);
+                reads.pages.add(file+':'+result.revision+':'+(result.offset??0));
+              }
+            }
             return { content: [{ type: 'text', text: JSON.stringify(result) }], details: {} };
           } catch (error) {
             if (turn && digest && !signal?.aborted) {

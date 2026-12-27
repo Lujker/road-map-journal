@@ -811,7 +811,7 @@ test('identical answers need a run ID when the Telegram session alone is ambiguo
   assert.equal(db.prepare('SELECT count(receipt) n FROM assignment_runs').get().n,1);
 });
 
-function interruptedTest(t,{fail=false,goal='Проверить тест и сообщить результат.'}={}) {
+function interruptedTest(t,{fail=false,compare=false,goal='Проверить тест и сообщить результат.'}={}) {
   const f=fixture(t), {action,config,db,git}=f;
   action('localResume');
   const tests=['one.test.mjs'];
@@ -822,19 +822,22 @@ function interruptedTest(t,{fail=false,goal='Проверить тест и со
   const initial=`
     import {openJobs} from './jobs.mjs';
     import {beginProgress,checklist} from './assignment.mjs';
-    import {checkpointTest} from './local-run.mjs';
+    import {checkpointTest,inspectionCheckpoint} from './local-run.mjs';
     import {grantPilot} from './host-access.mjs';
-    const {config,key,tests,goal}=JSON.parse(process.argv[1]);
+    const {config,key,tests,goal,compare}=JSON.parse(process.argv[1]);
     config.reviewedProjects=new Set(['demo']);
     const db=openJobs(config.workspace+'/state');
     grantPilot(db,'owner',2,{project:'demo',settings:config.projects.demo});
     const pin=checkpointTest(db,config,'owner',{project:'demo',tests});
-    beginProgress(db,'owner',key,goal,undefined,true,{criteria:['Проверить one.test.mjs'],inspection:pin});
+    const criteria=['Проверить one.test.mjs'];
+    if (compare) criteria.push('Содержимое документа');
+    const inspection=compare ? await inspectionCheckpoint(db,config,'owner',{project:'demo',files:['one.md']}) : pin;
+    beginProgress(db,'owner',key,goal,undefined,true,{criteria,inspection});
     checklist(db,'owner',key,{item:1,outcome:'pending',testRequired:true,project:'demo',tests},
       undefined,undefined,pin);
     db.close();
   `;
-  execFileSync(process.execPath,['--input-type=module','-e',initial,JSON.stringify({config,key,tests,goal})],{cwd:new URL('.',import.meta.url)});
+  execFileSync(process.execPath,['--input-type=module','-e',initial,JSON.stringify({config,key,tests,goal,compare})],{cwd:new URL('.',import.meta.url)});
   const receipts=()=>db.prepare('SELECT * FROM assignment_test_receipts').all();
   const wake=(extra={},deliver=null,guard=()=>true)=>resumeGoals(db,'owner',guard,deliver,new AbortController().signal,
     {config,allowPlan:true,budget:async()=>({ready:true}),ask:assert.fail,...extra});
@@ -958,7 +961,9 @@ test('a clock correction during an isolated check preserves its one result but c
     assert.ok(correcting);
     await wake();
     time.mock.restore();
-    assert.deepEqual(receipts().map(r=>r.passed),change==='same'?[0]:[],change);
+    // After dispatch the attempt remains visible. A changed grant can never settle it.
+    assert.deepEqual(receipts().map(r=>r.passed),change==='same'?[0]:[null],change);
+    assert.equal(discoverProgress(db,'owner')[0].uncertain,change==='same'?0:1);
     assert.equal(db.prepare("SELECT count(*) n FROM host_audit WHERE action='hostTests' AND outcome='started'").get().n,1);
   }
 });
@@ -978,6 +983,90 @@ test('a changed grant or an excessive clock step cannot start a saved check',pin
   assert.equal(receipts().length,0);
   assert.equal(db.prepare("SELECT count(*) n FROM host_audit WHERE action='hostTests' AND outcome='started'").get().n,0);
 });
+test('an interrupted foreground test is recorded before dispatch and recovery never replays it',pinnedTest,async t=>{
+  const {wake,config,key,db,receipts}=interruptedTest(t);
+  const {pilotAction}=await import('./host-access.mjs');
+  const abort=new AbortController();
+  // A revoked handoff between execution and result storage has no trustworthy outcome.
+  const request={project:'demo',settings:config.projects.demo,tests:['one.test.mjs'],progressKey:key};
+  const run=signal=>pilotAction(db,'owner','hostTests',()=>{
+    if (signal && receipts().length) abort.abort();
+  },signal,request);
+  await assert.rejects(run(abort.signal),/incomplete/);
+  assert.equal(receipts().length,1);
+  assert.equal(receipts()[0].passed,null);
+  assert.match(receipts()[0].revision,/^[a-f0-9]{40}$/);
+  const [progress]=discoverProgress(db,'owner');
+  assert.equal(progress.testReceipts[0].state,'unverified');
+  assert.equal(progress.uncertain,1);
+  await assert.rejects(run(),/incomplete/);
+  await Promise.all([wake(),wake()]);
+  assert.equal(receipts().length,1);
+  const sent=[];
+  const deliver=async text=>{sent.push(text);return 'telegram:18';};
+  await wake({},deliver);
+  await wake({},deliver);
+  assert.equal(sent.length,1);
+  assert.match(sent[0],/неизвестен исход теста/);
+  assert.doesNotMatch(sent[0],/one\.test|\/tmp\//);
+  assert.equal(recoveryStatus(db,'owner')[0].resultStatus,'unverified');
+});
+
+test('a pinned test and a file comparison survive the same interruption and produce one proven answer',pinnedTest,async t=>{
+  const goal='Сравни материалы и запусти one.test.mjs. В ответе укажи метку «Март-208».';
+  const {wake,db,tick,receipts,git,starts}=interruptedTest(t,{goal,compare:true});
+  const id=discoverProgress(db,'owner')[0].id, sent=[];
+  const deliver=async text=>{sent.push(text);return 'telegram:17';};
+  await wake({allowPlan:false});
+  assert.equal(receipts().length,0);
+  await Promise.all([wake(),wake()]);
+  assert.deepEqual(receipts().map(r=>r.passed),[1]);
+  assert.equal(receipts()[0].revision,git('rev-parse','HEAD'));
+  assert.equal(discoverProgress(db,'owner')[0].items[0].testReceipt,receipts()[0].id);
+  await Promise.all([wake(),wake()]);
+  assert.equal(db.prepare('SELECT count(*) n FROM local_work').get().n,1);
+  const opts={allowPlan:true,allowWork:false,probe:undefined};
+  await tick(opts,null);
+  const row=db.prepare('SELECT * FROM jobs').get();
+  assert.ok(row,JSON.stringify(db.prepare('SELECT phase, reason FROM local_work').all()));
+  assert.equal(row.edit,null);
+  assert.equal(row.revision,receipts()[0].revision);
+  assert.match(row.task,/Содержимое документа/);
+  assert.equal(starts.length,1);
+  db.prepare("UPDATE jobs SET state='completed',result=? WHERE id=?").run('В документе одна строка со словом one.',row.id);
+  await tick(opts,null);
+  const ask=async (_,prompt)=>{
+    const facts=JSON.parse(prompt.split('\n').at(-1));
+    assert.equal(facts.testReceipts[0].state,'completed');
+    assert.equal(facts.steps[0].state,'inspected');
+    return {state:'completed',text:JSON.stringify({approve:true,reason:'Март-208. В документе одна строка со словом one. Пройден один тест.',
+      proof:[[2,'step:1','одна строка со словом one']]})};
+  };
+  await Promise.all([wake({ask},deliver),wake({ask},deliver)]);
+  await wake({},deliver);
+  assert.equal(sent.length,1);
+  assert.ok(sent[0].includes(id));
+  assert.equal(receipts().length,1);
+  assert.equal(recoveryStatus(db,'owner')[0].deliveryStatus,'confirmed');
+  assert.equal(recoveryStatus(db,'owner')[0].resultStatus,'verified');
+  assert.equal(discoverProgress(db,'owner').length,0);
+  assert.equal(git('status','--porcelain','--untracked-files=no'),'');
+});
+
+test('mixed recovery needs the same read snapshot and the originally scoped checklist',pinnedTest,async t=>{
+  for (const change of ['new work','new pin','foreign project','different revision','changed lease','changed scope','clear','blocked']) {
+    const {wake,db,key,receipts}=interruptedTest(t,{compare:true});
+    if (change==='new work') checklist(db,'owner',key,{criteria:['Исправить исходный файл']});
+    if (change==='blocked') checklist(db,'owner',key,{item:2,outcome:'blocked',evidence:'Нужно уточнение'});
+    const field={'new pin':'files','foreign project':'project','different revision':'revision','changed lease':'generation','changed scope':'scope'}[change];
+    if (field) db.prepare('UPDATE assignment_runs SET inspection=json_set(inspection,?,?)').run('$.'+field,'different');
+    if (change==='clear') db.exec('UPDATE assignment_runs SET inspection=NULL');
+    await wake();
+    assert.equal(receipts().length,0,change);
+    assert.equal(db.prepare("SELECT count(*) n FROM host_audit WHERE action='hostTests' AND outcome='started'").get().n,0,change);
+  }
+});
+
 test('failed automatic test is evidence of failure and is never rerun',pinnedTest,async t=>{
   const {wake,db,receipts}=interruptedTest(t,{fail:true});
   await wake();await wake();

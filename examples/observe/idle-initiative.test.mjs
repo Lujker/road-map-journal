@@ -934,17 +934,17 @@ test('short notifications end at a complete finding before a clipped sentence in
 
 const isolated={skip:process.platform!=='linux' || !existsSync('/usr/bin/bwrap')};
 // Real scheduler, checks, isolated Git worktree, ledger and worker. Only model and channel are doubles.
-async function exerciseIdea(t,{after,changeSource=false,approve=true,channel='telegram',python=false,noop=false,missing=false,fix}={}) {
+async function exerciseIdea(t,{after,changeSource=false,approve=true,channel='telegram',python=false,noop=false,missing=false,fix,proof=['n >= 2','n > 2'],empty=false}={}) {
   const {work}=await import('./worker.mjs');
   const f=fixture(t), root=f.config.workspace;
   const git=(...args)=>execFileSync('git',args,{cwd:root,encoding:'utf8'}).trim();
   const testFile=python?'src/test_api.py':'src/api.test.mjs',source=python?'src/api.py':'src/api.mjs';
   const original=fix ? "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport {value} from './api.mjs';\n"+
     (fix==='existing'?"test('old',()=>assert.equal(value(-1),0));\n":"test('old',()=>assert.equal(value(1),1));\n")
-    :missing?'import unavailable_private_module\n':python?"import unittest\nclass Test(unittest.TestCase):\n    def test_a(self): self.assertEqual(1,1)\n":
-    "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('first',()=>assert.ok(true));\n";
+    :missing?'import unavailable_private_module\n':python?"import unittest\nfrom api import accepts\nclass Test(unittest.TestCase):\n    def test_a(self): self.assertTrue(accepts(3))\n":
+    "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport {accepts} from './api.mjs';\ntest('first',()=>assert.ok(accepts(3)));\n";
   if (python) { git('rm','-q','src/api.mjs','src/api.test.mjs'); mkdirSync(join(root,'src'),{recursive:true}); }
-  writeFileSync(join(root,source),fix?'export const value=x=>x;':python?'# fixture':'// fixture');
+  writeFileSync(join(root,source),fix?'export const value=x=>x;':python?'def accepts(n): return n >= 2\n':'// fixture\nexport const accepts=n=>n >= 2;\n');
   writeFileSync(join(root,testFile),original);
   git('add','src');git('-c','user.name=Test','-c','user.email=test@example.org','commit','-qm','tests');
   const revision=git('rev-parse','HEAD'), seen=[], messages=[], pending=[], developers=[];
@@ -966,7 +966,9 @@ async function exerciseIdea(t,{after,changeSource=false,approve=true,channel='te
           assert.match(prompt,/extra-boundary/);
         }
         seen.push(agent);
-        return {state:'completed',text:JSON.stringify({approve,reason:'Проверил граничный случай.'})};
+        const coverage=!fix && !changeSource && approve;
+        if (coverage) assert.match(prompt,/proof.*comparison/);
+        return {state:'completed',text:JSON.stringify({approve,reason:'Проверил граничный случай.',...(coverage && proof!==null?{proof}:{})})};
       }
       developers.push(agent);
       if (fix) {
@@ -980,7 +982,8 @@ async function exerciseIdea(t,{after,changeSource=false,approve=true,channel='te
         if (noop===true || (noop==='once' && !prompt.includes('previous proposal was empty'))) return proposal([]);
         return proposal([{file:source,before:'x=>x',after:fix==='wrong'?'x=>Number(x)':'x=>Math.max(0,x)'}]);
       }
-      const extra=python?'    def test_b(self): self.assertEqual(2,2)\n':"test('second',()=>assert.equal(2,2));\n";
+      const extra=python?'    def test_b(self): self.assertTrue(accepts(2))\n':
+        empty?"test('second',()=>assert.equal(2,2));\n":"test('second',()=>assert.ok(accepts(2)));\n";
       const edits=after===null?[]:[{file:testFile,before:original,after:after??original+extra}];
       if (changeSource) edits.push({file:source,before:'// fixture',after:'// updated'});
       return {state:'completed',text:JSON.stringify({summary:'Добавлена проверка границы.',edits:noop?[]:edits})};
@@ -1002,8 +1005,30 @@ test('idea becomes an independently reviewed local change with one receipt and n
   assert.equal(last.state,'review',last.result);
   assert.deepEqual(seen,[JSON.parse(last.edit).reviewer]);
   assert.equal(messages.length,1);
-  assert.match(messages[0],/Добавлен тест.*\nДобавлена проверка границы\.\nТесты 1 → 2\nРевью пройдено/);
-  assert.ok(messages[0].includes('/atlas status '+last.ref) && messages[0].length<=180);
+  assert.match(messages[0],/Добавлен тест.*\nДобавлена проверка границы\.\nТесты 1 → 2\nНовый тест выявил контрольную ошибку\.\nРевью пройдено/);
+  assert.ok(messages[0].includes('/atlas status '+last.ref) && messages[0].length<=230);
+  assert.equal(JSON.parse(last.edit).addedTests.detected,true);
+  assert.doesNotMatch(last.edit,/n > 2/);
+});
+for (const [label,opts] of [
+  ['tautology',{empty:true}],
+  ['already caught by original suite',{proof:['n >= 2','n < 2']}],
+  ['no control',{proof:null}],
+  ['invalid control',{proof:['n >= 2','n >= 2 || run()']}],
+  ['unrelated boundary',{proof:['n >= 2','n >= 1']}],
+]) test('an approved test needs additional fault detection · '+label,isolated,async t=>{
+  const {last,messages,f,git,revision,developers,seen}=await exerciseIdea(t,opts);
+  assert.equal(last.state,'completed',last.result);
+  assert.equal(developers.length,1);
+  assert.equal(seen.length,1);
+  assert.equal(messages.length,0);
+  assert.equal(git('rev-parse','HEAD'),revision);
+  assert.equal(git('for-each-ref','refs/atlas/initiatives/'),'');
+  const [outcome]=idleStatus(f.db,'owner').history;
+  assert.equal(outcome.kind,'NO_CHANGE');
+  assert.equal(outcome.delivery,'internal');
+  assert.match(outcome.text,/пользу нового теста/i);
+  assert.equal(JSON.parse(last.edit).localCommit,undefined);
 });
 test('a saved local test keeps the checked tree and only the owner can release it',isolated,async t=>{
   const {last,git,f,revision,testFile,messages}=await exerciseIdea(t);
@@ -1048,7 +1073,7 @@ for (const moved of [false,true]) test('discard forgets only its own unmodified 
 test('Python unittest detects an added case and VK shows a plain-text receipt',isolated,async t=>{
   const {last,messages}=await exerciseIdea(t,{python:true,channel:'vk'});
   assert.equal(last.state,'review',last.result);
-  assert.equal(messages.length,1);assert.match(messages[0],/Добавлен тест[\s\S]+Тесты 1 → 2/);assert.doesNotMatch(messages[0],/[\x60*]/);
+  assert.equal(messages.length,1);assert.match(messages[0],/Новый тест выявил контрольную ошибку/);assert.match(messages[0],/Добавлен тест[\s\S]+Тесты 1 → 2/);assert.doesNotMatch(messages[0],/[\x60*]/);
 });
 for (const channel of ['telegram','vk']) test('the baseline stops a missing dependency before development and sends one private reason · '+channel,isolated,async t=>{
   const {last,seen,messages,git,revision,developers}=await exerciseIdea(t,{python:true,channel,missing:true});
@@ -1135,7 +1160,7 @@ test('a source improvement can only use unchanged tests',isolated,async t=>{
 for (const [label,opts] of [
   ['simultaneous production and test change',{changeSource:true}],
   ['test removal',{after:"import test from 'node:test';\ntest('only',()=>{});\n"}],
-  ['skipped new test',{after:"import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('first',()=>assert.ok(true));\ntest.skip('ignored',()=>{});\n"}],
+  ['skipped new test',{after:"import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport {accepts} from './api.mjs';\ntest('first',()=>assert.ok(accepts(3)));\ntest.skip('ignored',()=>{});\n"}],
   ['rejected review',{approve:false}]
 ]) test('no successful report on '+label,isolated,async t=>{
   const {last,seen,messages}=await exerciseIdea(t,opts);
@@ -1410,4 +1435,30 @@ test('analysis gives priority to evidence available in the isolated test runner'
   assert.match(task,/недоверенн/);
   assert.ok(task.length<=1000);
   assert.equal(f.rows().length,1);
+});
+
+test('live initiative status follows the same owner, access and queue without showing the proposal',async t=>{
+  const f=fixture(t), {config,db}=f, row=await analysisReady(f);
+  const current=()=>f.control({action:'localStatus'}).initiative.current;
+  assert.deepEqual(current(),{project:'atlas',stage:'queued'});
+  db.exec("UPDATE local_work SET phase='claim'");
+  assert.equal(current().stage,'starting');
+  complete(f,row);
+  db.exec("UPDATE jobs SET state='running'");
+  assert.deepEqual(current(),{project:'atlas',stage:'analysis'});
+  db.exec("UPDATE local_work SET args=json_set(args,'$.mode','develop')");
+  db.exec("INSERT INTO calls(owner,job,role) VALUES('someone','analysis-job','review')");
+  assert.equal(current().stage,'checking');
+  db.exec("INSERT INTO calls(owner,job,role) VALUES('owner','analysis-job','review')");
+  assert.deepEqual(current(),{project:'atlas',stage:'review'});
+  assert.equal(idleStatus(db,'someone',config).current,undefined);
+  assert.equal(idleStatus(db,'owner',{...config,fullAccess:false}).current,undefined);
+  assert.equal(idleStatus(db,'owner',{...config,workspace:'/other'}).current,undefined);
+  config.reviewedProjects.clear();
+  assert.equal(current(),undefined);
+  config.reviewedProjects.add('atlas');
+  f.control({action:'localPreference',task:'ideas'});
+  assert.equal(current(),undefined);
+  assert.equal(db.prepare("SELECT count(*) n FROM idle_attempts").get().n,1);
+  assert.equal(db.prepare("SELECT count(*) n FROM idle_history").get().n,0);
 });

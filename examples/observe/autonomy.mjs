@@ -3,7 +3,7 @@ import { unit } from './units.mjs';
 import { checkpointTest, localTick, resumeInspection } from './local-run.mjs';
 import { send, deliveryId } from './notify.mjs';
 import { initiativeCard, workPolicy } from './rmj.mjs';
-import { goalSchema, reportLimit, replyLiteral, requiredReplyText, missingReplyText, ownsRun, claimUnsent, linkedSteps, stepStatus, completionAssurance, successfulTestJob, jobFacts, revokeAll, gateway, discoverProgress, checklist, finishGoal, ownerQuestion, substantive, pendingDelivery } from './assignment.mjs';
+import { goalSchema, reportLimit, pairedPlan, replyLiteral, requiredReplyText, missingReplyText, ownsRun, claimUnsent, linkedSteps, stepStatus, completionAssurance, successfulTestJob, jobFacts, revokeAll, gateway, discoverProgress, checklist, finishGoal, ownerQuestion, substantive, pendingDelivery } from './assignment.mjs';
 import { sourceProject } from './projects.mjs';
 import { active, globalAccess, grantClockWait, pilotAction, restricted, useTrusted } from './host-access.mjs';
 import { eligibleIds, queueControl } from './queue-control.mjs';
@@ -294,15 +294,16 @@ async function sendClaim(db,guard,deliver,signal,{id,key,text}) {
 // Finish one pending, explicitly scoped test when the original turn disappears.
 // No shell, user-supplied command, changed branch, new lease or repeat of an
 // uncertain operation is allowed. The normal host path writes the test receipt.
-async function resumeTest(db,owner,row,items,config,guard,signal,allowPlan) {
+async function resumeTest(db,owner,row,items,facts,config,guard,signal,allowPlan) {
   const {assignment:id,binding:key}=row;
   const checks=JSON.parse(row.pending_tests);
-  const item=items.find(i=>checks?.[i.item] && !i.testJob && !i.testReceipt && !db.prepare(`SELECT 1
+  const item=items.find(i=>i.testRequired && checks?.[i.item] && !i.testJob && !i.testReceipt && !db.prepare(`SELECT 1
     FROM assignment_test_receipts t,json_each(t.inputs) f WHERE t.assignment=? AND t.project=? AND f.value=?`)
     .get(id,i.project,i.tests?.[0]));
   if (!item) return false;
+  const {project,tests}=item, {paired,...saved}=checks[item.item];
+  if (items.some(i=>!i.testRequired) && (!paired || pairedPlan(row.inspection,facts.items,saved)!==paired)) return false;
   if (!allowPlan || !config || active(db)) return true;
-  const {project,tests}=item, saved=checks[item.item];
   if (!Array.isArray(tests) || tests.length!==1 || !validTest(tests[0]) || saved.project!==project ||
       JSON.stringify(tests)!==JSON.stringify(saved.files) || guard(project)===false) throw Error();
   const lease=()=>db.prepare('SELECT * FROM local_leases WHERE owner=?').get(owner);
@@ -315,8 +316,8 @@ async function resumeTest(db,owner,row,items,config,guard,signal,allowPlan) {
   const claimed=db.prepare(`UPDATE assignment_runs SET pending_tests=?,state='checking',gateway=?,due=?,delay_reason=NULL
     WHERE assignment=? AND binding=? AND state=? AND gateway=? AND due=? AND attempts=? AND pending_tests=?
     AND EXISTS(SELECT 1 FROM assignment_progress WHERE id=? AND owner=? AND binding=? AND state='open')
-    AND NOT EXISTS(SELECT 1 FROM atlas_stop)`)
-    .run(remaining,gateway,due,id,key,row.state,row.gateway,row.due,row.attempts,row.pending_tests,id,owner,key);
+    AND inspection IS ? AND NOT EXISTS(SELECT 1 FROM atlas_stop)`)
+    .run(remaining,gateway,due,id,key,row.state,row.gateway,row.due,row.attempts,row.pending_tests,id,owner,key,row.inspection);
   if (!claimed.changes) return true;
   const current=`assignment=? AND binding=? AND state='checking' AND gateway=? AND due=? AND pending_tests=?`;
   const match=[id,key,gateway,due,remaining];
@@ -402,15 +403,17 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subs
     const checkGit=facts?.jobs.find(j=>j.state==='verify');
     let problem=checkGit ? 'необходимо сверить Git для '+checkGit.ref+'. Запись не повторялась'
       : unknown ? 'неизвестен исход команды '+unknown.id+'. Повторный запуск исключён'
+      : facts?.uncertain && db.prepare("SELECT 1 FROM assignment_test_receipts WHERE assignment=? AND kind='hostTests' AND passed IS NULL").get(id)
+        ? 'неизвестен исход теста. Повторный запуск исключён'
       : !facts ? 'повреждена запись плана' : input.length>40000 ? 'объём записей превышает 40 000 символов'
       : sensitive.test(input) ? 'в записях возможны секретные данные' : null;
     const pendingItems=facts?.items.filter(i=>i.outcome==='pending' && i.item!==facts.review);
     const remainingWork=pendingItems?.filter(i=>!requestedLiteral(i));
-    if (!problem && row.pending_tests && remainingWork?.length && remainingWork.every(i=>i.testRequired) &&
+    if (!problem && row.pending_tests && remainingWork?.some(i=>i.testRequired) &&
         !facts.uncertain && !facts.items.some(i=>i.outcome==='blocked') &&
         facts.commands.every(c=>c.exitCode===0) && !facts.jobs.length && !facts.steps.length) {
       try {
-        if (await resumeTest(db,owner,row,remainingWork,config,guard,signal,allowPlan)) continue;
+        if (await resumeTest(db,owner,row,remainingWork,facts,config,guard,signal,allowPlan)) continue;
       } catch {
         problem='сохранённый тест не удалось подтвердить с прежними правами и версией. Повтор исключён';
       }

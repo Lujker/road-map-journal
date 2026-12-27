@@ -74,9 +74,31 @@ export const refusalReasons=Object.freeze({
 // The worker is the only source of verification facts in presentation.
 const reviewFields=Object.entries({
   localCommit:'localCommit',passedCount:'passedCount',reproduced:'reproduced',
-  testsBefore:'addedTests.before',testsAfter:'addedTests.after'
+  testsBefore:'addedTests.before',testsAfter:'addedTests.after',detected:'addedTests.detected'
 }).map(([name,path])=>
   `CASE WHEN j.state='review' AND json_valid(j.edit) THEN json_extract(j.edit,'$.${path}') END AS ${name}`).join(', ');
+export const localScope=(config,project)=>JSON.stringify([config.workspace,config.projects[project]]);
+
+// A status request may race the first analysis or a review. Report the
+// observable stage, never the hypothesis, task, paths or raw model output.
+function currentInitiative(db,owner,config,status) {
+  const rows=db.prepare(`SELECT w.scope,w.phase,w.tries,w.next,j.state,j.project AS bound,
+      json_extract(w.args,'$.project') AS project,json_extract(w.args,'$.mode') AS mode,
+      (SELECT role FROM calls WHERE owner=w.owner AND job=j.id AND duration IS NULL ORDER BY id DESC LIMIT 1) AS role
+    FROM local_work w LEFT JOIN jobs j ON w.job=j.id AND j.owner=w.owner
+    WHERE w.owner=? AND w.delivery='idle' AND w.phase IN ('ready','claim','bound') AND json_valid(w.args)
+    ORDER BY CASE w.phase WHEN 'bound' THEN 0 WHEN 'claim' THEN 1 ELSE 2 END,w.next,w.rowid LIMIT 8`).all(owner);
+  for (const {project,mode,scope,phase,tries,next,state,bound,role} of rows) {
+    if (!status.projects.sources.includes(project) || scope!==localScope(config,project) ||
+        (mode!=='analysis' && (mode!=='develop' || status.task==='ideas'))) continue;
+    if (phase==='ready') return {project,stage:tries?'deferred':'queued',...(tries?{retryAt:next}:{})};
+    if (phase==='claim') return {project,stage:'starting'};
+    if (bound!==project) continue;
+    if (state==='running') return {project,stage:mode==='analysis'?'analysis':role==='review'?'review':'checking'};
+    if (['queued','starting'].includes(state)) return {project,stage:state};
+  }
+}
+
 export function idleStatus(db, owner, config) {
   idleSchema(db);
   const retry=db.prepare(`SELECT next AS retryAt,tries AS retries,reason FROM local_work
@@ -95,7 +117,11 @@ export function idleStatus(db, owner, config) {
   for (const item of history) if (item.kind==='NO_CHANGE' && item.text==='Изменений не потребовалось.')
     item.text=unchangedText();
   const status={...settings(db,owner),...idleWindow(db,owner,Date.now()),retry,history};
-  if (config?.fullAccess && config.directLaunch) status.projects=initiativeProjects(config,status);
+  if (config?.fullAccess && config.directLaunch) {
+    status.projects=initiativeProjects(config,status);
+    const current=currentInitiative(db,owner,config,status);
+    if (current) status.current=current;
+  }
   return status;
 }
 export function idleAllowed(db, owner, args) {
@@ -141,15 +167,28 @@ function finding(db,owner,project,key,text,scope) {
 
 // Resolve colocated tests or an unambiguous source in the caller's permitted scope.
 export function* sourcePairs(paths, fallbackSources) {
-  const available=new Set(paths), unique=new Map();
+  const available=new Set(paths), scoped=new Set(), unique=new Map();
   for (const path of new Set(fallbackSources)) if (available.has(path) && !validTest(path)) {
+    scoped.add(path);
     const name=path.split('/').pop();
     unique.set(name,unique.has(name)?null:path);
   }
   for (const test of paths) {
     if (!validTest(test)) continue;
     let source=test.replace(/\.test\.(mjs|js|cjs)$/,'.$1').replace(/(^|\/)test_([^/]+)\.py$/,'$1$2.py').replace(/_test\.py$/,'.py');
-    if (!available.has(source) && /^(?:test|tests)\/[^/]+$/.test(test)) source=unique.get(source.split('/').pop());
+    if (!available.has(source)) {
+      const mirror=/^((?:.*\/)?)(?:tests?|__tests__)\/(.+)$/.exec(source);
+      if (!mirror) continue;
+      const [,root,relative]=mirror;
+      // A nested suite must never fall back into a different package with
+      // a similar name. Keep the old flat lookup for a root test directory.
+      if (!root && !relative.includes('/')) source=unique.get(relative);
+      else {
+        const matches=['','src/','lib/'].map(dir=>root+dir+relative).filter(path=>scoped.has(path));
+        if (matches.length!==1) continue;
+        [source]=matches;
+      }
+    }
     if (available.has(source) && source!==test && !validTest(source)) yield [source,test];
   }
 }
@@ -382,7 +421,7 @@ function saveTest(db,config,owner,row,args,edit,check,scope) {
       project.trustedMerge!==true || project.trustedBranch!==edit.branch || project.root!==edit.root ||
       scope(config,args.project)!==row.scope || args.tests.length!==1 || !validTest(args.tests[0]) ||
       args.files?.length!==2 || args.files[1]!==args.tests[0] || edit.create?.length || edit.page || edit.screens ||
-      edit.addedTests.before<1 || !idleAllowed(db,owner,args)) return;
+      edit.addedTests.detected!==true || edit.addedTests.after!==edit.addedTests.before+1 || edit.addedTests.before<1 || !idleAllowed(db,owner,args)) return;
   const eligible=db.prepare(`SELECT 1 FROM jobs j JOIN direct_jobs d USING(id)
     JOIN local_leases l ON l.owner=j.owner WHERE j.id=? AND j.owner=? AND j.project=? AND j.state='review'
     AND j.edit=? AND j.nonce IS NULL AND d.local_only=1 AND d.merge_allowed=0
@@ -451,7 +490,7 @@ export function collectIdle(db, config, owner, check, scope) {
       if (permit) {
         const idea=match[1]==='IDEA';
         const goal=idea
-          ? 'Проверь пользу независимо. Улучши только исходник ИЛИ добавь один новый тест отдельным блоком строк в тестовый файл, сохранив прежние строки. Не меняй оба файла. Не меняй внешнее поведение.'
+          ? 'Улучши один исходник ИЛИ добавь один тест блоком новых строк без изменения старых. Тест должен ловить граничную ошибку, которую пропускают прежние. Сохрани внешнее поведение.'
           : 'Проверь независимо и исправь только указанный дефект в исходнике.';
         const spec={project:args.project,...(args.card?{card:args.card,cardTitle:args.cardTitle}:{}),mode:'develop',agent:'auto',
           files:idea?args.files:[args.files[0]],tests:[args.files[1]],snapshot:args.snapshot,
@@ -537,7 +576,8 @@ function localSafe(value,max=300) {
 function reviewFacts(item) {
   const {testsBefore:before,testsAfter:after,passedCount:passed}=item;
   if (Number.isSafeInteger(before) && before>0 && Number.isSafeInteger(after) && after>before)
-    return {title:after-before===1?'Добавлен тест':'Добавлены тесты',tests:'Тесты '+before+' → '+after};
+    return {title:after-before===1?'Добавлен тест':'Добавлены тесты',tests:'Тесты '+before+' → '+after,
+      detected:after===before+1 && (item.detected===1 || item.detected===true) ? 'Новый тест выявил контрольную ошибку.' : ''};
   const reproduced=item.reproduced===1 || item.reproduced===true;
   const tests=Number.isSafeInteger(passed) && passed>0 ? 'Пройдено тестов · '+passed : '';
   return {title:reproduced?'Исправление проверено':tests?'Правка проверена':'Проверено локально',tests,reproduced};
@@ -573,9 +613,9 @@ export function formatLocal(items,{title,telegram=true,summary=true}={}) {
         focus.jobState && focus.jobState!=='review'?'Состояние изменилось':'';
       if (decided) return [(focus.jobState==='merged'?'✅ ':'📋 ')+bold(name(focus)+' · '+decided),next].filter(Boolean).join('\n');
       const header='✅ '+bold(name(focus)+' · '+label(focus));
-      const {tests,reproduced}=focus.review;
+      const {tests,reproduced,detected}=focus.review;
       const proof=[reproduced && 'До правки ошибка повторилась, после — нет.',
-        tests,tests ? 'Ревью пройдено. Ветка не изменена.' : 'Тесты и ревью пройдены. Ветка не изменена.',
+        tests,detected,tests ? 'Ревью пройдено. Ветка не изменена.' : 'Тесты и ревью пройдены. Ветка не изменена.',
         focus.localCommit && 'Коммит '+focus.localCommit+' · локально'].filter(Boolean).join('\n');
       return [header,shorten(detail(focus),280-header.length-proof.length-next.length-3),proof,next].filter(Boolean).join('\n');
     }
@@ -610,7 +650,7 @@ export function formatLocal(items,{title,telegram=true,summary=true}={}) {
   let remaining=3800-[header,...headings,...tail].join('\n\n').length;
   const sections=safe.map((item,i)=>{
     const value=item.review
-      ? [detail(item),item.review.reproduced && 'До правки ошибка повторилась, после — нет.',item.review.tests].filter(Boolean).join('\n')
+      ? [detail(item),item.review.reproduced && 'До правки ошибка повторилась, после — нет.',item.review.tests,item.review.detected].filter(Boolean).join('\n')
       : detail(item);
     if (!value) return headings[i];
     const budget=Math.min(440,Math.max(0,Math.floor(remaining/(safe.length-i))-1));

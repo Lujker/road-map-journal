@@ -560,6 +560,8 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       const brief=await dispatch('Какой статус?',{messageId:'102'});
       assert.equal(brief.handled,true);
       assert.ok(brief.text.includes(progress.id));
+      assert.match(brief.text,/Открыто файлов · 2 · фрагментов · 3/);
+      assert.doesNotMatch(brief.text,/readme|long.md|private.md|LLLL/);
       const sent=[];
       runtime.channel={outbound:{loadAdapter:async channel=>({sendText:async ctx=>{
         ctx.assertDirectAdapterHandoff();
@@ -623,6 +625,9 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.match(await mode('result '+reportId),/Результат не подтверждён[\\s\\S]*Отправка подтверждена/);
       db.prepare("UPDATE assignment_runs SET state='question' WHERE assignment=?").run(reportId);
       assert.match(await mode('result '+reportId),/Нужен ответ/);
+      const pending=(await dispatch('Что с задачей?',{sessionKey:'t'})).text;
+      assert.match(pending,/Нужен ответ/);
+      assert.ok(pending.includes('/atlas result '+reportId));
       db.prepare("UPDATE assignment_progress SET state='closed' WHERE id=?").run(reportId);
       db.prepare("UPDATE assignment_runs SET state='uncertain',receipt=NULL WHERE assignment=?").run(reportId);
       assert.match(await mode('result '+reportId),/Итог проверен[\\s\\S]*Доставка не подтверждена/);
@@ -657,6 +662,20 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.match(waiting,/Повторная проверка не раньше .*МСК.*Резерв подписки/);
       assert.match(waiting,/окна для новых инициатив/);
       leaseDb.exec("DELETE FROM local_work WHERE id='pending'");
+      {
+        const {localScope}=await import('./idle-initiative.mjs');
+        const {ownerConfig}=await import('./autonomy.mjs');
+        const {discoverProjects}=await import('./projects.mjs');
+        const live=ownerConfig(leaseDb,discoverProjects(JSON.parse(readFileSync('local.json'))),owner);
+        leaseDb.prepare("INSERT INTO local_work(id,owner,scope,args,phase,delivery) VALUES('observed',?,?,?,'ready','idle')")
+          .run(owner,localScope(live,'demo'),JSON.stringify({project:'demo',mode:'analysis',task:'Hidden hypothesis'}));
+        assert.doesNotMatch(await mode('now'),/Инициатива · .*demo|Hidden/,'manual mode');
+        leaseDb.prepare("UPDATE local_work SET scope=?,args=json_set(args,'$.project','next') WHERE id='observed'").run(localScope(live,'next'));
+        const text=await mode('now');
+        assert.match(text,/Инициатива · .*next[\\s\\S]*В очереди/);
+        assert.doesNotMatch(text,/Hidden|hypothesis/);
+        leaseDb.exec("DELETE FROM local_work WHERE id='observed'");
+      }
       assert.doesNotMatch(await mode('now'),/Повторная проверка не раньше/);
       recordReport(leaseDb,owner,generation,'telegram:42');
       leaseDb.close();
@@ -675,7 +694,20 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.match(await mode('metrics'),/action .*вызовов в среднем 1[.]0/);
       assert.equal((await call({action:'localAck'})).state,'paused');
       assert.equal((await call({action:'localResume'})).state,'active');
-      assert.equal((await call({action:'localPause'})).state,'paused');
+      // A control can be the first, already completed part of a longer assignment.
+      const mixed={...pauseTurn,runId:'control-then-compare',requester:{channel:'telegram',senderId:'7',senderIsOwner:true}};
+      const multi={currentUserMessage:'Поставь очередь на паузу, затем сравни два файла.'};
+      assert.match(hooks.before_prompt_build(multi,mixed).prependContext,/^Persistent/);
+      const control=tool.create({...mixed,config,messageChannel:'telegram',requesterSenderId:'7',senderIsOwner:true,assertInvocationCurrent(){}});
+      assert.equal(JSON.parse((await control.execute('mixed',{action:'localPause'})).content[0].text).state,'paused');
+      hooks.after_tool_call({toolCallId:'mixed',toolName:'atlas_task'},mixed);
+      assert.match(hooks.before_prompt_build(multi,mixed).prependContext,/^Persistent/);
+      const reminder=hooks.before_agent_finalize({},mixed);
+      assert.equal(reminder.retry.idempotencyKey,'atlas-start');
+      assert.match(reminder.retry.instruction,/Never replay/);
+      assert.equal(hooks.before_agent_finalize({},mixed),undefined);
+      hooks.agent_end({},mixed);
+      assert.equal((await call({action:'localAck'})).state,'paused');
       assert.equal(policy.host.profile,'FULL_ACCESS');
       assert.ok(policy.host.operations.includes('hostExec'));
       assert.ok((await call({action:'begin',task:'Check commands'})).authorized);

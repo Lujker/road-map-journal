@@ -26,6 +26,7 @@ export const checkIssue=reason=>issues.get(reason);
 // An empty patch says nothing about whether a change was needed.
 // Only report the outcome observed by the runner, never a model's summary.
 const unchanged=new Map([
+  ['noControl','Не удалось подтвердить пользу нового теста на контрольной ошибке.'],
   ['noExample','Не удалось подобрать воспроизводимый пример.'],
   ['passedProbe','Дополнительный тест не подтвердил ошибку.'],
   ['noProposal','Польза правки не подтверждена.']
@@ -113,7 +114,7 @@ sys.exit(0 if result.wasSuccessful() and result.passed > 0 else 1)
 `;
 
 // Hide the linked checkout's Git metadata and expose only a read-only project snapshot.
-const argv = (cwd, dotgit, file, profile, overlay) => {
+const argv = (cwd, dotgit, file, profile, overlays) => {
   const python = file.endsWith('.py');
   const runtime=python && pythonRuntime(cwd);
   const executable=runtime ? '/runtime/bin/python3' : python ? '/runtime/python3' : '/runtime/node';
@@ -128,7 +129,7 @@ const argv = (cwd, dotgit, file, profile, overlay) => {
     ...(profile==='rmj' && !python ? ['/usr/bin/git','/usr/bin/python3','/bin/sh']
       .flatMap(path=>['--ro-bind',realpathSync(path),path]) : []),
     '--ro-bind', cwd, '/work', '--ro-bind', dotgit, '/work/.git',
-    ...(overlay ? ['--ro-bind',overlay,'/work/'+file] : []),
+    ...overlays,
     '--remount-ro', '/', '--chdir', '/work', '--',
     executable, ...(python ? [runtime ? '-IBS' : '-IB', '-c', unittest] : ['--test', '--test-reporter=tap', '--']), file];
 };
@@ -192,7 +193,11 @@ const run = (args, ms, signal) => new Promise((resolve, reject) => {
             objectStatuses = {actual:a, expected:e};
         }
       }
-      reject(Object.assign(error(), {reason, ...(location && {line:Number(location[1])}),
+      const singleAssertion=reason==='assertion' && code===1 && (node
+        ? /^# fail 1$/m.test(tail) && /^# cancelled 0$/m.test(tail)
+        : /^FAILED \(failures=1\)$/m.test(stderr));
+      reject(Object.assign(error(), {reason,...(singleAssertion && Number.isSafeInteger(passed) && {passedBeforeFailure:passed}),
+        ...(location && {line:Number(location[1])}),
         ...(actual && expected ? {actual:actual[1], expected:expected[1]} : objectStatuses)}));
     }
   });
@@ -203,7 +208,7 @@ export async function runChecks(cwd, tests, ms = timeout, signal, profile) {
   return true;
 }
 
-export async function countChecks(cwd, tests, ms = timeout, signal, profile, probe) {
+export async function countChecks(cwd, tests, ms = timeout, signal, profile, probe, control) {
   if (typeof cwd !== 'string' || !absolute(cwd) || realpathSync(cwd) !== cwd || !Array.isArray(tests) ||
       tests.length < 1 || tests.length > 4 || !tests.every(validTest) || new Set(tests).size !== tests.length ||
       !Number.isSafeInteger(ms) || ms <= 0) throw error();
@@ -212,17 +217,24 @@ export async function countChecks(cwd, tests, ms = timeout, signal, profile, pro
   const scratch = mkdtempSync('/tmp/atlas-checks-');
   closeSync(openSync(join(scratch, 'git'), 'wx'));
   try {
-    // A counterexample is visible only in a separate test process, never in a Git tree.
-    let overlay;
-    if (probe!==undefined) {
-      const target=join(cwd,tests[0]);
-      if (tests.length!==1 || typeof probe!=='string' || !probe || probe.length>60000 ||
-          !lstatSync(target).isFile() || realpathSync(target)!==target) throw error();
-      overlay=join(scratch,'probe');
-      writeFileSync(overlay,probe,{flag:'wx',mode:0o600});
+    // Only the sandbox sees these temporary files. No control variant
+    // ever enters a checkout, an index, a commit or a persisted proposal.
+    const overlays=[];
+    const mount=(file,text,name)=>{
+      if (tests.length!==1 || typeof text!=='string' || !text || text.length>60000 || !validPath(file)) throw error();
+      const target=join(cwd,file), path=join(scratch,name);
+      if (!lstatSync(target).isFile() || realpathSync(target)!==target) throw error();
+      writeFileSync(path,text,{flag:'wx',mode:0o600});
+      overlays.push('--ro-bind',path,'/work/'+file);
+    };
+    if (probe!==undefined) mount(tests[0],probe,'probe');
+    if (control!==undefined) {
+      if (!validPath(control?.file) || validTest(control.file) ||
+          control.file.split('.').at(-1)!==tests[0].split('.').at(-1)) throw error();
+      mount(control.file,control.text,'control');
     }
     let passed=0;
-    for (const file of tests) passed+=await run(argv(cwd, join(scratch, 'git'), file, profile, overlay), ms, signal);
+    for (const file of tests) passed+=await run(argv(cwd, join(scratch, 'git'), file, profile, overlays), ms, signal);
     return passed;
   } finally { rmSync(scratch, { recursive: true, force: true }); }
 }

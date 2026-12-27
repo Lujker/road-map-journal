@@ -41,3 +41,16 @@ test('shared pairing keeps caller scopes, ordering and supported test names',()=
     ['src/api.mjs','src/api.test.mjs'],['src/one.py','test/test_one.py'],['src/two.py','src/two_test.py']]);
   assert.deepEqual([...sourcePairs(paths,paths)],[['src/api.mjs','src/api.test.mjs'],['src/two.py','src/two_test.py']]);
 });
+
+test('nested test directories match only one explicit source in their own module',()=>{
+  const paths=['packages/a/src/calc/fee.mjs','packages/b/src/calc/fee.mjs','packages/a/tests/calc/fee.test.mjs',
+    'host/queue.js','host/__tests__/queue.test.js','pkg/tests/unit/test_jobs.py','pkg/lib/unit/jobs.py',
+    'pkg/tests/unit/tools_test.py','pkg/src/unit/tools.py','pkg/unit/tools.py','pkg/tests/unit/test_unknown.py'];
+  assert.deepEqual([...sourcePairs(paths,paths)],[
+    ['packages/a/src/calc/fee.mjs','packages/a/tests/calc/fee.test.mjs'],
+    ['host/queue.js','host/__tests__/queue.test.js'],
+    ['pkg/lib/unit/jobs.py','pkg/tests/unit/test_jobs.py']]);
+  assert.deepEqual([...sourcePairs(paths,['packages/b/src/calc/fee.mjs'])],[]);
+  assert.deepEqual([...sourcePairs(paths,[])],[]);
+  assert.deepEqual([...sourcePairs(paths,['pkg/unit/tools.py'])],[['pkg/unit/tools.py','pkg/tests/unit/tools_test.py']]);
+});
