@@ -465,7 +465,12 @@ test('two early finals, process loss after wait and duplicate wake produce one v
   await advance(); await advance();
   assert.equal(messages.length,0);
   let checks=0;
-  const review=async (_,prompt)=>{assert.match(prompt,/two.md|Improve two/); checks++; return ack()};
+  const review=async (_,prompt)=>{
+    assert.match(prompt,/two.md|Improve two/);
+    assert.ok(prompt.includes('пунктов [1,2]'));
+    checks++;
+    return ack();
+  };
   await Promise.all([recover(review),recover(review)]);
   await recover(assert.fail);
   assert.equal(checks,1);
@@ -898,6 +903,8 @@ test('a restart validates the original task label and a later reply requirement 
   assert.deepEqual(sent,[],'an amendment cannot replace the original task label');
   assert.equal(discoverProgress(db,'owner').length,1);
   assert.ok(prompts[0].includes('"includeInReply":["Ветка-205","План принят"]'));
+  assert.ok(prompts[0].includes('пустой массив proof'));
+  assert.doesNotMatch(prompts[0],/дословная цитата|тройка/u);
   db.exec('UPDATE assignment_runs SET due=0');
   await wake({ask:approve('План принят. Ветка-205. Один тест пройден.')},deliver);
   await wake({},deliver);
