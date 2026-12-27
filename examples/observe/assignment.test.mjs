@@ -94,3 +94,13 @@ test('status, follow-up work and deferred reports remain distinct from controls'
     'Напиши мне после того, как закончится проверка.', 'Посмотри несколько вариантов и предложи лучший.'])
     assert.equal(initialMode(q),'persistent',q);
 });
+
+test('only an unqualified latest initiative question may take the short path',()=>{
+  for (const q of ['Чем закончилась последняя инициатива?', 'Покажи последнюю инициативу.', 'Что с последней инициативой?']) {
+    assert.equal(quickTopic(q),'initiative');
+    assert.equal(initialMode(q),'quick');
+  }
+  for (const q of ['Чем закончилась последняя инициатива? Исправь проблему.', 'Покажи последнюю инициативу для demo.',
+    'Как понять «Что с последней инициативой?»', 'Покажи последнюю инициативу в Telegram.', 'Что с последней инициативой и основной задачей?'])
+    assert.equal(quickTopic(q),undefined);
+});

@@ -56,7 +56,7 @@ test('localTick reports no changes without treating an untrusted summary as a pa
   f.add('one','completed','Исправлена проверка ответа\nТесты: пройдены\nРевью: замечаний нет');
   await f.run('telegram',async text=>{messages.push(text);return 'receipt';});
   assert.equal(messages.length,1);
-  assert.match(messages[0],/^✅/);
+  assert.match(messages[0],/^ℹ️/);
   assert.match(messages[0],/Изменений нет/);
   assert.doesNotMatch(messages[0],/Исправлена проверка ответа/);
   assert.doesNotMatch(messages[0],/Проверить задачу one|Тесты:|Ревью:|Ответ для копирования/);

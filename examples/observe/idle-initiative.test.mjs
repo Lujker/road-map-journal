@@ -973,7 +973,7 @@ async function exerciseIdea(t,{after,changeSource=false,approve=true,channel='te
         const proposal=edits=>({state:'completed',text:JSON.stringify({summary:'Исправлен расчёт при отрицательном значении.',edits})});
         if (prompt.startsWith('Reproduce')) {
           if (fix==='empty') return proposal([]);
-          const probe=fix==='missing'?"import 'unavailable_private_module';\n":
+          const probe=fix==='comment'?"// extra-boundary\n":fix==='missing'?"import 'unavailable_private_module';\n":
             "test('extra-boundary',()=>assert.equal(value(-1),"+(fix==='irrelevant'?'-1':'0')+"));\n";
           return proposal([{file:testFile,before:original,after:fix==='rewrite'?probe:original+probe}]);
         }
@@ -1082,13 +1082,23 @@ for (const fix of ['existing','new']) test('an idle fix proves the failure and k
   assert.match(messages[0],/Исправление проверено[\s\S]+До правки ошибка повторилась, после — нет/);
   assert.doesNotMatch(messages[0],/extra-boundary|api\.mjs/);
 });
-for (const fix of ['empty','irrelevant','missing','rewrite','wrong']) test('a spurious or unsuccessful reproduction cannot reach review · '+fix,isolated,async t=>{
-  const {last,seen,messages,developers,git}=await exerciseIdea(t,{fix});
-  const noop=fix==='empty' || fix==='irrelevant';
+for (const fix of ['empty','comment','irrelevant','missing','rewrite','wrong']) test('a spurious or unsuccessful reproduction cannot reach review · '+fix,isolated,async t=>{
+  const {last,seen,messages,developers,git,f}=await exerciseIdea(t,{fix});
+  const noop=['empty','comment','irrelevant'].includes(fix);
   assert.equal(last.state,noop?'completed':'failed',last.result);
   assert.equal(developers.length,fix==='wrong'?3:1);
   assert.deepEqual(seen,[]);
   assert.equal(messages.length,noop?0:1);
+  if (noop) {
+    const item=idleStatus(f.db,'owner').history[0];
+    assert.equal(item.kind,'NO_CHANGE');
+    assert.equal(item.delivery,'internal');
+    assert.equal(item.text,last.result);
+    assert.match(item.text,fix==='irrelevant'?/Дополнительный тест не подтвердил ошибку/:/воспроизводимый пример/);
+    assert.match(item.text,/Исходных тестов пройдено · 1/);
+    assert.doesNotMatch(item.text,/Исправлен расчёт|не потребовалось/);
+    assert.equal(f.rows().length,2);
+  }
   assert.doesNotMatch(messages.join(''),/Проверено локально|extra-boundary|unavailable_private_module/);
   assert.equal(git('for-each-ref','refs/atlas/initiatives/'),'');
   if (fix==='wrong') assert.match(messages[0],/не совпал.+Правка сохранена локально/);
@@ -1136,8 +1146,22 @@ for (const [label,opts] of [
 });
 
 test('no-op stays in local history without a successful notification',isolated,async t=>{
-  const {last,messages}=await exerciseIdea(t,{noop:true});
+  const {last,messages,f}=await exerciseIdea(t,{noop:true});
   assert.equal(last.state,'completed');
+  const status=idleStatus(f.db,'owner');
+  assert.match(last.result,/Польза правки не подтверждена/);
+  assert.equal(status.history[0].text,last.result);
+  assert.equal(status.attempts24h,1);
+  assert.equal(status.history[0].announced,0);
+  assert.equal(status.history[0].delivery,'internal');
+  assert.doesNotMatch(last.result,/Добавлена проверка/);
+  for (const telegram of [true,false]) {
+    const text=formatLocal([status.history[0]],{summary:false,telegram});
+    assert.match(text,/^ℹ️/);
+    assert.match(text,/Исходных тестов пройдено · 1/);
+    assert.doesNotMatch(text,/✅|Добавлена проверка|не потребовалось|Ревью пройдено/);
+    if (!telegram) assert.doesNotMatch(text,/\*\*|[`]/);
+  }
   assert.deepEqual(messages,[]);
 });
 
@@ -1361,4 +1385,29 @@ test('ranked discovery prefers fitting pairs without rejecting a valid multibyte
   const scan=(goal=null)=>readSnapshot('initiative',[root,'main','atlas',goal,new Set(),{rank:true}],new URL('./idle-initiative.mjs',import.meta.url));
   assert.equal((await scan()).files[0],'src/zzz.mjs');
   assert.equal((await scan({id:'C1',title:'api',paths:['src/api.mjs']})).files[0],'src/api.mjs');
+});
+
+test('legacy empty proposals appear as inconclusive on request and never get replayed',t=>{
+  const f=fixture(t),db=f.db;
+  const args=JSON.stringify({mode:'develop',project:'atlas'});
+  const old='Изменений не потребовалось.';
+  db.prepare("INSERT INTO local_work(id,owner,scope,args,phase,delivery) VALUES('past','owner','scope',?,'done','internal')").run(args);
+  db.prepare("INSERT INTO idle_history(id,owner,project,kind,text,at) VALUES('past','owner','atlas','NO_CHANGE',?,?)").run(old,Date.now());
+  const item=idleStatus(db,'owner').history[0];
+  assert.equal(item.text,'Проверенной правки нет.');
+  assert.equal(item.delivery,'internal');
+  assert.equal(digest(db,'owner',true),null);
+  assert.equal(db.prepare("SELECT text FROM idle_history WHERE id='past'").get().text,old);
+  assert.deepEqual(idleStatus(db,'other').history,[]);
+});
+
+test('analysis gives priority to evidence available in the isolated test runner',async t=>{
+  const f=fixture(t), row=await analysisReady(f);
+  const {task}=JSON.parse(row.args);
+  assert.match(task,/Linux.*без сети/);
+  assert.match(task,/FIX.*вход.*ожидаем/);
+  assert.match(task,/IDEA.*границ/);
+  assert.match(task,/недоверенн/);
+  assert.ok(task.length<=1000);
+  assert.equal(f.rows().length,1);
 });

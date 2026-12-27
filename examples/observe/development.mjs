@@ -1,5 +1,5 @@
 import { developInWorktree } from './worktree.mjs';
-import { checkIssue, countChecks } from './checks.mjs';
+import { checkIssue, countChecks, unchangedText } from './checks.mjs';
 import { editPrompt, parseEdits } from './edits.mjs';
 
 // Both durable coverage and a disposable reproduction must keep every old line.
@@ -38,6 +38,10 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
           evidence.push('The original test suite failed ('+initialFailure+'). Preserve the test and fix only a demonstrated cause in the allowed source.');
         }
       }
+      const unchanged=noChange=>{
+        const facts={noChange,passedCount:initial};
+        return {state:'completed',...facts,text:JSON.stringify({summary:unchangedText(facts),edits:[]})};
+      };
       // Only a source-only, idle FIX has a separate, immutable test. If it
       // already passes, spend one of the four turns on a failing example first.
       const testFile=edit.tests[0];
@@ -53,12 +57,12 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
         if (stopped) return {state:'stopped'};
         if (trial.state!=='completed') return trial;
         const {changes}=parseEdits(trial.text,base.tests);
-        if (!Object.hasOwn(changes,testFile)) return trial;
+        if (!Object.hasOwn(changes,testFile)) return unchanged('noExample');
         probe=changes[testFile];
         requireInsertion(base.tests[testFile],probe);
         try {
-          await countChecks(cwd,edit.tests,undefined,undefined,testProfile,probe);
-          return {state:'completed',text:JSON.stringify({summary:'Ошибка не воспроизвелась на исходной версии.',edits:[]})};
+          const checked=await countChecks(cwd,edit.tests,undefined,undefined,testProfile,probe);
+          return unchanged(checked>initial?'passedProbe':'noExample');
         } catch (error) {
           const reason=failureKind(error);
           if (reason!=='assertion') {
@@ -92,7 +96,7 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
         if (!Object.keys(changes).length) {
           // An empty proposal cannot resolve a witnessed failure. Spend the
           // ordinary correction attempt at most once, within the same budget.
-          if (!unresolved) return answer;
+          if (!unresolved) return initial ? unchanged('noProposal') : answer;
           if (retry || edit.recheck || turn===3) return {state:'failed',checkFailure:unresolved};
           progress('Проверка не прошла, исправления пока нет. Повторно сверяю причину.');
           retry='The previous proposal was empty. Recheck the observed failure ('+unresolved+'). Only correct a proven cause. Keep tests unchanged. If unsupported, leave edits empty.';

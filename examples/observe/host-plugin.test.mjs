@@ -300,6 +300,34 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.ok((await dispatch(query)).text.includes(JSON.parse(readFileSync('openclaw.plugin.json')).version));
       assert.match((await dispatch('Когда следующий самостоятельный запуск?')).text,/Ресурсы Gateway[\\s\\S]*Инициатива/);
       assert.equal(await dispatch('Когда следующий запуск? Запусти сейчас.'),undefined);
+      {
+        const db=(await import('./jobs.mjs')).openJobs();
+        const owner=(await import('./rmj.mjs')).ownerKey(config,'telegram','7');
+        const ask='Что с последней инициативой?';
+        assert.match((await dispatch(ask)).text,/инициатив пока нет/);
+        const insert=(id,kind,delivery,text,announced,at)=>{
+          db.prepare("INSERT INTO local_work(id,owner,scope,args,phase,delivery) VALUES(?,?,'scope',?,'done',?)").run(id,owner,JSON.stringify({task:id}),delivery);
+          db.prepare("INSERT INTO idle_history(id,owner,project,kind,text,announced,at) VALUES(?,?,'demo',?,?,?,?)").run(id,owner,kind,text,announced,at);
+        };
+        insert('old','RESEARCH','recorded','Предыдущее наблюдение.',-1,1000);
+        assert.match((await dispatch(ask)).text,/Предыдущее наблюдение[\\s\\S]*Доставка результата не подтверждена/);
+        insert('maybe','FIX','internal','Скрытая гипотеза.',0,2000);
+        assert.equal((await dispatch(ask)).text,'По последней инициативе пока нет подтверждённого итога.');
+        insert('quiet','NO_CHANGE','internal','Изменений не потребовалось.',0,3000);
+        const last=(await dispatch('Покажи последнюю инициативу.')).text;
+        assert.match(last,/Последняя попытка[\\s\\S]*Проверенной правки нет/);
+        assert.doesNotMatch(last,/не потребовалось|наблюдение|гипотеза|Доставка|Ресурсы|✅/);
+        const status=await mode('now');
+        assert.ok(status.includes(last));
+        assert.match(status,/Предыдущий результат[\\s\\S]*наблюдение/);
+        assert.doesNotMatch(status,/не потребовалось|Скрытая/);
+        assert.equal(await dispatch(ask+' Запусти заново.'),undefined);
+        for (const id of ['old','maybe','quiet']) {
+          db.prepare("DELETE FROM idle_history WHERE owner=? AND id=?").run(owner,id);
+          db.prepare("DELETE FROM local_work WHERE owner=? AND id=?").run(owner,id);
+        }
+        db.close();
+      }
       const versionOnly=await dispatch('Какая версия Atlas?');
       assert.ok(versionOnly.text.includes(JSON.parse(readFileSync('openclaw.plugin.json')).version));
       assert.ok(versionOnly.text.length<70 && !versionOnly.text.includes('\\n'));
@@ -310,6 +338,7 @@ test('new private installation defaults to TRUSTED, respects live identity and l
         {senderId:'8'},{backgroundRun:true},{isForum:true},{threadId:3}]) {
         assert.equal(await dispatch('Покажи проекты для инициатив.',extra),undefined);
         assert.equal(await dispatch('Версия бота?',extra),undefined);
+        assert.equal(await dispatch('Что с последней инициативой?',extra),undefined);
       }
       assert.match(await mode('now'),/Atlas Control/);
       const chat={...prompt,runId:'chat'};

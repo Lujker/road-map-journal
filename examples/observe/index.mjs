@@ -117,12 +117,23 @@ async function fastStatus(db,owner,channel,topic) {
   if (topic==='version') return heading;
   localSchema(db);
   if (topic==='projects') return projectStatus(idleStatus(db,owner,ownerConfig(db,config,owner)),channel,localState(db,owner).state);
-  const {work,notice,plan}=await workPolicy(config);
-  const s=localState(db,owner);
-  const i=idleStatus(db,owner), enabled=s.state==='active';
-  const windows=forecast(i,s,work), routines=await routineStatus(config);
-  const latest=i.history.find(h=>h.kind!=='SKIP' && h.delivery!=='internal');
+  const i=idleStatus(db,owner);
+  const recent=i.history[0];
+  const quiet=['NO_CHANGE','SKIP'].includes(recent?.kind);
+  const latest=i.history.find(h=>!['NO_CHANGE','SKIP'].includes(h.kind) && h.delivery!=='internal');
   const date=ms=>new Date(ms).toLocaleString('ru-RU',{timeZone:'Europe/Moscow',day:'numeric',month:'long',hour:'2-digit',minute:'2-digit'});
+  const result=(item,label)=>[
+    label+' · '+date(item.at)+' МСК',
+    formatLocal([item],{summary:false,telegram:channel==='telegram'}),
+    item.announced===-1 && 'Доставка результата не подтверждена. Повторно не отправляю.'
+  ].filter(Boolean).join('\n');
+  // Keep internal hypotheses out of owner reports, even while a check is running.
+  const attempt=quiet ? result(recent,'Последняя попытка')
+    : recent && recent!==latest ? 'По последней инициативе пока нет подтверждённого итога.' : '';
+  if (topic==='initiative') return attempt || (latest ? result(latest,'Последний результат') : 'Локальных инициатив пока нет.');
+  const {work,notice,plan}=await workPolicy(config);
+  const s=localState(db,owner), enabled=s.state==='active';
+  const windows=forecast(i,s,work), routines=await routineStatus(config);
   return [
     heading,
     'Автономность '+(enabled?'активна до '+date(s.expires)+' МСК':s.state==='paused'?'приостановлена':'выключена'),
@@ -134,8 +145,8 @@ async function fastStatus(db,owner,channel,topic) {
     enabled && work && (windows.length
       ? 'Ближайшие окна для новых инициатив (МСК) · '+windows.slice(0,3).map(date).join(', ')+'. Нужны свободные ресурсы и подходящая задача.'
       : 'До истечения допуска нового окна запуска нет.'),
-    latest && ('\nПоследний результат · '+date(latest.at)+' МСК\n'+formatLocal([latest],{summary:false,telegram:channel==='telegram'})),
-    latest?.announced===-1 && 'Доставка результата не подтверждена. Повторно не отправляю.',
+    attempt && '\n'+attempt,
+    latest && '\n'+result(latest,attempt?'Предыдущий результат':'Последний результат'),
     '\n'+resourceText(resources()),
     'Инициатива '+(enabled && work?'разрешена':'сейчас недоступна')+' · попыток за 24 часа '+i.attempts24h+' · лимит '+i.limit24h,
     i.focus && 'Фокус · '+i.focus,

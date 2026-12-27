@@ -158,6 +158,10 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
       return;
     }
     const { summary, changes } = parseEdits(answer.text, base.originals);
+    if (initiative && !Object.keys(changes).length && answer.noChange) {
+      edit.noChange=answer.noChange;
+      edit.passedCount=answer.passedCount;
+    }
     if (Object.keys(changes).length && edit.tests) {
       if (!answer.tree) throw Error();
       edit.tree = answer.tree;

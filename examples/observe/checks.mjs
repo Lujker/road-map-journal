@@ -23,6 +23,19 @@ const issues=new Map([
 ]);
 export const checkIssue=reason=>issues.get(reason);
 
+// An empty patch says nothing about whether a change was needed.
+// Only report the outcome observed by the runner, never a model's summary.
+const unchanged=new Map([
+  ['noExample','Не удалось подобрать воспроизводимый пример.'],
+  ['passedProbe','Дополнительный тест не подтвердил ошибку.'],
+  ['noProposal','Польза правки не подтверждена.']
+]);
+export function unchangedText({noChange,passedCount}={}) {
+  const reason=unchanged.get(noChange);
+  if (!reason || !Number.isSafeInteger(passedCount) || passedCount<1) return 'Проверенной правки нет.';
+  return reason+' Исходных тестов пройдено · '+passedCount+'.';
+}
+
 // These are hints about the sandbox, not evidence that a test will fail.
 export function dependencyWarnings(root, revision, tests) {
   if (!absolute(root) || !/^[a-f0-9]{40,64}$/.test(revision) ||
