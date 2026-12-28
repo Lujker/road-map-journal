@@ -3,7 +3,7 @@ import { unit } from './units.mjs';
 import { checkpointTest, localTick, resumeInspection } from './local-run.mjs';
 import { send, deliveryId } from './notify.mjs';
 import { initiativeCard, workPolicy } from './rmj.mjs';
-import { goalSchema, reportLimit, pairedPlan, replyLiteral, requiredReplyText, missingReplyText, ownsRun, claimUnsent, linkedSteps, stepStatus, completionAssurance, successfulTestJob, jobFacts, revokeAll, gateway, discoverProgress, checklist, finishGoal, ownerQuestion, substantive, pendingDelivery } from './assignment.mjs';
+import { goalSchema, reportLimit, pairedPlan, replyLiteral, requiredReplyText, missingReplyText, missingBrowserLinks, ownsRun, claimUnsent, linkedSteps, stepStatus, completionAssurance, successfulTestJob, jobFacts, revokeAll, gateway, discoverProgress, checklist, finishGoal, ownerQuestion, substantive, pendingDelivery } from './assignment.mjs';
 import { sourceProject } from './projects.mjs';
 import { active, globalAccess, grantClockWait, pilotAction, restricted, useTrusted } from './host-access.mjs';
 import { eligibleIds, queueControl } from './queue-control.mjs';
@@ -474,6 +474,7 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subs
         'Верни только JSON. Если всё выполнено, {"approve":true,"reason":"готовый ответ владельцу","proof":[]}. '+
         'В reason включи запрошенные выводы и факты без служебных статусов, до '+reportLimit+' символов. Atlas сам отправит его. '+
         (required.length?'Включи каждую строку из includeInReply дословно в reason. ':'')+
+        (facts.browser?'Сохрани запрошенные ссылки из записей в reason, не придумывай адреса. ':'')+
         (expected.length ?
           'В proof нужны подтверждения только для пунктов '+JSON.stringify(expected)+'. Для каждого ровно одна тройка [номер пункта, sourceId, дословная цитата из result]. Бери sourceId из jobs, steps или testReceipts. '+
           'Цитаты разные, 4–300 символов, сохрани разметку. Только для фактически внесённых изменений review, reviewed и merged можно цитировать task. ' :
@@ -527,7 +528,9 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subs
       (facts.steps.length || facts.jobs.length || [...(decision?.evidence?.values()??[])].some(e=>e.testReceipt) || (facts.items.length && facts.items.every(i=>i.item===facts.review || i.outcome==='done' ||
         (requestedLiteral(i) && facts.testReceipts.some(t=>t.state==='completed')))));
     const done=decision?.approve && verified && !facts.items.some(i=>i.outcome==='blocked');
-    if (decision.approve && !done) { retry(); return; }
+    // A plausible answer can still omit or replace a requested source.
+    // Retry just the reply before changing the checklist or delivery state.
+    if (decision.approve && (!done || missingBrowserLinks(db,id,facts.goal,decision.reason))) { retry(); return; }
     // Recheck a rejection against successful records once, without repeating the work.
     if (!decision.approve && verified && !row.attempts && !decision.reason.includes('?') &&
         !facts.items.some(i=>i.outcome==='blocked')) { retry(); return; }

@@ -125,6 +125,56 @@ test('lost interaction is durable, bars replay and can be inspected only on the 
   step('reload',a,{verified:true});
   assert.equal(status().reason,'write_blocked');
 });
+test('review and ready steps expose late reply requirements only to the matching assignment',t=>{
+  const {db,key,owner,a,step,end}=webRun(t,'В браузере проверь заголовок страницы. '+'Сверь его с эталоном. '.repeat(22));
+  step('read',a,{verified:true});
+  assert.equal(checklist(db,owner,key).includeInReply,undefined);
+  assert.equal(amendGoal(db,owner,key,'Уточнение. В отчёте добавь метку «МОСТ-57».'),true);
+  assert.equal(amendGoal(db,owner,key,'Дополнение. В итоговом ответе укажи «Два раздела».'),true);
+  const review=end(),required=['МОСТ-57','Два раздела'];
+  assert.equal(review.next,'continue');
+  assert(!review.item.title.includes('МОСТ-57'));
+  assert.deepEqual(review.includeInReply,required);
+  assert.throws(()=>checklist(db,'other',key),/Run ended/);
+  const done=checklist(db,owner,key,{item:review.item.item,outcome:'done',evidence:'Проверено содержимое заголовка'});
+  assert.equal(done.next,'ready');
+  assert.deepEqual(done.includeInReply,required);
+  const missing=finishGoal(db,owner,key,undefined,false,'МОСТ-57');
+  assert.deepEqual(missing.includeInReply,required);
+  assert.match(missing.instruction,/Два раздела/);
+  assert.equal(finishGoal(db,owner,key,undefined,false,required.join('. ')).closed,true);
+});
+test('recovery retries an incomplete citation without failing the scheduler or repeating a browser step',async t=>{
+  const {db,key,owner,a,b,step,status}=webRun(t,'В браузере сравни две страницы и добавь обе ссылки.');
+  const one='https://test.example/A',two='https://test.example/B';
+  step('open',a,{url:one,verified:true});
+  step('open',b,{url:two,verified:true});
+  amendGoal(db,owner,key,'Уточнение. В ответе добавь «Метка дня».');
+  review(db,owner,key);
+  const snapshot=()=>db.prepare('SELECT web FROM assignment_runs').get().web;
+  const web=snapshot(), sent=[];
+  db.exec("UPDATE assignment_runs SET gateway='previous'");
+  let calls=0;
+  const resume=()=>resumeGoals(db,owner,()=>true,async text=>{sent.push(text);return 'telegram:8'},new AbortController().signal,{
+    budget:async()=>({ready:true}),ask:async(_agent,prompt)=>{
+      calls++;
+      assert(prompt.includes('"includeInReply":["Метка дня"]'));
+      return {state:'completed',text:JSON.stringify({approve:true,proof:[],
+        reason:'Метка дня. Сверены '+one+' и '+(calls===1?'https://test.example/Other':two)})};
+    }});
+  await resume();
+  assert.equal(calls,1);
+  assert.equal(sent.length,0);
+  assert.equal(status().state,'verified');
+  assert.equal(db.prepare('SELECT delay_reason FROM assignment_runs').get().delay_reason,'retry');
+  db.exec('UPDATE assignment_runs SET due=0');
+  await resume();await resume();
+  assert.equal(calls,2);
+  assert.equal(sent.length,1);
+  assert(sent[0].includes(two)&&sent[0].includes('Метка дня'));
+  assert.equal(snapshot(),web);
+  assert.equal(db.prepare('SELECT state FROM assignment_runs').get().state,'sent');
+});
 test('reply text is checked independently of browser work and amendments preserve a partial comparison',t=>{
   const one='https://test.example/A',two='https://test.example/B',mark='ЛИСТ-407';
   const base='В браузере сравни '+one+' и '+two+'. Перезагрузи обе страницы и дай обе ссылки.';

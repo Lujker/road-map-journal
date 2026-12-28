@@ -222,7 +222,7 @@ export const goalHelp = [
   'For multi-step work, development or hostExec, begin once with task (<=400 chars in the owner language, project, result and publication limits) and checklist criteria covering ALL requirements. TRUSTED needs fresh native approval per run. Stop on denial.',
   'On interruption discoverAssignments, resume the same goal via begin with ref only. Honor amendments. For reading 1-4 committed files under an active FULL_ACCESS local lease, include project, files and resumeAnalysis=true in begin, also when paired with isolated tests. List all criteria together, then pin the tests before starting work. Refresh via checklist after changes. Skip a separate plan for this analysis.',
   'Use checklist to add missing criteria or update item, outcome and evidence. Keep partial work pending. For each required test record a pending item with testRequired=true, project and tests:[file] before running it. resumeTest means the same isolated test can finish after interruption. Never assume a pass. Link testReceipt (successful hostTests or plain hostExec test operation) or testJob (linked checked job ref). An exact registered hostTests run can be linked automatically when marking done. Never invent a receipt. See discoverAssignments.testReceipts. After fixes in a new binding repeatTest can refer to a completed test command.',
-  'Keep requested literal text separate from actions, using a checklist item such as В ответе укажи метку "..." with the exact requested words in double quotes. Never use a formatting item to represent work.',
+  'Keep requested wording separate from actions. Copy each phrase in includeInReply into end.content as literal text. Never execute it or count it as evidence.',
   'ALWAYS compare the final review to the owner request. Submit the verified answer via end.content. When closed:true reply once with that exact content, preserving formatting. For checklist and end omit ref or use the exact current assignment ID. Follow plan, continue, inspect or wait until resolved. Never ask whether to continue. Only when no work remains possible mark blocked with evidence "Пробовал: <попытка>; Нужен владелец: <вопрос>?".'
 ].join(' ');
 
@@ -352,6 +352,13 @@ export function requiredReplyText({goal,items}) {
     if (literal) literals.add(literal);
   }
   return [...literals];
+}
+
+// The review title is bounded. Keep late wording visible even when the
+// goal no longer fits, using the same field as background verification.
+function replyFields(progress) {
+  const includeInReply=requiredReplyText(progress);
+  return includeInReply.length?{includeInReply}:{};
 }
 
 export function missingReplyText(progress,answer) {
@@ -1011,7 +1018,8 @@ export function checklist(db, owner, key, args={}, inspection, goal, testCheckpo
     if (inspection!==undefined && !db.prepare(`UPDATE assignment_runs SET inspection=? WHERE assignment=? AND binding=?
       AND state='active' AND gateway=?`).run(inspection,id,key,gateway).changes) throw Error('Inactive assignment');
     const next=items.some(item=>item.outcome==='pending')?'continue':items.some(item=>item.outcome==='blocked')?'blocked':items.length?'ready':'plan';
-    return {items,next};
+    if (next!=='ready') return {items,next};
+    return {items,next,...replyFields({items,goal:referencedGoal(db,owner,id)})};
   });
 }
 
@@ -1198,7 +1206,7 @@ function checkedPages(id,required,data,seen=pageProofs(required,data)) {
   return named.size+Math.min(seen.size-named.size,required.pages-required.sources.length);
 }
 
-function missingBrowserLinks(db,id,goal,text) {
+export function missingBrowserLinks(db,id,goal,text) {
   const required=browserRequest(goal);
   if (!required?.cite) return false;
   const {web}=db.prepare('SELECT web FROM assignment_runs WHERE assignment=?').get(id)??{};
@@ -1759,8 +1767,7 @@ export function finishGoal(db, owner, key, ref, archive=false, content, config) 
       if (!review) {
         const number=progress.items.reduce((max,item)=>Math.max(max,item.item),0)+1;
         if (number>41) return {closed:false,next:'inspect'};
-        const goal=db.prepare('SELECT goal FROM assignment_progress WHERE id=?').get(bound.id).goal;
-        const base=Array.from('Сверить исходную цель с доказательством: '+goal);
+        const base=Array.from('Сверить исходную цель с доказательством: '+progress.goal);
         const titles=new Set(progress.items.map(item=>item.title));
         let title=base.slice(0,300).join('');
         for (let suffix=1; titles.has(title); suffix++) {
@@ -1772,14 +1779,16 @@ export function finishGoal(db, owner, key, ref, archive=false, content, config) 
         progress.items=checklistItems(db,bound.id);
       }
       const pending=progress.items.find(item=>item.outcome==='pending');
-      if (pending) return {closed:false,next:'continue',item:pending};
+      if (pending) return {closed:false,next:'continue',item:pending,...replyFields(progress)};
       if (!progress.items.every(item=>item.outcome==='done')) return {closed:false,next:'inspect'};
       const answer=finalText(content,progress.items);
       const missing=missingReplyText(progress,answer);
-      if (missing) return {closed:false,next:'continue',item:progress.items.find(i=>i.item===review.item),
-        instruction:'Добавь в итоговый ответ точный текст «'+missing+'» и повтори end с content. Выполненную работу не повторяй.'};
-      if (missingBrowserLinks(db,bound.id,progress.goal,answer)) return {closed:false,next:'continue',item:progress.items.find(i=>i.item===review.item),
-        instruction:'Добавь в content ссылки на проверенные страницы из результата hostBrowser и повтори end. Сохрани адреса точно. Не повторяй выполненные действия.'};
+      if (missing || missingBrowserLinks(db,bound.id,progress.goal,answer)) return {
+        closed:false,next:'continue',item:progress.items.find(i=>i.item===review.item),...replyFields(progress),
+        instruction:missing
+          ? 'Добавь в итоговый ответ точный текст «'+missing+'» и повтори end с content. Выполненную работу не повторяй.'
+          : 'Добавь в content ссылки на проверенные страницы из результата hostBrowser и повтори end. Сохрани адреса точно. Не повторяй выполненные действия.'
+      };
       saveReply('complete',answer);
       endProgress(db,owner,key);
       closeConsent(db,key);

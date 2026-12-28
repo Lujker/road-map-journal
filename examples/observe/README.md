@@ -1323,7 +1323,8 @@ uncertain action just to obtain evidence.
 
 During a long direct assignment, ask `Прогресс?` for the current checks.
 Send `Уточнение. В итоговом ответе добавь метку «Сверено».` to require
-that exact phrase in the reply. Atlas keeps the observations collected so far,
+that exact phrase in the reply. When `includeInReply` is present in
+the final checklist or review, keep those phrases verbatim in `end.content`. Atlas keeps the observations collected so far,
 including a check already in flight. A change to the work itself still
 requires fresh evidence. Adding links to an answer does not require
 editing the website.
