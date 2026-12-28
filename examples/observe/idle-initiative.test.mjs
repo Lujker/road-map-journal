@@ -957,7 +957,7 @@ test('short notifications end at a complete finding before a clipped sentence in
 
 const isolated={skip:process.platform!=='linux' || !existsSync('/usr/bin/bwrap')};
 // Real scheduler, checks, isolated Git worktree, ledger and worker. Only model and channel are doubles.
-async function exerciseIdea(t,{after,changeSource=false,approve=true,channel='telegram',python=false,noop=false,missing=false,fix,found,reserve=async()=>true,proof=['n >= 2','n > 2'],empty=false,oldFailure=false}={}) {
+async function exerciseIdea(t,{after,branch=false,changeSource=false,approve=true,channel='telegram',python=false,noop=false,missing=false,fix,found,reserve=async()=>true,proof=['n >= 2','n > 2'],empty=false,oldFailure=false}={}) {
   const {work}=await import('./worker.mjs');
   const f=fixture(t), root=f.config.workspace;
   const git=(...args)=>execFileSync('git',args,{cwd:root,encoding:'utf8'}).trim();
@@ -969,7 +969,9 @@ async function exerciseIdea(t,{after,changeSource=false,approve=true,channel='te
     "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport {accepts} from './api.mjs';\n"+
       (oldFailure?"let input=3;\ntest('first',()=>assert.ok(accepts(input)));\n":"test('first',()=>assert.ok(accepts(3)));\n");
   if (python) { git('rm','-q','src/api.mjs','src/api.test.mjs'); mkdirSync(join(root,'src'),{recursive:true}); }
-  writeFileSync(join(root,source),fix?'export const value=x=>x;':found?'// Accept quantities of two or more.\nexport const accepts=n=>n > 2;\n':python?'def accepts(n): return n >= 2\n':'// fixture\nexport const accepts=n=>n >= 2;\n');
+  const alternate=python?'def special(n): return n==2\ndef accepts(n):\n    if special(n):\n        return True\n    return n >= 3\n':
+    'const special=n=>n===2;\nexport function accepts(n){\n  if (special(n)) return true;\n  return n>=3;\n}\n';
+  writeFileSync(join(root,source),branch?alternate:fix?'export const value=x=>x;':found?'// Accept quantities of two or more.\nexport const accepts=n=>n > 2;\n':python?'def accepts(n): return n >= 2\n':'// fixture\nexport const accepts=n=>n >= 2;\n');
   writeFileSync(join(root,testFile),original);
   git('add','src');git('-c','user.name=Test','-c','user.email=test@example.org','commit','-qm','tests');
   const revision=git('rev-parse','HEAD'), seen=[], messages=[], pending=[], developers=[];
@@ -984,7 +986,10 @@ async function exerciseIdea(t,{after,changeSource=false,approve=true,channel='te
     const row=f.db.prepare('select * from jobs join direct_jobs using(id) where id=?').get(id);
     assert.equal(row.local_only,1);assert.equal(row.merge_allowed,0);assert.equal(row.revision,revision);
     await work(f.db,id,f.config.projects,async(agent,prompt)=>{
-      if (!row.edit) return {state:'completed',text:fix?'FIX: Минус один должен давать ноль.':'IDEA: Добавить тест на границу.'};
+      if (!row.edit) {
+        if (branch) assert.match(prompt,/непроверенное явное требование/);
+        return {state:'completed',text:fix?'FIX: Минус один должен давать ноль.':'IDEA: Добавить тест на границу.'};
+      }
       if (agent!==row.agent) {
         if (found || (fix && fix!=='existing')) {
           assert.match(prompt,/same temporary test passed/i);
@@ -993,9 +998,15 @@ async function exerciseIdea(t,{after,changeSource=false,approve=true,channel='te
         seen.push(agent);
         const coverage=!fix && !found && !changeSource && approve;
         if (coverage) assert.match(prompt,/proof.*comparison/);
+        if (branch) assert.ok(prompt.includes(JSON.stringify([proof])));
         return {state:'completed',text:JSON.stringify({approve,reason:'Проверил граничный случай.',...(coverage && proof!==null?{proof}:{})})};
       }
       developers.push(agent);
+      if (branch) {
+        assert.match(prompt,/project is read-only.*specific cause/);
+        assert.match(prompt,/Контроллер проверит тест на контрольной ошибке/);
+        assert.ok(row.task.length<=1000);
+      }
       if (found) {
         const proposal=edits=>({state:'completed',text:JSON.stringify({summary:'Исправлена проверка точного порога.',edits})});
         const added="test('extra-boundary',()=>assert.ok(accepts(2)));\n";
@@ -1101,6 +1112,24 @@ for (const [name,proof] of [
   const {last,messages,git}=await exerciseIdea(t,{proof});
   assert.equal(last.state,'completed');assert.equal(JSON.parse(last.edit).noChange,'controlInvalid');
   assert.equal(messages.length,0);assert.equal(git('for-each-ref','refs/atlas/initiatives/'),'');
+});
+
+for (const python of [false,true]) test('a newly covered branch is verified twice before reporting · '+(python?'Python':'Node'),isolated,async t=>{
+  const proof=python?['if special(n):','if False:']:['if (special(n))','if (false)'];
+  const {last,seen,messages,git,revision,testFile}=await exerciseIdea(t,{python,branch:true,proof});
+  const edit=JSON.parse(last.edit);
+  assert.equal(last.state,'review',last.result);
+  assert.equal(edit.addedTests.detected,true);
+  assert.equal(seen.length,1);assert.equal(messages.length,1);
+  assert.match(messages[0],/Тесты 1 → 2\nНовый тест выявил контрольную ошибку/);
+  assert.ok(edit.localCommit);assert.equal(git('diff','--name-only',revision,edit.localCommit),testFile);
+  assert.doesNotMatch(last.edit,/if False:|if \(false\)/);
+});
+test('a passing assertion that misses the disabled branch stays silent',isolated,async t=>{
+  const proof=['if (special(n))','if (false)'];
+  const {last,messages,git}=await exerciseIdea(t,{branch:true,proof,empty:true});
+  assert.equal(last.state,'completed');assert.equal(JSON.parse(last.edit).noChange,'controlMissed');
+  assert.deepEqual(messages,[]);assert.equal(git('for-each-ref','refs/atlas/initiatives/'),'');
 });
 
 test('a saved local test keeps the checked tree and only the owner can release it',isolated,async t=>{

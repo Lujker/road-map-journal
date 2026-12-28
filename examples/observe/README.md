@@ -977,6 +977,16 @@ the same extra case must pass on the candidate. The reviewer sees the probe.
 Only the source change reaches the proposal. An unconfirmed hypothesis does
 not justify a success notification.
 
+New coverage can target a documented behavior that already works. The project
+is read-only during checks. Use disposable fixtures for writes and distinguish
+the intended rejection from a generic permission failure. In addition to
+single-token controls, Atlas can suggest up to eight unique Python or JavaScript
+guard headers with simple calls. The reviewer can select up to two controls
+in total. Atlas reconstructs a disabled guard with a fixed false literal
+inside the isolated check only. A passing original suite, one new assertion
+failure on the control, and a repeat on clean and altered copies are required
+before keeping the new test locally. A miss or ambiguous outcome stays in history.
+
 The controller removes the temporary checkout after checks and retains the
 proposed edits and Git tree ID. At merge it rebuilds the exact tree and checks
 the branch, revision and tracked files again. The target must have no pending

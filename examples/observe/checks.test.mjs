@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { controlSource } from './development.mjs';
+import { controlSource, guardControls } from './development.mjs';
 import { countChecks, dependencyWarnings, runChecks, validTest } from './checks.mjs';
 
 const fail = /^Error: Checks failed$/u;
@@ -260,6 +260,32 @@ test('failure diagnostics expose bounded test line and allowlisted statuses only
   await assert.rejects(runChecks(dir,['case.test.mjs']), e=>
     e.reason==='assertion' && e.line===3 && e.actual==='unknown' && e.expected==='failed' &&
     !JSON.stringify(e).includes('private-secret'));
+});
+
+test('only unique single-call guards admit a fixed disabled branch in the matching language',()=>{
+  const header='if out.resolve().is_relative_to(root):', pair=[header,'if False:'];
+  const plain='    '+header+'\n        return 2\n    return 0\n';
+  assert.deepEqual(guardControls(plain,'out.py'),[pair]);
+  assert.equal(controlSource(plain,pair,'out.py'),plain.replace(...pair));
+  for (const invalid of ['if True:', 'if False: run()', 'if False: #', 'if (false)', 'if False and valid():'])
+    assert.equal(controlSource(plain,[header,invalid],'out.py'),undefined);
+  assert.equal(controlSource(plain,pair,'out.mjs'),undefined);
+  assert.equal(controlSource(plain,['is_relative_to(root)','if False:'],'out.py'),undefined);
+  for(const sample of [plain+plain, '# '+header, 'if write() or remove():', 'if flag() : start()', 'if not ok(null, data):',
+      'if test(arg = one()):','if '+ 'x'.repeat(177)+'():', 'if a(value());', 'if f(a): run()'])
+    assert.deepEqual(guardControls(sample,'out.py'),[]);
+  const js='if (!queue.has(key)) return;\nif (ready()) {\n  work();\n}\n';
+  const options=[['if (!queue.has(key))','if (false)'],['if (ready())','if (false)']];
+  for(const file of ['a.js','a.cjs','a.mjs']){
+    assert.deepEqual(guardControls(js,file),options);
+    for(const choice of options)assert.equal(controlSource(js,choice,file),js.replace(...choice));
+  }
+  assert.deepEqual(guardControls(js,'a.py'),[]);
+  for (const sample of ['if (queue.has(key) || run()) {','if (x); work()', 'if (done(x)) enable()', '// if (ok()) {','if (ready()) { if (ready()) {'])
+    assert.deepEqual(guardControls(sample,'a.js'),[]);
+  const many=Array.from({length:12},(_,i)=>'if f'+i+'():').join('\n');
+  assert.equal(guardControls(many,'out.py').length,8);
+  assert.equal(controlSource(many,['if f9():','if False:'],'out.py'),undefined);
 });
 
 test('the reviewer may select one unambiguous token, never supply executable source',()=>{
