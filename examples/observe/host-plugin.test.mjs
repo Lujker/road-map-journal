@@ -761,6 +761,23 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.equal(hooks.before_agent_finalize({},pauseTurn),undefined);
       hooks.agent_end({},pauseTurn);
       assert.match(await mode('metrics'),/action .*вызовов в среднем 1[.]0/);
+      const transfer={...pauseTurn,runId:'owner-receipt'};
+      const save={currentUserMessage:'Сохрани в Atlas Desktop поручение «Сверить накладную». Только сохрани, без запуска.'};
+      const route=()=>hooks.before_prompt_build(save,transfer).prependContext;
+      assert.match(route(),/^Action.*atlas_employee.*RMJ.*atlas_owner.*Desktop/);
+      hooks.after_tool_call({toolCallId:'describe',toolName:'tool_describe'},transfer);
+      assert.match(route(),/^Action/);
+      for (const action of ['submit','receipt']) {
+        const params={action};
+        hooks.after_tool_call({toolCallId:action,toolName:'atlas_owner',params},transfer);
+        hooks.after_tool_call({toolCallId:'outer-'+action,toolName:'dispatch_action',params:{id:'atlas_owner',args:params}},transfer);
+      }
+      hooks.agent_end({},transfer);
+      const measured=(await import('./jobs.mjs')).openJobs();
+      try {
+        const last=measured.prepare("SELECT initial,mode,calls FROM turn_metrics WHERE owner=? ORDER BY rowid DESC LIMIT 1").get(owner);
+        assert.deepEqual({...last},{initial:'action',mode:'action',calls:3});
+      } finally { measured.close(); }
       assert.equal((await call({action:'localAck'})).state,'paused');
       assert.equal((await call({action:'localResume'})).state,'active');
       // A control can be the first, already completed part of a longer assignment.

@@ -108,6 +108,23 @@ function asksForFacts(text) {
   return /(?:^|[\s,])(?:проверь|посмотри|просмотри|покажи|уточни|статус|прогресс|верси[яю]|инициативность|автономность|когда|сколько|проверить|в как(?:ой ветке|ом состоянии)|есть ли (?:ошибки|сбои|обновления)|(?:прошли|готовы) ли тесты|какие (?:мои )?задачи|(?:есть|остались) (?:ли )?(?:активные )?(?:задачи|поручения)|status|check)(?!\p{L})/u.test(text);
 }
 
+// Quoted titles are already masked. A receipt belongs to the same write.
+// Any further operation or deferred notification still needs a plan.
+const recordObject=/(?:^|[\s,])(?:задач[ауи]|поручени[ея]|дело|карточк[ауи]|черновик|task|draft)(?!\p{L})/u;
+const receiptDetail=/^(?:покажи|пришли|сообщи|уточни|скажи|верни|report|return) (?:(?:его|ее|подтвержденный|its|the) )?(?:статус|номер|id|status)(?: (?:и|and) (?:статус|номер|id|status))?[.!?]*$/u;
+function filingMode(text) {
+  const request=text.replace(/^(?:(?:только|просто|прошу|пожалуйста|давай)[ ,]+)+/u,'');
+  if (!/^(?:сохрани|запиши|занеси|добавь|создай|save|add|create) /u.test(request)) return;
+  const [main,...other]=request.replace(/[.!?]+$/u,'').split(/[.!?;] +/u);
+  if (!recordObject.test(main) || pageObject.test(main)) return;
+  const [first,...more]=main.slice(main.indexOf(' ')+1).split(/,? (?:и|and) /u);
+  const limit=/^(?:(?:только сохрани,? )?без запуска|(?:ничего )?не (?:запускай(?: исполнителя)?|отправляй заново)|do not run it)$/u;
+  if (instruction.test(first) || /(?:^|[ ,])(?:а|если|когда|пока|потом|затем|после|then|when|until|if)(?!\p{L})/u.test(first) ||
+      /(?:^| )(?:две|два|три|четыре|несколько|\d+) (?:задач|дел|поручени|карточ)/u.test(first) ||
+      (more.length && !receiptDetail.test(more.join(' и ')))) return 'persistent';
+  return other.every(part=>limit.test(part)||receiptDetail.test(part))?'action':'persistent';
+}
+
 // Scope negation and discussion to their own clauses. A question can precede
 // a real assignment, and a negative constraint can limit one without cancelling it.
 export function initialMode(input) {
@@ -116,6 +133,8 @@ export function initialMode(input) {
   if (/(?:завтра|позже|потом) попрошу|когда-нибудь|когда я решу,? (?:я )?попрошу|только (?:обсудим|обсуждение|в теории)|(?:если|когда) я (?:попрошу|скажу|разрешу|подтвержу)|only discuss/u.test(intent)) return 'chat';
   const brief=webCapability(intent)?'chat':asksForFacts(intent)?'quick':'chat';
   if (/(?:не сейчас|не (?:начинай|приступай)(?: сейчас| пока| ничего| к работе)?(?=$|[,;.!?])|не выполняй (?:эту работу|ничего)|ничего (?:пока )?не делай|не (?:надо|нужно) ничего делать|not now)(?!\p{L})/u.test(intent)) return brief;
+  const record=filingMode(intent);
+  if (record) return record;
   if (controlOnly(intent)) return 'action';
   if (/^пока не .+ не (?:останавливайся|прерывайся|завершай)(?!\p{L})/u.test(intent)) return 'persistent';
   const clauses=intent.replace(/(?<!не) (?=хочу,? чтобы? ты )/gu,'; ').replace(/(?:^|[\s,])(?:не (?:надо |нужно |стоит )?|do not |don't )[\p{L}-]+[^,;.!?]*/gu,' ')
@@ -123,6 +142,7 @@ export function initialMode(input) {
   let reading=false, controlled=false, webRead=false;
   for (const clause of clauses) {
     const line=clause.trim().replace(/^[,\s]+/u,'').replace(/^(?:(?:атлас|atlas|привет|пожалуйста|please|и|а|но|теперь|затем|потом|после этого|сначала|сам|сама|самостоятельно)[\s,!]+)+/u,'');
+    if (reading && receiptDetail.test(line) && recordObject.test(intent)) continue;
     // Evaluate the condition before treating "как" as a question.
     if (/^(?:как закончишь,|(?:когда|как только|после того как) [^,?!.;]+,|после (?:выхода|установки|запуска|завершения|обновления|окончания) [^?!.;]+) (?:проверь|пришли|сообщи|зафиксируй|напомни|вернись|запусти)(?!\p{L})/u.test(line)) return 'persistent';
     if (webCapability(line) || discussion.test(line) || /^(?:как|what|how|is it possible to)(?!\p{L})/u.test(line)) continue;
@@ -178,14 +198,14 @@ export function initialMode(input) {
 }
 
 export const guidance={
-  chat:'Chat. Use context for discussion. Never act on an example or a quoted command. Check current facts narrowly (discoverAssignments for work, localStatus for Atlas). If actually asked to do multi-step or deferred work, begin with task and criteria.',
-  quick:'Quick. Use the narrowest relevant read (localStatus for Atlas, discoverAssignments for ongoing work). Avoid unrelated scans. If the owner also requests investigation or follow-up, begin with task and criteria.',
+  chat:'Chat. Use context for discussion. Never act on an example or a quoted command. Check current facts narrowly (discoverAssignments for work, localStatus for Atlas Control). If actually asked to do multi-step or deferred work, begin with task and criteria.',
+  quick:'Quick. Use the narrowest relevant read (localStatus for Atlas Control, discoverAssignments for ongoing work). Avoid unrelated scans. If the owner also requests investigation or follow-up, begin with task and criteria.',
   action:'Action. For a single explicit action, resolve its target and check authorization. Clarify an ambiguous target. Respect channel and time limits. Do not substitute a broader or permanent operation. Use the control once and verify. For localPause and localResume the returned state confirms the committed change or current state. If it confirms the requested state, answer directly. If it does not, check localStatus. Do not replay an uncertain result.',
   persistent:'Persistent. Begin with task and criteria in one call. Update the checklist and use end for a verified answer. Resume by ref. Respect stop and genuine blockers.'
 };
 
 const durableActions=new Set(['begin','checklist','launch','persistentPlan','localGoal','revise','recheck','integrate','finish','merge','push','hostExec','batch','next']);
-const singleActions=new Set(['hostBrowser','hostTests','localPause','localAck','localResume','localPreference','setMode','halt','rollback','journalLog','fileCreate','fileCopy','serviceStart','serviceStop','serviceRestart','prepare','localPlan']);
+const singleActions=new Set(['hostBrowser','hostTests','localPause','localAck','localResume','localPreference','setMode','halt','rollback','journalLog','submit','fileCreate','fileCopy','serviceStart','serviceStop','serviceRestart','prepare','localPlan']);
 export function advanceMode(mode,action) {
   if (mode==='persistent' || durableActions.has(action)) return 'persistent';
   if (mode==='action' || singleActions.has(action)) return 'action';

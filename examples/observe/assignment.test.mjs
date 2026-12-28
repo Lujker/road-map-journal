@@ -27,6 +27,43 @@ test('browser capability, lookup, direct action and a verified workflow are diff
   assert.equal(advanceMode('persistent','hostBrowser'),'persistent');
 });
 
+test('saving one record and checking its receipt do not imply execution',()=>{
+  const examples={
+    action:[
+      'Сохрани в Atlas Desktop поручение «Проверить накладную Лира 39, 8 × 125». Только сохрани, без запуска. Сообщи подтверждённый статус и номер.',
+      'Запиши на доску RMJ задачу «Выпусти релиз и проверь сайт». Покажи номер.',
+      'Добавь личное дело «Перезвонить». Ничего не запускай.',
+      'Сохрани поручение в Desktop и сообщи его статус.',
+      'Создай карточку на доске и пришли её номер.',
+      'Сохрани в Atlas Desktop поручение проверить накладную 39. Не запускай исполнителя.',
+      'Save a task in Atlas Desktop: “Deploy the release”. Do not run it. Return its ID.'
+    ],
+    quick:[
+      'Найди последнее поручение в Atlas Desktop и уточни, сохранено оно или уже выполнено. Сообщи номер. Ничего не отправляй заново.',
+      'Покажи последнюю задачу на доске RMJ и её статус.',
+      'Проверь статус карточки в Desktop. Пришли номер и статус.',
+      'Какой статус поручения T-123abc в Atlas Desktop?',
+      'Find the last task in Atlas Desktop and report its status.'
+    ],
+    chat:['Объясни, как сохранить поручение в Atlas Desktop.',
+      'Обсудим фразу «запиши на доску задачу».','Можно ли сохранить задачу в Desktop без запуска?'],
+    persistent:['Сохрани задачу в Desktop. Затем выполни её и проверь результат.',
+      'Запиши поручение на доску, а потом сравни оба проекта.',
+      'Найди последнюю задачу и выясни, почему она не выполнена.',
+      'Сохрани поручение и дождись его выполнения.',
+      'Запиши на доску две задачи «А» и «Б».',
+      'Сохрани карточку, затем проверь все проекты.',
+      'Найди задачу на доске. Напиши отчёт по двум проектам.',
+      'Проверь карточку в Desktop и сверь её с доской RMJ.',
+      'Сохрани в Desktop поручение «Снять показания». Сообщи статус после завершения.',
+      'Save a task in Desktop and implement the change.']
+  };
+  for (const [mode,queries] of Object.entries(examples)) for (const query of queries) {
+    assert.equal(initialMode(query),mode,query);
+    assert.equal(quickTopic(query),undefined,'never shortcut a named target');
+  }
+});
+
 test('consent is exclusive, owner scoped, and persistent', () => {
   const dir = mkdtempSync(join(tmpdir(), 'assignment-'));
   try {
