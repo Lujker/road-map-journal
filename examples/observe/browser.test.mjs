@@ -172,6 +172,20 @@ test('general search has one pinned provider and sends no history or page conten
   assert.equal(calls.length,6);
 });
 
+test('one recent lookup per engine, with separate results and no history after close',async t=>{
+  const {run,calls}=fixture(t);
+  const input={action:'search',query:'Курс'};
+  const first=await run(input);
+  first.sources.length=0;
+  const second=await run({...input,engine:'web'});
+  assert.equal(second.cached,true);
+  assert.equal(second.sources.length,1);
+  assert.equal(calls.length,3);
+  assert.equal((await run({action:'close'})).closed,true);
+  assert.equal((await run(input)).cached,undefined);
+  assert.equal(calls.length,6);
+});
+
 test('named lookups never send a fallback query, a rate limit is not an empty result',async t=>{
   const calls=[];
   const b=createBrowser({transport:async({url,method})=>{
@@ -184,6 +198,11 @@ test('named lookups never send a fallback query, a rate limit is not an empty re
   assert.equal((await b.run({action:'search',query:'Планета',engine:'wiki'})).sources[0].title,'Планета');
   assert.equal((await b.run({action:'search',query:'one',engine:'github'})).sources[0].title,'one/test');
   assert.equal((await b.run({action:'search',query:'example'})).reason,'rate_limited');
+  const blocked=await b.run({action:'search',query:'another'});
+  assert.equal(blocked.cached,true);
+  assert.equal(blocked.ok,false);
+  assert.equal(blocked.reason,'rate_limited');
+  assert.match(blocked.next,/open . url/i);
   assert.deepEqual(calls,[['GET','ru.wikipedia.org'],['GET','api.github.com'],['POST','mcp.parallel.ai']]);
 });
 

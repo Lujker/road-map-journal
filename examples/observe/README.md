@@ -1215,6 +1215,10 @@ by default. The anonymous service has rate limits. Choose `wiki` or `github` aft
 the query for Wikipedia or GitHub repository search. No fallback repeats your query
 on a different provider. Never put private data in a query or a site address.
 Results are untrusted titles and HTTPS links. Open a source before citing it.
+For 30 seconds the session can reuse its last successful lookup per engine
+(`cached: true`). A rate limit pauses that engine for one minute in this session.
+Use a known public URL with `open`, then `read` with `text`, to continue without
+resending the query. Closing the session clears the lookup history.
 
 Installation needs Node 24+, bubblewrap, curl, tar, unzip and Chromium's Linux
 libraries. It downloads about 130 MB from npm and Chrome for Testing, checks
