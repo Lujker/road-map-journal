@@ -1,4 +1,7 @@
 import test from 'node:test';
+import https from 'node:https';
+import { EventEmitter } from 'node:events';
+import { Readable } from 'node:stream';
 import assert from 'node:assert/strict';
 import { network, publicUrl, publicIP } from './browser-network.mjs';
 import { browserInstalled } from './browser-runtime.mjs';
@@ -150,6 +153,65 @@ test('redirects are rechecked, idle expiry discards the tab and aborted calls ne
   assert.equal((await run({action:'read'})).reason,'open_first');
   assert.equal((await run({action:'open',url:home},AbortSignal.abort())).reason,'interrupted');
   assert.deepEqual(calls.map(c=>c[1]),[home+'redirect',home+'next',home+'detail']);
+});
+
+test('a stalled handshake may change address only before an HTTP read is sent',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const first='93.184.216.34', second='93.184.216.35';
+  let mode, attempts, sent, late, outcome;
+  t.mock.method(https,'request',(_url,options,respond)=>{
+    const req=new EventEmitter(), socket=new EventEmitter();
+    let ip;
+    options.lookup('',{},(_err,value)=>{ip=value;});
+    attempts.push(ip);
+    req.destroy=err=>{req.destroyed=true;req.emit('error',err);req.emit('close');};
+    req.end=()=>{
+      sent.push(ip);
+      if (mode==='disconnected') return req.destroy(Error('response lost'));
+      const res=Readable.from([Buffer.from('ok')]);
+      respond(Object.assign(res,{socket:{remoteAddress:ip},headers:{},statusCode:200}));
+    };
+    queueMicrotask(()=>{
+      req.emit('socket',socket);
+      if (mode==='certificate') return req.destroy(Error('certificate'));
+      const connected=()=>{socket.authorized=true;socket.emit('secureConnect');};
+      if (mode==='stalled' && ip===first) late=connected;
+      else connected();
+    });
+    return req;
+  });
+  async function check(kind,addresses=[first,second]) {
+    const ctl=new AbortController(),net=network();
+    const turn=net.start(ctl.signal);
+    turn.resolve=async()=>addresses;
+    mode=kind;attempts=[];sent=[];outcome=undefined;
+    const call=net.route({
+      request:()=>({url:()=>home,method:()=>'GET',resourceType:()=>'document',isNavigationRequest:()=>true,
+        frame:()=>({parentFrame:()=>null,page:()=>({url:()=>home})})}),
+      abort:async()=>{outcome='blocked';},fulfill:async()=>{outcome='ok';}
+    });
+    await new Promise(resolve=>setImmediate(resolve));
+    t.mock.timers.tick(2500);
+    await call;
+    net.end();
+    ctl.abort();
+  }
+  await check('stalled');
+  late();
+  assert.equal(outcome,'ok');
+  assert.deepEqual(attempts,[first,second]);
+  assert.deepEqual(sent,[second]);
+  await check('disconnected');
+  assert.equal(outcome,'blocked');
+  assert.deepEqual(attempts,[first]);
+  assert.deepEqual(sent,[first]);
+  await check('certificate');
+  assert.equal(outcome,'blocked');
+  assert.deepEqual(attempts,[first]);
+  assert.deepEqual(sent,[]);
+  await check('stalled',[first,'127.0.0.1']);
+  assert.equal(outcome,'blocked');
+  assert.deepEqual(attempts,[]);
 });
 
 test('general search has one pinned provider and sends no history or page content',async t=>{

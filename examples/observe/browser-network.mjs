@@ -1,7 +1,7 @@
 // Chromium is offline. Only this broker can reach the public network. No proxy,
 // browser cookies, ambient credentials, implicit redirects or retry of a POST.
 import { isIP } from 'node:net';
-import { request } from 'node:https';
+import https, { Agent } from 'node:https';
 import { Resolver } from 'node:dns/promises';
 
 const credentials=/(?:password|passwd|secret|bearer|session[_-]?id|api[_-]?key|token|signature|^auth$|^code$|^sid$|^key$)/i;
@@ -25,7 +25,7 @@ export function publicIP(ip) {
     (a===198 && (b===18 || b===19 || (b===51 && c===100))) || (a===203 && !b && c===113));
 }
 
-// Share one pinned address per name within a single action. Slow DNS must
+// Pin the public DNS answers for the duration of a single action. Slow DNS must
 // not keep an expired session or a stopped owner request alive.
 function addresses(signal) {
   const resolver=new Resolver({timeout:2000,tries:2}), pending=new Map();
@@ -36,10 +36,10 @@ function addresses(signal) {
     return pending.get(name);
   };
 }
-async function fetchPublic({url,method,body,type,signal,charge,rpc,session,resolve}) {
-  const [ip]=await resolve(url.hostname);
+async function fetchPublic({url,method,body,type,signal,charge,rpc,session,resolve,agent=false}) {
+  const ips=[...new Set(await resolve(url.hostname))].slice(0,2);
   signal.throwIfAborted();
-  if (!publicIP(ip)) throw Error('address');
+  if (!ips.length || !ips.every(publicIP)) throw Error('address');
   const headers={'User-Agent':'AtlasBrowser/1.0 (+https://github.com/Lujker/road-map-journal)',
     'Accept-Encoding':'identity','Accept-Language':'en,ru;q=0.8',Accept:'*/*'};
   if (rpc) {
@@ -49,13 +49,14 @@ async function fetchPublic({url,method,body,type,signal,charge,rpc,session,resol
     if (session) headers['Mcp-Session-Id']=session;
   }
   if (body) Object.assign(headers,{'Content-Type':type,'Content-Length':body.length});
-  return new Promise((resolve,reject)=>{
-    const req=request(url,{method,signal,headers,agent:false,family:4,servername:url.hostname,
+  const stalled=Error('handshake_timeout');
+  const attempt=ip=>new Promise((resolve,reject)=>{
+    const req=https.request(url,{method,signal,headers,agent,family:4,servername:url.hostname,
       rejectUnauthorized:true,lookup:(_host,_options,done)=>done(null,ip,4)},res=>{
       const h=res.headers, status=res.statusCode, parts=[];
       let bytes=0;
       res.on('error',reject);
-      if (res.socket.remoteAddress!==ip || /attachment/i.test(h['content-disposition']) ||
+      if (!ips.includes(res.socket.remoteAddress) || /attachment/i.test(h['content-disposition']) ||
           (h['content-encoding'] && h['content-encoding']!=='identity')) return res.destroy(Error('response'));
       res.on('data',chunk=>{
         bytes+=chunk.length;
@@ -70,8 +71,26 @@ async function fetchPublic({url,method,body,type,signal,charge,rpc,session,resol
       });
     });
     req.on('error',reject);
-    req.end(body);
+    // Before sending any HTTP bytes, allow one other vetted address if
+    // a fresh connection stalls. Never retry a certificate error, a write,
+    // a request on a reused socket or any request already sent.
+    if (method!=='GET' || ips.length<2 || ip!==ips[0]) return req.end(body);
+    req.once('socket',socket=>{
+      if (req.destroyed) return;
+      if (socket.authorized) return req.end();
+      const timer=setTimeout(()=>req.destroy(stalled),2400);
+      req.once('close',()=>clearTimeout(timer));
+      socket.once('secureConnect',()=>{
+        clearTimeout(timer);
+        if (!req.destroyed && socket.authorized) req.end();
+      });
+    });
   });
+  try { return await attempt(ips[0]); }
+  catch (error) {
+    if (error!==stalled || signal.aborted) throw error;
+    return attempt(ips[1]);
+  }
 }
 
 // Public, key-free search. A single explicit query, never page context or chat
@@ -159,7 +178,7 @@ export function network({post,transport=fetchPublic}={}) {
       if (post && url.origin!==new URL(post).origin) throw Error();
       const origin=publicUrl(frame?.page().url())?.origin;
       if (!top && url.origin!==origin) throw Error();
-      const input={url,method,resolve:step.resolve,signal:AbortSignal.any([step.signal,AbortSignal.timeout(9000)]),
+      const input={url,method,agent:method==='GET'?step.agent:false,resolve:step.resolve,signal:AbortSignal.any([step.signal,AbortSignal.timeout(9000)]),
         charge:n=>(step.bytes+=n)<=16*1024*1024};
       if (method!=='GET') {
         if (method!=='POST' || !step.send || consumed || !post || url.href!==post ||
@@ -201,7 +220,12 @@ export function network({post,transport=fetchPublic}={}) {
   return {route,
     start(signal,send) {
       if (send && (!post || consumed)) return;
-      return active={signal,send,resolve:addresses(signal),blocked:0,bytes:0,count:0,pending:0,redirects:new Set()};
+      // Share a connection only across same-origin reads of the current
+      // page step. The socket layer can try a second checked address before
+      // connecting, without issuing an extra HTTP request.
+      const agent=new Agent({keepAlive:true,maxSockets:4,maxFreeSockets:1,maxCachedSessions:0});
+      signal.addEventListener('abort',()=>agent.destroy(),{once:true});
+      return active={signal,send,agent,resolve:addresses(signal),blocked:0,bytes:0,count:0,pending:0,redirects:new Set()};
     },
     end() { active=undefined; }
   };

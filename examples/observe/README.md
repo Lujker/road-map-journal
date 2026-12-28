@@ -1278,7 +1278,9 @@ An uncertain submission must never be replayed.
 **Boundaries.** Chromium runs in bubblewrap without the user's home, a debugging
 port or direct networking. A separate HTTPS broker resolves public IPv4 addresses,
 checks each redirect, enforces budgets and forwards no browser cookies or
-authentication headers. Page requests use GET and same-origin assets. Some sites,
+authentication headers. While opening a GET connection it can try a second
+validated address if the first handshake stalls before any HTTP request has
+been sent. No retry after sending, on a certificate error or for a POST. Page requests use GET and same-origin assets. Some sites,
 CDNs, login screens, downloads, uploads, WebSockets and challenges will not work.
 GET can have side effects on poorly designed sites. Use only approved public pages.
 Four tabs per session, a 21-second step budget and two minutes idle per browser.
