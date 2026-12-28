@@ -3,6 +3,7 @@ import contextlib
 import hashlib
 import importlib.util
 import io
+from itertools import permutations
 import json
 import os
 from pathlib import Path
@@ -127,11 +128,10 @@ class Connect(unittest.TestCase):
         linked.chmod(0o700)
         for name in ('stock', 'other'):
             self.call('codex', '--extension', name, '--apply')
-        with self.assertRaises(SystemExit):
-            self.call('codex', '--extension', 'stock', '--undo', '--apply')
-        linked.unlink()
-        for name in ('other', 'stock'):
-            self.call('codex', '--extension', name, '--undo', '--apply')
+        linked.unlink()  # Selective undo must not execute or rediscover the other server.
+        self.call('codex', '--extension', 'stock', '--undo', '--apply')
+        self.assertIn('atlas-ext-other', (cli.HOME / cli.CLIENTS['codex'][0]).read_text())
+        self.call('codex', '--extension', 'other', '--undo', '--apply')
         self.assertFalse((cli.HOME / cli.CLIENTS['codex'][0]).exists())
         launcher.chmod(0o777)
         with self.assertRaises(SystemExit):
@@ -191,6 +191,111 @@ class Connect(unittest.TestCase):
                 self.call('mcp', flag)
         self.assertEqual(list(cli.ATLAS.iterdir()), [])
 
+    def test_selective_undo_preserves_private_original_and_other_servers(self):
+        for host, settings in [
+            ('codex', '# private-value\r\n[mcp_servers.keep]\ncommand="кафе"'),
+            ('hermes', '# private-value\nmcp_servers: {keep: {command: "кафе"}}\n'),
+            ('hermes', 'mcp_servers:\n  keep: {command: private-value}\n'),
+            ('dsh', '- insert: [{id: private-value}]\n'),
+            ('openclaw', ' { "mcp" : { "servers" : {"keep":{"command":"private-value"}}},\n'
+                         '   "tools":{"allow":["read","atlas-reader__search"],"deny":["exec"]} }\r\n'),
+            ('openclaw', '{"other":"private-value", "tools": {"allow":["read"]}}'),
+            ('openclaw', '{"value":"private-value", "mcp": {"default":true}}'),
+        ]:
+            with self.subTest(host=host, shape=len(settings)), patch.object(cli, 'browser_server', return_value=self.entry):
+                path = cli.HOME / cli.CLIENTS[host][0]
+                path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+                path.write_bytes(settings.encode())
+                path.chmod(0o640)
+                receipt = Path(self.call(host, '--apply')['backup'])
+                self.assertNotIn('private-value', receipt.read_text())
+                self.assertNotIn('/path/key', receipt.read_text())
+                self.assertEqual(self.call(host, 'browser', '--apply')['backup'], str(receipt))
+                self.call(host, '--reader', '--apply')
+                current = path.read_bytes()
+                records = receipt.read_bytes()
+                self.assertEqual(self.call(host, '--undo')['action'], 'undo')
+                self.assertEqual(self.call(host, 'browser', '--apply')['action'], 'unchanged')
+                self.assertEqual(path.read_bytes(), current)
+                self.assertEqual(receipt.read_bytes(), records)
+                self.call(host, '--undo', '--apply')
+                remaining = path.read_text()
+                self.assertNotIn('atlas-rmj', remaining)
+                self.assertIn('atlas-browser', remaining)
+                self.assertIn('atlas-reader', remaining)
+                if host == 'openclaw' and '"tools"' in remaining:
+                    allow = json.loads(remaining)['tools']['allow']
+                    self.assertIn('atlas-browser__atlas_browser', allow)
+                    self.assertIn('read', allow)
+                    self.assertEqual(allow.count('atlas-reader__search'), 1)
+                self.call(host, 'browser', '--undo', '--apply')
+                self.assertEqual(self.call(host, '--reader')['action'], 'unchanged')
+                self.call(host, '--reader', '--undo', '--apply')
+                self.assertEqual(path.read_bytes(), settings.encode())
+                self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+                self.assertFalse(receipt.exists())
+                path.unlink()
+
+    def test_preview_identifies_one_server_and_outputs_only_a_safe_command(self):
+        browser = {'command': '/runtime/node', 'args': ['/atlas-browser.mjs', 'mcp']}
+        for args in [('openclaw', '--reader', '--reader-name', 'ops'), ('codex',), ('hermes', 'browser')]:
+            with self.subTest(host=args[0]), patch.object(cli, 'browser_server', return_value=browser):
+                def tty(*flags):
+                    stream = io.StringIO()
+                    with contextlib.redirect_stdout(stream), patch.object(stream, 'isatty', return_value=True), \
+                            patch('sys.argv', ['connect', *args, *flags]), patch.dict(os.environ, {}, clear=True), \
+                            patch.object(cli, 'server', return_value=self.entry):
+                        cli.main()
+                    self.assertNotIn('/path/key', stream.getvalue())
+                    return stream.getvalue()
+                command = './atlas connect ' + ' '.join(args)
+                self.assertIn(command + ' --apply', tty())
+                self.assertEqual(json.loads(tty('--json'))['mode'], 'preview')
+                self.assertFalse((cli.HOME / cli.CLIENTS[args[0]][0]).exists())
+                self.assertIn(command + ' --undo', tty('--apply'))
+                self.assertIn('уже настроено', tty())
+                self.assertIn(command + ' --undo --apply', tty('--undo'))
+                self.assertIn('удалено', tty('--undo', '--apply'))
+
+    def test_interrupted_first_write_is_recoverable_without_storing_credentials(self):
+        path = cli.HOME / cli.CLIENTS['openclaw'][0]
+        path.parent.mkdir(mode=0o700)
+        profile = '{"tools":{"allow":["read"]},"token":"private-value","mcp":{"servers":{}}}'
+        path.write_text(profile)
+        backup = Path(self.call('openclaw')['backup'])
+        with patch.object(cli, 'replace', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.call('openclaw', '--apply')
+        self.assertNotIn('private-value', backup.read_text())
+        self.assertNotIn('/path/key', backup.read_text())
+        self.assertEqual(path.read_text(), profile)
+        path.write_text(profile + ' ')
+        with self.assertRaises(SystemExit):
+            self.call('openclaw', '--apply')
+        self.assertEqual(path.read_text(), profile + ' ')
+        path.write_text(profile)
+        self.assertEqual(self.call('openclaw', '--apply')['action'], 'add')
+        self.call('openclaw', '--undo', '--apply')
+        self.assertFalse(backup.exists())
+        self.assertEqual(path.read_text(), profile)
+
+    def test_legacy_undo_stays_private_and_never_adopts_an_unmanaged_server(self):
+        path = cli.HOME / cli.CLIENTS['openclaw'][0]
+        path.parent.mkdir(mode=0o700)
+        profile = '{"token":"private-value"}'
+        formatted = json.dumps(json.loads(cli.edit('openclaw', profile, 'atlas-reader', self.entry)),
+                               ensure_ascii=False, indent=2) + '\n'
+        path.write_text(formatted)
+        backup = cli.ATLAS / 'openclaw.bak-atlas-reader'
+        backup.write_text(json.dumps(dict(mode=0o600, before=profile, after=cli.digest(formatted))))
+        backup.chmod(0o600)
+        prior = backup.read_bytes()
+        self.assertEqual(self.call('openclaw', '--reader', '--apply')['action'], 'unchanged')
+        self.assertEqual(prior, backup.read_bytes())
+        self.call('openclaw', '--reader', '--undo', '--apply')
+        self.assertEqual(path.read_text(), profile)
+        self.assertFalse(backup.exists())
+        self.assertFalse((cli.HOME / '.local/share/atlas/connections').exists())
+
     def test_clients(self):
         for host, settings in [
             ('codex', '# keep\n[features]\nname = "private-value"\n'),
@@ -209,9 +314,8 @@ class Connect(unittest.TestCase):
                 self.assertEqual(path.read_text(), settings)
                 self.assertEqual(self.call(host, '--reader', '--apply')['action'], 'add')
                 self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
-                if host != 'openclaw':
-                    self.assertIn('insertion', json.loads(backup.read_text()))
-                    self.assertNotIn('private-value', backup.read_text())
+                self.assertIn('insertion', json.loads(backup.read_text())['entries']['atlas-reader'])
+                self.assertNotIn('private-value', backup.read_text())
                 changed = path.read_text()
                 self.assertIn('private-value', changed)
                 self.assertIn('atlas-reader', changed)
@@ -225,26 +329,71 @@ class Connect(unittest.TestCase):
                 self.assertEqual(path.read_text(), settings)
                 self.assertFalse(backup.exists())
 
-    def test_stacked_registrations_undo_in_reverse_with_no_initial_configuration(self):
-        for host in set(cli.CLIENTS) - {'claude'}:  # Entry-scoped undo tested separately.
+    def test_all_removal_orders_with_no_initial_configuration(self):
+        requests = {'atlas-rmj': (), 'atlas-reader': ('--reader',),
+                    'atlas-reader-sales': ('--reader', '--reader-name', 'sales')}
+        for host in cli.CLIENTS:
+            path = cli.HOME / cli.CLIENTS[host][0]
+            for order in permutations(requests):
+                with self.subTest(host=host, order=order):
+                    states = {}
+                    for key, flags in requests.items():
+                        plan = self.call(host, *flags, '--apply')
+                        self.assertEqual(plan['server'], key)
+                        states[key] = path.read_bytes()
+                    left = list(requests)
+                    for key in order:
+                        self.call(host, *requests[key], '--undo', '--apply')
+                        left.remove(key)
+                        if left and left == list(requests)[:len(left)]:
+                            self.assertEqual(path.read_bytes(), states[left[-1]])
+                        for later in left:
+                            self.assertEqual(self.call(host, *requests[later])['action'], 'unchanged')
+                    self.assertFalse(path.exists())
+                    self.assertFalse(Path(plan['backup']).exists())
+
+    def test_recover_after_config_swap_before_receipt_commit(self):
+        for host in cli.CLIENTS:
+            path = cli.HOME / cli.CLIENTS[host][0]
             with self.subTest(host=host):
-                path = cli.HOME / cli.CLIENTS[host][0]
-                self.call(host, '--apply')
+                receipt = Path(self.call(host, '--apply')['backup'])
                 initial = path.read_bytes()
-                self.call(host, '--reader', '--apply')
-                default = path.read_bytes()
-                named = ('--reader', '--reader-name', 'sales')
-                self.assertEqual(self.call(host, *named, '--apply')['server'], 'atlas-reader-sales')
-                with self.assertRaises(SystemExit):
-                    self.call(host, '--reader', '--undo', '--apply')
-                self.call(host, *named, '--undo', '--apply')
-                self.assertEqual(path.read_bytes(), default)
-                with self.assertRaises(SystemExit):
-                    self.call(host, '--undo', '--apply')
-                self.call(host, '--reader', '--undo', '--apply')
-                self.assertEqual(path.read_bytes(), initial)
-                self.call(host, '--undo', '--apply')
+                original = cli.replace
+
+                def interrupted(target, *args):
+                    if target == receipt:
+                        raise OSError('fixture stopped after client file was saved')
+                    return original(target, *args)
+
+                for flags in [('--reader',), ('--reader', '--undo'), ('--undo',)]:
+                    with self.assertRaises(OSError), patch.object(cli, 'replace', side_effect=interrupted):
+                        self.call(host, *flags, '--apply')
+                    pending = receipt.read_bytes()
+                    self.call(host, *flags)
+                    self.assertEqual(receipt.read_bytes(), pending)
+                    self.call(host, *flags, '--apply')
+                    if '--undo' in flags and '--reader' in flags:
+                        self.assertEqual(path.read_bytes(), initial)
+                self.assertFalse(receipt.exists())
                 self.assertFalse(path.exists())
+
+    def test_failure_writing_configuration_reverts_receipt_and_does_not_save_profile(self):
+        path = cli.HOME / cli.CLIENTS['codex'][0]
+        path.parent.mkdir(mode=0o700)
+        path.write_text('# private-value\n')
+        receipt = Path(self.call('codex', '--apply')['backup'])
+        unchanged = path.read_bytes(), receipt.read_bytes()
+        original = cli.write
+
+        def fail(target, *args):
+            if target == path:
+                raise OSError('fixture cannot save profile')
+            return original(target, *args)
+
+        with patch.object(cli, 'write', side_effect=fail), self.assertRaises(OSError):
+            self.call('codex', '--reader', '--apply')
+        self.assertEqual(unchanged, (path.read_bytes(), receipt.read_bytes()))
+        self.assertNotIn('private-value', receipt.read_text())
 
     def test_named_reader_first_does_not_block_shorter_names(self):
         for host in cli.CLIENTS:

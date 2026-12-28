@@ -2,10 +2,33 @@
 import { lstatSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { managedMcpFiles } from './atlas-mcp.mjs';
+import { browserInstalled } from '../examples/observe/browser-runtime.mjs';
 import { inspectAtlas } from './atlas-health.mjs';
 import { fingerprint, readInstalledJson } from './roadctl/fingerprint.mjs';
 import { compareVersions } from './roadctl.mjs';
 import { syncRoadctl } from './update-installed.mjs';
+
+// Read only Atlas receipts, never the clients' settings or authentication data.
+export function clientConnections(home) {
+  const dir = join(home, '.local/share/atlas/connections');
+  const records = {};
+  if (!lstatSync(dir, { throwIfNoEntry: false })) return records;
+  const message = 'Проверьте локальные записи подключений Atlas.';
+  if (realpathSync(dir) !== dir) throw Error(message);
+  for (const file of readdirSync(dir)) {
+    if (!/^[a-z][a-z0-9-]*\.json$/.test(file)) continue;
+    const path = join(dir, file), s = lstatSync(path);
+    if (!s.isFile() || s.uid !== process.getuid() || s.nlink !== 1 || (s.mode & 0o077) || s.size > 1048576)
+      throw Error(message);
+    let data;
+    try { data = JSON.parse(readFileSync(path, 'utf8')); } catch { throw Error(message); }
+    if (!data?.entries || typeof data.entries !== 'object' || Array.isArray(data.entries)) throw Error(message);
+    const entries = Object.keys(data.entries);
+    if (entries.some(name => !/^atlas-[a-z0-9-]+$/.test(name))) throw Error(message);
+    records[file.slice(0, -5)] = { entries, pending: Boolean(data.pending) };
+  }
+  return records;
+}
 
 export function maintain(options, { remove, from, apply }) {
   const { directory, home } = options;
@@ -28,7 +51,9 @@ export function maintain(options, { remove, from, apply }) {
     const files = health.profile ? readdirSync(directory) : [];
     const mcp = join(home, '.local/share/atlas-rmj-mcp');
     const mcpFiles = health.mcp ? readdirSync(mcp) : [];
-    if ([...files, ...mcpFiles].some(file => file.includes('.bak-atlas-')))
+    const clients = Object.values(clientConnections(home));
+    if (clients.some(c => c.pending || c.entries.some(name => name !== 'atlas-browser')) ||
+        [...files, ...mcpFiles].some(file => file.includes('.bak-atlas-')))
       throw Error('Undo client registrations first with ./atlas connect HOST --undo.');
     const known = ['profile.md', 'local.json', ...health.readers.map(name => 'hub-' + name + '.json'), ...Object.keys(options.triggerFiles(health.source, health.tasksProject && !health.tasksLocal).files)];
     if (files.some(file => !known.includes(file))) throw Error('Review extra files in the Atlas directory.');
@@ -36,9 +61,27 @@ export function maintain(options, { remove, from, apply }) {
     if (health.mcp) paths.push(join(home, '.local/bin/atlas-rmj-mcp'), mcp);
     if (mcpFiles.some(file => !managedMcpFiles.includes(file))) throw Error('Review extra MCP files.');
     if (paths.some(path => realpathSync(path) !== path)) throw Error('Review redirected installation paths.');
+    // A standalone browser may be borrowing the reader's SDK. Preserve the
+    // one installed copy when retiring the board, without running a downloader.
+    const browser = join(home, '.local/share/atlas/browser');
+    const transport = join(browser, 'node_modules'), source = join(mcp, 'node_modules');
+    const keep = health.mcp && !lstatSync(transport, { throwIfNoEntry:false }) &&
+      (browserInstalled() || clients.some(c => c.entries.includes('atlas-browser')));
+    if (keep) {
+      const dir = lstatSync(browser, { throwIfNoEntry:false });
+      if (!dir?.isDirectory() || realpathSync(browser) !== browser ||
+          dir.uid !== process.getuid() || (dir.mode & 0o022) ||
+          !lstatSync(source).isDirectory() || realpathSync(source) !== source)
+        throw Error('Review the shared browser SDK directories.');
+    }
     const archives = [];
+    let moved = false;
     if (apply) {
       try {
+        if (keep) {
+          renameSync(source, transport);
+          moved = true;
+        }
         for (const path of paths) {
           const saved = join(mkdtempSync(path + '.retired-'), 'original');
           renameSync(path, saved);
@@ -49,10 +92,12 @@ export function maintain(options, { remove, from, apply }) {
           const index = archives.length - 1;
           renameSync(archives.pop(), paths[index]);
         }
+        if (moved) renameSync(transport, source);
         throw error;
       }
     }
-    return { ...result, paths, archives, kept: ['roadctl', 'Hub'], next: 'Stop host schedules before removal. Retired files remain private on this machine.' };
+    return { ...result, paths, archives, ...(keep && { move: { from: source, to: transport } }),
+      kept: ['roadctl', 'Hub', ...(keep ? ['browser MCP SDK'] : [])], next: 'Stop host schedules before removal. Retired files remain private on this machine.' };
   }
 
   const lib = join(home, '.local/share/road-map-journal');

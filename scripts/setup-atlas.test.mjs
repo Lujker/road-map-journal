@@ -165,7 +165,8 @@ echo '{"version":"1.32.2"}' > "$sdk/package.json"
   assert.equal(ok('connect', 'mcp').mcpServers['atlas-rmj'].command, plan.launcher);
   assert.deepEqual(ok('remove').paths, [plan.launcher, plan.directory]);
   const receipt = ok('connect', 'codex', '--apply').backup;
-  assert.equal(dirname(receipt), plan.directory);
+  assert.equal(dirname(receipt), join(f.home, '.local/share/atlas/connections'));
+  assert.deepEqual(ok('clients').clients.find(v=>v.id==='codex').entries, ['atlas-rmj']);
   assert(!existsSync(f.dir));
   assert.equal(ok('doctor').ok, true);
   fail('remove');
@@ -174,8 +175,21 @@ echo '{"version":"1.32.2"}' > "$sdk/package.json"
   assert.equal(ok('connect', 'codex')['action'], 'unchanged');
   assert.equal(ok('connect', 'codex', '--undo', '--apply').backup, receipt);
   assert.equal(existsSync(receipt), false);
+  assert.equal(ok('clients').clients.find(v=>v.id==='codex').entries, undefined);
   assert.equal(apply().installation, 'reuse');
   assert.equal(ok('remove').paths.length, 3);
+  const browser = join(f.home, '.local/share/atlas/browser');
+  mkdirSync(browser, {recursive:true, mode:0o700});
+  const file=join(browser,'node_modules/@modelcontextprotocol/sdk/package.json');
+  writeFileSync(receipt, JSON.stringify({entries:{'atlas-browser':{}}}), {mode:0o600});
+  const removal=ok('remove');
+  assert.equal(removal.move.to,join(browser,'node_modules'));
+  assert(!existsSync(file));
+  assert(existsSync(removal.move.from));
+  assert.deepEqual(ok('remove','--apply').move,removal.move);
+  assert(!existsSync(removal.move.from));
+  assert.equal(JSON.parse(readFileSync(file,'utf8')).version,'1.32.2');
+  assert(existsSync(receipt));
 });
 
 test('assistant previews without writes, bootstraps roadctl only and preserves custom settings', t => {

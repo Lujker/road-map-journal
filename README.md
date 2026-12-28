@@ -59,7 +59,8 @@ On Linux or WSL with Node 24+, run `./atlas` in the `p7.2-managed` checkout. Cho
 On Linux x64 or WSL with Node 24+, try `./atlas browser search "Playwright locators"`. The public query goes to Parallel. Append `wiki` or `github` for a specific source. Keep private data out.
 For interactive pages, run `./atlas browser install` (about 130 MB), `./atlas browser doctor`, then `./atlas browser open https://demo.playwright.dev/todomvc/`. The [browser guide](examples/observe/README.md#browser-for-a-foreground-owner-or-an-mcp-client) covers agent setup, explicit permissions, checks and session cleanup.
 
-Editing existing TOML requires Python 3.11+ or tomli. Existing YAML needs PyYAML.
+To validate existing Codex settings, Atlas looks for Python 3.11+ in PATH or uses tomli with Python 3.10. Existing YAML needs PyYAML. No parser is downloaded.
+`./atlas clients` lists the registrations Atlas has recorded. You can remove a new registration while keeping later ones. Preview with `--undo` first. Use `--json` for script output. [How recovery works](examples/observe/README.md#register-one-client).
 
 For agents, use `./atlas browser install --mcp`, then `./atlas connect codex browser`. Substitute any client shown by `./atlas clients`. Review the preview before adding `--apply`. Remove the entry with `./atlas connect codex browser --undo --apply`. Use `./atlas connect mcp browser` to print a JSON snippet. This browser connection needs no board, role or scheduler.
 

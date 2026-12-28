@@ -6,7 +6,7 @@ import { dirname, isAbsolute, join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { discover, guide, preparedReader, projectBinding, readerConfig, readerName, roadctlPlan, wakeSources } from './atlas-onboarding.mjs';
 import { boardRequires, compareVersions, parseHours } from './roadctl.mjs';
-import { maintain } from './atlas-maintain.mjs';
+import { clientConnections, maintain } from './atlas-maintain.mjs';
 import { inspectAtlas } from './atlas-health.mjs';
 import { needsBoardVersion } from './roadctl/supervise.mjs';
 import { readConductor } from './roadctl/launch.mjs';
@@ -31,11 +31,11 @@ const usage = `./atlas
 ./atlas remove [--apply]
 ./atlas mcp (--root DIR | --project NAME) [--apply]
 ./atlas control PLUGIN_DIR PROJECT PROFILE [--stage]
-./atlas connect ${clients.join('|')}|mcp browser [--undo] [--apply]
+./atlas connect ${clients.join('|')}|mcp browser [--undo] [--apply] [--json]
 ./atlas connect mcp [--reader [--reader-name NAME] | --extension NAME]  (print JSON only)
 ./atlas connect ${clients.join('|')} --list-extensions
-./atlas connect ${clients.join('|')} [--reader [--reader-name NAME]] [--undo] [--apply]
-./atlas connect ${clients.join('|')} --extension NAME [--tool TOOL ...] [--undo] [--apply]
+./atlas connect ${clients.join('|')} [--reader [--reader-name NAME]] [--undo] [--apply] [--json]
+./atlas connect ${clients.join('|')} --extension NAME [--tool TOOL ...] [--undo] [--apply] [--json]
 ./atlas reply --board DIR --assignment ID --status
 ./atlas draft [--reader-name NAME] bind CONNECTOR | check | verify ID | status | pause | resume
 ./atlas reply [--reader-name NAME] --board DIR --assignment ID --max CONNECTOR (--link MESSAGE_ID [--days 1..30] | --message MESSAGE_ID)
@@ -158,13 +158,19 @@ async function main() {
   const available = [...clients, 'systemctl'].filter(name => executable(name, dirs));
   if (positionals[0]==='clients') {
     if (positionals.length!==1 || Object.keys(values).some(key=>key!=='json')) throw Error('Используйте ./atlas clients [--json]');
+    const records=clientConnections(home);
     const rows=[...clients,'mcp'].map(id=>({
-      id, ...(id!=='mcp' && {installed:available.includes(id)}),
+      id, ...(id!=='mcp' && {installed:available.includes(id),...records[id]}),
       board:'./atlas connect '+id, browser:'./atlas connect '+id+' browser',
     }));
     if (values.json || !process.stdout.isTTY) return {clients:rows};
     console.log('Atlas · программы в PATH и ~/.local/bin\n');
-    for (const {id,installed} of rows) console.log('  '+id.padEnd(10)+(id==='mcp'?'Другой клиент MCP':installed?'Найден':'Команда не найдена'));
+    for (const {id,installed,entries,pending} of rows) {
+      const status = id==='mcp' ? 'Другой клиент MCP' : installed ? 'Найден' : 'Команда не найдена';
+      const detail = pending ? ' · повторите последнюю команду подключения' :
+        entries?.length ? ' · записи Atlas — '+entries.join(', ') : '';
+      console.log('  '+id.padEnd(10)+status+detail);
+    }
     const first=rows.find(row=>row.installed)??rows.at(-1);
     console.log('\nПосмотреть подключение журнала — '+first.board+'\nПодключить только браузер — '+first.browser+
       '\nПример без установки и входа — ./atlas try');

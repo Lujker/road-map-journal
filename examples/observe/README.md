@@ -428,17 +428,27 @@ editing. A private receipt holds the entry fingerprint. Undo preserves
 unrelated state and refuses a changed server entry. For a different scope,
 use the native command with your chosen scope or the JSON entry.
 
-For a simple insertion into TOML or YAML, the record keeps offsets and
-checksums. For more complex changes, including OpenClaw JSON rewrites,
-it can contain the previous file. Keep all records private. The standalone
-server keeps its records beside its installation. Profile registrations
-use the Atlas config directory. Older full backups are supported.
-
 Restart the client session, check the connection, then request one known
-card by exact ID. To restore settings, append `--apply` to the undo preview.
-Undo stacked registrations in reverse order. Changed files stop restoration
-unless the Claude Code change is outside the managed entry.
-Review it manually. Never copy client backups into portable presets.
+card by exact ID. Use `./atlas clients` to see which entries Atlas recorded.
+This inventory reads receipts, so a client call is still needed to confirm access.
+Use `--json` for scripts. Output to a pipe is already JSON.
+
+For new registrations, one private receipt per client in
+`~/.local/share/atlas/connections/` holds checksums, ranges and entry names.
+It does not copy unrelated secrets or a previous client file. Adding a reader,
+a browser and an extension no longer dictates the order of removal.
+For example, after connecting a board and a browser, preview
+`./atlas connect codex --undo`. Append `--apply` to drop the board only.
+If the browser uses the board's SDK, `./atlas remove` shows where it will move
+that dependency before retiring the board. The browser keeps the existing
+installation without downloading another copy.
+
+An interrupted write can be resolved by repeating the same command with
+`--apply`. A conflicting change stops restoration. Check the client settings
+before continuing. Claude Code preserves live changes outside the selected
+entry. Existing per-entry records stay in place and may contain a full private
+backup. Remove older layers in reverse order after newer registrations.
+Keep all receipts local and out of portable presets.
 
 Manual registration is also available.
 

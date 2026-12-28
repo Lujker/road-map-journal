@@ -1,5 +1,6 @@
 """Register one prepared stdio server in a default, owner-local client profile."""
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -43,7 +44,7 @@ def server(reader, reader_name=None):
     return {'command': str(HOME / '.local/bin/atlas-rmj-mcp')}
 
 
-def browser_server(host, apply):
+def browser_server(host, apply, human):
     node = shutil.which('node')
     require(node, 'Для браузера нужен Node.js 24 или новее.')
     script = Path(__file__).resolve().with_name('atlas-browser.mjs')
@@ -55,7 +56,7 @@ def browser_server(host, apply):
         next_step = ('./atlas browser install --mcp' if status.get('reason') in ('install_required', 'sdk_required')
                      else './atlas browser doctor --mcp')
         require(not apply and host != 'mcp', hint)
-        if sys.stdout.isatty():
+        if human:
             print('Браузер · подключение пока недоступно')
             print(hint)
             if next_step not in hint:
@@ -87,9 +88,76 @@ def extension_server(name):
     return {'command': str(path)}
 
 
-def edit(host, text, name, entry, tools=None):
+def add_openclaw(text, name, entry, tools, spans):
+    # Insert into existing containers. A full JSON rewrite would force the undo
+    # record to keep unrelated client settings, possibly even credentials.
+    source = text or '{}'
+
+    def checked(pairs):
+        obj = unique(pairs)
+        require(not {'$include', '__proto__'} & obj.keys(), 'Review included settings manually.')
+        return obj
+
+    decoder = json.JSONDecoder(object_pairs_hook=checked)
+    doc = decoder.decode(source)
+    pieces = []
+    space = re.compile(r'\s*')
+
+    def end(*path):
+        start = 0
+        for key in path:
+            pos = source.index('{', start) + 1
+            while True:
+                k, pos = decoder.raw_decode(source, space.match(source, pos).end())
+                pos = space.match(source, source.index(':', pos) + 1).end()
+                if k == key:
+                    start = pos
+                    break
+                _, pos = decoder.raw_decode(source, pos)
+                pos = source.index(',', pos) + 1
+        return decoder.raw_decode(source, space.match(source, start).end())[1] - 1
+
+    def append(path, container, item):
+        data = json.dumps(item, ensure_ascii=False, allow_nan=False)[1:-1]
+        pieces.append((end(*path), (', ' if container else '') + data))
+
+    names = tools or OPENCLAW_TOOLS[name]
+    server = dict(entry, toolFilter={'include': names})
+    mcp = doc.get('mcp', {})
+    servers = mcp.get('servers', {})
+    require(name not in servers, 'Server name already configured.')
+    if 'mcp' not in doc:
+        append((), doc, {'mcp': {'servers': {name: server}}})
+    elif 'servers' not in mcp:
+        append(('mcp',), mcp, {'servers': {name: server}})
+    else:
+        append(('mcp', 'servers'), servers, {name: server})
+    doc.setdefault('mcp', {}).setdefault('servers', {})[name] = server
+    allowed = doc.get('tools', {}).get('allow', [])
+    require(isinstance(allowed, list), 'Check OpenClaw tools.allow.')
+    missing = [name + '__' + t for t in names if name + '__' + t not in allowed]
+    if allowed and missing:
+        append(('tools', 'allow'), allowed, missing)
+        allowed.extend(missing)
+    for start, data in sorted(pieces, reverse=True):
+        source = source[:start] + data + source[start:]
+        if spans is not None:
+            spans.append([start, start + len(data)])
+    require(decoder.decode(source) == doc, 'Cannot preserve OpenClaw settings.')
+    return source
+
+
+def toml():
     try:
-        return render_config(host, text, name, entry, tools)
+        import tomllib
+    except ImportError:
+        import tomli as tomllib
+    return tomllib
+
+
+def edit(host, text, name, entry, tools=None, spans=None):
+    try:
+        return render_config(host, text, name, entry, tools, spans)
     except ModuleNotFoundError as e:
         if e.name not in ('yaml', 'tomli'):
             raise
@@ -98,32 +166,12 @@ def edit(host, text, name, entry, tools=None):
         raise SystemExit('Для проверки существующих настроек нужен ' + need + '. Файл не изменён.' + hint)
 
 
-def render_config(host, text, name, entry, tools=None):
-    # Parse before and after the edit. Preserve TOML and YAML comments verbatim.
+def render_config(host, text, name, entry, tools, spans):
     if host == 'openclaw':
-        doc = json.loads(text or '{}', object_pairs_hook=unique)
-        require(not any(k in text for k in ('"$include"', '"__proto__"')), 'Review included settings manually.')
-        servers = doc.setdefault('mcp', {}).setdefault('servers', {})
-        require(name not in servers, 'Server name already configured.')
-        names = tools or OPENCLAW_TOOLS[name]
-        servers[name] = dict(entry, toolFilter={'include': names})
-        allowed = doc.get('tools', {}).get('allow', [])
-        require(isinstance(allowed, list), 'Check OpenClaw tools.allow.')
-        if allowed:
-            for tool in names:
-                full = name + '__' + tool
-                if full not in allowed:
-                    allowed.append(full)
-        return json.dumps(doc, ensure_ascii=False, indent=2) + '\n'
+        return add_openclaw(text, name, entry, tools, spans)
     prefix = text + ('\n' if text and not text.endswith('\n') else '')
     if host == 'codex':
-        try:
-            import tomllib
-        except ImportError:
-            if not text:
-                tomllib = None
-            else:
-                import tomli as tomllib
+        tomllib = toml() if text else None
         before = tomllib.loads(text) if text else {}
         servers = before.setdefault('mcp_servers', {})
         require(name not in servers, 'Server name already configured.')
@@ -170,7 +218,7 @@ def render_config(host, text, name, entry, tools=None):
             servers = expected['mcp_servers']
             require(isinstance(servers, dict) and name not in servers, 'Check existing Hermes servers.')
             node = next(v for k, v in yaml.compose(text, Loader=StrictLoader).value if k.value == 'mcp_servers')
-            block = yaml.safe_dump({name: entry}, default_flow_style=True, width=100000).strip()
+            block = yaml.safe_dump({name: entry}, default_flow_style=True, sort_keys=False, width=100000).strip()
             if node.flow_style:
                 i = node.end_mark.index - 1
                 result = text[:i] + (', ' if servers else '') + block[1:-1] + text[i:]
@@ -219,28 +267,98 @@ def digest(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def undo_record(before, after, mode):
-    # TOML and YAML usually only need a single insertion. Do not copy the
-    # client's other servers or credentials when we can reconstruct exact bytes.
+def undo_record(before, after, mode, spans=None):
+    # Only hashes and ranges are persisted. Positions count Unicode characters.
     record = dict(mode=mode, after=digest(after))
-    if before is not None and len(after) > len(before):
+    if not before:
+        return dict(record, before=before)
+    if not spans:
         start = len(os.path.commonprefix([before, after]))
         end = start + len(after) - len(before)
-        if after[end:] == before[start:]:
-            return dict(record, insertion=[start, end], original=digest(before))
-    return dict(record, before=before)
+        spans = [[start, end]]
+    if len(spans) == 1:
+        record['insertion'] = spans[0]
+    else:
+        record['insertions'] = spans
+    record['original'] = digest(before)
+    original_text(after, record)
+    return record
 
 
 def original_text(text, record):
     require(text is not None and digest(text) == record['after'],
-            'Client changed since registration. Review the backup or undo later changes first.')
-    if 'insertion' not in record:
+            'Client changed since registration. Review the settings before making changes.')
+    if 'before' in record:
         return record['before']  # Also reads full backups from earlier versions.
-    start, end = record['insertion']
-    original = text[:start] + text[end:]
-    require(0 <= start < end <= len(text) and digest(original) == record['original'],
-            'Invalid client undo record. Review the configuration manually.')
-    return original
+    spans = record['insertions'] if 'insertions' in record else [record['insertion']]
+    for start, end in reversed(spans):
+        require(0 <= start < end <= len(text), 'Invalid client undo record.')
+        text = text[:start] + text[end:]
+    require(digest(text) == record['original'], 'Invalid client undo record. Review the configuration manually.')
+    return text
+
+
+def saved_server(host, text, name):
+    # Only used while replaying a later layer of a hash-checked configuration.
+    # Never look up or execute a launcher while undoing another one.
+    if host == 'openclaw':
+        entry = json.loads(text, object_pairs_hook=unique)['mcp']['servers'][name]
+        enabled = entry.pop('toolFilter')['include']
+        return entry, enabled
+    if host == 'codex':
+        return toml().loads(text)['mcp_servers'][name], None
+    import yaml
+    doc = yaml.safe_load(text)
+    if host == 'hermes':
+        return doc['mcp_servers'][name], None
+    patch, = (item for group in doc if isinstance(group, dict)
+              for item in group.get('insert', []) if isinstance(item, dict) and item.get('id') == 'mcp-' + name)
+    return patch['config'], None
+
+
+def change(host, text, mode, entries, name, entry, tools, undo):
+    # The receipt is ordered. Remove only the chosen layer, then rebuild the
+    # newer ones with their original launchers and permissions, entirely in memory.
+    layers = entries.copy()
+    if host == 'claude':
+        result, record = claude_change(text, name, entry, entries.get(name), undo)
+        if undo:
+            del layers[name]
+        else:
+            if entries:
+                first = next(iter(entries.values()))
+                record = dict(record, created=first['created'], had_servers=first['had_servers'])
+            layers[name] = record
+        return result, 0o600 if mode is None else mode & 0o600, layers
+
+    remaining = []
+    if name in layers:
+        while layers:
+            key, record = layers.popitem()
+            before = original_text(text, record)
+            if key == name:
+                if not undo:
+                    expected = edit(host, before or '', key, entry, tools)
+                    # Older OpenClaw records used a full JSON reformat.
+                    match = expected == text or (host == 'openclaw' and
+                                                  json.loads(expected) == json.loads(text, object_pairs_hook=unique))
+                    require(match, 'Registration differs. Undo it before reconnecting or changing tools.')
+                    return None, None, entries  # No write for an unchanged registration.
+                text, mode = before, record['mode']
+                break
+            if undo:
+                remaining.append((key, *saved_server(host, text, key)))
+            text, mode = before, record['mode']
+    else:
+        if layers:
+            original_text(text, next(reversed(layers.values())))
+        remaining.append((name, entry, tools))
+    for key, item, allowed in reversed(remaining):
+        spans = []
+        result = edit(host, text or '', key, item, allowed, spans)
+        layers[key] = undo_record(text, result, mode, spans)
+        text, mode = result, 0o600
+    return text, mode, layers
 
 
 def read(path):
@@ -269,6 +387,65 @@ def write(path, previous, content, mode):
         stage.unlink(missing_ok=True)
 
 
+def receipt(path, text, name):
+    raw = read(path)
+    if raw is None:
+        return None, {}, None
+    require(not path.stat().st_mode & 0o077, 'Check backup permissions.')
+    data = json.loads(raw, object_pairs_hook=unique)
+    if 'entries' not in data:
+        return raw, {name: data}, None  # Older single-server receipt.
+    entries = data['entries']
+    pending = data.get('pending')
+    if pending:
+        actual = digest(text) if text is not None else None
+        require(actual in (pending['before'], pending['after']),
+                'Client changed during setup. Review the configuration before continuing.')
+        if actual == pending['after']:
+            entries = pending['entries']
+    return raw, entries, pending
+
+
+def replace(path, previous, content, mode):
+    if content is None:
+        require(read(path) == previous, 'Configuration changed during undo.')
+        path.unlink()
+    else:
+        write(path, previous, content, mode)
+
+
+def commit(path, text, result, mode, backup, raw, entries, updated):
+    # A single private receipt holds both possibilities until the profile swaps.
+    # A restart can tell which side won without retaining either file's contents.
+    require(backup.parent.resolve() == backup.parent, 'Refusing redirected client records.')
+    backup.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    directory = os.open(backup.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(directory)
+        require(info.st_uid == os.getuid() and not info.st_mode & 0o022, 'Expected a private client records directory.')
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit('Another client update is in progress.')
+        require(read(path) == text and read(backup) == raw, 'Configuration changed during setup.')
+        if result != text:
+            pending = dict(before=digest(text) if text is not None else None,
+                           after=digest(result) if result is not None else None, entries=updated)
+            pending.update(name=next(iter(entries.keys() ^ updated.keys())), undo=len(updated) < len(entries))
+            stage = json.dumps(dict(entries=entries, pending=pending))
+            write(backup, raw, stage, 0o600)
+            try:
+                replace(path, text, result, mode)
+            except BaseException:
+                if read(path) == text:
+                    replace(backup, stage, raw, 0o600)
+                raise
+            raw = stage
+        replace(backup, raw, json.dumps(dict(entries=updated)) if updated else None, 0o600)
+    finally:
+        os.close(directory)
+
+
 def main():
     parser = argparse.ArgumentParser(prog='./atlas connect', allow_abbrev=False)
     parser.add_argument('host', choices=[*CLIENTS, 'mcp'])
@@ -279,9 +456,10 @@ def main():
     selection.add_argument('--extension', metavar='NAME', help='Use your trusted ~/.local/bin/NAME-mcp launcher')
     parser.add_argument('--reader-name', help='Select a prepared chat reader with --reader')
     parser.add_argument('--tool', action='append', default=[], help='Allowed OpenClaw tool name (repeatable)')
-    for flag in ['undo', 'apply']:
+    for flag in ['undo', 'apply', 'json']:
         parser.add_argument('--' + flag, action='store_true')
     args = parser.parse_args()
+    human = sys.stdout.isatty() and not args.json
     if args.scope:
         require(not (args.reader or args.reader_name is not None or args.extension is not None or args.list_extensions or args.tool),
                 'Use browser separately from the reader and extensions.')
@@ -331,7 +509,7 @@ def main():
                     'Custom profile. Print the configuration with ./atlas connect mcp' + (' browser' if args.scope else ''))
     if not args.undo:
         if args.scope:
-            entry = browser_server(args.host, args.apply)
+            entry = browser_server(args.host, args.apply, human)
             if entry is None:
                 return
         else:
@@ -353,43 +531,32 @@ def main():
     if path.parent.exists():
         parent = path.parent.stat()
         require(parent.st_uid == os.getuid() and not parent.st_mode & 0o022, 'Expected a private client directory.')
+    # Keep existing component-specific records readable. New installations
+    # share one receipt per client, independent of which module was installed first.
+    if not backup.exists() and not backup.is_symlink():
+        backup = HOME / '.local/share/atlas/connections' / (args.host + '.json')
     text = read(path)
-    saved = read(backup)
-    require(saved is not None or not args.undo, 'No managed registration to undo.')
-    if saved is not None:
-        require(not backup.stat().st_mode & 0o077, 'Check backup permissions.')
-    record = json.loads(saved) if saved is not None else None
-    action = 'undo' if args.undo else 'unchanged' if saved is not None else 'add'
+    saved, entries, pending = receipt(backup, text, name)
+    recovery = pending and pending.get('name') == name and name not in entries and pending.get('undo')
+    require(name in entries or not args.undo or recovery, 'No managed registration to undo.')
+    action = 'undo' if args.undo else 'unchanged' if name in entries else 'add'
     mode = stat.S_IMODE(path.stat().st_mode) if text is not None else None
-    if args.host == 'claude':
-        result, record = claude_change(text, name, None if args.undo else entry, record, args.undo)
-        mode = 0o600 if mode is None else mode & 0o600
-    elif saved is not None:
-        result, mode = original_text(text, record), record['mode']
+    if args.host == 'openclaw' and action == 'unchanged':
+        allowed = json.loads(text).get('tools', {}).get('allow', [])
+        require(not allowed or all(name + '__' + t in allowed for t in tools),
+                'Old OpenClaw registration lacks tool grants. Review tools.allow or undo and reconnect.')
+    if args.undo and recovery:
+        result, updated = text, entries
     else:
-        result = edit(args.host, text or '', name, entry, tools)
-        record = undo_record(text, result, mode)
-        mode = 0o600
-    if args.apply and action == 'undo':
-        if result is None:
-            require(read(path) == text, 'Client changed during undo.')
-            path.unlink()
-        else:
-            write(path, text, result, mode)
-        backup.unlink()
-    elif args.apply and action == 'add':
-        write(backup, None, json.dumps(record), 0o600)
-        try:
-            write(path, text, result, mode)
-        except BaseException:
-            if read(path) == text:
-                backup.unlink()
-            raise
+        result, mode, updated = change(args.host, text, mode, entries, name,
+                                       None if args.undo else entry, tools, args.undo)
+    if args.apply and (action != 'unchanged' or pending):
+        commit(path, text, text if action == 'unchanged' else result, mode, backup, saved, entries, updated)
     output = dict(mode='applied' if args.apply else 'preview', action=action, host=args.host,
                   config=str(path), backup=str(backup), server=name)
     if args.scope and not args.undo:
         output.update(ready=True, tool='atlas_browser', launcher=entry,
-                      next='Restart the client and try atlas_browser.' if args.apply else
+                      next='Restart the client and try atlas_browser.' if args.apply or action == 'unchanged' else
                            './atlas connect ' + args.host + ' browser --apply')
     if args.host == 'claude':
         output['scope'] = 'user'
@@ -398,28 +565,35 @@ def main():
         output['scope'] = 'selected tools' if tools else 'all tools exposed by launcher'
     if args.host == 'openclaw' and not args.undo:
         output['tools'] = [name + '__' + tool for tool in tools]
-        if action == 'unchanged':
-            allowed = json.loads(text).get('tools', {}).get('allow', [])
-            require(not allowed or set(output['tools']).issubset(allowed),
-                    'Old OpenClaw registration lacks tool grants. Review tools.allow or undo and reconnect.')
-    if action == 'unchanged' and args.host != 'claude':
-        require(edit(args.host, result or '', name, entry, tools) == text,
-                'Registration differs. Undo it before reconnecting or changing tools.')
-    if args.scope and sys.stdout.isatty():
-        command = './atlas connect ' + args.host + ' browser'
-        print('Atlas · браузер для ' + args.host)
-        print('Файл подключения — ~/' + CLIENTS[args.host][0])
-        if not args.apply and action != 'unchanged':
-            print('Предпросмотр. Файлы не изменены.')
-            print(('Удалить подключение — ' + command + ' --undo' if args.undo else
-                   'Добавить atlas_browser для публичных сайтов — ' + command) + ' --apply')
-        elif args.undo:
-            print('Подключение удалено. Перезапустите клиент.')
-        else:
-            print('Подключение сохранено. В новой сессии проверьте инструмент atlas_browser.')
-            print('Отменить — ' + command + ' --undo --apply')
+    if not human:
+        print(json.dumps(output))
         return
-    print(json.dumps(output))
+    command = './atlas connect ' + args.host
+    if args.scope:
+        command += ' browser'
+    elif args.extension:
+        command += ' --extension ' + args.extension
+    elif args.reader:
+        command += ' --reader' + (' --reader-name ' + args.reader_name if args.reader_name else '')
+    print('Atlas · ' + args.host + ' · ' + name)
+    print('Файл подключения — ~/' + CLIENTS[args.host][0])
+    if not args.undo:
+        if args.scope:
+            print('Публичные сайты · временный профиль · HTTPS GET без POST')
+        if output.get('tools'):
+            print('Инструменты — ' + ', '.join(output['tools']))
+    if not args.apply and action != 'unchanged':
+        command += ''.join(' --tool ' + t for t in args.tool)
+        print('Предпросмотр. Файлы не изменены.')
+        print(('Удалить только это подключение — ' + command + ' --undo' if args.undo else
+               'Добавить подключение — ' + command) + ' --apply')
+    elif args.undo:
+        print('Подключение удалено. Перезапустите клиент, чтобы он перечитал настройки.')
+    else:
+        print('Подключение уже настроено.' if action == 'unchanged' else 'Подключение сохранено.')
+        print('В новой сессии проверьте инструмент atlas_browser.' if args.scope else
+              'Проверьте доступ в новой сессии клиента.')
+        print('Предпросмотр отключения — ' + command + ' --undo')
 
 
 if __name__ == '__main__':
