@@ -136,10 +136,10 @@ function progressText(db,owner,a,now,live=false,activity) {
   // Count accepted pages from this turn only. The quiet card changes once per
   // new file, never once per page. Reading is not proof of completion.
   if (read?.files) lines.push('📄 Открыто файлов · '+read.files+(live && read.pages>read.files?' · фрагментов · '+read.pages:''));
-  if (read?.webPages) lines.push('🌐 Страниц · '+read.webPages+
-    (read.webChecks?' · проверено условий · '+read.webChecks:''));
   const web=browserHint(db,owner,a.id,final);
   if (web) lines.push(web);
+  else if (read?.webPages) lines.push('🌐 Страниц · '+read.webPages+
+    (read.webChecks?' · проверено условий · '+read.webChecks:''));
   // Launches and successful test cases are different quantities. Only show a
   // total when every successful run reported a count, including after upgrades.
   if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='assignment_test_receipts'").get()) {

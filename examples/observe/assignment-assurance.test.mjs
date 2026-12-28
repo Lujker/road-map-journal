@@ -34,14 +34,14 @@ function job(db,id,ref,state='review',task='Исправить импорт',fil
 }
 const webTask='Через hostBrowser открой страницу, добавь две записи и проверь их после перезагрузки.';
 function webRun(t,goal=webTask) {
-  const {db,key,owner,id}=setup(t,goal);
+  const {db,key,owner,id,dir}=setup(t,goal);
   const a='a'.repeat(24), b='b'.repeat(24);
   checklist(db,owner,key,{criteria:['Проверить изменение списка'],item:1,outcome:'done',evidence:'Проверено по словам модели'});
   const status=()=>discoverProgress(db,owner,id)[0].browser;
   const start=(action,tab=a)=>startBrowserCheck(db,owner,key,{action},tab);
   const step=(action,tab=a,data={})=>start(action,tab)?.({url:'https://test.example/private',content:'private',ok:true,...data},tab);
   const end=()=>finishGoal(db,owner,key);
-  return {db,key,owner,id,a,b,status,start,step,end};
+  return {db,key,owner,id,dir,a,b,status,start,step,end};
 }
 test('browser assignment needs real interaction and proof in the same tab after reload',t=>{
   const {db,key,owner,id,a,b,status,step,end}=webRun(t);
@@ -152,6 +152,83 @@ test('browser proof does not attach to ordinary research, help or a negative ins
     assert.equal(status().state,'verified');
   }
 });
+test('explicit browser research needs verified pages and the requested links in the reply',t=>{
+  for (const goal of ['В браузере найди два независимых источника про RustDesk, проверь их и дай ссылки.',
+    'Через hostBrowser найди 2 статьи о RustDesk, открой их и верни ссылки.',
+    'In the browser find two sources and verify both. Include the links.']) {
+    const {db,key,owner,id,a,b,status,step,end}=webRun(t,goal);
+    assert.equal(status()?.reason,'pages',goal);
+    assert.equal(end().next,'inspect');
+    step('search',a,{sources:[{url:'https://test.example/A'},{url:'https://test.example/B'}]});
+    step('open',b,{url:'https://test.example/B'});
+    assert.equal(status().checked,0);
+    const visit=(url,tab=a)=>step('read',tab,{url,verified:true,content:'do not save'});
+    visit('https://test.example/A#section');
+    visit('https://test.example/A#other',b);
+    assert.equal(status().checked,1);
+    assert.equal(end().next,'inspect');
+    visit('https://test.example/B?part=2',b);
+    assert.equal(status().state,'verified');
+    const raw=db.prepare('SELECT web FROM assignment_runs WHERE assignment=?').get(id).web;
+    assert.doesNotMatch(raw,/example|part=|do not save/);
+    const pending=end();
+    assert.equal(pending.next,'continue');
+    checklist(db,owner,key,{item:pending.item.item,outcome:'done',evidence:'Сверены две страницы'});
+    const finish=text=>finishGoal(db,owner,key,undefined,false,text);
+    for(const text of ['Всё проверено','https://test.example/A и https://test.example/A#2',
+      'https://test.example/A и https://test.example/B?part=3',
+      'https://test.example/a и https://test.example/B?part=2',
+      'https://test.example/A и https://fake.example/B?part=2']) {
+      const result=finish(text);
+      assert.equal(result.closed,false,text);
+      assert.match(result.instruction,/ссыл/);
+    }
+    assert.equal(finish('См. [FAQ](https://test.example/A#intro) и https://test.example/B?part=2.').closed,true);
+  }
+});
+test('a single requested address stays case-sensitive after a greeting and a browser qualifier',t=>{
+  for(const goal of ['Пожалуйста, открой https://test.example/Board и проверь заголовок.',
+    'В браузере открой https://test.example/Board и проверь заголовок.',
+    'Открой в браузере https://test.example/Board и проверь заголовок.',
+    'Please open https://test.example/Board and verify the title.']) {
+    const {a,b,status,step,end}=webRun(t,goal);
+    step('open',b,{url:'https://test.example/board',verified:true});
+    assert.equal(status()?.reason,'source',goal);
+    assert.equal(end().next,'inspect');
+    step('open',a,{url:'https://test.example/Board',verified:true});
+    assert.equal(status().state,'verified',goal);
+  }
+});
+test('source checks survive a restart and an amendment cannot reuse the previous sources',t=>{
+  const {db,dir,owner,id,key,a,b,step,status}=webRun(t,'В браузере сравни две статьи о проектах');
+  step('open',a,{url:'https://test.example/One',verified:true});
+  assert.ok(dir?.startsWith(join(tmpdir(),'assurance-')));
+  const other=openJobs(dir);
+  try {
+    assert.equal(discoverProgress(other,owner,id)[0].browser.checked,1);
+    startBrowserCheck(other,owner,key,{action:'open'},a)({ok:true,url:'https://test.example/Two',verified:true},b);
+  } finally {other.close();}
+  assert.equal(status().state,'verified');
+  assert.ok(amendGoal(db,owner,key,'В браузере найди две другие статьи и сравни их'));
+  assert.equal(status().checked,0);
+  assert.equal(status().reason,'pages');
+});
+test('the browser requirement follows the owner request, including negation and read-only search',t=>{
+  for(const goal of ['В браузере найди официальную документацию и прочитай раздел.',
+    'Через браузер найди номер версии и сравни с прошлой.','Через hostBrowser найди статью и проверь заголовок.']) {
+    const {a,step,status,end}=webRun(t,goal);
+    assert.ok(status()?.state==='pending',goal);
+    assert.equal(end().next,'inspect');
+    step('open',a,{verified:true});
+    assert.equal(status().state,'verified');
+  }
+  for(const goal of ['Не ищи в браузере, сравни два локальных файла.',
+    'Исправь в коде функцию hostBrowser и проверь тесты',
+    'Что лучше, найти в браузере две статьи или открыть книгу?','Покажи пример «в браузере найди статью и дай ссылку»',
+    'Как в браузере сравнить две статьи?','Сравни две статьи из моих файлов. Не открывай их в браузере.']) {
+    assert.equal(webRun(t,goal).status(),undefined,goal);
+  }
+});
 test('restart reports one unconfirmed result, never replays or asks the model to certify a browser action',async t=>{
   const {db,owner,start,status}=webRun(t);
   start('press');
@@ -166,6 +243,43 @@ test('restart reports one unconfirmed result, never replays or asks the model to
   assert.match(db.prepare('SELECT answer FROM assignment_runs').get().answer,/браузер/);
 });
 
+test('a direct owner summary cannot replace verified sources with a paraphrase or an invented link',async t=>{
+  const {registerConsent}=await import('./assignment.mjs');
+  for(const channel of ['telegram','vk']) {
+    const {db,key,owner,id,dir,a,b,step,end}=webRun(t,'В браузере найди два источника и дай ссылки');
+    const one='https://test.example/A', two='https://test.example/B';
+    step('open',a,{url:one,verified:true});
+    step('open',b,{url:two,verified:true});
+    const pending=end();
+    checklist(db,owner,key,{item:pending.item.item,outcome:'done',evidence:'Сверены две страницы'});
+    const answer='Проверены '+one+' и '+two;
+    assert.ok(finishGoal(db,owner,key,undefined,false,answer).closed);
+    const hooks={};
+    registerConsent({on:(name,fn)=>{hooks[name]=fn},runtime:{config:{current:()=>({})}}},()=>openJobs(dir),
+      (_,name,sender)=>name===channel&&sender==='7'?owner:null,()=>true,()=>false);
+    const ctx={sessionKey:'session',runId:'run',trigger:'user',senderId:'7',conversationId:'7',channelId:channel};
+    const payload={text:channel==='telegram'?'Готово':'Проверены '+one+' и https://test.example/Fake'};
+    const event={kind:'final',payload,to:'7'};
+    assert.equal(hooks.reply_payload_sending(event,{...ctx,runId:'other'}),undefined);
+    assert.deepEqual(hooks.reply_payload_sending(event,ctx)?.payload,{text:answer});
+    hooks.message_sent({success:true,messageId:8,content:answer,to:'7',channelId:channel},ctx);
+    assert.equal(db.prepare('SELECT state FROM assignment_runs WHERE assignment=?').get(id).state,'sent');
+    assert.equal(hooks.reply_payload_sending(event,ctx),undefined);
+  }
+});
+test('failed revalidation removes the earlier document while a different one remains verified',t=>{
+  const {step,a,b,status,end}=webRun(t,'В браузере найди два источника и сравни их');
+  const first='https://test.example/A', second='https://test.example/B';
+  step('open',a,{url:first,verified:true});
+  step('open',b,{url:second,verified:true});
+  assert.equal(status().checked,2);
+  step('read',a,{url:first,ok:false,verified:false,reason:'evidence_missing'});
+  step('read',b,{url:second,verified:true});
+  assert.equal(status().checked,1);
+  assert.equal(end().next,'inspect');
+  step('read',a,{url:first,verified:true});
+  assert.equal(status().state,'verified');
+});
 test('only an empty browser run gets a single immediate unverified outcome',async t=>{
   const {registerConsent}=await import('./assignment.mjs');
   for(const worked of [true,false]) {

@@ -141,6 +141,8 @@ export function initialMode(input) {
   if (record) return record;
   if (controlOnly(intent)) return 'action';
   if (/^пока не .+ не (?:останавливайся|прерывайся|завершай)(?!\p{L})/u.test(intent)) return 'persistent';
+  const web=browserRequest(input);
+  if (web?.pages>1 || web?.cite) return 'persistent';
   const clauses=activeClauses(intent);
   let reading=false, controlled=false, webRead=false;
   for (const clause of clauses) {
@@ -369,7 +371,7 @@ export function amendGoal(db,owner,key,note) {
       const data=JSON.parse(item.web);
       if (!data.blocked && !Object.keys(data.pending).length)
         db.prepare('UPDATE assignment_runs SET web=? WHERE assignment=?').run(
-          browserRequest(note)?null:JSON.stringify({...data,verified:false}),item.id);
+          browserRequest(note)?null:JSON.stringify({...data,verified:false,pages:undefined}),item.id);
     }
     // Previous final review cannot cover an amendment made after the review.
     db.prepare(`UPDATE assignment_checklist SET outcome='pending',evidence=NULL WHERE assignment=?
@@ -519,7 +521,8 @@ export function registerConsent(api,openJobs,identify,isFull,blocked,onEnd,onSto
     const goal=db.prepare("SELECT goal FROM assignment_progress WHERE id=? AND owner=? AND state='closed'").get(assignment,owner);
     if (!goal) return;
     const progress={...goal,items:checklistItems(db,assignment)};
-    return missingReplyText(progress,payload.text) && !missingReplyText(progress,answer) ? answer : payload.text;
+    const missing=text=>missingReplyText(progress,text) || missingBrowserLinks(db,assignment,goal.goal,text);
+    return missing(payload.text) && !missing(answer) ? answer : payload.text;
   }
   // Telegram can omit runId. Match receipts by digest and the original binding.
   api.on?.('reply_payload_sending',(event,ctx)=>{
@@ -1095,21 +1098,58 @@ function testEvidence(db,id) {
   })};
 }
 
-// Require page evidence for direct browser work. Research, quotations and
-// discussion of the tool alone do not turn into mandatory page interactions.
+// Only explicit browser work needs these receipts. An ordinary research
+// request can use any source, including the owner's files.
 function browserRequest(goal) {
-  const text=activeClauses(requestText(goal)).filter(part=>!discussion.test(part) &&
+  const text=activeClauses(requestText(goal)).map(part=>part.trim()).filter(part=>!discussion.test(part) &&
     !webCapability(part) && !/^(?:как|how|объясни|расскажи|explain)(?!\p{L})/u.test(part)).join(' ');
-  if (!/(?:\bhostbrowser\b|\batlas_browser\b|(?:^|\s)в браузере(?!\p{L})|\b(?:in|using|with) (?:a |the )?browser\b|^(?:на|at|on|открой|open) https:\/\/)/u.test(text)) return;
-  const operation=/(?:^|[\s,])(?:введи|кликни|нажми|заполни|отметь|выбери|примени|добавь|запиши|click|fill|select|type|add|check off|mark)(?!\p{L})/u.test(text);
+  const explicit=/(?:^|[\s,])(?:в браузере|через браузер|(?:через |using |use |with )?(?:hostbrowser|atlas_browser)|(?:in|using|with) (?:a |the )?browser)(?!\p{L})/u.test(text);
+  if (!explicit && !/(?:^|[\s,])(?:на|at|on|открой|open|посети|visit|go to) https:\/\//u.test(text)) return;
+  const operation=/(?:^|[\s,])(?:введи|кликни|нажми|заполни|отметь|выбери|примени|добавь(?! ссылк)|запиши|click|fill|select|type|add|check off|mark)(?!\p{L})/u.test(text);
   const reload=/(?:перезагрузи|после (?:перезагрузки|обновления страницы)|обнови страницу|\b(?:reload|refresh)(?:ing|ed)?\b)/u.test(text);
-  if (!operation && !reload && !/(?:^|[\s,])(?:открой|перейди|посети|open|visit|navigate)(?!\p{L})/u.test(text)) return;
-  // Match a single explicit starting address only. Preserve path case. Links
-  // followed from there may change the URL without changing the private tab.
-  const link=goal.match(/^(?:на|at|on|открой|open|перейди на|go to)\s+(https:\/\/[^\s<>»]+)/iu)?.[1];
-  const target=link && goal.match(/https:\/\//gi).length===1 ? URL.parse(link.replace(/[.,!?;:]+$/u,''))?.href : undefined;
+  const open=/(?:^|[\s,])(?:открой|перейди|посети|open|visit|navigate|go to)(?!\p{L})/u.test(text);
+  const lookup=/(?:^|[\s,])(?:найди|поищи|изучи|сравни|сверь|прочитай|проверь|search|find|read|compare|verify|check)(?!\p{L})/u.test(text) &&
+    !/(?:^|[\s,])(?:в коде|функци[юя]|метод|function|method) (?:hostbrowser|atlas_browser)\b/u.test(text);
+  if (!operation && !reload && !open && !lookup) return;
+  // Recover the original case after normalizing the instruction. A greeting
+  // or "in the browser" can come before the address. Ignore quoted examples.
+  const urls=text.includes('https://') && linksIn(goal);
+  const target=urls?.length===1 ? URL.parse(urls[0])?.href : undefined;
   const follow=/(?:нажми|кликни|click) (?:на |the )?(?:ссылк|link\b)/u.test(text);
-  return {operation,reload,target,follow};
+  const cite=/(?:^|[\s,])(?:(?:дай|приведи|пришли|укажи|покажи|добавь|верни|приложи|включи|со|с) (?:[\p{L}-]+ ){0,2}ссылк(?:у|и|ами|ой)|(?:give|provide|include|return|cite|with) (?:the |a |both |source )*links?)(?!\p{L})/u.test(text);
+  const pages=lookup && !operation && !reload ? requestedPages(text) : 0;
+  return {operation,reload,target,follow,cite,pages};
+}
+
+function requestedPages(text) {
+  const n=text.match(/(?:^|\s)([2-9]|[1-3]\d|40|дв[ае]|двух|три|трех|четыре|четырех|two|three|four) (?:[\p{L}-]+ ){0,2}(?:источник(?:а|ов)?|статьи|статей|страниц[ы]?|сайт(?:а|ов)|ссылки|ссылок|sources|articles|pages|sites|links)(?!\p{L})/u)?.[1];
+  if (!n) return 1;
+  return Number(n) || (/^(?:дв|two)/u.test(n)?2:/^(?:тр|three)/u.test(n)?3:4);
+}
+
+function linksIn(text) {
+  return (text.match(/https:\/\/[^\s<>"«»“”]+/giu)??[]).map(raw=>{
+    let link=raw.replace(/[.,!?;:]+$/u,'');
+    if (link.endsWith(')') && link.split(')').length>link.split('(').length) link=link.slice(0,-1);
+    return link;
+  });
+}
+
+// Keep only assignment-specific fingerprints of verified documents. Two
+// anchors or two tabs showing the same page do not establish two sources.
+function pageKey(id,value) {
+  const url=URL.parse(value);
+  if (!url || url.protocol!=='https:' || url.username || url.password) return;
+  url.hash='';
+  return digest(id+'\n'+url.href);
+}
+function missingBrowserLinks(db,id,goal,text) {
+  const required=browserRequest(goal);
+  if (!required?.cite) return false;
+  const {web}=db.prepare('SELECT web FROM assignment_runs WHERE assignment=?').get(id)??{};
+  const pages=JSON.parse(web??'{}').pages??[];
+  const cited=new Set(linksIn(text).map(url=>pageKey(id,url)).filter(k=>k && pages.includes(k)));
+  return cited.size<(required.pages || 1);
 }
 
 const browserReasons={
@@ -1128,9 +1168,12 @@ function browserStatus(goal,raw) {
   const reason=data.blocked?'write_blocked':pending.includes('uncertain')?'uncertain':
     required?.target && (!data.source || data.last && data.last!==data.source)?'source':
     required?.operation && !data.acted?'operation':required?.reload && !data.reloaded?'reload':
+    required?.pages>1 && (data.pages?.length??0)<required.pages?'pages':
     pending.length || !data.verified?'condition':null;
-  return {browser:reason?{state:'pending',reason,detail:browserReasons[reason]}:
-    {state:'verified',acted:!!data.acted,reloaded:!!data.reloaded}};
+  const totals=required?.pages>1?{checked:data.pages?.length??0,required:required.pages}:undefined;
+  const detail=reason==='pages'?'проверено страниц '+totals.checked+' из '+totals.required:browserReasons[reason];
+  return {browser:reason?{state:'pending',reason,detail,...totals}:
+    {state:'verified',acted:!!data.acted,reloaded:!!data.reloaded,...totals}};
 }
 
 // The same summary feeds the quiet card and /atlas now. An older install
@@ -1141,6 +1184,8 @@ export function browserHint(db,owner,id,final) {
     'WHERE a.owner=? AND a.id=? AND r.web IS NOT NULL').get(owner,id);
   if (!row) return;
   const {browser}=browserStatus(row.goal,row.web);
+  if (browser.required && (browser.state==='verified' || browser.reason==='pages'))
+    return '🌐 Проверено страниц · '+browser.checked+' из '+browser.required;
   if (browser.state==='verified') {
     if (browser.reloaded) return '🌐 Временная вкладка · проверено после перезагрузки';
     if (final) return '🌐 Проверено во временной вкладке';
@@ -1213,13 +1258,23 @@ export function startBrowserCheck(db,owner,key,{action,url},scope) {
       data.verified=false;
     }
     if (result.verified===false && !uncertain) {
+      if (data.pages) {
+        const failed=pageKey(row.id,result.url);
+        data.pages=data.pages.filter(key=>key!==failed);
+      }
       if (data.acted && data.last===tab) data.pending[tab]='condition';
       if (relevant) data.verified=false;
     }
     if (result.ok && result.verified && (!uncertain || action==='read') &&
         (!effect || !result.alreadyVisible || result.conditionChanged || result.unchanged)) {
       delete data.pending[tab];
-      if (relevant && (!data.reloaded || tab===data.last)) data.verified=true;
+      if (relevant && (!data.reloaded || tab===data.last)) {
+        data.verified=true;
+        if (required?.pages>1 || required?.cite) {
+          const key=pageKey(row.id,result.url);
+          if (key) data.pages=[...new Set([...(data.pages??[]),key])].slice(-40);
+        }
+      }
     }
     if (original || effect || required && (data.source || data.verified || data.reloaded)) save(data);
   };
@@ -1428,6 +1483,8 @@ export function linkedSteps(db,owner,id) {
 }
 
 export function completionAssurance(db,owner,id,progress,review,proof=new Map(),config) {
+  if (progress.browser?.reason==='pages') return {next:'inspect',reason:'pages',
+    instruction:progress.browser.detail+'. Открой через hostBrowser оставшиеся источники и подтверди каждый через expect. Две вкладки одной страницы считаются один раз.'};
   if (progress.browser?.state==='pending') return {next:'inspect',reason:progress.browser.reason,
     instruction:progress.browser.detail+'. Проверь цель через hostBrowser. После действия используй read с expect или checked в той же вкладке. Для проверки сохранения выполни reload с expect. При неизвестном исходе только читай, не повторяй действие. Если проверить нельзя, укажи причину в blocked.'};
   const records=db.prepare("SELECT 1 FROM sqlite_master WHERE name='revisions'").get() ? jobFacts(db,owner,progress.jobs) : progress.jobs;
@@ -1620,6 +1677,8 @@ export function finishGoal(db, owner, key, ref, archive=false, content, config) 
       const missing=missingReplyText(progress,answer);
       if (missing) return {closed:false,next:'continue',item:progress.items.find(i=>i.item===review.item),
         instruction:'Добавь в итоговый ответ точный текст «'+missing+'» и повтори end с content. Выполненную работу не повторяй.'};
+      if (missingBrowserLinks(db,bound.id,progress.goal,answer)) return {closed:false,next:'continue',item:progress.items.find(i=>i.item===review.item),
+        instruction:'Добавь в content ссылки на проверенные страницы из результата hostBrowser и повтори end. Сохрани адреса точно. Не повторяй выполненные действия.'};
       saveReply('complete',answer);
       endProgress(db,owner,key);
       closeConsent(db,key);

@@ -848,6 +848,30 @@ test('the current chat keeps its next action after a question, pause or lost del
   assert.equal(progress(reopen()),saved);
 });
 
+test('browser research shows one durable progress line in both channel formats',async t=>{
+  const {sessionProgress,progressCard}=await import('./notify.mjs');
+  const {startBrowserCheck}=await import('./assignment.mjs');
+  for (const channel of ['telegram','vk']) {
+    const {d,reopen}=fixture(t),key=JSON.stringify(['me','chat','run']),scope='a'.repeat(24);
+    beginProgress(d,'me',key,'В браузере найди два источника и дай ссылки',undefined,true,{criteria:['private']},Date.now()-85000);
+    const check=(db,url)=>startBrowserCheck(db,'me',key,{action:'open'},scope)({url,ok:true,verified:true},scope);
+    check(d,'https://test.example/private');
+    const sent=[];
+    const activity=()=>({webPages:3,webChecks:4});
+    await progressCard(d,'me',async(text,ref)=>{sent.push({text,ref});return '71'},()=>true,channel,activity);
+    assert.equal(sent.length,1,channel);
+    const {text}=sent[0];
+    assert.match(text,/Проверено страниц · 1 из 2/);
+    assert.equal(text.match(/🌐/gu).length,1);
+    assert.doesNotMatch(text,/private|example|aaaa/);
+    const db=reopen();
+    check(db,'https://test.example/another');
+    const status=sessionProgress(db,'me','chat',Date.now(),true,activity);
+    assert.match(status,/Проверено страниц · 2 из 2/);
+    assert.equal(status.match(/🌐/gu).length,1);
+    assert.doesNotMatch(status,/private|example|aaaa/);
+  }
+});
 test('browser status survives restart without exposing page values or treating an old check as current',async t=>{
   const {sessionProgress,progressCard}=await import('./notify.mjs');
   const {startBrowserCheck,checklist,finishGoal}=await import('./assignment.mjs');

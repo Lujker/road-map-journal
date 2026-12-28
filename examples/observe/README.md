@@ -1283,8 +1283,9 @@ individual boxes with fresh references. A link opens the site. It may show
 different data in another browser because this profile is temporary.
 
 Control 0.43 records a pending interaction on the existing assignment before
-dispatch. A text-only report cannot stand in for the browser checks. If the
-request starts with a single explicit HTTPS address, open that address first.
+dispatch. A text-only report cannot stand in for the browser checks. For a
+single explicit HTTPS target, open that address first, including its original
+path case. A greeting or browser qualifier may precede the address.
 An unrelated tab cannot confirm the effect. A new `open` starts a fresh page
 identity even when the URL is the same. Use `reload` to check persistence.
 A lost tool result calls for a fresh `read` on the same tab, never a repeated
@@ -1292,6 +1293,17 @@ click. If the page is gone, leave the outcome unconfirmed. The checkpoint
 stores private page identifiers and flags. It adds no page content, addresses,
 typed values or screenshots to the assignment. The normal owner request and
 the model's own checklist notes are still part of the task record.
+
+For an explicit browser lookup, open each source and use `expect` on the
+page. Search snippets alone do not count. If asked for links, include the
+verified HTTPS URLs in the final answer passed to `end`. The quiet card can
+show progress against a requested number of pages. Repeated visits and
+fragment links to the same document count once. The existing checkpoint
+stores only assignment-specific fingerprints for this comparison. It
+keeps up to 40 distinct verified addresses, including their query strings
+in the fingerprint. A failed recheck removes that page from the count. The
+count describes distinct URLs. It cannot establish independent authorship
+or source quality. Ordinary research can still use other tools and files.
 
 These checks establish observed conditions. A reviewer still needs to match
 the conditions to the request. A visible change in a temporary page alone
