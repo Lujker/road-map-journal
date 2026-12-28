@@ -28,6 +28,27 @@ async function standalone(tool) {
   await finished;
 }
 
+// The CLI and the local owner window share the same installer and smoke check.
+// An inventory request never installs anything or starts a model.
+export async function prepareBrowser(action='doctor') {
+  if (action!=='doctor' && action!=='install') throw Error(usage);
+  let result;
+  try { result=await (action==='doctor'?browserDoctor():installBrowser()); }
+  catch (error) {
+    result={ready:false,reason:error.message==='checksum_mismatch'?'checksum_mismatch':
+      error.code==='ENOENT'?'missing_installer_tool':'install_failed'};
+  }
+  const fixes={
+    linux_x64_bubblewrap_required:'Нужны Linux x64 или WSL и bubblewrap.',
+    missing_installer_tool:'Проверьте curl, tar и unzip.',
+    checksum_mismatch:'Загрузка повреждена. Установка отменена.',
+    install_failed:'Проверьте интернет, права на каталог и свободное место.',
+    launch_failed:'Проверьте bubblewrap, системные библиотеки Chromium и доступ к пространствам имён Linux.',
+  };
+  if (!result.ready && fixes[result.reason]) result.hint=fixes[result.reason];
+  return result;
+}
+
 export async function browserCli(args,serve=standalone) {
   const [action,value,option]=args;
   if (!args.length || ['--help','-h','help'].includes(action)) return console.log(usage);
@@ -47,11 +68,7 @@ export async function browserCli(args,serve=standalone) {
   }
   let result;
   if ((args.length===1 || args.length===2 && value==='--mcp') && ['doctor','install'].includes(action)) {
-    try { result=await (action==='doctor'?browserDoctor():installBrowser()); }
-    catch (error) {
-      result={ready:false,reason:error.message==='checksum_mismatch'?'checksum_mismatch':
-        error.code==='ENOENT'?'missing_installer_tool':'install_failed'};
-    }
+    result=await prepareBrowser(action);
     const combined=serve!==standalone;
     const requested=value==='--mcp';
     const install=requested && result.ready && action==='install';
@@ -66,20 +83,15 @@ export async function browserCli(args,serve=standalone) {
     } finally { await session.close(); }
   } else throw Error(usage);
   const tips={
-    linux_x64_bubblewrap_required:'Нужны Linux x64 или WSL и bubblewrap.',
     install_required:'Выполните '+(serve===standalone?'./atlas ':'')+'browser install'+(value==='--mcp'?' --mcp':'')+'. Загрузка около 130 МБ.',
     sdk_required:'Проверьте ./atlas browser install --mcp. Нужен npm или готовый SDK для чтения журнала.',
     sdk_install_failed:'Проверьте npm, доступ к реестру и установленный SDK. Браузер остаётся доступен отдельно.',
-    missing_installer_tool:'Проверьте curl, tar и unzip.',
-    checksum_mismatch:'Загрузка повреждена. Установка отменена.',
-    install_failed:'Проверьте интернет, права на каталог и свободное место.',
-    launch_failed:'Проверьте bubblewrap, системные библиотеки Chromium и доступ к пространствам имён Linux.',
     rate_limited:'Поисковик ограничил частоту запросов. Можно открыть известный адрес напрямую.',
     search_unavailable:'Поиск недоступен. Проверьте другой источник или откройте публичную ссылку напрямую.'
   };
   if (result.ok===false || result.ready===false) {
     process.exitCode=1;
-    result.hint=tips[result.reason]??usage;
+    result.hint??=tips[result.reason]??usage;
   }
   if (process.stdout.isTTY && ['doctor','install'].includes(action)) {
     if (!result.ready) return console.log('Atlas · проверка браузера\n'+result.hint);

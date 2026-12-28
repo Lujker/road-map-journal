@@ -76,6 +76,25 @@ test('clients detects supported executables without invoking or reading their se
   assert(!existsSync(f.dir));
 });
 
+test('the owner browser readiness check neither installs nor changes the CLI exit code',t=>{
+  const f=fixture(t);
+  if (!f) return;
+  const entry=pathToFileURL(join(import.meta.dirname,'atlas-browser.mjs')).href;
+  const r=f.run('--input-type=module','-e',`
+    import assert from 'node:assert/strict';
+    import { prepareBrowser } from ${JSON.stringify(entry)};
+    const empty=await prepareBrowser();
+    assert.equal(empty.ready,false);
+    assert.ok(['install_required','linux_x64_bubblewrap_required'].includes(empty.reason));
+    await assert.rejects(prepareBrowser('open'));
+    await assert.rejects(prepareBrowser({action:'install'}));
+    assert.equal(process.exitCode,undefined);
+  `);
+  assert.equal(r.status,0,r.stderr);
+  assert(!existsSync(join(f.home,'.local/share/atlas')));
+  assert(!existsSync(f.dir));
+});
+
 test('browser connection helps a new user and fails closed before touching the client', t=>{
   const f=fixture(t);
   if (!f) return;
