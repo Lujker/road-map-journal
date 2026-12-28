@@ -277,6 +277,157 @@ test('HTTP errors revoke single-page evidence on the relevant tab only',t=>{
   assert.equal(status().state,'pending');
   assert.equal(end().next,'inspect');
 });
+test('a reload never replaces a second source or its citation, in either tab order',t=>{
+  const one='https://test.example/A',two='https://test.example/B',other='https://test.example/X';
+  for (const secondFirst of [true,false]) {
+    const {db,key,owner,id,dir,a,b,step,status,end}=webRun(t,'В браузере сравни '+one+' и '+two+'. Перезагрузи первую страницу. Дай обе ссылки.');
+    if (secondFirst) step('read',b,{url:two,verified:true});
+    step('open',a,{url:one,verified:true});
+    step('reload','c'.repeat(24),{url:other,verified:true});
+    assert.equal(status().reason,'reload');
+    step('reload',a,{url:one});
+    step('read',a,{url:one,verified:true});
+    if (!secondFirst) {
+      assert.equal(status().checked,1);
+      assert.equal(end().next,'inspect');
+      const reopened=openJobs(dir);
+      try {
+        assert.equal(discoverProgress(reopened,owner,id)[0].browser.checked,1);
+        startBrowserCheck(reopened,owner,key,{action:'open'},a)({ok:true,url:two,verified:true},b);
+      } finally {reopened.close();}
+    }
+    assert.equal(status().state,'verified');
+    assert.equal(status().checked,2);
+    step('reload',b,{url:two,ok:false,status:404,reason:'http_error'});
+    assert.equal(status().checked,1);
+    step('read',b,{url:two,verified:true});
+    assert.equal(status().state,'verified');
+    review(db,owner,key);
+    const finish=text=>finishGoal(db,owner,key,undefined,false,text);
+    assert.equal(finish(one).closed,false);
+    assert.equal(finish(one+' и '+two).closed,true);
+    assert.doesNotMatch(db.prepare('SELECT web FROM assignment_runs WHERE assignment=?').get(id).web,/test\.example/i);
+  }
+});
+test('a second document can be checked after an interaction without resolving a pending change',t=>{
+  const one='https://test.example/A',two='https://test.example/B',other='https://test.example/X';
+  const {db,owner,key,a,b,step,status,end}=webRun(t,
+    'В браузере открой '+one+' и нажми кнопку. После перезагрузки сравни два источника '+one+' и '+two+'. Пришли обе ссылки.');
+  step('open',a,{url:one,verified:true});
+  step('click',a,{url:one});
+  step('read',b,{url:two,verified:true});
+  assert.equal(status().reason,'reload');
+  step('reload',b,{url:two,verified:true});
+  assert.equal(end().next,'inspect');
+  step('reload',a,{url:one,verified:true});
+  assert.equal(status().state,'verified');
+  step('read',b,{url:two,ok:false,verified:false,reason:'evidence_missing'});
+  assert.equal(status().checked,1);
+  step('read',b,{url:other,verified:true});
+  assert.equal(end().next,'inspect');
+  step('read',b,{url:two,verified:true});
+  assert.equal(status().checked,2);
+  assert.equal(status().state,'verified');
+  review(db,owner,key);
+  assert.equal(finishGoal(db,owner,key,undefined,false,one+' и '+two).closed,true);
+});
+test('requesting both refreshes needs a post-reload check of each distinct document',t=>{
+  for (const goal of ['В браузере найди два источника. Перезагрузи обе страницы и проверь их.',
+    'In the browser find two sources. Reload both pages and verify the results.']) {
+    const {a,b,step,status,end}=webRun(t,goal);
+    const one='https://test.example/A',two='https://test.example/B';
+    step('open',a,{url:one,verified:true});
+    step('open',b,{url:two,verified:true});
+    step('reload',a,{url:one,verified:true});
+    step('read',b,{url:two,verified:true});
+    assert.equal(status().checked,1);
+    assert.equal(end().next,'inspect');
+    step('reload',b,{url:two});
+    step('read',a,{url:one,verified:true});
+    assert.equal(end().next,'inspect');
+    step('read',b,{url:two,verified:true});
+    assert.equal(status().checked,2);
+    assert.equal(status().state,'verified');
+  }
+});
+test('only a requested document may satisfy a specific reload, including after redirection',t=>{
+  const one='https://test.example/A',two='https://test.example/B',final='https://test.example/Final';
+  for(const how of ['первую страницу',one]) {
+    const {db,key,owner,a,b,step,status}=webRun(t,'В браузере сравни '+one+' и '+two+'. Перезагрузи '+how+'.');
+    startBrowserCheck(db,owner,key,{action:'open',url:one},b)({ok:true,url:final,verified:true},a);
+    step('open',b,{url:two,verified:true});
+    step('reload',b,{url:two,verified:true});
+    assert.equal(status().reason,'reload');
+    step('reload',a,{url:final,verified:true});
+    assert.equal(status().state,'verified');
+  }
+});
+test('a prior plain citation is not proof of multiple requested refreshes after upgrade or amendment',t=>{
+  const {db,owner,key,id,a,b,step,status,end}=webRun(t,'В браузере проверь два сайта. Перезагрузи оба и дай обе ссылки.');
+  const one='https://test.example/A',two='https://test.example/B';
+  step('reload',a,{url:one,verified:true});
+  step('reload',b,{url:two,verified:true});
+  assert.equal(status().state,'verified');
+  db.prepare("UPDATE assignment_runs SET web=json_remove(web,'$.refresh') WHERE assignment=?").run(id);
+  assert.equal(end().next,'inspect');
+  step('reload',a,{url:one,verified:true});
+  assert.equal(status().checked,1);
+  step('reload',b,{url:two,verified:true});
+  assert.equal(status().state,'verified');
+  assert(amendGoal(db,owner,key,'Отдельно сверь даты публикации.'));
+  step('read',a,{url:one,verified:true});
+  step('read',b,{url:two,verified:true});
+  assert.equal(status().checked,0);
+  assert.equal(end().next,'inspect');
+});
+test('a link provided as form input is data, not another requested page',t=>{
+  const url='https://test.example/form';
+  for (const payload of ['введи https://test.example/data в поле','вставь две ссылки в поле']) {
+    const {a,step,status}=webRun(t,'В браузере на '+url+' '+payload+'. Проверь после перезагрузки.');
+    step('open',a,{url,verified:true});
+    step('fill',a,{url,verified:true});
+    step('reload',a,{url,verified:true});
+    assert.equal(status().state,'verified');
+    assert.equal(status().required,undefined);
+  }
+});
+
+test('secondary proof cannot validate an action on a page outside the requested pair',t=>{
+  const one='https://test.example/A',two='https://test.example/B',other='https://test.example/X';
+  const {a,b,step,status,end}=webRun(t,'В браузере сравни две страницы '+one+' и '+two+'. Нажми кнопку.');
+  step('read',a,{url:one,verified:true});
+  step('read',b,{url:two,verified:true});
+  step('click','c'.repeat(24),{url:other,verified:true,conditionChanged:true});
+  assert.equal(status().checked,2);
+  assert.equal(end().next,'inspect');
+  step('click',a,{url:one,verified:true,conditionChanged:true});
+  assert.equal(status().state,'verified');
+});
+test('a failed refresh is not repaired by merely quoting the earlier source',t=>{
+  const one='https://test.example/A',two='https://test.example/B';
+  const {a,b,step,status,end}=webRun(t,'В браузере сравни '+one+' и '+two+'. Перезагрузи вторую страницу.');
+  step('open',a,{url:one,verified:true});
+  step('reload',b,{url:two,verified:true});
+  assert.equal(status().state,'verified');
+  step('reload',b,{url:two,ok:false,status:404,reason:'http_error'});
+  step('read',b,{url:two,verified:true});
+  assert.equal(status().reason,'reload');
+  assert.equal(end().next,'inspect');
+  step('reload',b,{url:two,verified:true});
+  assert.equal(status().state,'verified');
+});
+test('requesting another source does not move a single named interaction to that source',t=>{
+  const one='https://test.example/A',two='https://test.example/B';
+  const {a,b,step,status,end}=webRun(t,'В браузере на '+one+' нажми кнопку. Сверь два источника и дай ссылки.');
+  step('open',a,{url:one,verified:true});
+  step('open',b,{url:two,verified:true});
+  step('click',b,{url:two,verified:true,conditionChanged:true});
+  assert.equal(end().next,'inspect');
+  assert.equal(status().reason,'source');
+  step('click',a,{url:one,verified:true,conditionChanged:true});
+  assert.equal(status().state,'verified');
+  assert.equal(status().checked,2);
+});
 test('multiple requested sources cannot be replaced with the same number of unrelated pages',t=>{
   const one='https://test.example/A', two='https://test.example/B', final='https://test.example/docs';
   const goal='Пожалуйста, в браузере сравни '+one+' и '+two+'. Дай обе ссылки.';

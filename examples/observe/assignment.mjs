@@ -372,7 +372,7 @@ export function amendGoal(db,owner,key,note) {
       const data=JSON.parse(item.web);
       if (!data.blocked && !Object.keys(data.pending).length)
         db.prepare('UPDATE assignment_runs SET web=? WHERE assignment=?').run(
-          browserRequest(note)?null:JSON.stringify({...data,verified:false,pages:undefined,redirects:undefined}),item.id);
+          browserRequest(note)?null:JSON.stringify({...data,verified:false,pages:undefined,redirects:undefined,refresh:undefined}),item.id);
     }
     // Previous final review cannot cover an amendment made after the review.
     db.prepare(`UPDATE assignment_checklist SET outcome='pending',evidence=NULL WHERE assignment=?
@@ -1107,7 +1107,7 @@ function browserRequest(goal) {
   const explicit=/(?:^|[\s,])(?:в браузере|через браузер|(?:через |using |use |with )?(?:hostbrowser|atlas_browser)|(?:in|using|with) (?:a |the )?browser)(?!\p{L})/u.test(text);
   if (!explicit && !/(?:^|[\s,])(?:на|at|on|открой|open|посети|visit|go to) https:\/\//u.test(text)) return;
   const operation=/(?:^|[\s,])(?:введи|кликни|нажми|заполни|отметь|выбери|примени|добавь(?! ссылк)|запиши|click|fill|select|type|add|check off|mark)(?!\p{L})/u.test(text);
-  const reload=/(?:перезагрузи|после (?:перезагрузки|обновления страницы)|обнови страницу|\b(?:reload|refresh)(?:ing|ed)?\b)/u.test(text);
+  const reload=/(?:перезагрузи|после (?:перезагрузки|обновления страницы)|обнови (?:страницу|(?:обе|все) страницы)|\b(?:reload|refresh)(?:ing|ed)?\b)/u.test(text);
   const open=/(?:^|[\s,])(?:открой|перейди|посети|open|visit|navigate|go to)(?!\p{L})/u.test(text);
   const lookup=/(?:^|[\s,])(?:найди|поищи|изучи|сравни|сверь|прочитай|посмотри|проверь|search|find|read|compare|verify|check)(?!\p{L})/u.test(text) &&
     !/(?:^|[\s,])(?:в коде|функци[юя]|метод|function|method) (?:hostbrowser|atlas_browser)\b/u.test(text);
@@ -1115,8 +1115,10 @@ function browserRequest(goal) {
   // Recover the original case after normalizing the instruction. A greeting
   // or "in the browser" can come before the address. Ignore quoted examples.
   const urls=[];
-  if (text.includes('https://')) {
-    const active=new Set(linksIn(text));
+  // A URL or a count of links typed into a field is input, not a browsing target.
+  const proofText=text.replace(/(?:^|[\s,])(?:введи|вставь|впиши|напечатай|type|paste|enter) (?:https:\/\/\S+|(?:[\p{L}\d-]+ ){1,2}(?:ссылки|ссылок|links)(?!\p{L}))/gu,' ');
+  if (proofText.includes('https://')) {
+    const active=new Set(linksIn(proofText));
     for (const link of linksIn(goal)) {
       const url=URL.parse(link);
       if (url && active.has(normalizeRequest(link))) urls.push(url.href);
@@ -1125,9 +1127,16 @@ function browserRequest(goal) {
   const follow=/(?:нажми|кликни|click) (?:на |the )?(?:ссылк|link\b)/u.test(text);
   const cite=/(?:^|[\s,])(?:(?:дай|приведи|пришли|укажи|покажи|добавь|верни|приложи|включи|со|с) (?:[\p{L}-]+ ){0,2}ссылк(?:у|и|ами|ой)|(?:give|provide|include|return|cite|with) (?:the |a |both |source )*links?)(?!\p{L})/u.test(text);
   const sources=[...new Set(urls.map(url=>url.split('#')[0]))];
-  const pages=!operation && !reload ? Math.max(requestedPages(text),sources.length) : 0;
-  const target=pages<2 && urls.length===1 ? urls[0] : undefined;
-  return {operation,reload,target,follow,cite,pages,sources:pages>1?sources:[]};
+  // A page count, a verified action and a refresh are independent obligations.
+  const pages=Math.max(requestedPages(proofText),sources.length);
+  const target=sources.length===1 && (pages===1 || operation) ? urls[0] : undefined;
+  const refresh=reload && pages>1 && proofText.match(/(?:^|[\s,])(?:перезагрузи|обнови|reload|refresh) (?:the )?([^\s,]+)/u)?.[1];
+  const refreshAll=!!refresh && /^(?:об[ае]|все|кажд(?:ую|ый)|both|all|each)(?!\p{L})/u.test(refresh);
+  const link=refresh && linksIn(refresh)[0];
+  const refreshOne=!refresh ? undefined : /^(?:первую|первый|first)$/u.test(refresh)?sources[0]:
+    /^(?:вторую|второй|second)$/u.test(refresh)?sources[1]:
+    link && sources.find(url=>normalizeRequest(url)===link);
+  return {operation,reload,target,follow,cite,pages,refreshAll,refreshOne,sources:pages>1?sources:[]};
 }
 
 // Count documents only when a quantity qualifies a source noun. "Compare
@@ -1159,10 +1168,18 @@ function pageKey(id,value) {
 }
 // Named documents fill their own slots. Spare documents only count toward
 // the number the owner left open. A verified redirect counts once.
-function checkedPages(id,required,data,seen=new Set(data.pages)) {
+function destination(id,data,url) {
+  const key=pageKey(id,url);
+  return data.redirects?.[key]??key;
+}
+// Old runs can have plain citations but no post-refresh evidence.
+function pageProofs(required,data) {
+  return new Set(required.refreshAll ? data.pages?.filter(k=>data.refresh?.[k]) : data.pages);
+}
+function checkedPages(id,required,data,seen=pageProofs(required,data)) {
   const named=new Set();
   for (const url of required.sources) {
-    const key=pageKey(id,url), dest=data.redirects?.[key]??key;
+    const dest=destination(id,data,url);
     if (seen.has(dest)) named.add(dest);
   }
   return named.size+Math.min(seen.size-named.size,required.pages-required.sources.length);
@@ -1173,7 +1190,8 @@ function missingBrowserLinks(db,id,goal,text) {
   if (!required?.cite) return false;
   const {web}=db.prepare('SELECT web FROM assignment_runs WHERE assignment=?').get(id)??{};
   const data=JSON.parse(web??'{}');
-  const cited=new Set(linksIn(text).map(url=>pageKey(id,url)).filter(k=>k && data.pages?.includes(k)));
+  const proofs=pageProofs(required,data);
+  const cited=new Set(linksIn(text).map(url=>pageKey(id,url)).filter(k=>k && proofs.has(k)));
   return required.pages>1 ? checkedPages(id,required,data,cited)<required.pages : !cited.size;
 }
 
@@ -1190,13 +1208,17 @@ function browserStatus(id,goal,raw) {
   if (!raw && !required) return {};
   const data=JSON.parse(raw??'{}');
   const pending=Object.values(data.pending??{});
-  const totals=required?.pages>1 ? {checked:checkedPages(id,required,data),required:required.pages} : undefined;
+  const refreshed=data.reloaded && (!required?.refreshOne ||
+    data.refresh?.[destination(id,data,required.refreshOne)]===data.last);
+  const totals=required?.pages>1 ? {checked:checkedPages(id,required,data),required:required.pages,
+    ...(required.refreshAll?{refreshAll:true}:{})} : undefined;
   const reason=data.blocked?'write_blocked':pending.includes('uncertain')?'uncertain':
     required?.target && (!data.source || data.last && data.last!==data.source)?'source':
-    required?.operation && !data.acted?'operation':required?.reload && !data.reloaded?'reload':
+    required?.operation && !data.acted?'operation':required?.reload && !refreshed?'reload':
     totals && totals.checked<totals.required?'pages':
     pending.length || !data.verified?'condition':null;
-  const detail=reason==='pages'?'проверено страниц '+totals.checked+' из '+totals.required:browserReasons[reason];
+  const detail=reason==='pages'?(required.refreshAll?'после перезагрузки ':'')+
+    'проверено страниц '+totals.checked+' из '+totals.required:browserReasons[reason];
   return {browser:reason?{state:'pending',reason,detail,...totals}:
     {state:'verified',acted:!!data.acted,reloaded:!!data.reloaded,...totals}};
 }
@@ -1210,7 +1232,7 @@ export function browserHint(db,owner,id,final) {
   if (!row) return;
   const {browser}=browserStatus(id,row.goal,row.web);
   if (browser.required && (browser.state==='verified' || browser.reason==='pages'))
-    return '🌐 Проверено страниц · '+browser.checked+' из '+browser.required;
+    return (browser.refreshAll?'🌐 После перезагрузки · ':'🌐 Проверено страниц · ')+browser.checked+' из '+browser.required;
   if (browser.state==='verified') {
     if (browser.reloaded) return '🌐 Временная вкладка · проверено после перезагрузки';
     if (final) return '🌐 Проверено во временной вкладке';
@@ -1267,13 +1289,18 @@ export function startBrowserCheck(db,owner,key,{action,url},scope) {
       return save(JSON.parse(original));
     if (effect && result.writeBlocked) return save({...data,blocked:true});
     if (!tab || !result.url || effect && tab!==scope) return;
-    const document=required?.pages>1 || required?.cite ? pageKey(row.id,result.url) : undefined;
+    const multiple=required?.pages>1;
+    const document=multiple || required?.cite ? pageKey(row.id,result.url) : undefined;
     if (!result.ok && result.reason!=='evidence_missing') {
       if (!effect && original && result.reason==='http_error') {
         const failed=data.redirects?.[document]??document;
-        const same=(!required?.target || data.source===tab || required.target===url) && (!data.acted || data.last===tab);
-        if (same || data.pages?.includes(failed))
-          save({...data,verified:false,pages:data.pages?.filter(k=>k!==failed)});
+        const same=(!required?.target || data.source===tab || required.target===url) &&
+          (!(data.acted || data.reloaded) || data.last===tab);
+        if (same || data.pages?.includes(failed)) {
+          if (data.refresh) delete data.refresh[failed];
+          save({...data,verified:!same && data.verified,reloaded:!same && data.reloaded,
+            pages:data.pages?.filter(k=>k!==failed)});
+        }
       }
       return;
     }
@@ -1286,33 +1313,48 @@ export function startBrowserCheck(db,owner,key,{action,url},scope) {
     }
     if (required?.target && action==='open' && [url,result.url].some(u=>u && URL.parse(u)?.href===required.target))
       data.source=tab;
+    const wanted=!multiple || document && checkedPages(row.id,required,data,new Set([document]))>0;
     if (effect && (!result.link || required?.follow)) {
-      if (!result.unchanged || data.last!==tab) data.reloaded=false;
+      data.verified=false;
+      if (!result.unchanged || data.last!==tab) {
+        data.reloaded=false;
+        if (data.refresh) delete data.refresh[document];
+        if (data.pages) data.pages=data.pages.filter(k=>k!==document);
+      }
       data.last=tab;
       data.acted=true;
       data.pending[tab]='condition';
     }
     const uncertain=data.pending[tab]==='uncertain';
     const relevant=(!required?.target || data.source===tab) && (!data.acted || data.last===tab);
-    if (action==='reload' && !uncertain && relevant && (data.acted || required)) {
-      data.last=tab;
-      data.reloaded=true;
-      data.verified=false;
+    if (action==='reload' && !uncertain && wanted && (data.acted || required)) {
+      if (relevant && (!required?.refreshOne || destination(row.id,data,required.refreshOne)===document)) {
+        data.last=tab;
+        data.reloaded=true;
+        data.verified=false;
+      }
+      if (data.pages) data.pages=data.pages.filter(k=>k!==document);
+      // A reload and its following assertion can be separate calls, even
+      // when another tab is checked in between. Keep only opaque keys.
+      if (required?.refreshAll || required?.refreshOne)
+        data.refresh=Object.fromEntries([...Object.entries(data.refresh??{}),[document,tab]].slice(-40));
     }
+    const primary=relevant && (!data.reloaded || tab===data.last);
     if (result.verified===false && !uncertain) {
       if (data.pages) data.pages=data.pages.filter(k=>k!==document);
       if (data.acted && data.last===tab) data.pending[tab]='condition';
-      if (relevant) data.verified=false;
+      if (primary) data.verified=false;
     }
     if (result.ok && result.verified && (!uncertain || action==='read') &&
         (!effect || !result.alreadyVisible || result.conditionChanged || result.unchanged)) {
       delete data.pending[tab];
-      if (relevant && (!data.reloaded || tab===data.last)) {
-        data.verified=true;
-        if (document) data.pages=[...new Set([...(data.pages??[]),document])].slice(-40);
-      }
+      // Evidence on an additional tab can fill a document slot, never stand
+      // in for the check after a change on the original tab.
+      if (primary && wanted) data.verified=true;
+      if (document && wanted && (primary || multiple) && (!required.refreshAll || data.refresh?.[document]===tab))
+        data.pages=[...new Set([...(data.pages??[]),document])].slice(-40);
     }
-    if (original || effect || required && (data.source || data.redirects || data.verified || data.reloaded)) save(data);
+    if (original || effect || required && (data.source || data.redirects || data.verified || data.reloaded || data.pages?.length)) save(data);
   };
 }
 
@@ -1520,7 +1562,9 @@ export function linkedSteps(db,owner,id) {
 
 export function completionAssurance(db,owner,id,progress,review,proof=new Map(),config) {
   if (progress.browser?.reason==='pages') return {next:'inspect',reason:'pages',
-    instruction:progress.browser.detail+'. Открой через hostBrowser оставшиеся источники и подтверди каждый через expect. Две вкладки одной страницы считаются один раз.'};
+    instruction:progress.browser.detail+(progress.browser.refreshAll
+      ? '. Для каждой оставшейся страницы выполни hostBrowser reload с expect. Не повторяй ввод.'
+      : '. Открой через hostBrowser оставшиеся источники и подтверди каждый через expect. Две вкладки одной страницы считаются один раз.')};
   if (progress.browser?.state==='pending') return {next:'inspect',reason:progress.browser.reason,
     instruction:progress.browser.detail+'. Проверь цель через hostBrowser. После действия используй read с expect или checked в той же вкладке. Для проверки сохранения выполни reload с expect. При неизвестном исходе только читай, не повторяй действие. Если проверить нельзя, укажи причину в blocked.'};
   const records=db.prepare("SELECT 1 FROM sqlite_master WHERE name='revisions'").get() ? jobFacts(db,owner,progress.jobs) : progress.jobs;

@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import * as clock from '../../scripts/roadctl.mjs';
-import { allows } from './rmj.mjs';
+import { allows, copyHints } from './rmj.mjs';
 import { openJobs } from './jobs.mjs';
 import { channelStatus, syncEvents, listEvents, ackEvent, claimNotice, hasNotice, recordTurn, turnStats } from './events.mjs';
 import { beginProgress } from './assignment.mjs';
@@ -37,6 +37,14 @@ test('private queue puts unresolved results before new arrivals, with counts sco
   assert.match(status,/Задания в этом диалоге · 6\nТребуют проверки · 2/);
   assert.deepEqual([...status.matchAll(/status (\d+)/g)].map(m=>m[1]),['2000000000','1000000000','6000000000']);
   assert.match(status,/Все задания · \/atlas list/);
+  const commands=status.split('\n').filter(line=>line.startsWith('/atlas status'));
+  assert.equal(commands.length,3);
+  assert.match(status,/выключены\n\/atlas watch on$/);
+  for(const cmd of commands) {
+    assert.match(cmd,/^\/atlas status [a-f0-9]{10}$/);
+    assert.ok(copyHints({text:status},'telegram').text.includes('\n`'+cmd+'`\n'));
+  }
+  assert.equal(copyHints({text:status},'vk').text,status);
   assert.doesNotMatch(status,/9999999999|7000000000|secret|[\x60*]/);
   assert.equal(db.prepare("SELECT count(*) n FROM jobs WHERE state='verify'").get().n,2);
   const single=channelStatus(db,'other');
@@ -891,6 +899,30 @@ test('browser research shows one durable progress line in both channel formats',
     assert.match(status,/Проверено страниц · 2 из 2/);
     assert.equal(status.match(/🌐/gu).length,1);
     assert.doesNotMatch(status,/private|example|aaaa/);
+  }
+});
+test('one line reports distinct refreshed documents in either chat after reopening the database',async t=>{
+  const {sessionProgress,progressCard}=await import('./notify.mjs');
+  const {startBrowserCheck}=await import('./assignment.mjs');
+  for(const channel of ['telegram','vk']) {
+    const {d,reopen}=fixture(t),key=JSON.stringify(['me','chat','run']);
+    beginProgress(d,'me',key,'В браузере найди два источника и перезагрузи оба.',undefined,true,{criteria:['private']},Date.now()-85000);
+    const check=(db,name,action)=>{
+      const tab=name.repeat(24),url='https://test.example/'+name;
+      startBrowserCheck(db,'me',key,{action,url},tab)({url,ok:true,verified:true},tab);
+    };
+    check(d,'a','reload');
+    check(d,'b','open');
+    const sent=[];
+    await progressCard(d,'me',async text=>{sent.push(text);return '72'},()=>true,channel);
+    assert.equal(sent.length,1);
+    assert.match(sent[0],/После перезагрузки · 1 из 2/);
+    const db=reopen();
+    check(db,'b','reload');
+    const status=sessionProgress(db,'me','chat');
+    assert.match(status,/После перезагрузки · 2 из 2/);
+    assert.equal(status.match(/🌐/gu).length,1);
+    assert.doesNotMatch(status,/private|example|aaaa|bbbb/);
   }
 });
 test('browser status survives restart without exposing page values or treating an old check as current',async t=>{

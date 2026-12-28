@@ -180,7 +180,7 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       put.run('vkjob','aaaabbbb11',vkOwner);
       put.run('tgjob','ccccdddd22',ownerKey(config,'telegram','7'));
       const mine=await mode('vk','now');
-      assert.match(mine,/В очереди · [/]atlas status aaaabbbb11/);
+      assert.match(mine,/В очереди\\n[/]atlas status aaaabbbb11\\n/);
       assert.doesNotMatch(mine,/private|ccccdddd22|Gateway|[\\x60*]/);
       assert.equal((await ask('Прогресс?',{conversationId:'vk:7'})).text,mine);
       for (const other of [{accountId:'other'},{senderId:'8'},{conversationId:'8'},{conversationId:'telegram:7'},

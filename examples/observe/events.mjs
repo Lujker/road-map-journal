@@ -20,14 +20,14 @@ export function jobLabel(state) {
 }
 
 // Notifications contain only fixed labels and a validated public reference.
-function jobLine(event) {
+function jobLine(event,separator) {
   const ref=typeof event?.ref==='string' && /^[a-f0-9]{10}$/.test(event.ref) ? event.ref : null;
-  return jobLabel(event?.state)+' · '+(ref?'/atlas status '+ref:'/atlas list');
+  return jobLabel(event?.state)+separator+(ref?'/atlas status '+ref:'/atlas list');
 }
 
 export function noticeText(events) {
   if (!Array.isArray(events) || !events.length) return '🔔 Новых событий нет.';
-  return ['🔔 События заданий',...events.map(jobLine)].join('\n');
+  return ['🔔 События заданий',...events.map(event=>jobLine(event,' · '))].join('\n');
 }
 
 // An allowlisted private chat can read its own queue without host privileges.
@@ -42,12 +42,14 @@ export function channelStatus(db,owner,onlyActive=false) {
   if (!rows.length && onlyActive) return;
   const watching=db.prepare('SELECT 1 FROM watches WHERE owner=?').get(owner);
   const {total=0,attention=0}=rows[0]??{};
-  return ['📋 Задания в этом диалоге'+(total?' · '+total:''),
-    ...(total>1 && attention ? [(attention===1?'Требует':'Требуют')+' проверки · '+attention] : []),
-    ...(total ? rows.map(jobLine) : ['Сейчас нет активных заданий.']),
+  // Keep the command and its reference on one easy-to-copy line on phones.
+  const heading='📋 Задания в этом диалоге'+(total?' · '+total:'')+
+    (total>1 && attention?'\n'+(attention===1?'Требует':'Требуют')+' проверки · '+attention:'');
+  return [heading,
+    ...(total ? rows.map(row=>jobLine(row,'\n')) : ['Сейчас нет активных заданий.']),
     total>rows.length ? 'Все задания · /atlas list' : 'История · /atlas list',
-    watching?'🔔 Оповещения включены · /atlas events':'🔕 Оповещения выключены · /atlas watch on'
-  ].join('\n');
+    watching?'🔔 Оповещения включены\n/atlas events':'🔕 Оповещения выключены\n/atlas watch on'
+  ].join('\n\n');
 }
 
 // Capture real transitions atomically. Viewing a diff changes updated but is not a new event.

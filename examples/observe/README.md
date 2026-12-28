@@ -1314,6 +1314,13 @@ page cannot replace a named source. An observed redirect to a verified
 document counts once. The count cannot establish independent authorship
 or source quality. Ordinary research can still use other tools and files.
 
+Separate action checks from document checks. When asked to compare two
+pages and reload the first, the refreshed first page is still just one
+source. If the owner asks to reload both pages, run `reload` with `expect`
+on each of them. A later `read` with `expect` on the same tab can complete
+that check. Keep the requested links in the final answer. Never repeat an
+uncertain action just to obtain evidence.
+
 These checks establish observed conditions. A reviewer still needs to match
 the conditions to the request. A visible change in a temporary page alone
 does not establish server delivery. Standalone MCP clients receive the same
