@@ -13,6 +13,26 @@ import { command, openJobs } from './jobs.mjs';
 import { localControl, localTick } from './local-run.mjs';
 import { idleStatus, collectIdle, notifyIdleResults, digest, formatLocal } from './idle-initiative.mjs';
 
+test('long plan and digest share one bounded, filtered receipt in Telegram and VK',()=>{
+  const text='Готово 👩‍💻 '.repeat(65)+' Комментарий';
+  const items=Array.from({length:16},(_,i)=>({kind:i===9?'BLOCKED':i===11?'REVIEW':'RESEARCH',
+    text:i===0?'Запусти node --test src/private.test.mjs':i===11?'Совместно проверены шаги 1, 12 · 7 тестов':text,
+    project:'demo',reason:i===9?'Нет ревью. https://private.invalid/a.':undefined,
+    ref:String(i).padStart(10,'0'),combined:i===11}));
+  for (const telegram of [true,false]) {
+    const report=formatLocal(items,{planSize:12,telegram});
+    assert.ok(report.length<=3800);
+    assert.ok(report.isWellFormed());
+    assert.match(report,/Подтверждено 11 из 12/);
+    assert.match(report,/Совместно проверены шаги 1, 12 · 7 тестов/);
+    assert.match(report,/Ещё по проектам/);
+    assert.match(report,/\/atlas status 0000000009/);
+    assert.equal(report.split('Ответ для копирования').length,2);
+    assert.doesNotMatch(report,/node --test|private|https?:|\uFFFD/);
+    if (!telegram) assert.doesNotMatch(report,/\x60|\*/);
+  }
+});
+
 function fixture(t) {
   const root=mkdtempSync(join(tmpdir(),'atlas-idle-'));
   const db=openJobs(join(root,'state'));

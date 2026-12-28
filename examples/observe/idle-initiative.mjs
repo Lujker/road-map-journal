@@ -571,7 +571,7 @@ function shorten(value,max) {
   }
   return prefix.trimEnd()+'…';
 }
-export function localSafe(value,max=300) {
+function localSafe(value,max=300) {
   if (typeof value!=='string') return '';
   if (localSensitive.test(value)) return '[скрыто]';
   // A command in a later sentence must not erase a useful finding.
@@ -593,10 +593,10 @@ function reviewFacts(item) {
   const tests=Number.isSafeInteger(passed) && passed>0 ? 'Пройдено тестов · '+passed : '';
   return {title:reproduced?'Исправление проверено':tests?'Правка проверена':'Проверено локально',tests,reproduced};
 }
-export function formatLocal(items,{title,telegram=true,summary=true}={}) {
+export function formatLocal(items,{title,telegram=true,summary=true,planSize=0}={}) {
   const safe=(Array.isArray(items)?items:[]).slice(0,16).map(item=>({
     kind:Object.hasOwn(localLabels,item?.kind)?item.kind:'BLOCKED',
-    jobState:item?.jobState,
+    jobState:item?.jobState,combined:item?.combined===true,
     review:item?.kind==='REVIEW' && (!item.jobState || item.jobState==='review') ? reviewFacts(item) : null,
     localCommit:typeof item?.localCommit==='string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(item.localCommit) ? item.localCommit.slice(0,10) : null,
     ref:typeof item?.ref==='string' && /^[a-f0-9]{10}$/.test(item.ref)?item.ref:null,
@@ -611,6 +611,25 @@ export function formatLocal(items,{title,telegram=true,summary=true}={}) {
     if (item.kind==='BLOCKED') return item.reason || 'Нет проверенного результата. Нужно сверить состояние задания.';
     return item.kind==='REVIEW' ? item.text.replace(/^(?:Тесты \d+(?: → \d+)?\. )+/u,'') : item.text;
   };
+  if (Number.isInteger(planSize) && planSize>0 && planSize<=12 && planSize<=safe.length) {
+    // All text has gone through the same filter as an individual notice.
+    // Keep eligible digest items under their own heading in the same receipt.
+    const plan=safe.slice(0,planSize);
+    const failed=plan.filter(i=>i.kind==='BLOCKED');
+    const title=name(plan[0])+' · '+(failed.length?'Нужна сверка':'Готово к проверке');
+    const head=(failed.length?'⚠️ ':'✅ ')+bold(title)+'\nПодтверждено '+(planSize-failed.length)+' из '+planSize;
+    const steps=plan.map((item,i)=>{
+      const icon=item.kind==='REVIEW'?'✅':localIcons[item.kind];
+      return icon+' Шаг '+(i+1)+' · '+shorten(detail(item),145);
+    });
+    const extra=safe.slice(planSize).map(item=>localIcons[item.kind]+' '+label(item)+' · '+name(item)+'\n'+shorten(detail(item),150));
+    const selected=failed[0] ?? plan.findLast(i=>i.combined) ?? plan.findLast(i=>i.kind==='REVIEW') ?? plan.at(-1);
+    const position=plan.indexOf(selected)+1;
+    const reply=selected.ref?'/atlas status '+selected.ref:'Покажи результат шага '+position+'.';
+    const action=safe.length>1 ? bold('Ответ для копирования')+' · шаг '+position+'\n'+(telegram?'`'+reply+'`':reply) : '';
+    return [head,steps.join('\n'),extra.length && [bold('Ещё по проектам'),...extra].join('\n'),action,
+      'Локально · без слияния и публикации'].filter(Boolean).join('\n\n');
+  }
   if (!summary) {
     if (!focus) return '🌙 Нет локальных инициатив';
     const prefix=localIcons[focus.kind]+' '+bold(label(focus)+' · '+name(focus));

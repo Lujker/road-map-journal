@@ -298,7 +298,8 @@ for (const repair of [false,true]) test('dependent steps verify transitive patch
   assert.doesNotMatch(messages[0],/export default|2\.5|\.mjs|Вопрос к тебе|Internal details/);
   assert.match(messages[0],/Совместно проверены шаги 1, 2 · 2 теста/);
   assert.ok(messages[0].includes('/atlas status '+status.steps[2].ref));
-  assert.equal(messages[0].split('Тесты и ревью прошли').length,2);
+  assert.equal(messages[0].split('Ответ для копирования').length,2);
+  assert.doesNotMatch(messages[0],/Keep the shared limit|Improve /);
   if (!repair) assert.equal(db.prepare('SELECT result FROM jobs WHERE ref=?').get(status.steps[2].ref).result,'Совместная проверка шагов не прошла.');
   assert.match(messages[0],repair?/Подтверждено 4 из 4/:/Подтверждено 3 из 4/);
   assert.match(messages[0],repair?/[\x60]\/atlas status [a-f0-9]{10}[\x60]/:/Совместная проверка шагов не прошла/);
