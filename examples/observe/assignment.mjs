@@ -1103,10 +1103,17 @@ function browserRequest(goal) {
   if (!/(?:\bhostbrowser\b|\batlas_browser\b|(?:^|\s)в браузере(?!\p{L})|\b(?:in|using|with) (?:a |the )?browser\b|^(?:на|at|on|открой|open) https:\/\/)/u.test(text)) return;
   const operation=/(?:^|[\s,])(?:введи|кликни|нажми|заполни|отметь|выбери|примени|добавь|запиши|click|fill|select|type|add|check off|mark)(?!\p{L})/u.test(text);
   const reload=/(?:перезагрузи|после (?:перезагрузки|обновления страницы)|обнови страницу|\b(?:reload|refresh)(?:ing|ed)?\b)/u.test(text);
-  if (operation || reload || /(?:^|[\s,])(?:открой|перейди|посети|open|visit|navigate)(?!\p{L})/u.test(text)) return {operation,reload};
+  if (!operation && !reload && !/(?:^|[\s,])(?:открой|перейди|посети|open|visit|navigate)(?!\p{L})/u.test(text)) return;
+  // Match a single explicit starting address only. Preserve path case. Links
+  // followed from there may change the URL without changing the private tab.
+  const link=goal.match(/^(?:на|at|on|открой|open|перейди на|go to)\s+(https:\/\/[^\s<>»]+)/iu)?.[1];
+  const target=link && goal.match(/https:\/\//gi).length===1 ? URL.parse(link.replace(/[.,!?;:]+$/u,''))?.href : undefined;
+  const follow=/(?:нажми|кликни|click) (?:на |the )?(?:ссылк|link\b)/u.test(text);
+  return {operation,reload,target,follow};
 }
 
 const browserReasons={
+  source:'нет проверки на странице из поручения',
   operation:'нет подтверждённого действия в браузере',
   reload:'нет проверки после перезагрузки нужной вкладки',
   condition:'результат в браузере не проверен',
@@ -1119,6 +1126,7 @@ function browserStatus(goal,raw) {
   const data=JSON.parse(raw??'{}');
   const pending=Object.values(data.pending??{});
   const reason=data.blocked?'write_blocked':pending.includes('uncertain')?'uncertain':
+    required?.target && (!data.source || data.last && data.last!==data.source)?'source':
     required?.operation && !data.acted?'operation':required?.reload && !data.reloaded?'reload':
     pending.length || !data.verified?'condition':null;
   return {browser:reason?{state:'pending',reason,detail:browserReasons[reason]}:
@@ -1162,7 +1170,7 @@ function unstartedBrowserReply(db,owner,id,key) {
 // Only the trusted host path supplies events. Persist intent before an effect,
 // not page data, locators, input, addresses or screenshots. A private page ID
 // survives reload on its tab but never a new open, worker or browser session.
-export function startBrowserCheck(db,owner,key,{action},scope) {
+export function startBrowserCheck(db,owner,key,{action,url},scope) {
   if (!key || ['search','close','closeTab'].includes(action)) return;
   prepareProgress(db);
   const row=db.prepare('SELECT a.id,a.goal,r.web FROM assignment_progress a JOIN assignment_runs r ON r.assignment=a.id AND r.binding=a.binding '+
@@ -1178,7 +1186,7 @@ export function startBrowserCheck(db,owner,key,{action},scope) {
   };
   const data=JSON.parse(row.web??'{"pending":{}}');
   const effect=scope && ['click','press','fill','select'].includes(action);
-  const original=row.web;
+  const original=row.web, required=browserRequest(row.goal);
   if (effect) {
     if (data.blocked || Object.values(data.pending).includes('uncertain') || Object.keys(data.pending).length>=4 && !data.pending[scope])
       throw Error('Inspect browser state before continuing');
@@ -1189,24 +1197,31 @@ export function startBrowserCheck(db,owner,key,{action},scope) {
       return save(JSON.parse(original));
     if (effect && result.writeBlocked) return save({...data,blocked:true});
     if (!tab || !result.url || effect && tab!==scope || !result.ok && result.reason!=='evidence_missing') return;
-    if (effect && !result.link) {
+    if (required?.target && action==='open' && [url,result.url].some(u=>u && URL.parse(u)?.href===required.target))
+      data.source=tab;
+    if (effect && (!result.link || required?.follow)) {
       if (!result.unchanged || data.last!==tab) data.reloaded=false;
       data.last=tab;
       data.acted=true;
       data.pending[tab]='condition';
     }
     const uncertain=data.pending[tab]==='uncertain';
-    if (action==='reload' && !uncertain && (data.last===tab || !data.last && browserRequest(row.goal))) {
+    const relevant=(!required?.target || data.source===tab) && (!data.acted || data.last===tab);
+    if (action==='reload' && !uncertain && relevant && (data.acted || required)) {
+      data.last=tab;
       data.reloaded=true;
-      data.pending[tab]='condition';
+      data.verified=false;
     }
-    if (result.verified===false && !uncertain && (data.last===tab || browserRequest(row.goal))) data.pending[tab]='condition';
+    if (result.verified===false && !uncertain) {
+      if (data.acted && data.last===tab) data.pending[tab]='condition';
+      if (relevant) data.verified=false;
+    }
     if (result.ok && result.verified && (!uncertain || action==='read') &&
         (!effect || !result.alreadyVisible || result.conditionChanged || result.unchanged)) {
       delete data.pending[tab];
-      data.verified=true;
+      if (relevant && (!data.reloaded || tab===data.last)) data.verified=true;
     }
-    if (original || effect || Object.keys(data.pending).length || data.verified && browserRequest(row.goal)) save(data);
+    if (original || effect || required && (data.source || data.verified || data.reloaded)) save(data);
   };
 }
 

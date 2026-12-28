@@ -15,7 +15,7 @@ function setup(t,goal='Исправить импорт и пройти инте�
   const dir=mkdtempSync(join(tmpdir(),'assurance-')), db=openJobs(dir), owner='owner', key=JSON.stringify([owner,'session','run']);
   t.after(()=>{db.close();rmSync(dir,{recursive:true,force:true});});
   const id=beginProgress(db,owner,key,goal,undefined,true);
-  return {db,owner,key,id};
+  return {db,owner,key,id,dir};
 }
 function review(db,owner,key) {
   const pending=finishGoal(db,owner,key);
@@ -72,6 +72,27 @@ test('browser assignment needs real interaction and proof in the same tab after 
   assert.equal(end().closed,true);
   assert.doesNotMatch(db.prepare('SELECT web FROM assignment_runs WHERE assignment=?').get(id).web,/test.example|private/);
 });
+test('a lookalike page cannot cover one explicit address, including after a redirect',t=>{
+  const {db,key,owner,id,a,b,status,step}=webRun(t,'На https://test.example/Board добавь запись и проверь после перезагрузки');
+  step('open',b,{url:'https://test.example/board'});
+  step('press',b,{verified:true});
+  step('reload',b,{verified:true});
+  assert.equal(status().reason,'source');
+  startBrowserCheck(db,owner,key,{action:'open',url:'https://test.example/Board'},b)({ok:true,url:'https://test.example/final'},a);
+  step('read',a,{verified:true});
+  assert.equal(status().state,'pending');
+  step('press',a,{verified:true});
+  step('reload',a,{verified:true});
+  assert.equal(status().state,'verified');
+  assert.doesNotMatch(db.prepare('SELECT web FROM assignment_runs WHERE assignment=?').get(id).web,/example|Board|final/);
+});
+test('a read-only check can recover from opening the wrong page and can explicitly follow a link',t=>{
+  const {a,b,status,step}=webRun(t,'В браузере открой страницу и нажми ссылку с условиями.');
+  step('open',a,{ok:false,verified:false,reason:'evidence_missing'});
+  step('open',b);
+  step('click',b,{verified:true,link:true});
+  assert.equal(status().state,'verified');
+});
 test('a later change invalidates prior reload, and changing tabs cannot cover pending effects',t=>{
   const {a,b,status,step}=webRun(t);
   step('press');
@@ -124,9 +145,9 @@ test('browser proof does not attach to ordinary research, help or a negative ins
     step('search');
     assert.equal(status(),undefined,goal);
   }
-  for(const goal of ['Open the page in the browser and verify its title','В браузере открой страницу и проверь заголовок','Открой https://example.org и проверь заголовок']) {
+  for(const goal of ['Open the page in the browser and verify its title','В браузере открой страницу и проверь заголовок','Открой https://test.example/private и проверь заголовок']) {
     const {a,status,step}=webRun(t,goal);
-    assert.equal(status().reason,'condition');
+    assert.equal(status().reason,goal.includes('https://')?'source':'condition');
     step('open',a,{verified:true});
     assert.equal(status().state,'verified');
   }
@@ -143,6 +164,34 @@ test('restart reports one unconfirmed result, never replays or asks the model to
   assert.equal(status().reason,'uncertain');
   assert.notEqual(recoveryStatus(db,owner)[0].resultStatus,'verified');
   assert.match(db.prepare('SELECT answer FROM assignment_runs').get().answer,/браузер/);
+});
+
+test('only an empty browser run gets a single immediate unverified outcome',async t=>{
+  const {registerConsent}=await import('./assignment.mjs');
+  for(const worked of [true,false]) {
+    const {db,key,owner,id,dir}=setup(t,webTask), hooks={};
+    const ctx={sessionKey:'session',runId:'run',trigger:'user',senderId:'7',channel:'telegram'};
+    const empty={kind:'final',payload:{isError:true,isStatusNotice:true,text:'No answer was returned. Ask again if you still need one.'}};
+    registerConsent({on:(name,fn)=>{hooks[name]=fn},runtime:{config:{current:()=>({})}}},()=>openJobs(dir),
+      (_,channel,sender)=>channel==='telegram'&&sender==='7'?owner:null,()=>true,()=>false);
+    if(worked) startBrowserCheck(db,owner,key,{action:'press'},'a'.repeat(24));
+    assert.equal(hooks.reply_payload_sending(empty,{...ctx,runId:'other'}),undefined);
+    const {text}=hooks.reply_payload_sending(empty,ctx).payload;
+    const run=()=>db.prepare('SELECT state,receipt FROM assignment_runs WHERE assignment=?').get(id);
+    if(worked) {
+      assert.equal(run().state,'active');
+      assert.doesNotMatch(text,/не состоялась/);
+    } else {
+      assert.match(text,/Проверка в браузере не состоялась/);
+      assert.ok(text.includes(id));
+      assert.equal(run().state,'sending');
+      hooks.message_sent({success:true,messageId:8,content:text,to:'7',channelId:'telegram'},ctx);
+      assert.equal(run().receipt,'telegram:8');
+      assert.equal(discoverProgress(db,owner,id)[0].attached,false);
+      assert.notEqual(recoveryStatus(db,owner)[0].resultStatus,'verified');
+      await resumeGoals(db,owner,()=>true,assert.fail,new AbortController().signal,{ask:assert.fail});
+    }
+  }
 });
 
 test('mandatory test refuses missing, failed, unknown and foreign receipts, accepts later success',t=>{

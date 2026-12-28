@@ -1275,6 +1275,29 @@ page text. Rechecking the same condition on the same page leaves the count
 unchanged. You can also use `expect` with `read` or `screenshot` to check a
 visible result without repeating an action.
 
+**Verified browser work.** For a multi-step assignment in a direct owner chat,
+ask for observable results. For example, on a demo task list, add two
+distinct items, mark the first one done, inspect the Completed filter, then
+return to All, reload and verify that each label occurs once. Check the
+individual boxes with fresh references. A link opens the site. It may show
+different data in another browser because this profile is temporary.
+
+Control 0.43 records a pending interaction on the existing assignment before
+dispatch. A text-only report cannot stand in for the browser checks. If the
+request starts with a single explicit HTTPS address, open that address first.
+An unrelated tab cannot confirm the effect. A new `open` starts a fresh page
+identity even when the URL is the same. Use `reload` to check persistence.
+A lost tool result calls for a fresh `read` on the same tab, never a repeated
+click. If the page is gone, leave the outcome unconfirmed. The checkpoint
+stores private page identifiers and flags. It adds no page content, addresses,
+typed values or screenshots to the assignment. The normal owner request and
+the model's own checklist notes are still part of the task record.
+
+These checks establish observed conditions. A reviewer still needs to match
+the conditions to the request. A visible change in a temporary page alone
+does not establish server delivery. Standalone MCP clients receive the same
+browser checks and manage their own task lifecycle.
+
 **Connect an agent without a board.** In the standalone RMJ checkout, start with these commands.
 
 ```sh
@@ -1315,10 +1338,15 @@ current reference like `9c82e6a10a-e7` from the last successful observation.
 | Inspect or find | `{"action":"read"}`, optionally with `text` or the returned `nextOffset` as `offset` |
 | Enter text | `{"action":"fill","ref":"…","text":"First item"}`, then `press` with a fresh ref and `key` set to `Enter` |
 | Verify the filter | `{"action":"click","ref":"…","expect":"First item","absent":"Second item"}` |
+| Match a visible label once | `{"action":"read","expect":"First item","exact":true,"count":1}` |
+| Set a box only if needed | `{"action":"click","ref":"…","checked":true}` returns `unchanged:true` if it already matched |
+| Check a box without changing it | `{"action":"read","ref":"…","checked":false}` |
 | Inspect the result | `screenshot`, `reload`, `wait` with `text`, `back`, `scroll` with `direction` set to `down` or `up` |
 | Other controls | `hover` by ref, `select` by ref and exact option label in `text`, `open` with `newTab:true`, `switch` with `tab`, `closeTab`, `close` |
 
-Require `verified:true` for an expected result. If the text was already visible,
+Use `exact` for whole visible text and `count` for 1–1000 matches. Both work
+with `expect` or with `wait` and `text`. For an absence, add `absent` to a
+positive condition. Require `verified:true` for an expected result. If the text was already visible,
 also check a changed state or a second condition. A missing or stale reference
 requires another read. A timeout, blocked write or missing proof is not a receipt.
 An uncertain submission must never be replayed.
