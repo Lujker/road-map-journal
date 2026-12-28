@@ -229,6 +229,17 @@ test('a question about missing initiatives opens the overview without overriding
     assert.equal(quickTopic(q),undefined,q);
 });
 
+test('only explicit retrieval of the last assignment can use the private result shortcut',()=>{
+  for (const q of ['Покажи последний итог','Открой последний результат.','Напомни итог последнего поручения','Пожалуйста, покажи последний итог!']) {
+    assert.equal(quickTopic(q),'result',q);
+    assert.equal(initialMode(q),'quick',q);
+  }
+  for (const q of ['Покажи итог','Покажи последний результат теста','Покажи последний итог в группе',
+    'Покажи последний итог и повтори запуск','Покажи последний итог. Удали отчёт','Повтори «Покажи последний итог»',
+    'Не показывай последний итог','Покажи результат для команды','Приведи последний итог в ответе'])
+    assert.equal(quickTopic(q),undefined,q);
+});
+
 test('a direct question about initiative capacity is quick, an amendment or an instruction is not intercepted',()=>{
   for (const q of ['Когда следующая инициатива?', 'Когда будет следующая инициатива?', 'Сколько попыток осталось для инициатив?', 'А когда сможешь взять следующую инициативу?',
       'Какой лимит инициатив?', 'Сколько осталось попыток на инициативы?', 'Когда освободится лимит инициатив?',

@@ -173,6 +173,7 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.match(plain,/atlas watch on/);
       assert.doesNotMatch(plain,/Gateway|Atlas Control|автономность|[\\x60*]/i);
       assert.equal(await ask('Какой статус?'),undefined);
+      assert.equal(await ask('Покажи последний итог'),undefined);
       const queue=(await import('./jobs.mjs')).openJobs();
       const {ownerKey}=await import('./rmj.mjs');
       const vkOwner=ownerKey(config,'vk','7');
@@ -670,6 +671,33 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       db.prepare("UPDATE assignment_progress SET state='closed' WHERE id=?").run(reportId);
       db.prepare("UPDATE assignment_runs SET state='uncertain',receipt=NULL WHERE assignment=?").run(reportId);
       assert.match(await mode('result '+reportId),/Итог проверен[\\s\\S]*Доставка не подтверждена/);
+      const latest=(more={})=>dispatch('Покажи последний итог',{sessionKey:'t',...more});
+      const explicit=await mode('result '+reportId);
+      assert.equal((await latest())?.text,explicit);
+      assert.ok(!(await latest({sessionKey:'foreign'}))?.text?.includes(reportId));
+      for(const more of [{conversationId:'8'},{senderId:'8'},{isGroup:true},{threadId:1},{replyToId:'5'}])
+        assert.equal(await latest(more),undefined);
+      assert.equal(await dispatch('Покажи последний итог и повтори запуск',{sessionKey:'t'}),undefined);
+      const justStarted={...prompt,sessionKey:'t',runId:'newer-request'};
+      hooks.before_prompt_build({currentUserMessage:'Сравни две закрытые сметы, подготовь выводы'},justStarted);
+      assert.match((await latest()).text,/Запрос получен/);
+      hooks.agent_end({},justStarted);
+      let handoffs=0,staleReplies=0;
+      runtime.channel={outbound:{loadAdapter:async()=>({sendText:async ctx=>{
+        handoffs++;
+        db.prepare("UPDATE assignment_runs SET state='sent',receipt='ok' WHERE assignment=?").run(reportId);
+        ctx.assertDirectAdapterHandoff();
+        staleReplies++;
+      }})}};
+      assert.deepEqual(await latest(),{handled:true});
+      delete runtime.channel;
+      assert.equal(handoffs,1);
+      assert.equal(staleReplies,0);
+      db.prepare("UPDATE assignment_runs SET state='uncertain',receipt=NULL WHERE assignment=?").run(reportId);
+      const newer=beginProgress(db,owner,JSON.stringify([owner,'t','newer']),'newer task',undefined,true);
+      assert.ok(!(await latest())?.text?.includes(reportId));
+      db.prepare("UPDATE assignment_progress SET state='archived',binding=NULL WHERE id=?").run(newer);
+      assert.ok(!(await latest())?.text?.includes(reportId));
       const resultPolicy=await mode('policy');
       assert.doesNotMatch(resultPolicy,/доставка не подтверждена · доставка не подтверждена/);
       db.exec("INSERT INTO jobs(id,ref,project,owner,state,edit) SELECT 'test','abcd123456','demo',owner,'merged','{}' FROM host_pilot");

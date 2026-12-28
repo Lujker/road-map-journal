@@ -4,11 +4,11 @@ import { replyToReport, localState } from './local-lease.mjs';
 import { validTest } from './checks.mjs';
 import { checkpointTest, inspectionCheckpoint, localControl, localSchema, plans } from './local-run.mjs';
 const localActions=['persistentPlan','localGoal','localResume','localPlan','localPreference','localPause','localAck','localStatus'];
-import { correction, amendGoal, savedAnswer, referencedGoal, beginProgress, ensureProgress, discoverProgress, trackLaunch, checklist, finishGoal, goalSchema, goalHelp } from './assignment.mjs';
+import { correction, amendGoal, referencedGoal, beginProgress, ensureProgress, discoverProgress, trackLaunch, checklist, finishGoal, goalSchema, goalHelp } from './assignment.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { channelStatus, recordTurn, turnStats } from './events.mjs';
-import { commandControls, isButton, notify, sessionProgress } from './notify.mjs';
-import { resultStatus, runLabels, quickTopic, initialMode, advanceMode, guidance, registerConsent, binding, approved, current, recordWait, recoveryStatus } from './assignment.mjs';
+import { commandControls, isButton, notify, sessionProgress, resultText } from './notify.mjs';
+import { runLabels, quickTopic, initialMode, advanceMode, guidance, registerConsent, binding, approved, current, recordWait, recoveryStatus } from './assignment.mjs';
 import { previewLog, recordLog } from './journal.mjs';
 import { publish, requestRollback, updateStatus } from './release.mjs';
 import { createHash } from 'node:crypto';
@@ -341,14 +341,20 @@ export default {
         // A queued reply also stalls the next inbound message in the same chat.
         // Keep exact read-only questions off a running turn's delivery queue.
         let adapter;
-        if (full && (topic==='progress' || runningTurn(owner,ctx.sessionKey))) {
+        const localReply=topic==='progress' || topic==='result';
+        if (full && (localReply || runningTurn(owner,ctx.sessionKey))) {
           try { adapter=await api.runtime.channel?.outbound?.loadAdapter?.(ctx.channelId); }
           catch { /* No send attempted. Normal delivery is still available. */ }
           if (!allowed()) return {handled:true};
         }
-        const at=Date.now(), progress=()=>progressReply(db,owner,ctx.sessionKey,at);
+        const at=Date.now(), read=()=>{
+          const running=runningTurn(owner,ctx.sessionKey);
+          if (topic==='progress' || (running?.initial==='persistent' && !running.registered))
+            return progressReply(db,owner,ctx.sessionKey,at);
+          return resultText(db,owner,{session:ctx.sessionKey});
+        };
         const text=!full ? channelStatus(db,owner,true)
-          : topic==='progress' ? progress() : await fastStatus(db,owner,ctx.channelId,topic);
+          : localReply ? read() : await fastStatus(db,owner,ctx.channelId,topic);
         if (!text || !allowed()) return;
         const reply=copyHints({handled:true,text},ctx.channelId);
         try {
@@ -357,7 +363,7 @@ export default {
         } catch { /* Preserve the reply when diagnostics are unavailable. */ }
         if (!adapter?.sendText) return allowed()?reply:{handled:true};
         const guard=()=>{
-          if (!allowed() || (topic==='progress' && text!==progress())) throw Error('Status expired');
+          if (!allowed() || (full && localReply && text!==read())) throw Error('Status expired');
         };
         try {
           guard();
@@ -474,13 +480,9 @@ export default {
               (stopped(db) || (!button && typeof ctx.assertOwnerCurrent!=='function'))) throw Error();
           if (report) {
             if (!globalAccess(db,owner) || restricted(db,owner) || stopped(db)) throw Error();
-            const saved=savedAnswer(db,owner,report[1]);
+            const text=resultText(db,owner,{id:report[1]});
             guard();
-            if (!saved) return {text:'Сохранённого ответа для этого поручения нет.'};
-            const delivery=saved.confirmed?'Отправка подтверждена':saved.state==='uncertain'?'Доставка не подтверждена':'Канал ещё не подтвердил отправку';
-            const status=resultStatus(db,report[1],saved.goal,saved.state,saved.answer);
-            const title=status==='verified'?'✅ Итог проверен':status==='question'?'💬 Нужен ответ':'⚠️ Результат не подтверждён';
-            return {text:title+' · '+report[1]+'\n'+delivery+'\n\n'+saved.answer};
+            return {text};
           }
           if (control==='now' && !restricted(db,owner)) {
             if (stopped(db)) throw Error();

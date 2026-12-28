@@ -617,6 +617,72 @@ test('one quiet card survives long waits and links only to a saved result',async
   assert.equal(sent.length,2);
 });
 
+function lostAnswer(t,goal='closed') {
+  const fix=fixture(t),{d}=fix;
+  const key=JSON.stringify(['me','chat','run']);
+  const id=beginProgress(d,'me',key,'private request',undefined,true,{criteria:['private criterion']});
+  d.exec("UPDATE assignment_checklist SET outcome='done';UPDATE assignment_runs SET state='uncertain',answer='private answer'");
+  d.prepare("UPDATE assignment_progress SET state=?,binding=NULL WHERE id=?").run(goal,id);
+  const mark=(at=Date.now(),binding=key)=>d.prepare('INSERT OR REPLACE INTO assignment_delivery VALUES(?,?,?)').run(binding,'digest',at);
+  return {...fix,id,key,mark};
+}
+
+for (const channel of ['telegram','vk']) test(channel+' · a lost final receipt before the first card leaves one private retrieval hint',async t=>{
+  const {progressCard}=await import('./notify.mjs');
+  const {d,reopen,id,mark}=lostAnswer(t),sent=[];
+  const tick=(db,allow=true)=>progressCard(db,'me',async (text,mid)=>{sent.push({text,mid});return '44'},()=>allow,channel);
+  mark();
+  await tick(d,false);assert.equal(sent.length,0);
+  await tick(d);await tick(reopen());
+  assert.equal(sent.length,1);
+  assert.equal(sent[0].mid,undefined);
+  assert.match(sent[0].text,/Итог готов[\s\S]*Доставка не подтверждена/);
+  assert.ok(sent[0].text.includes('/atlas result '+id));
+  assert.doesNotMatch(sent[0].text,/private|digest/);
+  if(channel==='vk') assert.doesNotMatch(sent[0].text,/[*`]/);
+});
+
+test('a late receipt, superseding goal, absent evidence or the wrong binding must suppress a new recovery hint',async t=>{
+  const {progressCard}=await import('./notify.mjs');
+  const {d,key,mark,id}=lostAnswer(t);
+  const sent=[];
+  const tick=(guard,owner='me')=>progressCard(d,owner,async msg=>{sent.push(msg);return '44'},guard);
+  await tick();
+  mark(Date.now(),JSON.stringify(['other','chat','run']));await tick();
+  mark(Date.now()-3600001);await tick();
+  mark(Date.now()+60000);await tick();
+  mark();await tick(undefined,'other');
+  for(const state of ['sent','sending','complete','paused']) {
+    d.prepare('UPDATE assignment_runs SET state=? WHERE assignment=?').run(state,id);
+    await tick();
+  }
+  d.exec("UPDATE assignment_runs SET state='uncertain'");
+  let guarded=0;
+  await tick(()=>{guarded++;d.exec("UPDATE assignment_runs SET receipt='telegram:9',state='sent'");return true});
+  assert.equal(guarded,1);
+  d.exec("UPDATE assignment_runs SET state='uncertain'");
+  await tick();
+  d.exec("UPDATE assignment_runs SET receipt=NULL");
+  const next=beginProgress(d,'me',JSON.stringify(['me','chat','next']),'other',undefined,true);
+  await tick();
+  d.prepare("UPDATE assignment_progress SET state='archived',binding=NULL WHERE id=?").run(next);
+  await tick();
+  assert.equal(sent.length,0);
+  assert.equal(d.prepare('SELECT binding FROM assignment_runs WHERE assignment=?').get(id).binding,key);
+});
+
+test('an unknown hint delivery is not repeated and a question is not presented as verified',async t=>{
+  const {progressCard}=await import('./notify.mjs');
+  const {d,reopen,mark}=lostAnswer(t,'open');
+  mark();
+  const sent=[];
+  const tick=db=>progressCard(db,'me',async msg=>{sent.push(msg);throw Error('lost receipt')});
+  await tick(d);await tick(reopen());
+  assert.equal(sent.length,1);
+  assert.match(sent[0],/Доставка не подтверждена/);
+  assert.doesNotMatch(sent[0],/private|Итог готов/);
+});
+
 test('late changes to final delivery edit only a known Telegram card with its own answer link',async t=>{
   const {progressCard}=await import('./notify.mjs');
   const {d,reopen}=fixture(t),seen=[];
@@ -872,7 +938,7 @@ test('the current chat keeps its next action after a question, pause or lost del
   assert.equal(progress(),'','a missing proof cannot look complete');
   d.exec("UPDATE assignment_checklist SET outcome='done'");
   const saved=progress();
-  assert.match(saved,/Итог готов[\s\S]*Доставка не подтверждена[\s\S]*Открыть итог/);
+  assert.match(saved,/Итог готов[\s\S]*Доставка не подтверждена[\s\S]*Покажи последний итог[\s\S]*Открыть итог/);
   assert.doesNotMatch(saved,/private|повторю/);
   assert.equal(progress(reopen()),saved);
 });

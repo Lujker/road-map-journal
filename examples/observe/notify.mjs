@@ -1,5 +1,5 @@
 import { copyHints } from './rmj.mjs';
-import { resultStatus, runLabels, savedAnswer, waitHint, browserHint } from './assignment.mjs';
+import { resultStatus, runLabels, savedAnswer, recentDelivery, waitHint, browserHint } from './assignment.mjs';
 import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -187,12 +187,41 @@ function progressText(db,owner,a,now,live=false,activity) {
   } else if (a.run_state==='paused') {
     lines.push('Работа продолжится только после явного возобновления.');
   } else if (a.answer && /^[0-9a-f]{16}$/.test(a.id) && savedAnswer(db,owner,a.id)) {
-    if (a.run_state==='uncertain') lines.push(uncertainDelivery);
+    if (a.run_state==='uncertain') {
+      lines.push(uncertainDelivery);
+      if (live && result==='verified') lines.push('Можно написать «Покажи последний итог»');
+    }
     else if (live && a.run_state==='sending' && result!=='unverified') lines.push('Отправляю ответ');
     const label=result==='verified'?'Открыть итог':result==='question'?'Открыть вопрос':'Подробности';
     lines.push(label+' · /atlas result '+a.id);
   }
   return {text:lines.join('\n'),final,finishing:!!review && !!total && done===total && !busy && a.run_state==='active'};
+}
+
+// Never return an older answer just because the latest request is unfinished.
+// Row order survives corrections to the wall clock.
+function latestRun(db,owner,session) {
+  if (!session || !db.prepare("SELECT 1 FROM sqlite_master WHERE name='assignment_runs'").get()) return;
+  return db.prepare(`SELECT a.id,a.created,a.state,a.binding,r.binding AS run_binding,
+    r.state AS run_state,length(trim(r.receipt))>0 AS delivered,r.answer
+    FROM assignment_progress a JOIN assignment_runs r ON r.assignment=a.id
+    WHERE a.owner=? AND json_valid(r.binding) AND json_extract(r.binding,'$[0]')=a.owner
+      AND json_extract(r.binding,'$[1]')=? ORDER BY a.rowid DESC LIMIT 1`).get(owner,session);
+}
+
+export function resultText(db,owner,{id,session}) {
+  if (!id) {
+    const last=latestRun(db,owner,session);
+    if (!last || last.state==='archived') return 'В этом диалоге нет сохранённого итога.';
+    if (last.binding!=null) return 'Итога по последнему поручению пока нет. Спросите «Прогресс?»';
+    id=last.id;
+  }
+  const saved=savedAnswer(db,owner,id);
+  if (!saved) return 'Сохранённого ответа для этого поручения нет.';
+  const delivery=saved.confirmed?'Отправка подтверждена':saved.state==='uncertain'?'Доставка не подтверждена':'Канал ещё не подтвердил отправку';
+  const status=resultStatus(db,id,saved.goal,saved.state,saved.answer);
+  const title=status==='verified'?'✅ Итог проверен':status==='question'?'💬 Нужен ответ':'⚠️ Результат не подтверждён';
+  return title+' · '+id+'\n'+delivery+'\n\n'+saved.answer;
 }
 
 export function sessionProgress(db,owner,session,now=Date.now(),recent=false,activity) {
@@ -204,14 +233,7 @@ export function sessionProgress(db,owner,session,now=Date.now(),recent=false,act
   const current=rows.map(a=>progressText(db,owner,a,now,true,activity)?.text).filter(Boolean).join('\n\n');
   if (current || !recent) return current;
 
-  // A queued status question can arrive just after the answer. Only the latest
-  // run in this private session qualifies. Use insertion order here because
-  // a wall-clock correction must not hide a newer blocked run.
-  const last=db.prepare(`SELECT a.id,a.created,a.state,a.binding,r.binding AS run_binding,
-    r.state AS run_state,length(trim(r.receipt))>0 AS delivered,r.answer
-    FROM assignment_progress a JOIN assignment_runs r ON r.assignment=a.id
-    WHERE a.owner=? AND json_valid(r.binding) AND json_extract(r.binding,'$[0]')=a.owner
-      AND json_extract(r.binding,'$[1]')=? ORDER BY a.rowid DESC LIMIT 1`).get(owner,session);
+  const last=latestRun(db,owner,session);
   if (!last || last.binding!=null || last.state==='archived') return '';
   const answer=last.answer?.trim();
   if (last.state==='open') {
@@ -229,6 +251,17 @@ export function sessionProgress(db,owner,session,now=Date.now(),recent=false,act
   return 'Последнее поручение в диалоге\n'+progressText(db,owner,last,now,true).text;
 }
 
+// A short task may finish before a card exists. Only an attempted handoff
+// with a missing receipt warrants a silent pointer. Never resend its body.
+function needsHint(db,owner,a) {
+  if (a.run_state!=='uncertain' || a.binding!=null || a.receipt!=null ||
+      !a.answer?.trim() || !/^[0-9a-f]{16}$/.test(a.id) || !recentDelivery(db,a.run_binding)) return false;
+  let key;
+  try { key=JSON.parse(a.run_binding); } catch { return false; }
+  return Array.isArray(key) && key[0]===owner && typeof key[1]==='string' &&
+    latestRun(db,owner,key[1])?.id===a.id;
+}
+
 export async function progressCard(db, owner, deliver, guard=() => true,channel='telegram',activity) {
   if (!['telegram','vk'].includes(channel)) return;
   const snapshot=channel==='vk';
@@ -242,13 +275,15 @@ export async function progressCard(db, owner, deliver, guard=() => true,channel=
   )`);
   const now = Date.now();
   const rows = db.prepare(`SELECT a.id, a.created, a.state, a.binding,
-      r.state AS run_state, r.binding AS run_binding, r.answer,
+      r.state AS run_state, r.binding AS run_binding, r.answer, r.receipt,
       c.message_id, c.rendered, c.attempted, c.busy,
       c.assignment AS card_assignment
     FROM assignment_progress a
     LEFT JOIN assignment_runs r ON r.assignment=a.id
     LEFT JOIN progress_cards c ON c.owner=a.owner AND c.assignment=a.id
-    WHERE a.owner=? AND (a.state='open' OR (c.assignment IS NOT NULL AND
+    WHERE a.owner=? AND (a.state='open' OR
+      (a.state='closed' AND c.assignment IS NULL AND r.state='uncertain' AND r.receipt IS NULL) OR
+      (c.assignment IS NOT NULL AND
       (c.busy<>0 OR c.rendered<>c.attempted OR
        (a.state='closed' AND (c.rendered NOT LIKE '📋 **Ход поручения**' || char(10) || 'Итог готов%' OR
          -- Only reconcile the receipt of a card already linked to this answer.
@@ -263,9 +298,10 @@ export async function progressCard(db, owner, deliver, guard=() => true,channel=
     if (snapshot && exists) continue;
     if (exists && (typeof a.message_id !== 'string' || !/^[1-9][0-9]*$/.test(a.message_id))) continue;
     if (a.busy && now-a.busy < 90000) continue;
-    if (!exists && (a.state!=='open' || now-a.created<(snapshot?60000:15000))) continue;
+    const hint=!exists && needsHint(db,owner,a);
+    if (!exists && !hint && (a.state!=='open' || now-a.created<(snapshot?60000:15000))) continue;
     const card=progressText(db,owner,a,now,false,activity);
-    if (!card || (!exists && (card.final || card.finishing))) continue;
+    if (!card || (!exists && !hint && (card.final || card.finishing))) continue;
     const text=snapshot
       ? '📋 Ход поручения на '+new Date(now).toLocaleTimeString('ru-RU',{timeZone:'Europe/Moscow',hour:'2-digit',minute:'2-digit'})+' МСК\n'+
         card.text+'\nОбновить · /atlas now'
@@ -275,10 +311,11 @@ export async function progressCard(db, owner, deliver, guard=() => true,channel=
     // Both loading the transport and formatting a send can yield to the final answer.
     const fresh=()=>{
       const current=db.prepare(`SELECT a.id,a.created,a.state,a.binding,r.state AS run_state,
-        r.binding AS run_binding,r.answer FROM assignment_progress a
+        r.binding AS run_binding,r.answer,r.receipt FROM assignment_progress a
         LEFT JOIN assignment_runs r ON r.assignment=a.id WHERE a.id=? AND a.owner=?`).get(a.id,owner);
       if (!current || current.state!==a.state || current.binding!==a.binding ||
           current.run_state!==a.run_state || current.run_binding!==a.run_binding) return false;
+      if (hint && !needsHint(db,owner,current)) return false;
       const latest=progressText(db,owner,current,now,false,activity);
       return latest?.final===card.final && latest.text===card.text;
     };

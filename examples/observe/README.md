@@ -1520,6 +1520,15 @@ testsPassed, or use testJob for the corresponding checked worker result.
 An unknown operation must never be resubmitted. Supply the verified answer
 as end.content. After an interrupted reply, /atlas result ID retrieves the
 stored text for that owner without executing or sending the task again.
+A FULL_ACCESS owner can also ask «Покажи последний итог» in the same private
+chat. The latest persistent task takes precedence, including an unfinished
+or archived one. A new task cannot silently fall back to an older answer.
+
+If an attempted delivery loses its receipt before the first progress card,
+the normal card mechanism can leave one silent retrieval hint during the
+one-hour delivery window. This requires current permission and the latest
+task in the same session. VK also requires notifications to be enabled.
+A missing receipt never authorizes another send of the answer or the hint.
 
 For analysis of 1–4 committed files under an active FULL_ACCESS local lease,
 include resumeAnalysis=true, project and files in begin with criteria, or

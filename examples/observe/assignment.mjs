@@ -22,6 +22,7 @@ export const goalSchema = {
 export function quickTopic(input) {
   if (typeof input!=='string' || input.length>300) return;
   const text=normalizeRequest(input).replace(/[?!.]+$/u,'');
+  if (/^(?:покажи|открой|напомни) (?:последний (?:итог|результат)|(?:итог|результат) последнего поручения)$/u.test(text)) return 'result';
   const ask=text.replace(/^(?:ну,? (?:и )?|а |скажи,? |покажи )/u,'');
   if (/^(?:какой |что за )?(?:сейчас |текущий )?(?:статус|прогресс)(?: сейчас| работы| задачи| поручения| по (?:моей )?задаче)?$/u.test(ask)) return 'progress';
   if (/^(?:есть (?:ли )?прогресс|ты (?:еще |сейчас )?работаешь|что с (?:задачей|поручением|проверкой)|на каком (?:ты )?(?:сейчас )?этапе(?: сейчас)?)$/u.test(ask)) return 'progress';
@@ -765,8 +766,13 @@ function prepareProgress(db) {
 
 export const digest=text=>createHash('sha256').update(text).digest('hex');
 
+const deliveryWindow=3600000;
+export function recentDelivery(db,key,now=Date.now()) {
+  return !!db.prepare("SELECT 1 FROM sqlite_master WHERE name='assignment_delivery'").get() &&
+    !!db.prepare('SELECT 1 FROM assignment_delivery WHERE binding=? AND at BETWEEN ? AND ? LIMIT 1').get(key,now-deliveryWindow,now);
+}
 export function pendingDelivery(db,key,text) {
-  db.prepare('DELETE FROM assignment_delivery WHERE at<?').run(Date.now()-3600000);
+  db.prepare('DELETE FROM assignment_delivery WHERE at<?').run(Date.now()-deliveryWindow);
   db.prepare('INSERT OR IGNORE INTO assignment_delivery VALUES(?,?,?)').run(key,digest(text),Date.now());
 }
 
