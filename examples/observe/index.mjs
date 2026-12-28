@@ -192,7 +192,7 @@ export default {
     const turns=new Map();
     const activity=key=>{
       for (const turn of turns.values()) if (turn.key===key && turn.reads)
-        return {files:turn.reads.files.size,pages:turn.reads.pages.size};
+        return Object.fromEntries(Object.entries(turn.reads).map(([name,set])=>[name,set.size]));
     };
     const runningTurn=(owner,session)=>[...turns.values()].find(t=>t.owner===owner && t.session===session);
     function progressReply(db,owner,session,at) {
@@ -543,8 +543,14 @@ export default {
             else if (state.mode==='pilot') lines.push('Пилот WSL до '+new Date(state.expires).toISOString());
             else if (state.profile==='RESTRICTED') lines.push('Прямой запуск отключён.');
             else lines.push('Доступ к инструментам проектов не подготовлен.');
-            if (state.operations.includes('hostBrowser'))
-              lines.push('Браузер · поиск и проверка публичных страниц. Временный профиль без входа. Общий поиск через Parallel.');
+            if (state.operations.includes('hostBrowser')) {
+              if (state.adapters.conversationHooks==='blocked') lines.push('Браузер недоступен · OpenClaw запретил обработку диалога.');
+              else {
+                lines.push('Браузер · поиск и проверка публичных страниц. Временный профиль без входа. Общий поиск через Parallel.');
+                if (state.adapters.conversationHooks==='check-gateway')
+                  lines.push('Проверьте разрешение Atlas Control на работу с диалогом в OpenClaw.');
+              }
+            }
             if (state.system) lines.push('Обмен файлами · '+state.system.exchange.join(', ')+' · служб WSL · '+state.system.services.length);
             if (state.projectsPrepared || state.mode!=='off') lines.push('/atlas host off — отозвать доступ и локальную подготовку');
             return {text:lines.join('\n')};
@@ -637,6 +643,7 @@ export default {
       const settings=local();
       const direct = settings.directLaunch === true;
       const web=direct && settings.hostControl?.[ctx.messageChannel]?.browser===true;
+      const projects=Object.keys(settings.projects);
       // Use one operation list for discovery and dispatch, including optional capabilities.
       const directActions=[...localActions,...systemActions.filter(a=>a!=='hostBrowser'||web),'begin','end','checklist','discoverAssignments','wait','setMode','journalLog','agents','hostStatus','hostCheck','hostService','hostSystem','hostTests','hostExec','hostTerminal','hostPreview','workingDiff','source','controller','recover','board','candidate','revise','recheck','preflight','propose','launch','overview','next','batch','halt','policy','mandate','integrate','merge','finish','push','rollback'];
       return {
@@ -680,7 +687,7 @@ export default {
           content: {type:'string',maxLength:16384},
           target: {type:'string',minLength:1,maxLength:160},
           match: { type: 'string', maxLength: 140 },
-          project: { type: 'string', enum: Object.keys(local().projects) },
+          ...(projects.length ? {project:{type:'string',enum:projects}} : {}),
           agent: { type: 'string', enum: [...Object.keys(models), ...(direct ? ['auto'] : [])] },
           feedback: { type:'string',minLength:1,maxLength:1000 },
           command: {type:'string',minLength:1},
@@ -1002,13 +1009,19 @@ export default {
             if (turn) {
               turn.refused=undefined;
               turn.mode=advanceMode(turn.mode,args.action);
+              // Only aggregate counts can reach a progress card. Page text,
+              // URLs and private file names do not belong in the journal.
+              const count=(name,...parts)=>{
+                const sets=turn.reads??={};
+                (sets[name]??=new Set()).add(createHash('sha256').update(JSON.stringify(parts)).digest('hex'));
+              };
               if (args.action==='source' && result?.revision && result.file) {
-                // No file names or contents are stored in progress. Re-reading
-                // the same range does not advance even the transient counters.
-                const reads=turn.reads??={files:new Set(),pages:new Set()};
-                const file=createHash('sha256').update(JSON.stringify([result.project,result.file])).digest('hex');
-                reads.files.add(file);
-                reads.pages.add(file+':'+result.revision+':'+(result.offset??0));
+                count('files',result.project,result.file);
+                count('pages',result.project,result.file,result.revision,result.offset??0);
+              }
+              if (args.action==='hostBrowser' && result?.ran && result.ok && result.url) {
+                count('webPages',result.url);
+                if (result.verified) count('webChecks',result.url,args.web.expect??args.web.text,args.web.absent);
               }
             }
             return { content: args.action==='hostBrowser' && result?.ran ? browserContent(result) : [{ type: 'text', text: JSON.stringify(result) }], details: {} };

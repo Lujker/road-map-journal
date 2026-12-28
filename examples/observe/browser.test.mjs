@@ -5,7 +5,7 @@ import { Readable } from 'node:stream';
 import assert from 'node:assert/strict';
 import { network, publicUrl, publicIP } from './browser-network.mjs';
 import { browserInstalled } from './browser-runtime.mjs';
-import { createBrowser } from './browser.mjs';
+import { createBrowser, createTurnBrowser } from './browser.mjs';
 import { setTimeout as pause } from 'node:timers/promises';
 
 test('web only accepts public HTTPS names, safe DNS answers and narrow launch grants',()=>{
@@ -319,4 +319,17 @@ test('a configured endpoint still needs a deliberate send and cannot be changed 
   assert.equal(bad.verified,false);
   assert.equal(bad.retry,false);
   assert.deepEqual(sent,['GET']);
+});
+
+test('owner browser thread drops interruptions, forbids grants and closes cleanly',live,async t=>{
+  const session=createTurnBrowser();
+  t.after(session.close);
+  const c=new AbortController();
+  const waiting=session.run({action:'read'},c.signal);
+  assert.equal((await session.run({action:'read'})).reason,'busy');
+  c.abort();
+  assert.equal((await waiting).reason,'interrupted');
+  assert.equal((await session.run({action:'click',ref:'x',send:true})).reason,'invalid_arguments');
+  assert.equal((await session.run({action:'read'})).reason,'open_first');
+  assert.deepEqual(await session.run({action:'close'}),{ok:true,closed:true});
 });

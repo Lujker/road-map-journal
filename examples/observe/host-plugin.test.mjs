@@ -55,6 +55,8 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       for (const change of [{requesterSenderId:'8'},{messageChannel:'vk'},{senderIsOwner:false},{backgroundRun:true}])
         assert.equal(tool.create({...ctx,...change}),null);
       const api=tool.create(ctx);
+      // OpenClaw rejects an empty enum for the whole tool, including non-project actions.
+      assert.equal(Object.hasOwn(api.parameters.properties,'project'),false);
       const call=async action=>JSON.parse((await api.execute('check',{action})).content[0].text);
       assert.equal((await call('hostStatus')).profile,'TRUSTED');
       assert.equal((await api.execute('check',{action:'hostCheck',task:'extra'})).isError,true);

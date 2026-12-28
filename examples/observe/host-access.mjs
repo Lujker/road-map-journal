@@ -15,7 +15,7 @@ import { openJobs } from './jobs.mjs';
 import { ownerKey } from './rmj.mjs';
 
 import { browserInstalled } from './browser-runtime.mjs';
-import { createBrowser } from './browser.mjs';
+import { createTurnBrowser } from './browser.mjs';
 import { renderPage } from './visual.mjs';
 import { fileActions, exchange } from './host-files.mjs';
 import { serviceActions, serviceAction } from './host-services.mjs';
@@ -359,7 +359,7 @@ async function browse({turn,web},token,signal) {
     await turn.browser.close();
     delete turn.browser;
   }
-  turn.browser??={...createBrowser(),token};
+  turn.browser??={...createTurnBrowser(),token};
   return turn.browser.run(web,signal);
 }
 

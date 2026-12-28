@@ -5,6 +5,9 @@ import { existsSync, readFileSync, accessSync, statfsSync, constants } from 'nod
 // Configuration is a prerequisite. Per-agent, channel and runtime policies can still deny access.
 export function adapterStatus(cfg = {}) {
   const tools = cfg.tools ?? {};
+  const hooks=cfg.plugins?.entries?.['atlas-control']?.hooks;
+  const conversationHooks=hooks?.allowConversationAccess===false || hooks?.allowPromptModification===false
+    ? 'blocked' : hooks?.allowConversationAccess===true ? 'configured' : 'check-gateway';
   const allow = Array.isArray(tools.allow) ? tools.allow : null;
   const deny = Array.isArray(tools.deny) ? tools.deny : [];
   const permitted = name => {
@@ -20,6 +23,7 @@ export function adapterStatus(cfg = {}) {
       existsSync('/proc/sys/fs/binfmt_misc/WSLInterop');
   } catch { /* No WSL interop. */ }
   return {
+    conversationHooks,
     windows: { interopDetected: windowsInterop, access: 'requires-runtime-check' },
     browser: { enabled: cfg.browser?.enabled === true, access: cfg.browser?.enabled === true ? permitted('browser') : 'disabled' },
     mcp: { configured: Object.keys(cfg.mcp?.servers ?? {}).length > 0, access: 'requires-runtime-check' },

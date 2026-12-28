@@ -15,6 +15,14 @@ test('adapter inventory reports config boundaries without disclosing service nam
   assert.doesNotMatch(JSON.stringify(status),/private-service|private-token/);
 });
 
+test('explicit hook policy and unknown gateway grants remain distinct',()=>{
+  const inspect=hooks=>adapterStatus({plugins:{entries:{'atlas-control':{hooks}}}}).conversationHooks;
+  assert.equal(inspect({}),'check-gateway');
+  assert.equal(inspect({allowConversationAccess:false}),'blocked');
+  assert.equal(inspect({allowConversationAccess:true,allowPromptModification:false}),'blocked');
+  assert.equal(inspect({allowConversationAccess:true}),'configured');
+});
+
 test('deny takes precedence and an unspecified allow list requires runtime verification', () => {
   assert.equal(adapterStatus({tools:{allow:['exec'],deny:['exec']}}).exec.access,'denied');
   assert.equal(adapterStatus().exec.access,'requires-runtime-check');

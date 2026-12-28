@@ -1239,6 +1239,24 @@ MCP connection below for that case. Set the channel flag to false to disable.
 The normal stop and grant checks still apply. The session ends with the turn.
 No scheduled initiative, group, other owner or native browser profile inherits it.
 
+For a new OpenClaw profile, check the gateway log for blocked
+`before_prompt_build`, `before_agent_finalize` or `agent_end` hooks. The owner
+must separately approve [conversation access](https://docs.openclaw.ai/plugins/hooks)
+for the plugin. An existing explicit
+`plugins.entries.atlas-control.hooks.allowConversationAccess: true` also works.
+Check `node host-access.mjs doctor` for `conversationHooks`. An explicit deny
+is `blocked`, an explicit allow is `configured`, and `check-gateway` calls for
+verification in the running gateway. Enabling these hooks grants access to
+conversation content. Installing Chromium grants no such
+permission. A project list can be empty. Try a public page in a direct message
+and check that the reply identifies what was verified on the page.
+
+On a long assignment the progress card counts distinct page addresses and
+verified conditions in the current turn. It excludes URLs, search terms and
+page text. Rechecking the same condition on the same page leaves the count
+unchanged. You can also use `expect` with `read` or `screenshot` to check a
+visible result without repeating an action.
+
 **Standalone MCP.** An existing RMJ reader supplies the SDK. With no reader,
 install just the SDK once. No board, account or employee is required.
 

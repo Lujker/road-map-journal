@@ -655,6 +655,8 @@ test('final verification is a stage and does not change the number of requested 
   assert.match(status,/Сверяю итог с исходной целью[\s\S]*Готово 1\/1/);
   await progressCard(d,'me',deliver);
   assert.match(cards[1][0],/Сверяю итог с исходной целью[\s\S]*Готово 1\/1/);
+  d.exec("UPDATE assignment_runs SET state='waiting'");
+  assert.match(sessionProgress(d,'me','s'),/Ожидание · итоговая сверка ещё не завершена/);
   d.exec("UPDATE assignment_checklist SET outcome='done';UPDATE assignment_progress SET state='closed',binding=NULL;UPDATE assignment_runs SET state='complete',answer='ok'");
   await progressCard(d,'me',deliver);
   assert.deepEqual(cards.map(c=>c[1]),[undefined,'123','123']);
@@ -850,6 +852,9 @@ test('reading activity belongs to a single binding; a running isolated check is 
   const {sessionProgress,progressCard}=await import('./notify.mjs');
   const {d}=fixture(t),k=JSON.stringify(['me','chat','r']),start=Date.now()-22000;
   const id=beginProgress(d,'me',k,'private',undefined,true,{criteria:['private requirement']},start);
+  const web=key=>key===k ? {webPages:2,webChecks:3} : undefined;
+  assert.match(sessionProgress(d,'me','chat',Date.now(),true,web),/Проверяю страницы[\s\S]*🌐 Страниц · 2 · проверено условий · 3/);
+  assert.doesNotMatch(sessionProgress(d,'me','chat'),/🌐|проверено условий/);
   const reads=key=>key===k ? {files:2,pages:4} : undefined;
   const status=()=>sessionProgress(d,'me','chat',Date.now(),true,reads);
   assert.equal(d.prepare('SELECT created FROM assignment_progress').get().created,start);

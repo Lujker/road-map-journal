@@ -1,3 +1,5 @@
+import { Worker, workerData, parentPort } from 'node:worker_threads';
+import { homedir } from 'node:os';
 import { randomBytes } from 'node:crypto';
 import { setTimeout as pause } from 'node:timers/promises';
 import { browserInstalled, startBrowser } from './browser-runtime.mjs';
@@ -317,4 +319,70 @@ export function createBrowser({post,transport,idle=120000}={}) {
 export function browserContent(result) {
   const {image,...data}=result;
   return [{type:'text',text:JSON.stringify(data)},...(image?[image]:[])];
+}
+
+// The OpenClaw loader captures module sources, but not all of Playwright's
+// data files. Run our same browser entry on its own thread so Node loads the
+// complete pinned installation. One private session per foreground turn. No
+// credentials, runner arguments, transport override or POST grant cross over.
+if (workerData==='atlas-browser' && parentPort) {
+  const session=createBrowser();
+  parentPort.on('message',async input=>{
+    if (input===null) { await session.close(); parentPort.close(); return; }
+    try { parentPort.postMessage(await session.run(input)); }
+    catch { parentPort.postMessage(failure('step_incomplete',{retry:false})); }
+  });
+}
+
+export function createTurnBrowser() {
+  let worker,pending,timeout;
+  const close=async()=>{
+    clearTimeout(timeout);
+    const old=worker;
+    worker=undefined;
+    pending?.(failure('interrupted',{retry:false}));
+    if (!old) return;
+    const exited=new Promise(resolve=>old.once('exit',resolve));
+    const limit=setTimeout(()=>void old.terminate(),1500);
+    try { old.postMessage(null); await exited; }
+    finally { clearTimeout(limit); }
+  };
+  function start() {
+    const thread=new Worker(new URL(import.meta.url),{
+      workerData:'atlas-browser',env:{HOME:homedir(),LANG:'C.UTF-8'},execArgv:[]
+    });
+    const lost=()=>{
+      if (worker!==thread) return;
+      worker=undefined;
+      clearTimeout(timeout);
+      pending?.(failure('interrupted',{retry:false}));
+    };
+    thread.once('error',lost);
+    thread.once('exit',lost);
+    thread.on('message',result=>{ if (worker===thread) pending?.(result); });
+    return thread;
+  }
+  async function run(input,signal) {
+    if (!valid(input)) return failure('invalid_arguments');
+    if (pending) return failure('busy');
+    if (signal?.aborted) return failure('interrupted',{retry:false});
+    if (input.action==='close') { await close(); return {ok:true,closed:true}; }
+    clearTimeout(timeout);
+    worker??=start();
+    worker.ref();
+    return new Promise(resolve=>{
+      const stop=()=>void close();
+      pending=result=>{
+        pending=undefined;
+        signal?.removeEventListener('abort',stop);
+        clearTimeout(timeout);
+        if (worker) { worker.unref(); timeout=setTimeout(stop,120000); timeout.unref(); }
+        resolve(result);
+      };
+      signal?.addEventListener('abort',stop,{once:true});
+      timeout=setTimeout(stop,24000);
+      worker.postMessage(input);
+    });
+  }
+  return {run,close};
 }
