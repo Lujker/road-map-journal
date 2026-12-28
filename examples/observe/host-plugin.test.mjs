@@ -411,6 +411,7 @@ test('new private installation defaults to TRUSTED, respects live identity and l
         const ctx={...prompt,runId:crypto.randomUUID(),requester:{senderId:'7',senderIsOwner:true,channel:'telegram'}};
         const hint=hooks.before_prompt_build({currentUserMessage:text},ctx).prependContext;
         assert.equal(hint.startsWith('Persistent.'),expected,text);
+        assert.match(hint,/content array.*JSON[.]parse once.*objects directly/);
         const result=hooks.before_agent_finalize({},ctx);
         assert.equal(result?.action,expected?'revise':undefined,text);
         if(expected) assert.equal(result.retry.idempotencyKey,'atlas-start');

@@ -5,7 +5,7 @@ import { Readable } from 'node:stream';
 import assert from 'node:assert/strict';
 import { network, publicUrl, publicIP } from './browser-network.mjs';
 import { browserInstalled } from './browser-runtime.mjs';
-import { createBrowser, createTurnBrowser } from './browser.mjs';
+import { browserContent, browserHelp, createBrowser, createTurnBrowser } from './browser.mjs';
 import { setTimeout as pause } from 'node:timers/promises';
 
 test('web only accepts public HTTPS names, safe DNS answers and narrow launch grants',()=>{
@@ -90,7 +90,15 @@ test('real DOM search, scoped references, controls, asynchronous proof, tabs and
   assert.equal((await run({action:'fill',ref:ref(selected,'Пароль'),text:'ab'})).reason,'sensitive_control');
   const clicked=await run({action:'click',ref:ref(await read(),'Выбрать'),expect:'Готово'});
   assert.equal(clicked.verified,true);
-  await run({action:'click',ref:ref(clicked,'Ждать')});
+  // A client can discard a click result and recover current state without replaying it.
+  const beforeRead=calls.length;
+  const [block]=browserContent(await run({action:'read',expect:'Готово'}));
+  const recovered=JSON.parse(block.text);
+  assert.equal(recovered.verified,true);
+  assert.match(recovered.content,/Готово/);
+  assert.match(browserHelp,/plain page text.*read once.*Never repeat/);
+  assert.equal(calls.length,beforeRead);
+  await run({action:'click',ref:ref(recovered,'Ждать')});
   const ready=await run({action:'wait',text:'Ответ готов'});
   assert.equal(ready.verified,true);
   const observed=await run({action:'read',text:'Ответ',expect:'Ответ готов',absent:'Неверно'});
