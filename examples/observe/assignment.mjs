@@ -491,7 +491,8 @@ export function registerConsent(api,openJobs,identify,isFull,blocked,onEnd,onSto
       if (matches.length!==1) return;
       const owner=matches[0], key=binding(owner,ctx);
       if (blocked(db,owner) || !(isFull(db,owner) || approved(db,key))) return;
-      return {action:'revise',reason:'Поручение ещё открыто.',retry:{instruction:'Продолжи поручение через checklist и end после промежуточного отчёта, сбоя или пустого патча до достижения цели или вопроса владельцу, не запуская дублирующие задачи.',idempotencyKey:'atlas-goal',maxAttempts:3}};
+      const noStart=turn?.askedToBegin && turn.registered && !turn.ids?.size && !!browserRequest(turn.goal??'');
+      return {action:'revise',reason:'Поручение ещё открыто.',retry:{instruction:'Продолжи поручение через checklist и end после промежуточного отчёта, сбоя или пустого патча до достижения цели или вопроса владельцу, не запуская дублирующие задачи.',idempotencyKey:noStart?'atlas-start':'atlas-goal',maxAttempts:noStart?1:3}};
     });
   });
   // A model may paraphrase the reviewed answer. Restore missing required text
@@ -552,9 +553,17 @@ export function registerConsent(api,openJobs,identify,isFull,blocked,onEnd,onSto
     }
     return withDb(db=>{
       prepareProgress(db);
-      if (db.prepare(`SELECT 1 FROM assignment_progress a JOIN assignment_runs r ON r.assignment=a.id AND r.binding=a.binding
+      const active=db.prepare(`SELECT a.owner,a.id,a.goal,a.binding,r.web FROM assignment_progress a JOIN assignment_runs r ON r.assignment=a.id AND r.binding=a.binding
           WHERE a.state='open' AND r.state IN ('active','waiting','checking')
-          AND json_extract(r.binding,'$[1]')=? AND json_extract(r.binding,'$[2]')=?`).get(session,run)) {
+          AND json_extract(r.binding,'$[1]')=? AND json_extract(r.binding,'$[2]')=? LIMIT 2`).all(session,run);
+      if (active.length) {
+        if (empty && active.length===1 && !ctx.isGroup) {
+          const [{owner,id,goal,binding:key,web}]=active;
+          if (!web && browserRequest(goal) && isFull(db,owner) && !blocked(db,owner)) {
+            const stopped=unstartedBrowserReply(db,owner,id,key);
+            if (stopped) return {payload:{...event.payload,text:stopped}};
+          }
+        }
         if (empty) return {payload:{...event.payload,
           text:'Ответ модели прервался. Поручение сохранено, итог ещё не подтверждён. Повторять запрос не нужно. Ход работы — /atlas now'}};
         return {cancel:true,reason:'Atlas is still working on this assignment'};
@@ -1130,6 +1139,24 @@ export function browserHint(db,owner,id,final) {
   }
   if (browser.reason==='write_blocked') return '🌐 Сайт запросил отправку данных · действие остановлено';
   if (!final && browser.reason==='reload') return '🌐 Осталось сверить страницу после перезагрузки';
+}
+
+// The runtime supplied an empty-turn notice after the single retry. Only a
+// completely empty run can answer here. Any recorded work stays with recovery.
+function unstartedBrowserReply(db,owner,id,key) {
+  return atomic(db,()=>{
+    const [item]=discoverProgress(db,owner,id);
+    if (!item || item.items.length || item.commands.length || item.jobs.length || item.plans.length ||
+        item.uncertain || item.testReceipts?.length) return;
+    const text='🌐 Проверка в браузере не состоялась. Подтверждения со страницы нет.\nПоручение осталось открытым · '+id;
+    const claim=db.prepare("UPDATE assignment_runs SET state='sending',answer=?,due=? WHERE assignment=? AND binding=? "+
+      "AND state IN ('active','waiting') AND web IS NULL AND receipt IS NULL AND inspection IS NULL AND pending_tests IS NULL")
+      .run(text,Date.now()+180000,id,key);
+    if (!claim.changes) return;
+    if (!db.prepare("UPDATE assignment_progress SET binding=NULL WHERE id=? AND owner=? AND binding=? AND state='open'").run(id,owner,key).changes) throw Error();
+    pendingDelivery(db,key,text);
+    return text;
+  });
 }
 
 // Only the trusted host path supplies events. Persist intent before an effect,
