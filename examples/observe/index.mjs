@@ -318,6 +318,7 @@ export default {
       const owner=ownerKey(api.runtime.config.current(),ctx.channelId,ctx.senderId);
       if (!owner) return;
       const topic=quickTopic(event.content);
+      if (topic==='result' && !directChat({...event,senderId:ctx.senderId},ctx.channelId)) return;
       if (topic && (ctx.isForum || ctx.threadId!=null || event.isForum || event.threadId!=null)) return;
       if (!topic) {
         clearIncoming(owner);

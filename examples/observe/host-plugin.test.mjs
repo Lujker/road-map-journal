@@ -678,6 +678,8 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       for(const more of [{conversationId:'8'},{senderId:'8'},{isGroup:true},{threadId:1},{replyToId:'5'}])
         assert.equal(await latest(more),undefined);
       assert.equal(await dispatch('Покажи последний итог и повтори запуск',{sessionKey:'t'}),undefined);
+      for (const other of [{conversationId:'9'},{accountId:'other'},{senderIsOwner:false}])
+        assert.equal(await hooks.before_dispatch({content:'Покажи последний итог',...other},{...incoming,sessionKey:'t'}),undefined);
       const justStarted={...prompt,sessionKey:'t',runId:'newer-request'};
       hooks.before_prompt_build({currentUserMessage:'Сравни две закрытые сметы, подготовь выводы'},justStarted);
       assert.match((await latest()).text,/Запрос получен/);

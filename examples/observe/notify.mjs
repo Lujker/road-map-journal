@@ -189,7 +189,7 @@ function progressText(db,owner,a,now,live=false,activity) {
   } else if (a.answer && /^[0-9a-f]{16}$/.test(a.id) && savedAnswer(db,owner,a.id)) {
     if (a.run_state==='uncertain') {
       lines.push(uncertainDelivery);
-      if (live && result==='verified') lines.push('Можно написать «Покажи последний итог»');
+      if (result==='verified' && (live || needsHint(db,owner,a))) lines.push('Можно написать «Покажи последний итог»');
     }
     else if (live && a.run_state==='sending' && result!=='unverified') lines.push('Отправляю ответ');
     const label=result==='verified'?'Открыть итог':result==='question'?'Открыть вопрос':'Подробности';
@@ -252,7 +252,7 @@ export function sessionProgress(db,owner,session,now=Date.now(),recent=false,act
 }
 
 // A short task may finish before a card exists. Only an attempted handoff
-// with a missing receipt warrants a silent pointer. Never resend its body.
+// with a missing receipt warrants a retrieval hint. Never resend its body.
 function needsHint(db,owner,a) {
   if (a.run_state!=='uncertain' || a.binding!=null || a.receipt!=null ||
       !a.answer?.trim() || !/^[0-9a-f]{16}$/.test(a.id) || !recentDelivery(db,a.run_binding)) return false;

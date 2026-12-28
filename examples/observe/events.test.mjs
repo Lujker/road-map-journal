@@ -638,6 +638,7 @@ for (const channel of ['telegram','vk']) test(channel+' · a lost final receipt 
   assert.equal(sent[0].mid,undefined);
   assert.match(sent[0].text,/Итог готов[\s\S]*Доставка не подтверждена/);
   assert.ok(sent[0].text.includes('/atlas result '+id));
+  assert.ok(sent[0].text.includes('Покажи последний итог'));
   assert.doesNotMatch(sent[0].text,/private|digest/);
   if(channel==='vk') assert.doesNotMatch(sent[0].text,/[*`]/);
 });

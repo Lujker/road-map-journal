@@ -1525,9 +1525,9 @@ chat. The latest persistent task takes precedence, including an unfinished
 or archived one. A new task cannot silently fall back to an older answer.
 
 If an attempted delivery loses its receipt before the first progress card,
-the normal card mechanism can leave one silent retrieval hint during the
-one-hour delivery window. This requires current permission and the latest
-task in the same session. VK also requires notifications to be enabled.
+the normal card mechanism can leave one retrieval hint during the one-hour
+delivery window. This requires current permission and the latest task in
+the same session. Telegram requests silent delivery. VK requires opt-in.
 A missing receipt never authorizes another send of the answer or the hint.
 
 For analysis of 1–4 committed files under an active FULL_ACCESS local lease,
