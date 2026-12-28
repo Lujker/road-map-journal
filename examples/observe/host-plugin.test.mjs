@@ -327,6 +327,20 @@ test('new private installation defaults to TRUSTED, respects live identity and l
         assert.ok(status.includes(last));
         assert.match(status,/Предыдущий результат[\\s\\S]*наблюдение/);
         assert.doesNotMatch(status,/не потребовалось|Скрытая/);
+        const at=Date.now()-4000;
+        db.prepare("INSERT INTO idle_attempts(owner,at,scanned) VALUES(?,?,4)").run(owner,at);
+        const scan=(await dispatch(ask)).text;
+        assert.match(scan,/Поиск задачи · .*МСК/);
+        assert.match(scan,/Проверено проектов · 4/);
+        assert.doesNotMatch(scan,/наблюдение|гипотеза|Доставка|Ресурсы|✅|demo/);
+        assert.ok((await mode('now')).includes(scan));
+        const overview=(await dispatch('Почему нет новых инициатив?')).text;
+        assert.ok(overview.includes(scan));
+        assert.match(overview,/попыток/);
+        assert.equal(await dispatch('Почему нет инициатив? Начни сейчас.'),undefined);
+        db.prepare("INSERT INTO idle_attempts(owner,at) VALUES(?,?)").run(owner,at+1000);
+        assert.equal((await dispatch(ask)).text,last);
+        db.prepare("DELETE FROM idle_attempts WHERE owner=?").run(owner);
         assert.equal(await dispatch(ask+' Запусти заново.'),undefined);
         for (const id of ['old','maybe','quiet']) {
           db.prepare("DELETE FROM idle_history WHERE owner=? AND id=?").run(owner,id);

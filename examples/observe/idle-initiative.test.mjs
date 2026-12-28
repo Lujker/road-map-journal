@@ -11,7 +11,7 @@ import { watchGateway } from './host-adapters.mjs';
 import { readSnapshot } from './review.mjs';
 import { command, openJobs } from './jobs.mjs';
 import { localControl, localTick } from './local-run.mjs';
-import { idleStatus, collectIdle, notifyIdleResults, digest, formatLocal } from './idle-initiative.mjs';
+import { discover, idleStatus, localScope, collectIdle, notifyIdleResults, digest, formatLocal } from './idle-initiative.mjs';
 
 test('long plan and digest share one bounded, filtered receipt in Telegram and VK',()=>{
   const text='Готово 👩‍💻 '.repeat(65)+' Комментарий';
@@ -1609,8 +1609,7 @@ test('live initiative status follows the same owner, access and queue without sh
   assert.equal(db.prepare("SELECT count(*) n FROM idle_history").get().n,0);
 });
 
-test('automatic discovery skips an unpaired document and reaches a testable project in the same window',async t=>{
-  const f=fixture(t), {config,db}=f;
+function manualProject(config) {
   const docs=join(config.workspace,'manual');
   mkdirSync(docs);
   const git=(...args)=>execFileSync('git',args,{cwd:docs});
@@ -1618,6 +1617,89 @@ test('automatic discovery skips an unpaired document and reaches a testable proj
   writeFileSync(join(docs,'guide.html'),'<p>Local example</p>');
   git('add','guide.html');
   git('-c','user.name=Test','-c','user.email=test@example.org','commit','-qm','docs');
+  return docs;
+}
+
+test('a full empty scan resumes with the next four projects after a restart',async t=>{
+  const f=fixture(t), {config,db}=f;
+  // Simulate the attempt log from an earlier installation.
+  db.exec('DROP TABLE idle_attempts; CREATE TABLE idle_attempts(owner TEXT NOT NULL, at INTEGER NOT NULL);');
+  const docs={...config.projects.atlas,root:manualProject(config)};
+  for(let i=1;i<=7;i++){
+    config.projects['app'+i]=docs;
+    config.reviewedProjects.add('app'+i);
+  }
+  await f.tick(); f.advance(); await f.tick();
+  assert.equal(f.rows().length,0);
+  assert.equal(f.probes(),0);
+  assert.equal(db.prepare('SELECT count(*) n FROM idle_attempts').get().n,1);
+  const reopened=openJobs(join(config.workspace,'state'));
+  try {
+    const status=()=>idleStatus(reopened,'owner',config);
+    assert.deepEqual(status().emptyScan,{at:Date.now(),projects:4});
+    assert.equal(status().history.length,0);
+    assert.equal(idleStatus(reopened,'someone',config).emptyScan,undefined);
+    assert.equal(digest(reopened,'owner',true),null);
+    const seen=new Set(),scan=()=>discover(reopened,config,'owner',name=>seen.add(name),localScope,{selectCard:async()=>null});
+    for(let i=0;i<5;i++) f.advance();
+    await scan();
+    assert.equal(seen.size,0);
+    f.advance();
+    await scan();
+    assert.deepEqual([...seen],['app5','app6','app7','atlas']);
+    assert.equal(f.rows().length,1);
+    assert.equal(JSON.parse(f.rows()[0].args).project,'atlas');
+    assert.equal(db.prepare('SELECT count(*) n FROM idle_attempts').get().n,2);
+    assert.equal(status().emptyScan,undefined);
+  } finally {reopened.close();}
+});
+
+test('a permission change during an empty read is not a clean scan or a model launch',async t=>{
+  const f=fixture(t), {config,db}=f;
+  config.projects.atlas.root=manualProject(config);
+  await f.tick(); f.advance();
+  let checked=0;
+  await discover(db,config,'owner',()=>{
+    if (++checked>1) throw Error('revoked');
+  },localScope,{selectCard:async()=>null});
+  assert.equal(checked,2);
+  assert.equal(idleStatus(db,'owner',config).emptyScan,undefined);
+  assert.equal(f.rows().length,0);
+  assert.equal(f.probes(),0);
+});
+
+test('an RMJ priority visit cannot skip unseen projects even when its card does not match',async t=>{
+  const f=fixture(t), {config,db}=f;
+  for (const project of ['beta','gamma','omega']) {
+    config.projects[project]=config.projects.atlas;
+    config.reviewedProjects.add(project);
+  }
+  await f.tick();f.advance();
+  const scan=card=>discover(db,config,'owner',()=>{},localScope,{selectCard:async()=>card});
+  for (const card of [{project:'omega',id:'Q1',title:'Проверить API'},
+                      {project:'omega',id:'Q2',title:'Проверить платежи'},null]) {
+    await scan(card);
+    db.prepare("UPDATE local_work SET phase='done',delivery='recorded' WHERE phase='ready'").run();
+    for(let i=0;i<6;i++) f.advance();
+  }
+  assert.deepEqual(f.rows().map(r=>JSON.parse(r.args).project),['omega','atlas','beta']);
+});
+
+test('a late project scan cannot overwrite a newer turn or enqueue stale work',async t=>{
+  const f=fixture(t), {config,db}=f;
+  await f.tick();f.advance();
+  await discover(db,config,'owner',()=>{},localScope,{selectCard:async()=>{
+    db.prepare("UPDATE idle_timing SET attempt=?,cursor=12 WHERE owner='owner'").run(Date.now()+10800000);
+    return null;
+  }});
+  assert.equal(db.prepare("SELECT cursor FROM idle_timing WHERE owner='owner'").get().cursor,12);
+  assert.equal(f.rows().length,0);
+  assert.equal(db.prepare('SELECT count(*) n FROM idle_pairs').get().n,0);
+});
+
+test('automatic discovery skips an unpaired document and reaches a testable project in the same window',async t=>{
+  const f=fixture(t), {config,db}=f;
+  const docs=manualProject(config);
   config.projects.alpha={...config.projects.atlas,root:docs};
   config.reviewedProjects.add('alpha');
   const scan=ideasOnly=>readSnapshot('initiative',[docs,'main','alpha',null,new Set(),{ideasOnly}],new URL('./idle-initiative.mjs',import.meta.url));

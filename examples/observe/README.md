@@ -955,8 +955,15 @@ a positive review still require the owner's decision. An empty proposal finishes
 
 Automatic source discovery looks for a source file and its matching test.
 When one project has no usable pair, the same turn can check the next
-eligible project within the four-project limit. The default `all` mode
-keeps unverified suggestions in history, including during delayed delivery.
+eligible project within the four-project limit. An empty round resumes at
+the next unchecked project, even after a restart. A priority card still goes
+first without skipping unrelated projects. The limit stays at three attempts
+in a rolling 24-hour window, with at least three hours between them.
+
+In a private chat with full access, ask “Почему нет новых инициатив?” for
+the last outcome, remaining attempts and upcoming windows. An empty search
+records only a count on the attempt. It sends no notification. The default
+`all` mode keeps unverified suggestions in history, including during delayed delivery.
 Reviewed work, completed diagnostics and blockers can reach Telegram or VK.
 Choose `ideas` to receive suggestions or to allow single-file analysis.
 Changing back to `all` cannot turn an ideas-only suggestion into a change.

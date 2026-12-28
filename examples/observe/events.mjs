@@ -32,14 +32,20 @@ export function noticeText(events) {
 
 // An allowlisted private chat can read its own queue without host privileges.
 export function channelStatus(db,owner,onlyActive=false) {
-  const rows=db.prepare(`SELECT ref,state FROM jobs WHERE owner=?
+  // A new queue entry must not hide an older unresolved result.
+  const rows=db.prepare(`SELECT ref,state,count(*) OVER () AS total,
+      count(*) FILTER (WHERE state IN ('review','verify')) OVER () AS attention
+    FROM jobs WHERE owner=?
     AND state IN ('queued','starting','running','applying','revising','paused','review','verify')
-    ORDER BY updated DESC LIMIT 4`).all(owner);
+    ORDER BY CASE state WHEN 'verify' THEN 0 WHEN 'review' THEN 1 ELSE 2 END,
+      updated DESC,rowid DESC LIMIT 3`).all(owner);
   if (!rows.length && onlyActive) return;
   const watching=db.prepare('SELECT 1 FROM watches WHERE owner=?').get(owner);
-  return ['📋 Задания в этом диалоге',
-    ...(rows.length ? rows.slice(0,3).map(jobLine) : ['Сейчас нет активных заданий.']),
-    rows.length>3 ? 'Все задания · /atlas list' : 'История · /atlas list',
+  const {total=0,attention=0}=rows[0]??{};
+  return ['📋 Задания в этом диалоге'+(total?' · '+total:''),
+    ...(total>1 && attention ? [(attention===1?'Требует':'Требуют')+' проверки · '+attention] : []),
+    ...(total ? rows.map(jobLine) : ['Сейчас нет активных заданий.']),
+    total>rows.length ? 'Все задания · /atlas list' : 'История · /atlas list',
     watching?'🔔 Оповещения включены · /atlas events':'🔕 Оповещения выключены · /atlas watch on'
   ].join('\n');
 }

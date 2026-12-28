@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import * as clock from '../../scripts/roadctl.mjs';
 import { allows } from './rmj.mjs';
 import { openJobs } from './jobs.mjs';
-import { syncEvents, listEvents, ackEvent, claimNotice, hasNotice, recordTurn, turnStats } from './events.mjs';
+import { channelStatus, syncEvents, listEvents, ackEvent, claimNotice, hasNotice, recordTurn, turnStats } from './events.mjs';
 import { beginProgress } from './assignment.mjs';
 
 function fixture(t) {
@@ -22,6 +22,27 @@ function fixture(t) {
   };
   return { d, add, root, reopen() { d.close(); return d = openJobs(root); } };
 }
+
+test('private queue puts unresolved results before new arrivals, with counts scoped to this chat', t=>{
+  const {d,add,reopen}=fixture(t);
+  assert.equal(channelStatus(d,'me',true),undefined);
+  add('other','9999999999','verify',90);
+  add('me','1000000000','review',1);
+  add('me','2000000000','verify',2);
+  for (let n=3;n<=6;n++) add('me',n+'000000000','queued',n);
+  add('me','7000000000','completed',7);
+  const db=reopen();
+  const status=channelStatus(db,'me',true);
+  assert.equal(status,channelStatus(db,'me'));
+  assert.match(status,/Задания в этом диалоге · 6\nТребуют проверки · 2/);
+  assert.deepEqual([...status.matchAll(/status (\d+)/g)].map(m=>m[1]),['2000000000','1000000000','6000000000']);
+  assert.match(status,/Все задания · \/atlas list/);
+  assert.doesNotMatch(status,/9999999999|7000000000|secret|[\x60*]/);
+  assert.equal(db.prepare("SELECT count(*) n FROM jobs WHERE state='verify'").get().n,2);
+  const single=channelStatus(db,'other');
+  assert.match(single,/Нужна проверка результата/);
+  assert.doesNotMatch(single,/Требуют|1000000000|2000000000/);
+});
 
 test('progress card claims once, edits stages and finalizes once', async t => {
   const {progressCard}=await import('./notify.mjs');

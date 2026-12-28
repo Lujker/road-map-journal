@@ -162,7 +162,13 @@ async function fastStatus(db,owner,channel,topic) {
     enabled ? stages[i.current.stage] : 'Локальная работа приостановлена',
     enabled && topic==='initiative' && i.current.retryAt>Date.now() && 'Следующая проверка не раньше '+date(i.current.retryAt)+' МСК'
   ].filter(Boolean).join('\n');
-  const attempt=workNow || (quiet ? result(recent,'Последняя попытка')
+  const scan=i.emptyScan;
+  const empty=scan && (!recent || scan.at>recent.at) && [
+    '🔎 Поиск задачи · '+date(scan.at)+' МСК',
+    'Проверено проектов · '+scan.projects,
+    'Подходящей задачи для запуска не нашлось.'
+  ].join('\n');
+  const attempt=workNow || empty || (quiet ? result(recent,'Последняя попытка')
     : recent && recent!==latest ? 'По последней инициативе пока нет подтверждённого итога.' : '');
   if (topic==='initiative') return attempt || (latest ? result(latest,'Последний результат') : 'Локальных инициатив пока нет.');
   const {work,notice,plan}=await workPolicy(config);

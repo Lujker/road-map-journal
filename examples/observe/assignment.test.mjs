@@ -218,6 +218,17 @@ test('only an unqualified latest initiative question may take the short path',()
     assert.equal(quickTopic(q),undefined);
 });
 
+test('a question about missing initiatives opens the overview without overriding an action or a destination',()=>{
+  for (const q of ['Почему нет инициатив?', 'А что с инициативами?', 'Статус инициатив', 'Покажи статус инициатив.',
+      'Почему до сих пор нет новых инициатив?', 'Что по инициативам?']) {
+    assert.equal(quickTopic(q),'atlas',q);
+    assert.equal(initialMode(q),'quick',q);
+  }
+  for(const q of ['Почему нет инициатив? Исправь.', 'Покажи статус инициатив в VK.', 'Скажи «Что с инициативами?»',
+      'Что с инициативами в demo?', 'Почему нет новых инициатив и как это исправить?'])
+    assert.equal(quickTopic(q),undefined,q);
+});
+
 test('a direct question about initiative capacity is quick, an amendment or an instruction is not intercepted',()=>{
   for (const q of ['Когда следующая инициатива?', 'Когда будет следующая инициатива?', 'Сколько попыток осталось для инициатив?', 'А когда сможешь взять следующую инициативу?',
       'Какой лимит инициатив?', 'Сколько осталось попыток на инициативы?', 'Когда освободится лимит инициатив?',
