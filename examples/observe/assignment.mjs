@@ -328,10 +328,10 @@ export function hasLiteral(answer,literal) {
   return new RegExp('(?<![\\p{L}\\p{N}_-])'+escaped+'(?![\\p{L}\\p{N}_-])','u').test(answer);
 }
 
-// Read output constraints from the owner's request even if a planner never
-// copied them into the checklist. Sentence fragments are never work evidence.
-export function requiredReplyText({goal,items}) {
-  const literals=new Set();
+// A requested final phrase is an output constraint, even when it contains
+// browser verbs or an address. Keep the two obligations separate at source.
+function replyRequirements(goal) {
+  const literals=new Set(), work=[];
   for (const part of (goal??'').split(amendment)) {
     const whole=replyLiteral(part);
     if (whole) { literals.add(whole); continue; }
@@ -339,8 +339,14 @@ export function requiredReplyText({goal,items}) {
       const label=line.match(/^метка(?: (?:задачи|поручения))?:? ([\p{L}][\p{L}\d_-]{0,46}[-_]\d{1,8})[.!]?$/iu)?.[1];
       const literal=label??replyLiteral(line);
       if (literal && !sensitive.test(literal)) literals.add(literal);
+      else work.push(line);
     }
   }
+  return {literals,work:work.join(' ')};
+}
+
+export function requiredReplyText({goal,items}) {
+  const {literals}=replyRequirements(goal);
   for (const item of items) {
     const literal=replyLiteral(item.title);
     if (literal) literals.add(literal);
@@ -1102,11 +1108,18 @@ function testEvidence(db,id) {
 // Only explicit browser work needs these receipts. An ordinary research
 // request can use any source, including the owner's files.
 function browserRequest(goal) {
-  const text=activeClauses(requestText(goal)).map(part=>part.trim()).filter(part=>!discussion.test(part) &&
-    !webCapability(part) && !/^(?:как|how|объясни|расскажи|explain)(?!\p{L})/u.test(part)).join(' ');
+  const {work}=replyRequirements(goal);
+  const clauses=activeClauses(requestText(work)).map(part=>part.trim()).filter(part=>!discussion.test(part) &&
+    !webCapability(part) && !/^(?:как|how|объясни|расскажи|explain)(?!\p{L})/u.test(part));
+  const text=clauses.join(' ');
   const explicit=/(?:^|[\s,])(?:в браузере|через браузер|(?:через |using |use |with )?(?:hostbrowser|atlas_browser)|(?:in|using|with) (?:a |the )?browser)(?!\p{L})/u.test(text);
   if (!explicit && !/(?:^|[\s,])(?:на|at|on|открой|open|посети|visit|go to) https:\/\//u.test(text)) return;
-  const operation=/(?:^|[\s,])(?:введи|кликни|нажми|заполни|отметь|выбери|примени|добавь(?! ссылк)|запиши|click|fill|select|type|add|check off|mark)(?!\p{L})/u.test(text);
+  // A request for citations belongs to the reply. Keep "add a link to
+  // the form" and other page edits visible to the interaction check.
+  const cited=clauses.join('; ')
+    .replace(/(^|[\s,])добавь (?:в (?:итоговый |финальный )?(?:ответ|отчет|итог) )?((?:(?:обе|все|две|три|четыре|пять|прямые|проверенные) ){0,2}ссылк[уи])(?: в (?:итоговый |финальный )?(?:ответ|отчет|итог))?(?=$|[,;.!?]| (?:и|на источники|на страницы)(?!\p{L}))/gu,'$1укажи $2')
+    .replace(/(^|[\s,])add ((?:the |a |both |source )*links?)(?: (?:to|in) (?:the )?(?:answer|report|reply))?(?=$|[,;.!?]| and )/gu,'$1include $2');
+  const operation=/(?:^|[\s,])(?:введи|кликни|нажми|заполни|отметь|выбери|примени|добавь|запиши|click|fill|select|type|add|check off|mark)(?!\p{L})/u.test(cited);
   const reload=/(?:перезагрузи|после (?:перезагрузки|обновления страницы)|обнови (?:страницу|(?:обе|все) страницы)|\b(?:reload|refresh)(?:ing|ed)?\b)/u.test(text);
   const open=/(?:^|[\s,])(?:открой|перейди|посети|open|visit|navigate|go to)(?!\p{L})/u.test(text);
   const lookup=/(?:^|[\s,])(?:найди|поищи|изучи|сравни|сверь|прочитай|посмотри|проверь|search|find|read|compare|verify|check)(?!\p{L})/u.test(text) &&
@@ -1119,13 +1132,13 @@ function browserRequest(goal) {
   const proofText=text.replace(/(?:^|[\s,])(?:введи|вставь|впиши|напечатай|type|paste|enter) (?:https:\/\/\S+|(?:[\p{L}\d-]+ ){1,2}(?:ссылки|ссылок|links)(?!\p{L}))/gu,' ');
   if (proofText.includes('https://')) {
     const active=new Set(linksIn(proofText));
-    for (const link of linksIn(goal)) {
+    for (const link of linksIn(work)) {
       const url=URL.parse(link);
       if (url && active.has(normalizeRequest(link))) urls.push(url.href);
     }
   }
   const follow=/(?:нажми|кликни|click) (?:на |the )?(?:ссылк|link\b)/u.test(text);
-  const cite=/(?:^|[\s,])(?:(?:дай|приведи|пришли|укажи|покажи|добавь|верни|приложи|включи|со|с) (?:[\p{L}-]+ ){0,2}ссылк(?:у|и|ами|ой)|(?:give|provide|include|return|cite|with) (?:the |a |both |source )*links?)(?!\p{L})/u.test(text);
+  const cite=/(?:^|[\s,])(?:(?:дай|приведи|пришли|укажи|покажи|верни|приложи|включи|со|с) (?:[\p{L}-]+ ){0,2}ссылк(?:у|и|ами|ой)|(?:give|provide|include|return|cite|with) (?:the |a |both |source )*links?)(?!\p{L})/u.test(cited);
   const sources=[...new Set(urls.map(url=>url.split('#')[0]))];
   // A page count, a verified action and a refresh are independent obligations.
   const pages=Math.max(requestedPages(proofText),sources.length);
@@ -1270,10 +1283,18 @@ export function startBrowserCheck(db,owner,key,{action,url},scope) {
   if (!row) return;
   const save=data=>{
     const value=data?JSON.stringify(data):null;
-    const updated=db.prepare("UPDATE assignment_runs SET web=? WHERE assignment=? AND binding=? AND state='active' AND web IS ? "+
-      "AND EXISTS(SELECT 1 FROM assignment_progress WHERE id=? AND owner=? AND binding=? AND state='open' AND goal=?)")
-      .run(value,row.id,key,row.web,row.id,owner,key,row.goal);
-    if (!updated.changes) throw Error('Browser assignment changed');
+    const update=db.prepare("UPDATE assignment_runs SET web=? WHERE assignment=? AND binding=? AND state='active' AND web IS ? "+
+      "AND EXISTS(SELECT 1 FROM assignment_progress WHERE id=? AND owner=? AND binding=? AND state='open' AND goal=?)");
+    const write=goal=>update.run(value,row.id,key,row.web,row.id,owner,key,goal).changes;
+    if (!write(row.goal)) {
+      // Only a concurrent addition of literal reply text can leave this
+      // observation valid. Apply the same binding and previous-web guard.
+      const current=db.prepare('SELECT goal FROM assignment_progress WHERE id=? AND owner=?').get(row.id,owner)?.goal;
+      const prefix=row.goal+amendment;
+      if (!current?.startsWith(prefix) || !current.slice(prefix.length).split(amendment).every(replyLiteral) ||
+          !write(current)) throw Error('Browser assignment changed');
+      row.goal=current;
+    }
     row.web=value;
   };
   const data=JSON.parse(row.web??'{"pending":{}}');

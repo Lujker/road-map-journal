@@ -1321,6 +1321,13 @@ on each of them. A later `read` with `expect` on the same tab can complete
 that check. Keep the requested links in the final answer. Never repeat an
 uncertain action just to obtain evidence.
 
+During a long direct assignment, ask `Прогресс?` for the current checks.
+Send `Уточнение. В итоговом ответе добавь метку «Сверено».` to require
+that exact phrase in the reply. Atlas keeps the observations collected so far,
+including a check already in flight. A change to the work itself still
+requires fresh evidence. Adding links to an answer does not require
+editing the website.
+
 These checks establish observed conditions. A reviewer still needs to match
 the conditions to the request. A visible change in a temporary page alone
 does not establish server delivery. Standalone MCP clients receive the same

@@ -125,6 +125,70 @@ test('lost interaction is durable, bars replay and can be inspected only on the 
   step('reload',a,{verified:true});
   assert.equal(status().reason,'write_blocked');
 });
+test('reply text is checked independently of browser work and amendments preserve a partial comparison',t=>{
+  const one='https://test.example/A',two='https://test.example/B',mark='ЛИСТ-407';
+  const base='В браузере сравни '+one+' и '+two+'. Перезагрузи обе страницы и дай обе ссылки.';
+  const note='Уточнение. В итоговом ответе добавь строку «'+mark+'».';
+  for(const later of [false,true]) {
+    const {db,key,owner,a,b,status,step}=webRun(t,later?base:base+' '+note);
+    step('open',a,{url:one});
+    step('reload',a,{url:one,verified:true});
+    if (later) assert.equal(amendGoal(db,owner,key,note),true);
+    assert.equal(status().checked,1);
+    assert.equal(status().reason,'pages');
+    step('open',b,{url:two,verified:true});
+    assert.equal(status().checked,1);
+    step('reload',b,{url:two,verified:true});
+    assert.equal(status().state,'verified');
+    assert.equal(status().acted,false);
+    review(db,owner,key);
+    const final=content=>finishGoal(db,owner,key,undefined,false,content);
+    assert.match(final(one+' '+two).instruction,/ЛИСТ-407/);
+    assert.match(final(mark+' '+one).instruction,/ссылки/);
+    assert.equal(final(mark+' '+one+' '+two).closed,true);
+  }
+});
+test('a change to the final wording during a browser call preserves its evidence but not a stale write',t=>{
+  const {db,key,owner,a,start,status,step}=webRun(t);
+  const started=start('click',a);
+  assert.equal(amendGoal(db,owner,key,'В ответе добавь метку «Мой итог. 5».'),true);
+  assert.equal(amendGoal(db,owner,key,'В отчёте напиши «Проверено».'),true);
+  started({url:'https://test.example/private',ok:true,verified:true,conditionChanged:true},a);
+  assert.equal(status().reason,'reload');
+  const late=start('read',a);
+  step('reload',a,{verified:true});
+  assert.equal(amendGoal(db,owner,key,'В ответе добавь слово «готово».'),true);
+  assert.throws(()=>late({url:'https://test.example/private',ok:true,verified:true},a),/changed/);
+  assert.equal(status().state,'verified');
+  review(db,owner,key);
+  const final=content=>finishGoal(db,owner,key,undefined,false,content);
+  assert.match(final('Проверено и готово').instruction,/Мой итог/);
+  assert.equal(final('Проверено. Мой итог. 5. Всё готово.').closed,true);
+});
+test('a source request in the reply is not a request to change a form',t=>{
+  for(const request of ['добавь обе ссылки','добавь в отчёт обе ссылки','в ответе добавь ссылки','добавь ссылки в ответ',
+    'add both links to the answer','include both links','добавь обе ссылки. Сравни выводы']) {
+    const {db,key,owner,a,b,status,step}=webRun(t,'В браузере найди два источника и '+request+'.');
+    const one='https://test.example/A',two='https://test.example/B';
+    step('read',a,{url:one,verified:true});
+    step('read',b,{url:two,verified:true});
+    assert.equal(status().state,'verified',request);
+    review(db,owner,key);
+    const final=content=>finishGoal(db,owner,key,undefined,false,content);
+    assert.match(final(one).instruction,/ссылки/,request);
+    assert.equal(final(one+' '+two).closed,true,request);
+  }
+});
+test('a real click, addition or form input still needs proof alongside reply constraints',t=>{
+  for (const change of ['добавь ссылку в поле','добавь запись','добавь в список две строки','нажми кнопку',
+    'заполни форму и добавь ссылку в ответ','add a link to the form','add another item']) {
+    const {a,status,step}=webRun(t,'В браузере открой страницу и '+change+'. В ответе укажи слово «готово».');
+    step('open',a,{verified:true});
+    assert.equal(status().reason,'operation',change);
+    step('click',a,{verified:true,conditionChanged:true});
+    assert.equal(status().state,'verified',change);
+  }
+});
 test('amendment or late browser response cannot certify a revised request',t=>{
   const {db,key,owner,status,a,start,step}=webRun(t);
   step('click',a,{verified:true,conditionChanged:true});
