@@ -93,7 +93,12 @@ test('real DOM search, scoped references, controls, asynchronous proof, tabs and
   await run({action:'click',ref:ref(clicked,'Ждать')});
   const ready=await run({action:'wait',text:'Ответ готов'});
   assert.equal(ready.verified,true);
-  const picture=await run({action:'screenshot'});
+  const observed=await run({action:'read',text:'Ответ',expect:'Ответ готов',absent:'Неверно'});
+  assert.equal(observed.found,true);
+  assert.equal(observed.verified,true);
+  assert.equal(observed.absenceChecked,true);
+  const picture=await run({action:'screenshot',expect:'Ответ готов'});
+  assert.equal(picture.verified,true);
   assert.equal(Buffer.from(picture.image.data,'base64').subarray(0,3).toString('hex'),'ffd8ff');
   assert.equal((await run({action:'click',ref:ref(await read(),'Локальный')})).ok,false);
   const opened=await run({action:'click',ref:ref(await read(),'Вкладка')});

@@ -57,16 +57,23 @@ test('refuses a foreign unit with the same name', { skip }, async t => {
   assert.equal(execFileSync('/usr/bin/systemctl', ['--user', 'is-active', name], { encoding: 'utf8' }).trim(), 'active');
 });
 
-test('unavailable user bus yields unknown', async () => {
+test('unavailable user bus yields unknown', async t => {
+  // systemctl can use the private manager socket even with an invalid D-Bus address.
+  // Hide both endpoints and check status before trying any mutating action.
+  const dir = mkdtempSync(join(tmpdir(), 'rmj-no-bus-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const { unit } = await import('./units.mjs');
-  const previous = process.env.DBUS_SESSION_BUS_ADDRESS;
-  process.env.DBUS_SESSION_BUS_ADDRESS = 'unix:path=/nonexistent/rmj-test-bus';
+  const previous = { DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS, XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR };
   try {
-    for (const action of ['start', 'status', 'pause', 'resume', 'stop']) {
+    process.env.XDG_RUNTIME_DIR = dir;
+    process.env.DBUS_SESSION_BUS_ADDRESS = 'unix:path=' + join(dir, 'bus');
+    for (const action of ['status', 'start', 'pause', 'resume', 'stop']) {
       assert.deepEqual(await unit(action, randomBytes(16).toString('hex')), { state: 'unknown' });
     }
   } finally {
-    if (previous === undefined) delete process.env.DBUS_SESSION_BUS_ADDRESS;
-    else process.env.DBUS_SESSION_BUS_ADDRESS = previous;
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
   }
 });
