@@ -6,12 +6,12 @@ import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { openJobs, context, models, reviewModels, quota, subscriptionStatus } from './jobs.mjs';
-import { editBase } from './review.mjs';
+import { editBase, planChecks } from './review.mjs';
 import { renderDiff, sensitive } from './checkout.mjs';
 import { meter } from './accounting.mjs';
 import { checkedCommit } from './worktree.mjs';
 import { develop, detectsRegression } from './development.mjs';
-import { checkIssue, unchangedText } from './checks.mjs';
+import { checkIssue, combinedText, unchangedText } from './checks.mjs';
 import { deepseekModels } from './dsh.mjs';
 import { dshInstall, deepseekKey } from './deepseek.mjs';
 import { cleanText, editPrompt, parseEdits } from './edits.mjs';
@@ -131,6 +131,18 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
       return answer;
     });
     const project = projects[job.project];
+    const local=edit?.tests && db.prepare('SELECT 1 FROM direct_jobs WHERE id=? AND local_only=1 AND merge_allowed=0').get(id);
+    const initiative=local && db.prepare("SELECT 1 FROM local_work WHERE job=? AND owner=? AND delivery='idle'").get(id,job.owner);
+    const changed=()=>{
+      progress(checkIssue('planChanged'));
+      db.prepare("UPDATE jobs SET edit=json_set(edit,'$.checkFailure','planChanged') WHERE id=? AND state='running'").run(id);
+    };
+    let group;
+    if (local && !initiative) {
+      try { group=planChecks(db,job,project,edit); }
+      catch { return changed(); }
+      if (group && !group.current()) return changed();
+    }
     const files = JSON.parse(job.files);
     const base = edit && editBase(project, files, edit.create, { ...edit, revision: job.revision });
     const {text,revision} = edit ? {text:editPrompt(base.originals)} : context(project.root, files, job.revision, job.task);
@@ -140,8 +152,6 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
     if (revision) goal.push('Atlas read the supplied file data from Git commit '+revision+
       '. Treat it as the source for that revision only. Excerpts are marked. Distinguish the controller read from any checks you performed.');
     if (edit?.feedback) goal.push('Correction requested within this same scope: '+JSON.stringify(edit.feedback));
-    const initiative=edit?.tests && db.prepare('SELECT 1 FROM direct_jobs WHERE id=? AND local_only=1 AND merge_allowed=0').get(id) &&
-      db.prepare("SELECT 1 FROM local_work WHERE job=? AND owner=? AND delivery='idle'").get(id,job.owner);
     const current=()=>!!db.prepare(`SELECT 1 FROM jobs j JOIN local_work w ON w.job=j.id AND w.owner=j.owner
       JOIN local_leases l ON l.owner=j.owner WHERE j.id=? AND j.state='running' AND w.delivery='idle'
       AND l.state='active' AND l.expires>? AND NOT EXISTS(SELECT 1 FROM atlas_stop)`).get(id,Date.now());
@@ -179,7 +189,7 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
         .run(JSON.stringify(edit), Date.now(), id).changes) throw Error();
     };
     const prompt = [...developer, 'Previous partial answer: ' + job.checkpoint, text].join('\n');
-    const answer = edit?.tests ? await develop(job, edit, base, prompt, ask, budget, progress, saveCandidate, project.testProfile, !!initiative)
+    const answer = edit?.tests ? await develop(job, edit, base, prompt, ask, budget, progress, saveCandidate, project.testProfile, !!initiative, group)
       : edit ? await ask(job.agent,prompt) : await analyze(job,project.root,files,prompt,ask,budget,progress);
     if (!edit || answer.state !== 'completed') {
       state = answer.state;
@@ -198,6 +208,12 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
     if (Object.keys(changes).length && edit.tests) {
       if (!answer.tree) throw Error();
       edit.tree = answer.tree;
+      if (local && !initiative) edit.checkCounts=answer.counts;
+      if (group && !group.current()) return changed();
+      if (group?.prior.length) {
+        if (!answer.combined) return changed();
+        edit.combined=answer.combined;
+      }
       if (initiative && answer.reproduced===true) edit.reproduced=true;
       if (initiative && answer.addedTests) edit.addedTests=answer.addedTests;
       else if (initiative && Number.isSafeInteger(answer.passedCount) && answer.passedCount>0) edit.passedCount=answer.passedCount;
@@ -227,6 +243,7 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
       // A recheck may repair the verdict format once, but it never reruns the developer.
       const direct = db.prepare('SELECT 1 FROM direct_jobs WHERE id=?').get(id);
       for (let attempt=0; ; attempt++) {
+        if (group && !group.current()) return changed();
         const review = await ask(edit.reviewer, reviewPrompt + (attempt ? '\nOnly the JSON object. No Markdown or extra fields. Keep the reason a short plain sentence targeting 180 characters or fewer; the hard limit is 400.' : ''), undefined, true);
         if (review.state !== 'completed') {
           state = review.state;
@@ -269,6 +286,7 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
         }
         edit.addedTests.detected=true;
       }
+      if (group && !group.current()) return changed();
       edit.verdict = v.reason;
       // Only a new, passing block in one existing test can be kept automatically.
       // Source changes and unconfirmed reviews stay on the manual path.
@@ -283,7 +301,8 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
     delete edit.candidate;
     delete edit.resume;
     if (Object.keys(changes).length) edit.answer = answer.text;
-    const result = edit.verdict ? [summary, 'Проверки прошли · ' + edit.tests.join(', '), 'Ревью · ' + edit.verdict].join('\n') : summary;
+    const result = edit.verdict ? [summary, 'Проверки прошли · ' + edit.tests.join(', '),
+      edit.combined && combinedText(edit.combined),'Ревью · ' + edit.verdict].filter(Boolean).join('\n') : summary;
     db.prepare("UPDATE jobs SET result=?,edit=?,updated=?,state=? WHERE id=? AND state='running'")
       .run(result, JSON.stringify(edit), Date.now(), edit.answer ? 'review' : 'completed', id);
   } catch {

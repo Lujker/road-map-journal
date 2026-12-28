@@ -88,6 +88,71 @@ export function proposal(project, job, edit) {
   return { base, changes, diff, hash };
 }
 
+// Follow only this step's explicit dependencies. Rebuild reviewed proposals
+// from pinned inputs, never from a model-supplied path, diff or checkout.
+export function planChecks(db,job,project,edit) {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='local_steps'").get()) return;
+  const step=db.prepare('SELECT s.* FROM local_steps s JOIN local_work w ON w.id=s.work WHERE w.job=?').get(job.id);
+  if (!step) return;
+  const dependencies=JSON.parse(step.prerequisites);
+  if (!Array.isArray(dependencies)) throw Error();
+  if (!dependencies.length) return;
+  const select=db.prepare(`SELECT s.position,s.prerequisites,w.args,w.scope,w.phase,d.scope AS digest,l.generation,
+      j.id,j.agent,j.task,j.files,j.revision,j.state,CASE WHEN j.id<>? THEN length(trim(j.result))>0 END AS answered,
+      CASE WHEN j.id<>? THEN j.edit END AS edit
+    FROM local_steps s JOIN local_plans p ON p.id=s.plan JOIN local_work w ON w.id=s.work AND w.owner=p.owner
+    JOIN jobs j ON j.id=w.job AND j.owner=p.owner AND j.project=p.project AND j.revision=p.revision
+    JOIN direct_jobs d ON d.id=j.id AND d.local_only=1 AND d.merge_allowed=0
+    JOIN local_leases l ON l.owner=p.owner AND l.state='active' AND l.expires>?
+    WHERE p.id=? AND p.owner=? AND p.project=? AND p.revision=? AND p.initiative=0 AND s.position=?
+      AND w.delivery IS NULL AND NOT EXISTS(SELECT 1 FROM atlas_stop)`);
+  const load=n=>select.get(job.id,job.id,Date.now(),step.plan,job.owner,job.project,job.revision,n);
+  const rows=new Map(), prior=[];
+  const visit=(n,max)=>{
+    if (!Number.isInteger(n) || n<1 || n>=max) throw Error();
+    if (rows.has(n)) return;
+    const row=load(n), own=n===step.position;
+    if (!row || (own ? row.id!==job.id || row.phase!=='bound' || row.state!=='running' :
+        row.phase!=='done' || row.scope!==rows.get(step.position).scope)) throw Error();
+    const spec=JSON.parse(row.args), after=JSON.parse(row.prerequisites);
+    if (!Array.isArray(after) || after.length>=n || spec.project!==job.project || spec.snapshot!==job.revision ||
+        row.task!==spec.task || row.files!==JSON.stringify(spec.files) || spec.agent!=='auto' ||
+        JSON.stringify(JSON.parse(row.scope)[1])!==JSON.stringify(project) ||
+        createHash('sha256').update(row.scope).digest('hex')!==row.digest) throw Error();
+    rows.set(n,row);
+    for (const pos of after) visit(pos,n);
+    if (!own && spec.mode==='analysis' && row.state==='completed' && row.answered && !row.edit) return;
+    const patch=own ? edit : JSON.parse(row.edit);
+    if (spec.mode!=='develop' || !['terra','glm'].includes(row.agent) ||
+        patch.reviewer!==(row.agent==='terra'?'glm':'terra') || patch.branch!==project.trustedBranch ||
+        !['tests','create','context'].every(key=>JSON.stringify(spec[key])===JSON.stringify(patch[key])) ||
+        !Array.isArray(patch.tests) || patch.page || (!own && (row.state!=='review' || patch.reviewErrors?.length))) throw Error();
+    if (own) return;
+    const {base,changes}=proposal(project,row,patch);
+    const counts=patch.checkCounts;
+    if (counts!==undefined && (!Array.isArray(counts) || counts.length!==patch.tests.length ||
+        counts.some(v=>!Number.isSafeInteger(v) || v<1))) throw Error();
+    prior.push({position:n,base,changes,tree:patch.tree,tests:patch.tests,counts});
+  };
+  visit(step.position,13);
+  prior.sort((a,b)=>a.position-b.position);
+  const steps=[...prior.map(p=>p.position),step.position];
+  const tests=new Map();
+  for (const part of prior) part.tests.forEach((test,i)=>
+    tests.set(test,Math.max(tests.get(test)??1,part.counts?.[i]??1)));
+  for (const test of edit.tests) if (!tests.has(test)) tests.set(test,1);
+  // The runner updates the current candidate and progress while working.
+  // Compare only immutable inputs and finished predecessors across awaits.
+  const current=()=>{
+    try {
+      readBase(project.root,[],[],{revision:job.revision,branch:project.trustedBranch});
+      for (const [pos,row] of rows) if (JSON.stringify(load(pos))!==JSON.stringify(row)) return false;
+      return true;
+    } catch { return false; }
+  };
+  return {prior,steps,tests,current};
+}
+
 // Commands are built from the persisted job or the freshly issued preview.
 // Never interpret commands embedded in a model summary, a path or a diff.
 export function reviewActions(ref,action,nonce) {

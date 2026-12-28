@@ -571,7 +571,7 @@ function shorten(value,max) {
   }
   return prefix.trimEnd()+'…';
 }
-function localSafe(value,max=300) {
+export function localSafe(value,max=300) {
   if (typeof value!=='string') return '';
   if (localSensitive.test(value)) return '[скрыто]';
   // A command in a later sentence must not erase a useful finding.

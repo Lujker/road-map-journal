@@ -1,14 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { localState, resumeLocal, pauseLocal, acknowledgeLocal, recordReport } from './local-lease.mjs';
 import { launch, preflight } from './jobs.mjs';
-import { validTest } from './checks.mjs';
+import { combinedText, validTest } from './checks.mjs';
 import { readSnapshot } from './review.mjs';
 import { sensitive, validPath, gitFor, readBase } from './checkout.mjs';
 import { initiativeCard } from './rmj.mjs';
 import { unit } from './units.mjs';
 import { digest as scopeDigest, linkLocalPlan, stepStatus } from './assignment.mjs';
 
-import { localScope as scope, refusalReasons, idleSchema, idleStatus, preference, trusted, idleAllowed, discover, collectIdle, notifyIdleResults, digest, idleBusy, formatLocal, sourcePairs } from './idle-initiative.mjs';
+import { localScope as scope, refusalReasons, idleSchema, idleStatus, preference, trusted, idleAllowed, discover, collectIdle, notifyIdleResults, digest, idleBusy, formatLocal, localSafe, sourcePairs } from './idle-initiative.mjs';
 
 export function localSchema(db) {
   idleSchema(db);
@@ -32,8 +32,8 @@ export function localSchema(db) {
 // Fixed scope from the owner, not instructions from repository text.
 // A single goal selects at most three source/test pairs from one snapshot.
 // The durable identity belongs to the plan, never to the chat turn or its permissions.
-// Only local_work owns dispatch, retries and delivery. A prerequisite gates execution;
-// it does not apply the predecessor's patch to the checkout.
+// Only local_work owns dispatch, retries and delivery. Dependency checks
+// combine proposals in the worker's temporary checkout, never in the owner's branch.
 function enqueuePlan(db,config,owner,project,goal,base,steps,initiative=false,key,recovery) {
   const identity=JSON.stringify([owner,scope(config,project),project,base.revision,goal,steps,initiative]);
   const id=createHash('sha256').update(identity).digest('hex').slice(0,24);
@@ -287,15 +287,33 @@ function summary(row) {
   ].filter(Boolean).join('\n');
 }
 
-function planReport(plan,rows) {
-  const p=progressOf(plan,rows);
-  const header=p.state==='blocked'?'⚠️ Нужна сверка':'✅ Готово к проверке';
-  return [header+' · '+p.project+' · '+p.goal.slice(0,160),...rows.map((r,i)=>{
-    const step=p.steps[i];
-    const label={blocked:'⚠️',reviewed:'✅',inspected:'ℹ️'}[step.state];
-    const detail=r.reason || (r.result && !sensitive.test(r.result) ? r.result.replace(/\s+/g,' ').slice(0,120) : r.state);
-    return label+' '+step.position+'. '+JSON.parse(r.args).files[0].slice(0,100)+' · '+(step.ref??'—')+' · '+(detail||'Нужна сверка');
-  }), 'План '+p.id+' · Локально, без слияния и публикации.'].join('\n');
+// A completed plan has one owner and one receipt. Share the same compact
+// wording across channels, with only emphasis and code spans for Telegram.
+function planReport(plan,rows,telegram=false) {
+  const {steps,goal,project}=progressOf(plan,rows);
+  const blocked=steps.filter(s=>s.state==='blocked');
+  const title=(localSafe(project,40) || 'План')+' · '+(blocked.length?'Нужна сверка':'Готово к проверке');
+  const label=value=>{
+    const text=localSafe(value,72);
+    return /скрыт/iu.test(text)?'':text;
+  };
+  const top=[(blocked.length?'⚠️ ':'✅ ')+(telegram?'**'+title+'**':title),
+    label(goal),'Подтверждено '+(steps.length-blocked.length)+' из '+steps.length].filter(Boolean).join('\n');
+  const lines=steps.map((step,i)=>{
+    const args=JSON.parse(rows[i].args);
+    const task=!plan.initiative && label(args.task?.split(' · Критерий:')[0]);
+    const heading=(step.state==='blocked'?'⚠️':step.state==='reviewed'?'✅':'ℹ️')+' '+(task?step.position+'. '+task:'Шаг '+step.position);
+    const proof=step.combined;
+    const detail=step.state==='blocked' ? localSafe(step.reason,155) || 'Нужна сверка результата.' :
+      step.state==='inspected' ? localSafe(reportLine(rows[i].result),155) || 'Анализ завершён.' :
+      proof ? combinedText(proof)+' Ревью пройдено.' :
+      'Правка прошла тесты и ревью.';
+    return heading+'\n'+detail;
+  });
+  const focus=blocked[0] ?? steps.findLast(s=>s.state==='reviewed') ?? steps.at(-1);
+  const command=/^[a-f0-9]{10}$/.test(focus?.ref) ? '/atlas status '+focus.ref : '';
+  const next=command && 'Подробнее о шаге '+focus.position+' · '+(telegram?'`'+command+'`':command);
+  return [top,...lines,next,'Локально · без слияния и публикации'].filter(Boolean).join('\n\n');
 }
 
 // Forward one line only. formatLocal applies the same redaction to all channels.
@@ -305,23 +323,15 @@ function reportLine(value) {
   return /[\p{Cc}\p{Cf}`]/u.test(line) ? '' : line;
 }
 
-function localEvents(final,rows) {
-  const progress=final && progressOf(final.plan,rows);
-  return rows.map((row,index)=>{
+function localEvents(rows) {
+  return rows.map(row=>{
     const args=JSON.parse(row.args);
-    const step=progress?.steps[index];
-    const status=step ?? stepStatus(row,false);
-    const {state}=status;
-    const kind=state==='reviewed'?'REVIEW':state==='inspected' || (!final && row.state==='completed' && args.mode==='analysis')?'RESEARCH':
-      !final && row.state==='completed'?'NO_CHANGE':'BLOCKED';
-    const detail=kind==='RESEARCH' ? (reportLine(row.result) || 'Анализ завершён.') :
+    const {state,reason}=stepStatus(row,false);
+    const kind=state==='reviewed'?'REVIEW':state==='inspected'?'RESEARCH':row.state==='completed'?'NO_CHANGE':'BLOCKED';
+    const text=kind==='RESEARCH' ? reportLine(row.result) || 'Анализ завершён.' :
       kind==='REVIEW' ? 'Кандидат подготовлен локально.' : kind==='NO_CHANGE' ? 'Изменений нет.' : 'Сверить результат.';
-    const prefix=step ? `Шаг ${step.position} · ` : '';
-    const reason=reportLine(status.reason) || 'Необходимо сверить состояние задания.';
-    const text=prefix+detail;
-    return {kind,ref:row.ref,project:progress?.project ?? args.project,
-      text,
-      reason:kind==='BLOCKED' ? `${prefix}${reason}` : undefined};
+    return {kind,ref:row.ref,project:args.project,text,
+      reason:kind==='BLOCKED' ? reportLine(reason) || 'Необходимо сверить состояние задания.' : undefined};
   });
 }
 
@@ -446,7 +456,7 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
   const ready=db.prepare("SELECT 1 FROM local_work WHERE owner=? AND phase='ready' AND next<=?").get(owner,Date.now());
   const canGroup=!final && canStart && (options.allowPlan ?? options.allowWork)!==false && rows.length<4 && ready &&
     rows.every(row=>JSON.parse(row.args).snapshot && ['review','completed'].includes(row.state));
-  const note=enabled && deliver && !ready ? digest(db,owner,false,project=>{
+  const note=!final && enabled && deliver && !ready ? digest(db,owner,false,project=>{
     if (!project) return !db.prepare('SELECT focus FROM idle_preferences WHERE owner=?').get(owner)?.focus;
     if (!idleAllowed(db,owner,{project,mode:'analysis'}) || (!trusted(config,project) && !config.projects[project]?.rmjProfile)) return false;
     try { check(project); return true; } catch { return false; }
@@ -455,12 +465,12 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
     const id=randomUUID();
     if (rows.length) check(JSON.parse(rows[0].args).project);
     let body;
-    if (options.channel) {
-      const single=rows.length+(note?.items?.length??0)===1;
-      const events=[...localEvents(final,rows),...(note?.items??[])];
-      body=events.length ? formatLocal(events,{telegram:options.channel==='telegram',summary:!single}) : '';
+    if (final) body=planReport(final.plan,rows,options.channel==='telegram');
+    else if (options.channel) {
+      const events=[...localEvents(rows),...(note?.items??[])];
+      body=events.length ? formatLocal(events,{telegram:options.channel==='telegram',summary:events.length!==1}) : '';
     } else {
-      const report=final ? planReport(final.plan,rows) : ['🌙 Атлас · локальный отчёт',...rows.map(summary),'Без слияния и публикации.'].join('\n\n');
+      const report=['🌙 Атлас · локальный отчёт',...rows.map(summary),'Без слияния и публикации.'].join('\n\n');
       body=[rows.length ? report : '',note?.text].filter(Boolean).join('\n\n');
     }
     const message=[body,expiryWarning(state().expires)].filter(Boolean).join('\n\n');
@@ -570,7 +580,9 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
     if (probe.reason==='quota' && unknown && !probe.unavailable.some(u=>u.reason==='quota_reserve')) {
       const who=unknown.agent==='glm'?'GLM':unknown.agent==='terra'?'Codex':'модели';
       const role=unknown.role==='reviewer'?'ревьюера':'исполнителя';
-      return defer(item,'Не удалось получить лимиты '+role+' '+who+'. Запуск отложен.',true,item.tries?3600000:300000);
+      const next=idle?'Запуск отложен.':item.tries>=2?'Шаг не запущен. Повторов больше нет.':
+        item.tries?'Следующая проверка через час.':'Следующая проверка через 5 минут.';
+      return defer(item,'Не удалось получить лимиты '+role+' '+who+'. '+next,true,item.tries?3600000:300000);
     }
     const transientConflict=probe.reason==='conflict' && snapshot &&
       db.prepare(`SELECT 1 FROM local_steps s JOIN local_plans p ON p.id=s.plan

@@ -1228,18 +1228,28 @@ export function successfulTestJob(db,owner,id,ref,scope) {
 // The scheduler, user-facing status and final verification agree on what
 // counts as a successful step. A finished process alone is not evidence.
 export function stepStatus(row,initiative=row.initiative) {
-  let state=row.phase, issue;
+  let state=row.phase, issue, combined;
   if (state==='done') {
     state='blocked';
     try {
       const edit=row.edit && JSON.parse(row.edit);
       if (row.state==='failed') issue=checkIssue(edit?.checkFailure);
       if (row.state==='completed' && (initiative || (row.result?.trim() && JSON.parse(row.args).mode==='analysis'))) state='inspected';
-      if (row.state==='review' && edit?.tree && edit.verdict && edit.answer && !edit.reviewErrors?.length) state='reviewed';
+      if (row.state==='review' && edit?.tree && edit.verdict && edit.answer && !edit.reviewErrors?.length) {
+        if (edit.combined!==undefined) {
+          const {steps,tests,passed,tree}=edit.combined;
+          if (!Array.isArray(steps) || steps.length<2 || steps.length>12 || steps.at(-1)!==row.position ||
+              !steps.every((v,i)=>Number.isInteger(v) && v>(steps[i-1]??0) && v<=12) ||
+              !Number.isInteger(tests) || tests<1 || tests>4*steps.length || !Number.isSafeInteger(passed) ||
+              passed<tests || typeof tree!=='string' || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(tree)) throw Error();
+          combined={steps,tests,passed};
+        }
+        state='reviewed';
+      }
     } catch { /* Unreadable result stays blocked. */ }
   }
   const reason=row.reason || (state==='blocked' ? issue ?? blockedReasons.get(row.state) ?? 'Необходимо сверить состояние задания.' : row.reason);
-  return {position:row.position,ref:row.ref,state,reason,
+  return {position:row.position,ref:row.ref,state,reason,...(combined?{combined}:{}),
     ...(row.phase==='ready' && row.tries>0 ? {retryAt:row.next,retries:row.tries} : {})};
 }
 const blockedReasons=new Map([

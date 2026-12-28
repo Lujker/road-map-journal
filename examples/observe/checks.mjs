@@ -13,6 +13,8 @@ export const validTest = file => validPath(file) && !file.startsWith('-') &&
 
 // Never copy worker output, dependency names or model text into a channel.
 const issues=new Map([
+  ['combined','Совместная проверка шагов не прошла.'],
+  ['planChanged','Изменились условия плана или не удалось подтвердить предыдущий шаг.'],
   ['dependency','Для тестов в изоляции не хватает библиотеки.'],
   ['timeout','Время на тесты истекло.'],
   ['interrupted','Запуск тестов прервался.'],
@@ -22,6 +24,7 @@ const issues=new Map([
   ['failed','Тесты завершились с ошибкой.']
 ]);
 export const checkIssue=reason=>issues.get(reason);
+export const combinedText=({steps,passed})=>'Совместно проверены шаги '+steps.join(', ')+'. Тесты прошли ('+passed+').';
 
 // An empty patch says nothing about whether a change was needed.
 // Only report the outcome observed by the runner, never a model's summary.

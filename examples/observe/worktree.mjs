@@ -63,13 +63,24 @@ export async function developInWorktree(root, id, base, run) {
     git(root, ['worktree', 'add', '--detach', '--', cwd, base.revision]);
     added = true;
     const dotgit = readFileSync(join(cwd, '.git'));
-    const candidate = async (changes, check) => {
+    const candidate = async (changes, check, prior=[]) => {
       validate(root, id, base, changes);
-      const tree = expected(root, base, changes, index);
+      if (prior.length>11) throw Error('Too many steps');
+      const originals={...base.originals};
+      changes={...changes};
+      for (const part of prior) {
+        if (part.base.revision!==base.revision || part.base.branch!==base.branch ||
+            Object.keys(part.base.originals).some(file=>Object.hasOwn(originals,file))) throw Error('Incompatible steps');
+        validate(root,id,part.base,part.changes);
+        if (expected(root,part.base,part.changes,index)!==part.tree) throw Error('Changed proposal');
+        Object.assign(originals,part.base.originals);
+        Object.assign(changes,part.changes);
+      }
+      const tree = expected(root, {...base,originals}, changes, index);
       // Reset only the private checkout's previously staged candidate.
       git(cwd, ['read-tree', '--reset', '-u', base.revision]);
       for (const [file, value] of Object.entries(changes))
-        writeFileSync(join(cwd, file), value, { flag: base.originals[file] === null ? 'wx' : 'w' });
+        writeFileSync(join(cwd, file), value, { flag: originals[file] === null ? 'wx' : 'w' });
       git(cwd, ['read-tree', tree]);
       verifyFiles(cwd, tree, changes);
       const passed = await check(cwd);

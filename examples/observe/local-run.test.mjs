@@ -208,6 +208,138 @@ function planFixture(t) {
   const proof=conn=>conn.exec(`UPDATE jobs SET state='review',edit=json_set(edit,'$.verdict','ok','$.answer','diff','$.tree','checked') WHERE state='starting'`);
   return {...f,steps,plan,proof};
 }
+// Every patch passes by itself. Only a transitive check against the first
+// step's test can detect that the three changes together exceed the limit.
+async function combinedPlan(t,repair,shared=false) {
+  const {db,tick,action,config,git,starts,messages}=fixture(t);
+  const {work}=await import('./worker.mjs');
+  const root=config.workspace;
+  const names=['a','b','c','free'];
+  const write=(file,src)=>writeFileSync(join(root,file),src+'\n');
+  for(const name of names) {
+    write(name+'.mjs','export default 0');
+    write(name+'.test.mjs','import test from "node:test"; import assert from "node:assert/strict";'+
+      (shared && name==='a'?'import a from "./a.mjs";import b from "./b.mjs";test("main",()=>assert.ok(true));if(!a || !b)test("extra",()=>assert.ok(true))':
+       name==='a'?'import a from "./a.mjs";import b from "./b.mjs";import c from "./c.mjs";test("sum",()=>assert.ok(a+b+c<=2.5))':
+      'import value from "./'+name+'.mjs";test("range",()=>assert.ok(value>=0))'));
+  }
+  git('add','--','*.mjs');git('-c','user.name=Test','-c','user.email=test@example.org','commit','-qm','base');
+  const rev=git('rev-parse','HEAD');
+  const old=git('worktree','list','--porcelain');
+  action('localResume');
+  const steps=names.map((name,i)=>({task:'Improve '+name,acceptance:'Checked '+name,files:[name+'.mjs'],
+    tests:[(shared?'a':name)+'.test.mjs'],after:i===1?[1]:i===2?[2]:[]}));
+  const plan=()=>localControl(db,config,'owner',{action:'persistentPlan',project:'demo',task:'Keep the shared limit',steps});
+  assert.equal(plan().queued,true);
+  const opts={probe:async()=>({ready:true,revision:rev,agent:'terra'})};
+  const calls=[],edits=[];
+  const run=async (name,change,externalCommit=false)=>{
+    await tick(opts);
+    const job=db.prepare("SELECT * FROM jobs WHERE state='starting'").get();
+    assert.equal(JSON.parse(job?.files??'[]')[0],name+'.mjs');
+    let attempt=0;
+    await work(db,job.id,config.projects,async (agent,prompt)=>{
+      const dev=agent===job.agent;
+      calls.push([name,dev?'dev':'review']);
+      if(dev && attempt) {
+        assert.match(prompt,/combined/i);
+        assert.doesNotMatch(prompt,/a\+b\+c|2\.5/);
+      }
+      change?.(dev,job);
+      const after='export default '+(dev && attempt++ && repair?'0.5':'1');
+      return {state:'completed',text:JSON.stringify(dev?
+        {summary:'updated',edits:[{file:name+'.mjs',before:'export default 0',after}]}:
+        {approve:true,reason:'checked'})};
+    },async()=>true);
+    const result=db.prepare('SELECT * FROM jobs WHERE id=?').get(job.id);
+    edits.push(JSON.parse(result.edit));
+    const head=git('rev-parse','HEAD');
+    if (externalCommit) assert.notEqual(head,rev);
+    else assert.equal(head,rev);
+    assert.equal(git('worktree','list','--porcelain'),old.replace(rev,head));
+    assert.equal(git('status','--porcelain','--untracked-files=no'),'');
+    return result;
+  };
+  return {run,db,action,tick,opts,calls,edits,plan,starts,messages,root,git};
+}
+
+for (const repair of [false,true]) test('dependent steps verify transitive patches, repair only the current step: '+repair,
+  {skip:process.platform!=='linux'||!existsSync('/usr/bin/bwrap')},async t=>{
+  const {run,db,action,tick,opts,calls,edits,plan,starts,messages}=await combinedPlan(t,repair);
+  assert.equal((await run('a')).state,'review');
+  assert.equal((await run('b')).state,'review');
+  assert.equal((await run('c')).state,repair?'review':'failed');
+  assert.equal((await run('free')).state,'review');
+  assert.equal(edits[0].combined,undefined);
+  assert.equal(edits[3].combined,undefined);
+  assert.deepEqual(edits[1].combined.steps,[1,2]);
+  assert.equal(edits[1].combined.tests,2);
+  assert.notEqual(edits[1].tree,edits[1].combined.tree);
+  if(repair){
+    assert.deepEqual(edits[2].combined.steps,[1,2,3]);
+    assert.equal(edits[2].combined.tests,3);
+    assert.equal(edits[2].combined.passed,3);
+    assert.match(edits[2].answer,/0\.5/);
+  } else {
+    assert.equal(edits[2].checkFailure,'combined');
+    assert.equal(edits[2].verdict,undefined);
+  }
+  const channel=repair?'telegram':'vk';
+  await tick({...opts,channel});await tick({...opts,channel});
+  assert.equal(plan().queued,false);
+  const [status]=action('localStatus').plans;
+  assert.equal(status.state,repair?'ready_for_review':'blocked');
+  assert.deepEqual(status.steps.map(s=>s.state),['reviewed','reviewed',repair?'reviewed':'blocked','reviewed']);
+  assert.deepEqual(status.steps[1].combined,{steps:[1,2],tests:2,passed:2});
+  assert.equal(calls.filter(([name,who])=>name==='c' && who==='dev').length,2);
+  assert.equal(calls.filter(([,who])=>who==='review').length,repair?4:3);
+  assert.equal(messages.length,1);
+  assert.match(messages[0],/совместн/iu);
+  assert.doesNotMatch(messages[0],/export default|2\.5|\.mjs|Вопрос к тебе/);
+  assert.match(messages[0],repair?/Подтверждено 4 из 4/:/Подтверждено 3 из 4/);
+  assert.match(messages[0],repair?/[\x60]\/atlas status [a-f0-9]{10}[\x60]/:/Совместная проверка шагов не прошла/);
+  if (!repair) assert.doesNotMatch(messages[0],/\*\*|\x60/);
+  assert.ok(messages[0].length<700);
+  assert.equal(starts.length,4);
+  assert.equal(db.prepare('SELECT count(*) n FROM direct_jobs WHERE merge_allowed<>0 OR local_only<>1').get().n,0);
+});
+
+test('dependent steps reject a silent drop in a shared suite, even on exit zero',
+  {skip:process.platform!=='linux'||!existsSync('/usr/bin/bwrap')},async t=>{
+  const {run,edits,calls}=await combinedPlan(t,true,true);
+  assert.equal((await run('a')).state,'review');
+  assert.deepEqual(edits[0].checkCounts,[2]);
+  assert.equal((await run('b')).state,'failed');
+  assert.equal(edits[1].checkFailure,'combined');
+  assert.deepEqual(calls.at(-1),['b','dev']);
+  assert.equal(calls.length,3);
+});
+
+for (const mode of ['untrusted','stale','cancel','during review','broken candidate','different scope','branch moved']) test(
+  'dependent steps reject changed prerequisites: '+mode,
+  {skip:process.platform!=='linux'||!existsSync('/usr/bin/bwrap')},async t=>{
+    const {db,run,calls,edits,root,git}=await combinedPlan(t,true);
+    const first=await run('a');
+    assert.equal(first.state,'review');
+    if (mode==='broken candidate') db.prepare("UPDATE jobs SET edit=json_set(edit,'$.tree',?) WHERE id=?").run('1'.repeat(40),first.id);
+    if (mode==='untrusted') db.prepare("UPDATE direct_jobs SET merge_allowed=1 WHERE id=?").run(first.id);
+    if (mode==='different scope') db.prepare("UPDATE local_work SET scope='changed' WHERE job=?").run(first.id);
+    const next=await run('b',dev=>{
+      if (mode==='stale' && dev) db.prepare("UPDATE jobs SET state='failed' WHERE id=?").run(first.id);
+      if (mode==='cancel' && dev) db.exec("UPDATE local_leases SET state='paused'");
+      if (mode==='during review' && !dev) db.prepare("UPDATE jobs SET edit=json_set(edit,'$.answer','changed') WHERE id=?").run(first.id);
+      if (mode==='branch moved' && dev)
+        git('-c','user.name=Test','-c','user.email=test@example.org','commit','--allow-empty','-qm','owner update');
+    },mode==='branch moved');
+    assert.equal(next.state,'failed');
+    assert.equal(edits.at(-1).checkFailure,'planChanged');
+    assert.equal(edits.at(-1).verdict,undefined);
+    assert.equal(edits.at(-1).combined,undefined);
+    assert.deepEqual(calls.filter(([name])=>name==='b').map(([,role])=>role),
+      ['untrusted','different scope'].includes(mode)?[]:mode==='during review'?['dev','review']:['dev']);
+    assert.ok(existsSync(join(root,'b.mjs')));
+  });
+
 test('two local plans remain linked to the goal after reopen',t=>{
   const {db,plan,steps,config}=planFixture(t);
   const key=JSON.stringify(['owner','session','run']);
@@ -1579,14 +1711,16 @@ test('unavailable reviewer quota gets an earlier bounded retry without occupying
   const state=()=>db.prepare('SELECT phase,next,tries,reason FROM local_work').get();
   const first=state();
   assert.equal(first.phase,'ready');assert.equal(first.tries,1);
-  assert.match(first.reason,/лимиты ревьюера GLM/);
+  assert.match(first.reason,/лимиты ревьюера GLM.*через 5 минут/);
   assert.ok(first.next>=now+300000 && first.next<=Date.now()+300000);
   await tick(blocked);
   assert.deepEqual(state(),first);
   db.exec('UPDATE local_work SET next=0');await tick(blocked);
   assert.ok(state().next>=now+3600000);
+  assert.match(state().reason,/через час/);
   db.exec('UPDATE local_work SET next=0');await tick(blocked);
   assert.equal(state().phase,'done');
+  assert.match(state().reason,/Шаг не запущен. Повторов больше нет/);
   assert.deepEqual(starts,[]);
 });
 test('analysis worker knows the Git source, verifier keeps the full approved report and rejects duplicate keys before parsing',async t=>{

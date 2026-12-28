@@ -63,7 +63,7 @@ export async function detectsRegression(job,edit,base,changes,proof,profile,curr
 const failureKind=error=>checkIssue(error?.reason) ? error.reason : 'failed';
 
 // Each response is either one bounded controller request or a complete candidate.
-export async function develop(job, edit, base, prompt, ask, budget, progress, saveCandidate, testProfile, initiative=false) {
+export async function develop(job, edit, base, prompt, ask, budget, progress, saveCandidate, testProfile, initiative=false, group) {
   const sources = base.context;
   const evidence = [];
   let stopped = false;
@@ -71,7 +71,7 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
   process.on('SIGTERM', stop);
   try {
     return await developInWorktree(edit.root, job.id, base, async (cwd, candidate) => {
-      let retry = '', target, baseline, initial, initialFailure, probe;
+      let retry = '', target, baseline, initial, initialFailure, probe, frozenTests;
       if (initiative && edit.tests.length===1) {
         // Run the pinned suite once before paying for a proposal. An existing
         // assertion failure may be exactly what the source change must fix.
@@ -124,6 +124,7 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
       let unresolved=initialFailure ?? (probe?'assertion':undefined);
       for (let turn = probe ? 1 : 0; turn < 4; turn++) {
         if (stopped) return {state:'stopped'};
+        if (group && !group.current()) return {state:'failed',checkFailure:'planChanged'};
         if (turn && !await budget(job.agent)) return {state:'blocked',checkFailure:unresolved};
         const options = !retry && sources.length && evidence.length < 2
           ? ['Alternatively return one JSON object to inspect read-only context: {"action":"search","query":"literal"} or {"action":"read","file":"path","start":1}.',
@@ -132,6 +133,7 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
         const answer = edit.recheck ? {state:'completed',text:edit.recheck} : await ask(job.agent, [prompt, ...options, ...evidence, retry].join('\n'));
         if (stopped) return {state:'stopped'};
         if (answer.state !== 'completed') return answer;
+        if (group && !group.current()) return {state:'failed',checkFailure:'planChanged'};
         if (options.length && answer.text.trimStart().startsWith('{')) {
           const request = JSON.parse(answer.text);
           if (Object.hasOwn(request,'action')) {
@@ -165,7 +167,10 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
             baseline=initial;
           }
         }
+        if (frozenTests && frozenTests.some(([file,value])=>changes[file]!==value))
+          return {state:'failed',checkFailure:'combined'};
         saveCandidate(answer.text);
+        const counts=[];
         let failed, failure, detail, images, passed, passedBeforeFailure;
         progress('Проверка в отдельном worktree · ' + edit.tests.join(', '));
         const tree = await candidate(changes, async dir => {
@@ -173,6 +178,7 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
             if (stopped) return false;
             try {
               passed=await countChecks(dir,[test],undefined,undefined,testProfile);
+              counts.push(passed);
               if (initial && (passed<initial || (baseline!==undefined && passed===baseline)))
                 throw Object.assign(Error('Missing test'),{reason:'empty'});
               if (probe) {
@@ -199,7 +205,41 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
         });
         if (stopped) return {state:'stopped'};
         if (tree && probe) evidence.push('That same temporary test passed on the candidate alongside the unchanged original suite. Review the validity of the example independently.');
-        if (tree) return { ...answer, tree, evidence, images,
+        let combined;
+        if (tree && group?.prior.length) {
+          progress('Совместная проверка шагов '+group.steps.join(', ')+'.');
+          if (!group.current()) return {state:'failed',checkFailure:'planChanged'};
+          let total=0, joined;
+          try {
+            joined=await candidate(changes,async dir=>{
+              for (const [test,required] of group.tests) {
+                if (stopped || !group.current()) return false;
+                try {
+                  const n=await countChecks(dir,[test],undefined,undefined,testProfile);
+                  if (n<Math.max(required,counts[edit.tests.indexOf(test)]??1)) { failure='empty'; return false; }
+                  total+=n;
+                } catch (error) { failure=failureKind(error); return false; }
+              }
+              return true;
+            },group.prior);
+          } catch { return {state:'failed',checkFailure:'planChanged'}; }
+          if (stopped) return {state:'stopped'};
+          if (!group.current()) return {state:'failed',checkFailure:'planChanged'};
+          if (!joined) {
+            // A predecessor's paths, test output and source stay out of both prompts.
+            const final=retry || edit.recheck || turn===3 || !['assertion','syntax'].includes(failure);
+            progress(checkIssue('combined')+(final?'':' Исправляю только текущий шаг.'));
+            if (final) return {state:'failed',checkFailure:'combined'};
+            unresolved='combined';
+            frozenTests=Object.keys(base.originals).filter(f=>validTest(f) || group.tests.has(f)).map(f=>[f,changes[f]]);
+            retry='Combined checks against reviewed earlier steps failed ('+failure+'). All checks passed in isolation. '+
+              'Correct only this step against ORIGINALS. Do not change any tests. If unsupported return empty edits. Previous untrusted proposal: '+answer.text;
+            continue;
+          }
+          combined={steps:group.steps,tests:group.tests.size,passed:total,tree:joined};
+          evidence.push('Combined checks passed with the reviewed prerequisite changes: '+total+' tests. Review only the current proposed change.');
+        }
+        if (tree) return { ...answer, tree, evidence, images, combined, counts,
           ...(probe || initialFailure==='assertion' ? {reproduced:true} : {}),
           ...(initiative && edit.tests.length===1 ? {passedCount:passed} : {}),
           ...(baseline===undefined?{}:{addedTests:{before:baseline,after:passed}}) };
