@@ -9,7 +9,7 @@ import { openJobs } from './jobs.mjs';
 import { checkpointTest, inspectionCheckpoint, localControl, localTick } from './local-run.mjs';
 import { recordReport, localState } from './local-lease.mjs';
 import { revoke, resumeGoals } from './autonomy.mjs';
-import { savedAnswer, recoveryStatus, request, decide, registerConsent, beginProgress, amendGoal, checklist, finishGoal, discoverProgress, recordWait, missingReplyText } from './assignment.mjs';
+import { claimUnsent, savedAnswer, recoveryStatus, request, decide, registerConsent, beginProgress, amendGoal, checklist, finishGoal, discoverProgress, recordWait, missingReplyText } from './assignment.mjs';
 
 function fixture(t) {
   const root=mkdtempSync(join(tmpdir(),'atlas-local-'));
@@ -794,6 +794,63 @@ test('an exact private final handoff keeps the checked wording if a rewrite drop
     assert.equal(receipt(),kind+':9');
   }
 });
+test('only the final model text for this private owner can confirm a reworded streamed reply',t=>{
+  const {db,config}=fixture(t), owner='owner', hooks={}, turns=new Map();
+  const identify=(_,channel,id)=>channel==='telegram' && id==='7'?owner:null;
+  const open=()=>openJobs(join(config.workspace,'state'));
+  registerConsent({on:(n,fn)=>hooks[n]=fn,runtime:{config:{current:()=>({})}}},open,identify,
+    ()=>true,()=>false,undefined,undefined,ctx=>turns.get(ctx.runId));
+  const answer='Сверил обе выгрузки. Разница 18 единиц. Итог-723.';
+  for (const kind of ['confirmed','missing','lost','question','late']) {
+    const ctx={sessionKey:'s',runId:kind,trigger:'user',senderId:'7',channel:'telegram',channelId:'telegram',conversationId:'7'};
+    const key=JSON.stringify([owner,ctx.sessionKey,kind]);
+    const question=kind==='question'?'Какую из двух выгрузок использовать?':null;
+    const text=question?'Какую выгрузку взять за основу?':'**Проверено** · '+kind+'. Разница 18 единиц.'+(kind==='missing'?'':' Итог-723.');
+    turns.set(kind,{owner,key,registered:true});
+    const id=beginProgress(db,owner,key,'В ответе укажи метку "Итог-723"',undefined,true,{criteria:['Сверить итог']});
+    if (question) {
+      checklist(db,owner,key,{item:1,outcome:'blocked',evidence:'Пробовал: сверить выгрузки; Нужен владелец: '+question});
+      assert.equal(finishGoal(db,owner,key).next,'blocked');
+    } else {
+      checklist(db,owner,key,{item:1,outcome:'done',evidence:'Сверены выгрузки, разность 18'});
+      const review=finishGoal(db,owner,key);
+      checklist(db,owner,key,{item:review.item.item,outcome:'done',evidence:'Разница пересчитана, метка Итог-723'});
+      assert.equal(finishGoal(db,owner,key,undefined,false,answer).closed,true);
+    }
+    const read=()=>db.prepare('SELECT state,direct_ready,receipt FROM assignment_runs WHERE binding=?').get(key);
+    const finalize=(candidate,extra={},where=ctx)=>hooks.before_agent_finalize({lastAssistantMessage:candidate,...extra},where);
+    const block=(value,data={},extra={},where=ctx)=>hooks.reply_payload_sending({kind:'block',payload:{text:value,...data},...extra},where);
+    const ack=(value,extra={})=>hooks.message_sent({success:true,messageId:8,content:value,to:'7',...extra},{sessionKey:'s',channelId:'telegram'});
+    block(text);
+    finalize(text,{runId:'other'}); block(text);
+    finalize(text,{}, {...ctx,trigger:'heartbeat'}); block(text);
+    finalize(text); finalize('Другой ответ'); block(text);
+    finalize(text);
+    block(text.slice(0,20)); block(text,{mediaUrl:'video'}); block(text,{isStatusNotice:true}); block(text,{}, {to:'8'});
+    block(text,{}, {},{...ctx,accountId:'other'}); block(text,{}, {},{...ctx,isGroup:true});
+    block(text,{}, {},{...ctx,conversationId:'8'}); block(text,{}, {},{...ctx,runId:'foreign'});
+    ack(text);
+    assert.equal(read().direct_ready,1,kind);
+    assert.equal(read().receipt,null,kind);
+    const reply=block(text);
+    const sent=kind==='missing'?answer:text;
+    assert.equal(reply?.payload.text??text,sent);
+    assert.equal(read().state,'sending',kind);
+    assert.equal(read().direct_ready,null);
+    ack(sent,{success:false}); ack(sent,{to:'8'}); ack(sent.slice(0,20)); ack(sent,{runId:'other'}); ack(sent,{messageId:0});
+    assert.equal(read().receipt,null);
+    db.prepare("UPDATE assignment_runs SET gateway='prior' WHERE binding=?").run(key);
+    assert.equal(claimUnsent(db,owner),undefined);
+    assert.equal(savedAnswer(db,owner,id).answer,question??answer);
+    if (kind==='lost') continue;
+    if (kind==='late') registerConsent({on:(n,fn)=>{if(n==='message_sent')hooks[n]=fn},runtime:{config:{current:()=>({})}}},open,identify);
+    ack(sent);
+    assert.equal(read().receipt,'telegram:8',kind);
+    if (question) assert.equal(recoveryStatus(db,owner).find(row=>row.assignment===id)?.resultStatus,'question');
+    assert.equal(claimUnsent(db,owner),undefined);
+  }
+});
+
 test('identical answers need a run ID when the Telegram session alone is ambiguous',t=>{
   const {db,config}=fixture(t), hooks={}, ctx={sessionKey:'s',channelId:'telegram'};
   registerConsent({on:(n,fn)=>hooks[n]=fn},()=>openJobs(join(config.workspace,'state')));

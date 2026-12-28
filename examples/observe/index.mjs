@@ -370,13 +370,8 @@ export default {
           finishTurn({sessionKey,runId});
       }
     }
-    const consumeSwitch=registerConsent(api,openJobs,ownerKey,globalAccess,(db,owner)=>stopped(db)||restricted(db,owner),finishTurn,finishStopped,(ctx,owner)=>{
-      const turn=turns.get(turnId(ctx));
-      if (turn?.owner!==owner || turn.initial!=='persistent' || turn.registered || turn.askedToBegin ||
-          !turn.goal) return false;
-      turn.askedToBegin=true;
-      return true;
-    });
+    const consumeSwitch=registerConsent(api,openJobs,ownerKey,globalAccess,(db,owner)=>stopped(db)||restricted(db,owner),finishTurn,finishStopped,
+      ctx=>turns.get(turnId(ctx)));
     registerTasks(api,(owner,ctx)=>{
       if (!owner || !ctx.runId || !ctx.sessionKey) return false;
       const db=openJobs();
