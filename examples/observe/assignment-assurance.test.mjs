@@ -267,6 +267,45 @@ test('a direct owner summary cannot replace verified sources with a paraphrase o
     assert.equal(hooks.reply_payload_sending(event,ctx),undefined);
   }
 });
+test('HTTP errors revoke single-page evidence on the relevant tab only',t=>{
+  const url='https://test.example/A';
+  const {step,a,b,status,end}=webRun(t,'Открой '+url+' и проверь заголовок');
+  step('open',a,{url,verified:true});
+  step('open',b,{url:'https://test.example/B',ok:false,reason:'http_error'});
+  assert.equal(status().state,'verified');
+  step('reload',a,{url,ok:false,reason:'http_error'});
+  assert.equal(status().state,'pending');
+  assert.equal(end().next,'inspect');
+});
+test('multiple requested sources cannot be replaced with the same number of unrelated pages',t=>{
+  const one='https://test.example/A', two='https://test.example/B', final='https://test.example/docs';
+  const goal='Пожалуйста, в браузере сравни '+one+' и '+two+'. Дай обе ссылки.';
+  const {db,key,owner,id,a,b,step,status,end}=webRun(t,goal);
+  step('open',a,{url:one,verified:true});
+  step('open',b,{url:'https://test.example/b',verified:true});
+  assert.equal(status().checked,1);
+  assert.equal(end().next,'inspect');
+  startBrowserCheck(db,owner,key,{action:'open',url:two},a)({ok:true,url:final},b);
+  assert.equal(status().checked,1);
+  step('read',b,{url:final,verified:true});
+  assert.equal(status().checked,2);
+  const review=end();
+  assert.equal(review.next,'continue');
+  checklist(db,owner,key,{item:review.item.item,outcome:'done',evidence:'Оба источника проверены'});
+  const finish=text=>finishGoal(db,owner,key,undefined,false,text);
+  assert.equal(finish(one+' и https://test.example/b').closed,false);
+  assert.equal(finish(one+' и '+final).closed,true);
+  assert.doesNotMatch(db.prepare('SELECT web FROM assignment_runs WHERE assignment=?').get(id).web,/example|docs/);
+});
+test('a requested starting page and a second independent page may be checked in different tabs',t=>{
+  const {a,b,status,step}=webRun(t,'Открой https://test.example/A в браузере и сравни два источника');
+  step('open',a,{url:'https://test.example/X',verified:true});
+  step('open',b,{url:'https://test.example/Y',verified:true});
+  assert.equal(status().checked,1);
+  step('open',a,{url:'https://test.example/A',verified:true});
+  assert.equal(status().state,'verified');
+  assert.equal(status().checked,2);
+});
 test('failed revalidation removes the earlier document while a different one remains verified',t=>{
   const {step,a,b,status,end}=webRun(t,'В браузере найди два источника и сравни их');
   const first='https://test.example/A', second='https://test.example/B';
@@ -279,6 +318,9 @@ test('failed revalidation removes the earlier document while a different one rem
   assert.equal(end().next,'inspect');
   step('read',a,{url:first,verified:true});
   assert.equal(status().state,'verified');
+  step('open',a,{url:first,ok:false,status:404,reason:'http_error'});
+  assert.equal(status().checked,1);
+  assert.equal(end().next,'inspect');
 });
 test('only an empty browser run gets a single immediate unverified outcome',async t=>{
   const {registerConsent}=await import('./assignment.mjs');

@@ -44,7 +44,7 @@ function normalizeRequest(input) {
 // The route is a hint only. The runtime still checks the live grant and URL.
 const pageObject=/(?:https?:\/\/|(?:^|[\s,])(?:браузер|страниц|сайт|вкладк|ссылк|кнопк|фильтр|пол[ея]|форм[уы]|скриншот|интернет|веб-|checkbox|textbox|browser|page|website|button|tab\b|link\b))/u;
 const pageStep=/(?:^|[\s,])(?:открой|перейди|введи|кликни|нажми|заполни|переключись|прокрути|примени|перезагрузи|отметь|выбери|загрузи|добавь|создай|проверь|поищи|найди|покажи|пришли|open|click|fill|select|scroll|verify|search|find)(?!\p{L})/gu;
-const webCapability=text=>pageObject.test(text) && /^(?:(?:ты )?(?:с?можешь|умеешь)(?: ли)? (?:ты )?(?:работать|искать|пользоваться|открывать|нажимать|взаимодействовать)|как (?:агент|бот|ты) (?:работает|работаешь))(?!\p{L})/u.test(text);
+const webCapability=text=>pageObject.test(text) && /^(?:(?:ты )?(?:с?можешь|умеешь)(?: ли)? (?:ты )?(?:работать|искать|пользоваться|открывать|нажимать|взаимодействовать)|как (?:агент|бот|ты) (?:работает|работаешь)|как (?:мне )?в браузере)(?!\p{L})/u.test(text);
 const pageControl=text=>pageObject.test(text) && /^(?:открой|перейди|нажми|кликни|введи|заполни|прокрути|переключись|перезагрузи|примени|open|click|fill|scroll)(?!\p{L})/u.test(text);
 
 // Recognize a single control with its object and optional status check.
@@ -371,7 +371,7 @@ export function amendGoal(db,owner,key,note) {
       const data=JSON.parse(item.web);
       if (!data.blocked && !Object.keys(data.pending).length)
         db.prepare('UPDATE assignment_runs SET web=? WHERE assignment=?').run(
-          browserRequest(note)?null:JSON.stringify({...data,verified:false,pages:undefined}),item.id);
+          browserRequest(note)?null:JSON.stringify({...data,verified:false,pages:undefined,redirects:undefined}),item.id);
     }
     // Previous final review cannot cover an amendment made after the review.
     db.prepare(`UPDATE assignment_checklist SET outcome='pending',evidence=NULL WHERE assignment=?
@@ -1108,23 +1108,36 @@ function browserRequest(goal) {
   const operation=/(?:^|[\s,])(?:введи|кликни|нажми|заполни|отметь|выбери|примени|добавь(?! ссылк)|запиши|click|fill|select|type|add|check off|mark)(?!\p{L})/u.test(text);
   const reload=/(?:перезагрузи|после (?:перезагрузки|обновления страницы)|обнови страницу|\b(?:reload|refresh)(?:ing|ed)?\b)/u.test(text);
   const open=/(?:^|[\s,])(?:открой|перейди|посети|open|visit|navigate|go to)(?!\p{L})/u.test(text);
-  const lookup=/(?:^|[\s,])(?:найди|поищи|изучи|сравни|сверь|прочитай|проверь|search|find|read|compare|verify|check)(?!\p{L})/u.test(text) &&
+  const lookup=/(?:^|[\s,])(?:найди|поищи|изучи|сравни|сверь|прочитай|посмотри|проверь|search|find|read|compare|verify|check)(?!\p{L})/u.test(text) &&
     !/(?:^|[\s,])(?:в коде|функци[юя]|метод|function|method) (?:hostbrowser|atlas_browser)\b/u.test(text);
   if (!operation && !reload && !open && !lookup) return;
   // Recover the original case after normalizing the instruction. A greeting
   // or "in the browser" can come before the address. Ignore quoted examples.
-  const urls=text.includes('https://') && linksIn(goal);
-  const target=urls?.length===1 ? URL.parse(urls[0])?.href : undefined;
+  const urls=[];
+  if (text.includes('https://')) {
+    const active=new Set(linksIn(text));
+    for (const link of linksIn(goal)) {
+      const url=URL.parse(link);
+      if (url && active.has(normalizeRequest(link))) urls.push(url.href);
+    }
+  }
   const follow=/(?:нажми|кликни|click) (?:на |the )?(?:ссылк|link\b)/u.test(text);
   const cite=/(?:^|[\s,])(?:(?:дай|приведи|пришли|укажи|покажи|добавь|верни|приложи|включи|со|с) (?:[\p{L}-]+ ){0,2}ссылк(?:у|и|ами|ой)|(?:give|provide|include|return|cite|with) (?:the |a |both |source )*links?)(?!\p{L})/u.test(text);
-  const pages=lookup && !operation && !reload ? requestedPages(text) : 0;
-  return {operation,reload,target,follow,cite,pages};
+  const sources=[...new Set(urls.map(url=>url.split('#')[0]))];
+  const pages=!operation && !reload ? Math.max(requestedPages(text),sources.length) : 0;
+  const target=pages<2 && urls.length===1 ? urls[0] : undefined;
+  return {operation,reload,target,follow,cite,pages,sources:pages>1?sources:[]};
 }
 
+// Count documents only when a quantity qualifies a source noun. "Compare
+// two versions on one site" remains a one-page request.
 function requestedPages(text) {
-  const n=text.match(/(?:^|\s)([2-9]|[1-3]\d|40|дв[ае]|двух|три|трех|четыре|четырех|two|three|four) (?:[\p{L}-]+ ){0,2}(?:источник(?:а|ов)?|статьи|статей|страниц[ы]?|сайт(?:а|ов)|ссылки|ссылок|sources|articles|pages|sites|links)(?!\p{L})/u)?.[1];
-  if (!n) return 1;
-  return Number(n) || (/^(?:дв|two)/u.test(n)?2:/^(?:тр|three)/u.test(n)?3:4);
+  const count=text.match(/(?:^|\s)([2-9]|[1-3]\d|40|дв[ае]|двух|три|трех|четыре|четырех|пять|пяти|two|three|four|five|несколько|нескольких|обе|оба|обоих|обеих|both|разн(?:ые|ых)|several) (?:[\p{L}-]+ ){0,2}(?:(?:перво)?источник(?:а|ов|ах|и)|стать(?:и|ях)|статей|страниц(?:ы|ах)?|сайт(?:а|ов|ах|ы)|ссылки|ссылок|sources|articles|pages|sites|links)(?!\p{L})/u)?.[1];
+  if (!count) return 1;
+  if (/^(?:тр|three)/u.test(count)) return 3;
+  if (/^(?:четыр|four)/u.test(count)) return 4;
+  if (/^(?:пят|five)/u.test(count)) return 5;
+  return Number(count) || 2;
 }
 
 function linksIn(text) {
@@ -1143,13 +1156,24 @@ function pageKey(id,value) {
   url.hash='';
   return digest(id+'\n'+url.href);
 }
+// Named documents fill their own slots. Spare documents only count toward
+// the number the owner left open. A verified redirect counts once.
+function checkedPages(id,required,data,seen=new Set(data.pages)) {
+  const named=new Set();
+  for (const url of required.sources) {
+    const key=pageKey(id,url), dest=data.redirects?.[key]??key;
+    if (seen.has(dest)) named.add(dest);
+  }
+  return named.size+Math.min(seen.size-named.size,required.pages-required.sources.length);
+}
+
 function missingBrowserLinks(db,id,goal,text) {
   const required=browserRequest(goal);
   if (!required?.cite) return false;
   const {web}=db.prepare('SELECT web FROM assignment_runs WHERE assignment=?').get(id)??{};
-  const pages=JSON.parse(web??'{}').pages??[];
-  const cited=new Set(linksIn(text).map(url=>pageKey(id,url)).filter(k=>k && pages.includes(k)));
-  return cited.size<(required.pages || 1);
+  const data=JSON.parse(web??'{}');
+  const cited=new Set(linksIn(text).map(url=>pageKey(id,url)).filter(k=>k && data.pages?.includes(k)));
+  return required.pages>1 ? checkedPages(id,required,data,cited)<required.pages : !cited.size;
 }
 
 const browserReasons={
@@ -1160,17 +1184,17 @@ const browserReasons={
   uncertain:'неизвестен исход действия в браузере',
   write_blocked:'браузер заблокировал отправку данных'
 };
-function browserStatus(goal,raw) {
+function browserStatus(id,goal,raw) {
   const required=browserRequest(goal);
   if (!raw && !required) return {};
   const data=JSON.parse(raw??'{}');
   const pending=Object.values(data.pending??{});
+  const totals=required?.pages>1 ? {checked:checkedPages(id,required,data),required:required.pages} : undefined;
   const reason=data.blocked?'write_blocked':pending.includes('uncertain')?'uncertain':
     required?.target && (!data.source || data.last && data.last!==data.source)?'source':
     required?.operation && !data.acted?'operation':required?.reload && !data.reloaded?'reload':
-    required?.pages>1 && (data.pages?.length??0)<required.pages?'pages':
+    totals && totals.checked<totals.required?'pages':
     pending.length || !data.verified?'condition':null;
-  const totals=required?.pages>1?{checked:data.pages?.length??0,required:required.pages}:undefined;
   const detail=reason==='pages'?'проверено страниц '+totals.checked+' из '+totals.required:browserReasons[reason];
   return {browser:reason?{state:'pending',reason,detail,...totals}:
     {state:'verified',acted:!!data.acted,reloaded:!!data.reloaded,...totals}};
@@ -1183,7 +1207,7 @@ export function browserHint(db,owner,id,final) {
   const row=db.prepare('SELECT a.goal,r.web FROM assignment_progress a JOIN assignment_runs r ON r.assignment=a.id '+
     'WHERE a.owner=? AND a.id=? AND r.web IS NOT NULL').get(owner,id);
   if (!row) return;
-  const {browser}=browserStatus(row.goal,row.web);
+  const {browser}=browserStatus(id,row.goal,row.web);
   if (browser.required && (browser.state==='verified' || browser.reason==='pages'))
     return '🌐 Проверено страниц · '+browser.checked+' из '+browser.required;
   if (browser.state==='verified') {
@@ -1241,7 +1265,24 @@ export function startBrowserCheck(db,owner,key,{action,url},scope) {
     if (effect && ['invalid_arguments','busy','stale_or_unsafe_ref','sensitive_control','not_checkable','state_unavailable','open_first'].includes(result.reason))
       return save(JSON.parse(original));
     if (effect && result.writeBlocked) return save({...data,blocked:true});
-    if (!tab || !result.url || effect && tab!==scope || !result.ok && result.reason!=='evidence_missing') return;
+    if (!tab || !result.url || effect && tab!==scope) return;
+    const document=required?.pages>1 || required?.cite ? pageKey(row.id,result.url) : undefined;
+    if (!result.ok && result.reason!=='evidence_missing') {
+      if (!effect && original && result.reason==='http_error') {
+        const failed=data.redirects?.[document]??document;
+        const same=(!required?.target || data.source===tab || required.target===url) && (!data.acted || data.last===tab);
+        if (same || data.pages?.includes(failed))
+          save({...data,verified:false,pages:data.pages?.filter(k=>k!==failed)});
+      }
+      return;
+    }
+    if (document && action==='open' && url && required.sources.length) {
+      const from=pageKey(row.id,url);
+      if (required.sources.some(link=>pageKey(row.id,link)===from)) {
+        if (from!==document) (data.redirects??={})[from]=document;
+        else if (data.redirects) delete data.redirects[from];
+      }
+    }
     if (required?.target && action==='open' && [url,result.url].some(u=>u && URL.parse(u)?.href===required.target))
       data.source=tab;
     if (effect && (!result.link || required?.follow)) {
@@ -1258,10 +1299,7 @@ export function startBrowserCheck(db,owner,key,{action,url},scope) {
       data.verified=false;
     }
     if (result.verified===false && !uncertain) {
-      if (data.pages) {
-        const failed=pageKey(row.id,result.url);
-        data.pages=data.pages.filter(key=>key!==failed);
-      }
+      if (data.pages) data.pages=data.pages.filter(k=>k!==document);
       if (data.acted && data.last===tab) data.pending[tab]='condition';
       if (relevant) data.verified=false;
     }
@@ -1270,13 +1308,10 @@ export function startBrowserCheck(db,owner,key,{action,url},scope) {
       delete data.pending[tab];
       if (relevant && (!data.reloaded || tab===data.last)) {
         data.verified=true;
-        if (required?.pages>1 || required?.cite) {
-          const key=pageKey(row.id,result.url);
-          if (key) data.pages=[...new Set([...(data.pages??[]),key])].slice(-40);
-        }
+        if (document) data.pages=[...new Set([...(data.pages??[]),document])].slice(-40);
       }
     }
-    if (original || effect || required && (data.source || data.verified || data.reloaded)) save(data);
+    if (original || effect || required && (data.source || data.redirects || data.verified || data.reloaded)) save(data);
   };
 }
 
@@ -1284,7 +1319,7 @@ export function discoverProgress(db, owner, id=null) {
   prepareProgress(db);
   return db.prepare("SELECT id,goal, binding IS NOT NULL AS attached, (SELECT web FROM assignment_runs WHERE assignment=assignment_progress.id) AS web FROM assignment_progress WHERE owner=? AND state='open' AND (? IS NULL OR id=?) ORDER BY created DESC").all(owner,id,id).map(item=>({
     id:item.id,goal:item.goal,attached:!!item.attached,
-    items:checklistItems(db,item.id),...testEvidence(db,item.id),...browserStatus(item.goal,item.web),
+    items:checklistItems(db,item.id),...testEvidence(db,item.id),...browserStatus(item.id,item.goal,item.web),
     jobs:db.prepare(`SELECT assignment_jobs.ref,assignment_jobs.project,COALESCE(jobs.state,'unavailable') AS state FROM assignment_jobs LEFT JOIN jobs ON jobs.id=assignment_jobs.job AND jobs.owner=?
       WHERE assignment_jobs.assignment=? ORDER BY assignment_jobs.rowid`).all(owner,item.id).map(job=>({...job,
       next:job.state==='unavailable'?'inspect':(job.state==='verify'?'inspect':['starting','running','queued','applying','revising'].includes(job.state)?'wait':'recover')})),

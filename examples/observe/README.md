@@ -1302,7 +1302,9 @@ fragment links to the same document count once. The existing checkpoint
 stores only assignment-specific fingerprints for this comparison. It
 keeps up to 40 distinct verified addresses, including their query strings
 in the fingerprint. A failed recheck removes that page from the count. The
-count describes distinct URLs. It cannot establish independent authorship
+count describes distinct URLs. For a comparison of specified pages, another
+page cannot replace a named source. An observed redirect to a verified
+document counts once. The count cannot establish independent authorship
 or source quality. Ordinary research can still use other tools and files.
 
 These checks establish observed conditions. A reviewer still needs to match
