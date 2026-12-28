@@ -1265,21 +1265,33 @@ page text. Rechecking the same condition on the same page leaves the count
 unchanged. You can also use `expect` with `read` or `screenshot` to check a
 visible result without repeating an action.
 
-**Standalone MCP.** An existing RMJ reader supplies the SDK. With no reader,
-install just the SDK once. No board, account or employee is required.
+**Connect an agent without a board.** In the standalone RMJ checkout, start with these commands.
 
 ```sh
-npm install --prefix "$HOME/.local/share/atlas/browser" --ignore-scripts --no-audit @modelcontextprotocol/sdk@1.32.2
+./atlas clients
+./atlas browser install --mcp
+./atlas browser doctor --mcp
+./atlas connect codex browser
 ```
 
-Configure one stdio entry, replacing the path with your checkout's absolute path.
-Make sure the client's PATH includes Node 24+. Remove this entry and disconnect
-the client to revoke this server. Atlas Desktop and Server include their own
-transport and can print client-specific commands without the separate SDK.
+Check the preview. To register the browser in the default client configuration, run
+`./atlas connect codex browser --apply` and start a fresh session in your agent.
+You can substitute `claude`, `openclaw`, `hermes` or `dsh`. Each registration exposes
+only `atlas_browser`. Check the connection on a public page, then ask the agent to
+close the browser. The generated entry points to this checkout and the Node
+executable used at setup. Keep both in place while connected.
 
-```json
-{"mcpServers":{"atlas-browser":{"command":"/absolute/path/to/atlas","args":["browser","mcp"]}}}
-```
+To disconnect, quit the agent and run `./atlas connect codex browser --undo --apply`.
+If the configuration changed, inspect the changes before retrying. Undo still
+works if the SDK becomes unavailable. For another client, copy the output of
+`./atlas connect mcp browser` into its MCP settings and remove the entry there
+to disconnect.
+
+The standalone command reuses a compatible reader SDK or installs SDK 1.32.2
+with npm when requested. A plain `./atlas browser install` prepares Chromium
+only. A working browser can still have `mcpReady: false`. Use `./atlas browser doctor --mcp` to check both. In the combined Atlas application the transport
+is built in. There, `connect codex browser` prints instructions for the client
+and leaves its configuration unchanged.
 
 Call `atlas_browser` with the inner object. In a direct Control turn use
 `atlas_task` with `{"action":"hostBrowser","web":{...}}` instead.

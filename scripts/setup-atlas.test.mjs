@@ -36,6 +36,64 @@ function fixture(t) {
   return { home, dir, workspace, bin, run, setup, plan, root, guide, atlas, launch, env };
 }
 
+test('try uses the real routing decision without echoing or dispatching a request', t => {
+  const f = fixture(t);
+  if (!f) return;
+  const preview = (...args) => {
+    const r=f.atlas('try', ...args);
+    assert.equal(r.status, 0, r.stderr);
+    return JSON.parse(r.stdout);
+  };
+  assert.deepEqual(preview().cases.map(c=>c.mode), ['quick','action','persistent']);
+  for (const [text,mode] of [['Покажи список задач','quick'],['Сохрани задачу «PrivateTitle» в журнале.','action'],
+    ['Исследуй ошибку, исправь её и проверь тестами до готового результата','persistent'],['Привет','chat']]) {
+    const report=preview(text);
+    assert.equal(report.mode,'preview');
+    assert.equal(report.cases[0].mode,mode);
+    assert.ok(report.cases[0].detail);
+    assert(!JSON.stringify(report).includes(text));
+    assert(!JSON.stringify(report).includes('PrivateTitle'));
+  }
+  for(const args of [['--apply'],[' '],['a','b'],['x'.repeat(5000)]]) assert.notEqual(f.atlas('try',...args).status,0);
+  assert(!existsSync(f.dir));
+  assert.deepEqual(readdirSync(f.bin),[]);
+});
+
+test('clients detects supported executables without invoking or reading their settings',t=>{
+  const f=fixture(t);
+  if (!f) return;
+  const file=join(f.bin,'codex');
+  writeFileSync(file,'#!/bin/sh\ntouch "$HOME/unexpected"\n',{mode:0o700});
+  const result=f.atlas('clients','--json');
+  assert.equal(result.status,0,result.stderr);
+  const clients=JSON.parse(result.stdout).clients;
+  assert.deepEqual(clients.map(c=>c.id).sort(),['claude','codex','dsh','hermes','mcp','openclaw']);
+  assert.equal(clients.find(c=>c.id==='codex').installed,true);
+  assert.equal(clients.find(c=>c.id==='codex').browser,'./atlas connect codex browser');
+  assert.deepEqual(JSON.parse(f.atlas('clients').stdout).clients,clients);
+  assert.notEqual(f.atlas('clients','--apply').status,0);
+  assert(!existsSync(join(f.home,'unexpected')));
+  assert(!existsSync(f.dir));
+});
+
+test('browser connection helps a new user and fails closed before touching the client', t=>{
+  const f=fixture(t);
+  if (!f) return;
+  const r=f.atlas('connect','codex','browser');
+  assert.equal(r.status,0,r.stderr);
+  const report=JSON.parse(r.stdout);
+  assert.equal(report.ready,false);
+  assert.equal(report.next,report.reason==='install_required'?'./atlas browser install --mcp':'./atlas browser doctor --mcp');
+  assert.equal(report.server,'atlas-browser');
+  const doctor=f.atlas('browser','doctor','--mcp');
+  assert.notEqual(doctor.status,0);
+  assert.equal(JSON.parse(doctor.stdout).mcpReady,false);
+  assert.notEqual(f.atlas('connect','codex','browser','--apply').status,0);
+  assert(!existsSync(join(f.home,'.codex')));
+  assert(!existsSync(join(f.home,'.local/share/atlas')));
+  assert(!existsSync(f.dir));
+});
+
 test('standalone tools need no agent or board and can gain a role without reinstalling', t => {
   const f = fixture(t);
   if (!f) return;

@@ -20,8 +20,10 @@ const roles = {
 };
 const clients = Object.keys(wakeSources).filter(name => name !== 'cli');
 const usage = `./atlas
+./atlas try ["запрос"]  (предварительный выбор режима без запуска)
+./atlas clients [--json]
 ./atlas tools [--apply]  (roadctl only, no profile or schedule)
-./atlas browser doctor | install | search QUERY [web|wiki|github] | open URL | mcp
+./atlas browser doctor [--mcp] | install [--mcp] | search QUERY [web|wiki|github] | open URL | mcp
 ./atlas doctor
 ./atlas tasks
 ./atlas repair [--apply]
@@ -29,6 +31,7 @@ const usage = `./atlas
 ./atlas remove [--apply]
 ./atlas mcp (--root DIR | --project NAME) [--apply]
 ./atlas control PLUGIN_DIR PROJECT PROFILE [--stage]
+./atlas connect ${clients.join('|')}|mcp browser [--undo] [--apply]
 ./atlas connect mcp [--reader [--reader-name NAME] | --extension NAME]  (print JSON only)
 ./atlas connect ${clients.join('|')} --list-extensions
 ./atlas connect ${clients.join('|')} [--reader [--reader-name NAME]] [--undo] [--apply]
@@ -109,10 +112,37 @@ async function main() {
     'tasks-project': { type: 'string' }, 'hub-reader': { type: 'boolean' }, 'reader-name': { type: 'string' }, 'hub-port': { type: 'string' },
     preset: { type: 'string' }, 'export-preset': { type: 'boolean' }, level: { type: 'string' },
     'work-hours': { type: 'string' }, 'quiet-hours': { type: 'string' },
+    ...(process.argv[2]==='clients' && {json:{type:'boolean'}}),
     apply: { type: 'boolean' }, help: { type: 'boolean' },
   } });
   if (values.help) return console.log(usage);
   if (process.platform !== 'linux' || Number(process.versions.node.split('.')[0]) < 24) throw Error('Requires Linux or WSL and Node 24+');
+  if (positionals[0]==='try') {
+    const text=positionals[1]?.trim();
+    if (Object.keys(values).length || positionals.length>2 || (positionals.length===2 && (!text || text.length>4000)))
+      throw Error('Используйте ./atlas try "Проверь статус задачи"');
+    // Let the same policy used in a real conversation classify the request.
+    // No dispatch, config, history, executable probe or model is needed.
+    const { initialMode } = await import('../examples/observe/assignment.mjs');
+    const meaning={
+      chat:'Разговор. Ответ или уточнение без запуска работы.',
+      quick:'Быстрый ответ. Достаточно проверить факты или статус.',
+      action:'Одно действие. Нужно подтвердить результат операции.',
+      persistent:'Долгая задача. Нужны этапы и проверка конечного результата.',
+    };
+    const inputs=text ? [text] : ['Покажи список задач','Сохрани задачу «Проверить сборку» в журнале.',
+      'Исследуй ошибку, исправь её и проверь тестами до готового результата'];
+    const cases=inputs.map(request=>{
+      const mode=initialMode(request);
+      return { ...(!text && {example:request}), mode, detail:meaning[mode] };
+    });
+    const next='./atlas clients';
+    if (!process.stdout.isTTY) return {mode:'preview',cases,next};
+    console.log('Atlas · проба без запуска и сохранения\n');
+    for (const item of cases) console.log((item.example ? '› '+item.example+'\n' : '')+item.detail+'\n');
+    console.log('В диалоге режим может измениться по ходу работы. Посмотреть подключения — '+next);
+    return;
+  }
   if (positionals[0] === 'tools') {
     if (positionals.length !== 1 || Object.keys(values).some(key => key !== 'apply')) throw Error(usage);
     return tools(Boolean(values.apply));
@@ -126,6 +156,20 @@ async function main() {
   }
   const dirs = [join(home, '.local/bin'), ...(process.env.PATH ?? '').split(':').filter(isAbsolute)];
   const available = [...clients, 'systemctl'].filter(name => executable(name, dirs));
+  if (positionals[0]==='clients') {
+    if (positionals.length!==1 || Object.keys(values).some(key=>key!=='json')) throw Error('Используйте ./atlas clients [--json]');
+    const rows=[...clients,'mcp'].map(id=>({
+      id, ...(id!=='mcp' && {installed:available.includes(id)}),
+      board:'./atlas connect '+id, browser:'./atlas connect '+id+' browser',
+    }));
+    if (values.json || !process.stdout.isTTY) return {clients:rows};
+    console.log('Atlas · программы в PATH и ~/.local/bin\n');
+    for (const {id,installed} of rows) console.log('  '+id.padEnd(10)+(id==='mcp'?'Другой клиент MCP':installed?'Найден':'Команда не найдена'));
+    const first=rows.find(row=>row.installed)??rows.at(-1);
+    console.log('\nПосмотреть подключение журнала — '+first.board+'\nПодключить только браузер — '+first.browser+
+      '\nПример без установки и входа — ./atlas try');
+    return;
+  }
   const installed = ['local.json', 'profile.md'].every(name => lstatSync(join(directory, name), { throwIfNoEntry: false })?.isFile());
   const options = { home, directory, available, projectConfig, triggerFiles };
   const inspect = (apply = false) => inspectAtlas({ ...options, apply });

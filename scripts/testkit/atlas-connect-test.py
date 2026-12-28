@@ -32,6 +32,45 @@ class Connect(unittest.TestCase):
         self.assertNotIn('private-value', buf.getvalue())
         return json.loads(buf.getvalue())
 
+    def test_browser_is_independent_reversible_and_never_grants_post(self):
+        # A browser can be the first (and only) component. No real user profile.
+        cli.ATLAS.rmdir()
+        server = {'command': '/runtime with space/node', 'args': ['/path with space/atlas-browser.mjs', 'mcp']}
+        with patch.object(cli, 'browser_server', return_value=server):
+            self.assertEqual(self.call('mcp', 'browser'), {'mcpServers': {'atlas-browser': server}})
+            for host, settings in cli.CLIENTS.items():
+                with self.subTest(host=host):
+                    path = cli.HOME / settings[0]
+                    preview = self.call(host, 'browser')
+                    self.assertTrue(preview['ready'])
+                    self.assertEqual(preview['mode'], 'preview')
+                    self.assertEqual(preview['launcher'], server)
+                    self.assertFalse(path.exists())
+                    backup = Path(preview['backup'])
+                    self.assertFalse(backup.exists())
+                    plan = self.call(host, 'browser', '--apply')
+                    config = path.read_text()
+                    self.assertIn('atlas-browser', config)
+                    self.assertNotIn('--post', config)
+                    self.assertNotIn('atlas-rmj', config)
+                    if host == 'openclaw':
+                        self.assertEqual(plan['tools'], ['atlas-browser__atlas_browser'])
+                        self.assertEqual(json.loads(config)['mcp']['servers']['atlas-browser']['toolFilter'],
+                                         {'include': ['atlas_browser']})
+                    self.assertEqual(self.call(host, 'browser', '--apply')['action'], 'unchanged')
+                    with patch.object(cli, 'browser_server', side_effect=AssertionError):
+                        self.call(host, 'browser', '--undo', '--apply')
+                    self.assertFalse(path.exists())
+                    self.assertFalse(backup.exists())
+                    self.assertFalse(cli.ATLAS.exists())
+
+    def test_browser_scope_rejects_mixed_registration(self):
+        for flags in [['--reader'], ['--extension', 'stock'], ['--tool', 'delete'],
+                      ['--list-extensions'], ['--reader-name', 'sales']]:
+            with self.assertRaises(SystemExit), patch.object(cli, 'browser_server', side_effect=AssertionError):
+                self.call('openclaw', 'browser', *flags, '--apply')
+        self.assertFalse((cli.HOME / '.openclaw').exists())
+
     def test_extension_is_local_opt_in_and_reversible(self):
         launcher = cli.HOME / '.local/bin/stock-mcp'
         launcher.parent.mkdir(parents=True)

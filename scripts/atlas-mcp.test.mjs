@@ -7,6 +7,50 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const cli = fileURLToPath(new URL('./atlas-mcp.mjs', import.meta.url));
+const npmFixture = `#!/bin/sh
+sdk=node_modules/@modelcontextprotocol/sdk/dist/esm
+mkdir -p "$sdk/server"
+touch "$sdk/server/index.js" "$sdk/server/stdio.js" "$sdk/types.js"
+printf '{"version":"1.32.2"}' > node_modules/@modelcontextprotocol/sdk/package.json
+printf x >> "$HOME/npm-runs"
+`;
+
+test('browser reuses a compatible reader SDK without replacing other installations', t=>{
+  if (process.platform !== 'linux') return t.skip('Atlas runs on Linux or WSL');
+  const home=mkdtempSync(join(tmpdir(),'atlas-browser-test-'));
+  t.after(()=>rmSync(home,{recursive:true,force:true}));
+  const root=join(home,'.local/share/atlas/browser');
+  const reader=join(home,'.local/share/atlas-rmj-mcp');
+  const npm=join(home,'npm');
+  const sdk=(apply=false)=>spawnSync(process.execPath,['--input-type=module','-e',
+    "import {browserSdk} from './atlas-mcp.mjs';console.log(browserSdk("+apply+"));"],
+    {cwd:import.meta.dirname,encoding:'utf8',env:{HOME:home,PATH:home+':/usr/bin:/bin'}});
+  assert.equal(sdk().status,1);
+  assert(!existsSync(root));
+  writeFileSync(npm,'#!/bin/sh\nexit 3\n',{mode:0o700});
+  assert.equal(sdk(true).status,1);
+  assert.deepEqual(readdirSync(root),[]);
+  const dir=join(reader,'node_modules/@modelcontextprotocol/sdk');
+  mkdirSync(join(dir,'dist/esm/server'),{recursive:true});
+  for (const f of ['server/index.js','server/stdio.js','types.js']) writeFileSync(join(dir,'dist/esm',f),'');
+  writeFileSync(join(dir,'package.json'),'{"version":"1.32.2"}');
+  assert.equal(sdk(true).stdout.trim(),reader);
+  assert.deepEqual(readdirSync(root),[]);
+  writeFileSync(join(dir,'package.json'),'{"version":"0.0.0"}');
+  assert.equal(sdk().status,1);
+  writeFileSync(npm, npmFixture);
+  assert.equal(sdk(true).stdout.trim(),root);
+  assert.equal(sdk(true).stdout.trim(),root);
+  assert.equal(readFileSync(join(home,'npm-runs'),'utf8'),'x');
+  assert.equal(readFileSync(join(dir,'package.json'),'utf8'),'{"version":"0.0.0"}');
+  const file=join(root,'node_modules/@modelcontextprotocol/sdk/package.json');
+  writeFileSync(file,'{}');
+  assert.equal(sdk(true).status,1);
+  assert.equal(readFileSync(file,'utf8'),'{}');
+  assert.equal(readFileSync(join(home,'npm-runs'),'utf8'),'x');
+  assert(!existsSync(join(home,'.config')));
+});
+
 test('preview, install, reuse, and conflicts preserve existing files', t => {
   if (process.platform !== 'linux') return t.skip('Atlas runs on Linux or WSL');
   const home = mkdtempSync(join(tmpdir(), 'atlas-mcp-test-'));
@@ -18,13 +62,7 @@ test('preview, install, reuse, and conflicts preserve existing files', t => {
   symlinkSync(fileURLToPath(new URL('.', import.meta.url)), join(home, '.local/share/road-map-journal'));
   writeFileSync(join(bin, 'roadctl'), 'placeholder');
   const npm = join(home, 'npm');
-  writeFileSync(npm, `#!/bin/sh
-sdk=node_modules/@modelcontextprotocol/sdk/dist/esm
-mkdir -p "$sdk/server"
-touch "$sdk/server/index.js" "$sdk/server/stdio.js" "$sdk/types.js"
-printf '{"version":"1.32.2"}' > node_modules/@modelcontextprotocol/sdk/package.json
-printf x >> "$HOME/npm-runs"
-`);
+  writeFileSync(npm, npmFixture);
   chmodSync(npm, 0o700);
   writeFileSync(join(configDir, 'local.json'), JSON.stringify({ workspace: home, projects: { demo: { root: home }, other: { root: home, allowWorkDetails: true } } }), { mode: 0o600 });
   const run = (...args) => spawnSync(process.execPath, [cli, ...args], { encoding: 'utf8', env: { HOME: home, PATH: home + ':' + process.env.PATH } });

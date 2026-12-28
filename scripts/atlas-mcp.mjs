@@ -31,6 +31,46 @@ function checkSdk(dir) {
     throw Error('MCP SDK is missing or differs.');
 }
 
+const sdkPackage = (standalone=false) => json({ private: true, ...(standalone && { atlasStandalone: true }), dependencies: { '@modelcontextprotocol/sdk': version } });
+
+// Install either the board reader or just its transport. Never merge a tree
+// into an existing installation. A failed stage leaves other clients intact.
+function installSdk(dir, contents, modulesOnly=false) {
+  const stage = mkdtempSync(join(dirname(dir), '.atlas-rmj-mcp-'));
+  try {
+    chmodSync(stage, 0o700);
+    for (const [file, data] of Object.entries(contents)) writeFileSync(join(stage, file), data, { mode: 0o600, flag: 'wx' });
+    try { execFileSync('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: stage, stdio: 'ignore', timeout: 180000 }); }
+    catch { throw Error('MCP installation failed. Check npm and registry access.'); }
+    checkSdk(stage);
+    const from = modulesOnly ? join(stage, 'node_modules') : stage;
+    execFileSync('mv', ['-T', '--no-clobber', from, dir]);
+    if (stat(from)) throw Error('MCP installation appeared concurrently: ' + dir);
+  } finally { if (stat(stage)) rmSync(stage, { recursive: true, force: true }); }
+}
+
+// Standalone browser and reader may share the same SDK, never a project or a profile.
+export function browserSdk(install=false) {
+  const root=join(home,'.local/share/atlas/browser');
+  const modules=join(root,'node_modules');
+  if (!stat(modules)) {
+    if (stat(join(target,'node_modules/@modelcontextprotocol/sdk'))) {
+      try {
+        checkSdk(target);
+        return target;
+      } catch (error) {
+        if (!install) throw error;
+        // A different reader version must not block a standalone install.
+      }
+    }
+    if (!install) throw Error('MCP SDK is missing.');
+    mkdirSync(root,{recursive:true,mode:0o700});
+    installSdk(modules,{'package.json':sdkPackage()},true);
+  }
+  checkSdk(root);
+  return root;
+}
+
 function selected(name) {
   if (!name || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(name)) throw Error('Usage: ./atlas mcp --project NAME [--apply]');
   const path = join(home, '.config/road-map-journal/atlas/local.json');
@@ -49,7 +89,7 @@ function installation({ workspace, root, project: name }, standalone, upgrade) {
   const config = json({ workspace, projects: { [name]: { root, allowWorkDetails: true } } });
   const contents = Object.fromEntries(files.map(file => [file, readFileSync(new URL(file, source), 'utf8')]));
   contents['local.json'] = config;
-  contents['package.json'] = json({ private: true, ...(standalone && { atlasStandalone: true }), dependencies: { '@modelcontextprotocol/sdk': version } });
+  contents['package.json'] = sdkPackage(standalone);
   const existing = stat(target);
   if (existing) {
     if (!existing.isDirectory() || existing.uid !== process.getuid() || (existing.mode & 0o777) !== 0o700 ||
@@ -90,18 +130,7 @@ function main() {
   if (values.apply) {
     mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
     mkdirSync(dirname(launcher), { recursive: true, mode: 0o700 });
-    if (!existing) {
-      const stage = mkdtempSync(join(dirname(target), '.atlas-rmj-mcp-'));
-      try {
-        chmodSync(stage, 0o700);
-        for (const [file, data] of Object.entries(contents)) writeFileSync(join(stage, file), data, { mode: 0o600, flag: 'wx' });
-        try { execFileSync('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: stage, stdio: 'ignore' }); }
-        catch { throw Error('MCP installation failed. Check npm and registry access.'); }
-        checkSdk(stage);
-        execFileSync('mv', ['-T', '--no-clobber', stage, target]);
-        if (existsSync(stage)) throw Error('MCP installation appeared concurrently: ' + target);
-      } finally { if (existsSync(stage)) rmSync(stage, { recursive: true, force: true }); }
-    }
+    if (!existing) installSdk(target, contents);
     if (!stat(launcher)) writeFileSync(launcher, script, { mode: 0o700, flag: 'wx' });
   }
   return { mode: values.apply ? 'prepared' : 'preview', project: name, root: binding.root, standalone, directory: target, launcher,

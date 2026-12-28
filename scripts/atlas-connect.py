@@ -5,7 +5,9 @@ import json
 import os
 import re
 from pathlib import Path
+import shutil
 import stat
+import sys
 import subprocess
 import tempfile
 
@@ -18,7 +20,8 @@ CLIENTS = {
     'dsh': ('.dsh/cordis.patch.yml', 'DSH_HOME'),
     'claude': ('.claude.json', 'CLAUDE_CONFIG_DIR'),
 }
-OPENCLAW_TOOLS = {'atlas-reader': ['search', 'describe', 'call'], 'atlas-rmj': ['card', 'assignment']}
+OPENCLAW_TOOLS = {'atlas-reader': ['search', 'describe', 'call'], 'atlas-rmj': ['card', 'assignment'],
+                  'atlas-browser': ['atlas_browser']}
 
 
 def require(condition, message):
@@ -32,10 +35,36 @@ def server(reader, reader_name=None):
     report = json.loads(check.stdout) if check.returncode == 0 else {}
     profile = 'reader-' + reader_name if reader_name else 'reader'
     require(profile in report.get('readers', []) if reader else report.get('mcp'),
-            'Check ./atlas doctor and prepare the selected component first.')
+            'Проверьте ./atlas doctor и настройку чтения чата.' if reader else
+            'Проверьте ./atlas doctor. Для доски нужны ./atlas tools и ./atlas mcp --root ПУТЬ. '
+            'Для браузера используйте ./atlas connect ИМЯ browser.')
     if reader:
         return json.loads((ATLAS / ('hub-' + profile + '.json')).read_bytes())
     return {'command': str(HOME / '.local/bin/atlas-rmj-mcp')}
+
+
+def browser_server(host, apply):
+    node = shutil.which('node')
+    require(node, 'Для браузера нужен Node.js 24 или новее.')
+    script = Path(__file__).resolve().with_name('atlas-browser.mjs')
+    command = [str(Path(node).resolve()), str(script)]
+    check = subprocess.run([*command, 'doctor', '--mcp'], capture_output=True, timeout=30)
+    status = json.loads(check.stdout)
+    if check.returncode or not status.get('ready') or not status.get('mcpReady'):
+        hint = status.get('hint', 'Проверьте ./atlas browser doctor --mcp')
+        next_step = ('./atlas browser install --mcp' if status.get('reason') in ('install_required', 'sdk_required')
+                     else './atlas browser doctor --mcp')
+        require(not apply and host != 'mcp', hint)
+        if sys.stdout.isatty():
+            print('Браузер · подключение пока недоступно')
+            print(hint)
+            if next_step not in hint:
+                print(next_step)
+            return None
+        print(json.dumps(dict(mode='preview', ready=False, host=host, server='atlas-browser',
+                              reason=status.get('reason'), hint=hint, next=next_step), ensure_ascii=False))
+        return None
+    return {'command': command[0], 'args': [command[1], 'mcp']}
 
 
 def unique(pairs):
@@ -232,6 +261,7 @@ def write(path, previous, content, mode):
 def main():
     parser = argparse.ArgumentParser(prog='./atlas connect', allow_abbrev=False)
     parser.add_argument('host', choices=[*CLIENTS, 'mcp'])
+    parser.add_argument('scope', nargs='?', choices=['browser'])
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument('--reader', action='store_true')
     selection.add_argument('--list-extensions', action='store_true')
@@ -241,6 +271,9 @@ def main():
     for flag in ['undo', 'apply']:
         parser.add_argument('--' + flag, action='store_true')
     args = parser.parse_args()
+    if args.scope:
+        require(not (args.reader or args.reader_name is not None or args.extension is not None or args.list_extensions or args.tool),
+                'Use browser separately from the reader and extensions.')
     if args.host == 'mcp':
         require(not (args.undo or args.apply or args.list_extensions), 'Generic MCP prints a snippet only.')
     if args.reader_name is not None:
@@ -264,7 +297,7 @@ def main():
         suffix = ' --tool TOOL' if args.host == 'openclaw' else ''
         print(json.dumps({'extensions': sorted(names), 'next': './atlas connect ' + args.host + ' --extension NAME' + suffix}))
         return
-    name = 'atlas-reader' if args.reader else 'atlas-rmj'
+    name = 'atlas-browser' if args.scope else 'atlas-reader' if args.reader else 'atlas-rmj'
     if args.reader_name:
         name += '-' + args.reader_name
     require(not args.tool or (args.host == 'openclaw' and args.extension and not args.undo),
@@ -284,14 +317,21 @@ def main():
         for key in overrides:
             expected = path if key.endswith('_PATH') else path.parent
             require(not os.environ.get(key) or (args.host != 'claude' and Path(os.environ[key]) == expected),
-                    'Review custom client paths manually. Use ./atlas connect mcp for a snippet.')
+                    'Custom profile. Print the configuration with ./atlas connect mcp' + (' browser' if args.scope else ''))
     if not args.undo:
-        entry = extension_server(args.extension) if args.extension else server(args.reader, args.reader_name)
+        if args.scope:
+            entry = browser_server(args.host, args.apply)
+            if entry is None:
+                return
+        else:
+            entry = extension_server(args.extension) if args.extension else server(args.reader, args.reader_name)
     if args.host == 'mcp':
         print(json.dumps({'mcpServers': {name: entry}}, ensure_ascii=False, indent=2))
         return
     filename = args.host + '.bak-' + name
     backup = ATLAS / filename
+    if args.scope:
+        backup = HOME / '.local/share/atlas/browser' / filename
     if name == 'atlas-rmj':
         # No dummy Atlas profile for a standalone board server. A later role
         # must continue to recognise the same undo record.
@@ -336,6 +376,10 @@ def main():
             raise
     output = dict(mode='applied' if args.apply else 'preview', action=action, host=args.host,
                   config=str(path), backup=str(backup), server=name)
+    if args.scope and not args.undo:
+        output.update(ready=True, tool='atlas_browser', launcher=entry,
+                      next='Restart the client and try atlas_browser.' if args.apply else
+                           './atlas connect ' + args.host + ' browser --apply')
     if args.host == 'claude':
         output['scope'] = 'user'
     if args.extension and not args.undo:
@@ -350,6 +394,20 @@ def main():
     if action == 'unchanged' and args.host != 'claude':
         require(edit(args.host, result or '', name, entry, tools) == text,
                 'Registration differs. Undo it before reconnecting or changing tools.')
+    if args.scope and sys.stdout.isatty():
+        command = './atlas connect ' + args.host + ' browser'
+        print('Atlas · браузер для ' + args.host)
+        print('Файл подключения — ~/' + CLIENTS[args.host][0])
+        if not args.apply and action != 'unchanged':
+            print('Предпросмотр. Файлы не изменены.')
+            print(('Удалить подключение — ' + command + ' --undo' if args.undo else
+                   'Добавить atlas_browser для публичных сайтов — ' + command) + ' --apply')
+        elif args.undo:
+            print('Подключение удалено. Перезапустите клиент.')
+        else:
+            print('Подключение сохранено. В новой сессии проверьте инструмент atlas_browser.')
+            print('Отменить — ' + command + ' --undo --apply')
+        return
     print(json.dumps(output))
 
 

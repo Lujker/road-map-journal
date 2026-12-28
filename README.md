@@ -45,6 +45,8 @@ Add `~/.local/bin` to your `PATH` if needed. For board location, registry, hooks
 
 ### Start with one board on this branch
 
+Run `./atlas try` to see how three example requests are classified for a quick answer, a single action or continued work. Quote a Russian request after `try` to test your own wording. This preview runs locally without executing the request or calling a model. Use `./atlas clients` to find client commands and connection options without launching the clients.
+
 On Linux or WSL with Node 24+, run `./atlas` in the `p7.2-managed` checkout. Choose **0** for roadctl only. If you already use an agent, you can share a single project's cards without adding a role or scheduler.
 
 1. Preview `./atlas tools`, then run `./atlas tools --apply`.
@@ -56,6 +58,8 @@ On Linux or WSL with Node 24+, run `./atlas` in the `p7.2-managed` checkout. Cho
 
 On Linux x64 or WSL with Node 24+, try `./atlas browser search "Playwright locators"`. The public query goes to Parallel. Append `wiki` or `github` for a specific source. Keep private data out.
 For interactive pages, run `./atlas browser install` (about 130 MB), `./atlas browser doctor`, then `./atlas browser open https://demo.playwright.dev/todomvc/`. The [browser guide](examples/observe/README.md#browser-for-a-foreground-owner-or-an-mcp-client) covers agent setup, explicit permissions, checks and session cleanup.
+
+For agents, use `./atlas browser install --mcp`, then `./atlas connect codex browser`. Substitute any client shown by `./atlas clients`. Review the preview before adding `--apply`. Remove the entry with `./atlas connect codex browser --undo --apply`. Use `./atlas connect mcp browser` to print a JSON snippet. This browser connection needs no board, role or scheduler.
 
 ### Try Atlas (preview branch)
 

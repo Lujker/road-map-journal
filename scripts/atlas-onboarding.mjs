@@ -141,6 +141,7 @@ export async function guide(available, choices, prepare, preset, tools) {
       values['work-hours'] = preset.workHours;
       values['quiet-hours'] = preset.quietHours;
     } else {
+      if (process.stdin.isTTY) console.error('Можно начать без профиля. Режимы работы — ./atlas try · программы и браузер — ./atlas clients');
       const role = await ask('Начало [0 только доски RMJ / 1 помощник / 2 сотрудник / 3 координатор, Enter — 1]') || '1';
       if (role === '0') {
         const plan = tools(false);
