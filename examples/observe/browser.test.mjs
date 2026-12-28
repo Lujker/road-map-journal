@@ -65,7 +65,7 @@ function fixture(t,opts={}) {
   };
   const b=createBrowser({transport,...opts});
   t.after(()=>b.close());
-  return {run:b.run,calls};
+  return {run:b.run,scope:b.scope,calls};
 }
 function ref(result,label) {
   const line=result.content?.split('\n').find(l=>l.includes(label) && l.startsWith('['));
@@ -74,12 +74,57 @@ function ref(result,label) {
 }
 const live={skip:!browserInstalled() && 'Run ./atlas browser install for isolated Chromium checks'};
 
-test('real DOM search, scoped references, controls, asynchronous proof, tabs and images',live,async t=>{
+test('count exact matches and verify a checkbox without toggling it twice',live,async t=>{
+  const {run}=fixture(t,{transport:async()=>html(
+    '<meta charset="utf-8"><p>Север</p><p>Север 47</p><p hidden>Север</p>'+
+    '<label><input type=checkbox onclick="document.querySelector(\'i\').textContent=++window.n">Маяк</label>'+
+    '<i>0</i><script>window.n=0</script><button>Открыть</button>')});
+  const first=await run({action:'open',url:home,expect:'Север',exact:true,count:1});
+  assert.equal(first.verified,true);
+  assert.equal(first.matchCount,1);
+  const loose=await run({action:'read',expect:'Север',count:2});
+  assert.equal(loose.verified,true);
+  assert.equal(loose.matchCount,2);
+  const before=await run({action:'read',ref:ref(loose,'Маяк'),checked:false});
+  assert.equal(before.verified,true);
+  assert.equal(before.checked,false);
+  const clicked=await run({action:'click',ref:ref(before,'Маяк'),checked:true,expect:'1',exact:true,count:1});
+  assert.equal(clicked.verified,true);
+  assert.equal(clicked.checked,true);
+  assert.equal(clicked.conditionChanged,true);
+  const same=await run({action:'click',ref:ref(clicked,'Маяк'),checked:true,expect:'1',exact:true});
+  assert.equal(same.unchanged,true);
+  assert.equal(same.verified,true);
+  assert(!same.conditionChanged);
+  assert.equal((await run({action:'click',ref:ref(same,'Открыть'),checked:true})).reason,'not_checkable');
+  const duplicate=await run({action:'read',expect:'Север',count:1});
+  assert.equal(duplicate.verified,false);
+  assert.equal(duplicate.matchCount,2);
+  const refreshed=await run({action:'reload',expect:'Север',count:2});
+  assert.equal(refreshed.verified,true);
+  assert.equal((await run({action:'read',ref:ref(refreshed,'Маяк'),checked:false})).verified,true);
+});
+
+test('reject unsupported browser assertions before navigation',async t=>{
   const {run,calls}=fixture(t);
+  for (const input of [{action:'read',ref:'x'},{action:'click',ref:'x',checked:'false'},
+      {action:'read',checked:false},{action:'wait',text:'x',count:0},
+      {action:'read',count:1},{action:'open',url:home,exact:true},{action:'read',expect:'x',count:1001},
+      {action:'click',ref:'x',count:2},{action:'search',query:'city',checked:true}])
+    assert.equal((await run(input)).reason,'invalid_arguments');
+  assert.equal(calls.length,0);
+});
+
+
+test('real DOM search, scoped references, controls, asynchronous proof, tabs and images',live,async t=>{
+  const {run,scope,calls}=fixture(t);
   const search=await run({action:'search',query:'курсы'});
   assert.deepEqual(search.sources,[{title:'Наш курс',url:home}]);
   assert.equal((await run({action:'search',query:'blocked'})).reason,'search_unavailable');
   const first=await run({action:'open',url:search.sources[0].url});
+  const primary=scope();
+  assert.match(primary,/^[0-9a-f]{24}$/);
+  assert.ok(!JSON.stringify(first).includes(primary));
   const old=ref(first,'Город');
   const second=await run({action:'fill',ref:old,text:'Тула'});
   assert.match(second.content,/Тула/);
@@ -113,7 +158,12 @@ test('real DOM search, scoped references, controls, asynchronous proof, tabs and
   assert.equal(opened.tabs?.length,2,JSON.stringify(opened).slice(0,400));
   const other=await run({action:'switch',tab:opened.tabs[1].tab});
   assert.match(other.content,/Описание курса/);
+  const popup=scope();
+  assert.ok(popup && popup!==primary);
+  await run({action:'reload'});
+  assert.equal(scope(),popup);
   await run({action:'closeTab'});
+  assert.equal(scope(),primary);
   const next=await run({action:'click',ref:ref(await read(),'Подробнее'),expect:'Описание курса'});
   assert.equal(next.verified,true);
   const back=await run({action:'back'});
@@ -124,7 +174,10 @@ test('real DOM search, scoped references, controls, asynchronous proof, tabs and
   assert.equal(blocked.retry,false);
   assert.ok(!calls.some(([m,url])=>m==='POST' && url===post));
   assert.ok(!calls.some(([,url])=>url.includes('127.0.0.1')));
+  await run({action:'open',url:home});
+  assert.notEqual(scope(),primary);
   await run({action:'close'});
+  assert.equal(scope(),undefined);
   assert.equal((await read()).reason,'open_first');
 });
 

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openJobs } from './jobs.mjs';
 import { localSchema } from './local-run.mjs';
-import { beginProgress, checklist, discoverProgress, finishGoal, linkLocalPlan, recoveryStatus } from './assignment.mjs';
+import { beginProgress, amendGoal, startBrowserCheck, checklist, discoverProgress, finishGoal, linkLocalPlan, recoveryStatus } from './assignment.mjs';
 import { resumeGoals } from './autonomy.mjs';
 import { nonEmptyTestRun } from './host-terminal.mjs';
 import { grantPilot, pilotAction, testCommand, priorCommand } from './host-access.mjs';
@@ -32,6 +32,119 @@ function job(db,id,ref,state='review',task='Исправить импорт',fil
     .run(ref,ref,'owner','demo',state,task,JSON.stringify(files),edit,'Проверки прошли · '+tests.join(', '));
   db.prepare('INSERT INTO assignment_jobs VALUES(?,?,?,?)').run(id,ref,ref,'demo');
 }
+const webTask='Через hostBrowser открой страницу, добавь две записи и проверь их после перезагрузки.';
+function webRun(t,goal=webTask) {
+  const {db,key,owner,id}=setup(t,goal);
+  const a='a'.repeat(24), b='b'.repeat(24);
+  checklist(db,owner,key,{criteria:['Проверить изменение списка'],item:1,outcome:'done',evidence:'Проверено по словам модели'});
+  const status=()=>discoverProgress(db,owner,id)[0].browser;
+  const start=(action,tab=a)=>startBrowserCheck(db,owner,key,{action},tab);
+  const step=(action,tab=a,data={})=>start(action,tab)?.({url:'https://test.example/private',content:'private',ok:true,...data},tab);
+  const end=()=>finishGoal(db,owner,key);
+  return {db,key,owner,id,a,b,status,start,step,end};
+}
+test('browser assignment needs real interaction and proof in the same tab after reload',t=>{
+  const {db,key,owner,id,a,b,status,step,end}=webRun(t);
+  assert.equal(end().next,'inspect');
+  assert.equal(status().reason,'operation');
+  assert.equal(startBrowserCheck(db,'other',key,{action:'click'},a),undefined);
+  assert.equal(startBrowserCheck(db,owner,'other',{action:'click'},a),undefined);
+  step('open',a,{verified:true});
+  step('click',a,{link:true,verified:true});
+  assert.equal(status().reason,'operation');
+  step('press',a,{verified:true,alreadyVisible:true});
+  step('reload',b,{verified:true});
+  assert.equal(end().closed,false);
+  step('read',a,{verified:true});
+  assert.equal(status().reason,'reload');
+  step('reload');
+  assert.equal(status().reason,'condition');
+  step('read',a,{verified:true});
+  assert.deepEqual(status(),{state:'verified',acted:true,reloaded:true});
+  step('click',a,{link:true});
+  step('wait',a,{verified:true});
+  review(db,owner,key);
+  step('read',a,{verified:false,reason:'evidence_missing',ok:false});
+  assert.equal(end().next,'inspect');
+  step('read',a,{verified:true});
+  step('click',a,{reason:'stale_or_unsafe_ref',ok:false});
+  step('click',a,{verified:true,unchanged:true});
+  assert.equal(end().closed,true);
+  assert.doesNotMatch(db.prepare('SELECT web FROM assignment_runs WHERE assignment=?').get(id).web,/test.example|private/);
+});
+test('a later change invalidates prior reload, and changing tabs cannot cover pending effects',t=>{
+  const {a,b,status,step}=webRun(t);
+  step('press');
+  step('reload',a,{verified:true});
+  assert.equal(status().state,'verified');
+  step('click',a,{verified:true,conditionChanged:true});
+  assert.equal(status().reason,'reload');
+  step('reload',a,{verified:true});
+  step('fill',b);
+  step('reload',a,{verified:true});
+  assert.equal(status().state,'pending');
+  step('read',b,{verified:true});
+  assert.equal(status().reason,'reload');
+  step('reload',b,{verified:true});
+  assert.equal(status().state,'verified');
+});
+test('lost interaction is durable, bars replay and can be inspected only on the originating page',t=>{
+  const {a,b,start,status,step,end}=webRun(t);
+  start('press');
+  assert.equal(status().reason,'uncertain');
+  assert.throws(()=>start('press'));
+  step('read',b,{verified:true});
+  step('read',a);
+  assert.equal(status().reason,'uncertain');
+  assert.equal(end().closed,false);
+  step('read',a,{verified:true});
+  step('reload',a,{verified:true});
+  assert.equal(status().state,'verified');
+  step('press',a,{ok:false,reason:'write_blocked',writeBlocked:true});
+  step('reload',a,{verified:true});
+  assert.equal(status().reason,'write_blocked');
+});
+test('amendment or late browser response cannot certify a revised request',t=>{
+  const {db,key,owner,status,a,start,step}=webRun(t);
+  step('click',a,{verified:true,conditionChanged:true});
+  step('reload',a,{verified:true});
+  const late=start('read');
+  assert.ok(amendGoal(db,owner,key,'В браузере добавь еще третью запись'));
+  assert.equal(status().state,'pending');
+  assert.throws(()=>late({ok:true,url:'https://example.org/',verified:true},a));
+  step('press');
+  step('reload',a,{verified:true});
+  assert.equal(status().state,'verified');
+});
+test('browser proof does not attach to ordinary research, help or a negative instruction',t=>{
+  for (const goal of ['Найди в интернете два источника и дай ссылки','Как в браузере нажать кнопку?',
+    'Не открывай страницу в браузере, опиши код','Write instructions for using the browser',
+    'Исправь в коде функцию hostBrowser и проверь тесты','Объясни, как работает кнопка «Открой в браузере»']) {
+    const {status,step}=webRun(t,goal);
+    step('search');
+    assert.equal(status(),undefined,goal);
+  }
+  for(const goal of ['Open the page in the browser and verify its title','В браузере открой страницу и проверь заголовок','Открой https://example.org и проверь заголовок']) {
+    const {a,status,step}=webRun(t,goal);
+    assert.equal(status().reason,'condition');
+    step('open',a,{verified:true});
+    assert.equal(status().state,'verified');
+  }
+});
+test('restart reports one unconfirmed result, never replays or asks the model to certify a browser action',async t=>{
+  const {db,owner,start,status}=webRun(t);
+  start('press');
+  db.exec("UPDATE assignment_runs SET gateway='previous'");
+  let calls=0,sent=0;
+  for(let i=0;i<2;++i) await resumeGoals(db,owner,()=>{},async()=>{sent++;return 'telegram:7'},new AbortController().signal,
+    {ask:async()=>{calls++;throw Error()},budget:async()=>({ready:true})});
+  assert.equal(calls,0);
+  assert.equal(sent,1);
+  assert.equal(status().reason,'uncertain');
+  assert.notEqual(recoveryStatus(db,owner)[0].resultStatus,'verified');
+  assert.match(db.prepare('SELECT answer FROM assignment_runs').get().answer,/браузер/);
+});
+
 test('mandatory test refuses missing, failed, unknown and foreign receipts, accepts later success',t=>{
   const {db,owner,key,id}=setup(t);
   checklist(db,owner,key,{criteria:['Интеграционные тесты прошли']});

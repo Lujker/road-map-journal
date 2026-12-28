@@ -1,4 +1,4 @@
-import {approved,revokeOwner,digest,testSnapshot,startHostTest} from './assignment.mjs';
+import {approved,revokeOwner,digest,testSnapshot,startHostTest,startBrowserCheck} from './assignment.mjs';
 import { execFile, fork } from 'node:child_process';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -353,14 +353,19 @@ export function priorCommand(db,assignment,binding,call,fingerprint,repeatTest,i
 
 // A live turn holds only its own browser. A new lease cannot reuse a page
 // from a previous grant, even if the gateway kept the same tool instance.
-async function browse({turn,web},token,signal) {
+async function browse({turn,web},token,signal,db,owner,guard) {
   if (!turn || !web) throw Error();
   if (turn.browser && turn.browser.token!==token) {
     await turn.browser.close();
     delete turn.browser;
   }
   turn.browser??={...createTurnBrowser(),token};
-  return turn.browser.run(web,signal);
+  guard();
+  const record=startBrowserCheck(db,owner,turn.key,web,turn.browser.scope());
+  const result=await turn.browser.run(web,signal);
+  guard();
+  record?.(result,turn.browser.scope());
+  return result;
 }
 
 export async function pilotAction(db,owner,action,guard,signal,request) {
@@ -427,7 +432,7 @@ export async function pilotAction(db,owner,action,guard,signal,request) {
       request={...request,onStart:revision=>{finishTest=startHostTest(db,owner,id,request,revision);}};
     log(db,owner,action,'started');
     const runAction={hostExec,hostCheck:probe,hostService:gatewayState,hostSystem:systemInfo,hostTests:projectTests,hostTerminal:sessionRequest,hostPreview:sessionRequest}[action];
-    const result=action==='hostBrowser'?await browse(request,token,controller.signal)
+    const result=action==='hostBrowser'?await browse(request,token,controller.signal,db,owner,check)
       :fileActions.includes(action)?await exchange(action,request,policy.roots,controller.signal)
       :native?await serviceAction(action,request.target,controller.signal,policy.services)
       :await runAction(verify,controller.signal,id,request,owner,token,action);

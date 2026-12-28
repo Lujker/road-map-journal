@@ -125,11 +125,15 @@ function filingMode(text) {
   return other.every(part=>limit.test(part)||receiptDetail.test(part))?'action':'persistent';
 }
 
+const requestText=input=>normalizeRequest(input).replace(/^(?:ну,? (?:и )?|а )/u,'').replace(/«[^»]*»|“[^”]*”|"[^"]*"|`[^`]*`/gu,' _ ');
+const activeClauses=intent=>intent.replace(/(?<!не) (?=хочу,? чтобы? ты )/gu,'; ').replace(/(?:^|[\s,])(?:не (?:надо |нужно |стоит )?|do not |don't )[\p{L}-]+[^,;.!?]*/gu,' ')
+    .split(/(?:[?!.;]\s+|,\s*(?:а\s+)?(?:потом|затем)\s+|\s+(?:но|а)\s+)/u);
+
 // Scope negation and discussion to their own clauses. A question can precede
 // a real assignment, and a negative constraint can limit one without cancelling it.
 export function initialMode(input) {
   if (quickTopic(input)) return 'quick';
-  const intent=normalizeRequest(input).replace(/^(?:ну,? (?:и )?|а )/u,'').replace(/«[^»]*»|“[^”]*”|"[^"]*"|`[^`]*`/gu,' _ ');
+  const intent=requestText(input);
   if (/(?:завтра|позже|потом) попрошу|когда-нибудь|когда я решу,? (?:я )?попрошу|только (?:обсудим|обсуждение|в теории)|(?:если|когда) я (?:попрошу|скажу|разрешу|подтвержу)|only discuss/u.test(intent)) return 'chat';
   const brief=webCapability(intent)?'chat':asksForFacts(intent)?'quick':'chat';
   if (/(?:не сейчас|не (?:начинай|приступай)(?: сейчас| пока| ничего| к работе)?(?=$|[,;.!?])|не выполняй (?:эту работу|ничего)|ничего (?:пока )?не делай|не (?:надо|нужно) ничего делать|not now)(?!\p{L})/u.test(intent)) return brief;
@@ -137,8 +141,7 @@ export function initialMode(input) {
   if (record) return record;
   if (controlOnly(intent)) return 'action';
   if (/^пока не .+ не (?:останавливайся|прерывайся|завершай)(?!\p{L})/u.test(intent)) return 'persistent';
-  const clauses=intent.replace(/(?<!не) (?=хочу,? чтобы? ты )/gu,'; ').replace(/(?:^|[\s,])(?:не (?:надо |нужно |стоит )?|do not |don't )[\p{L}-]+[^,;.!?]*/gu,' ')
-    .split(/(?:[?!.;]\s+|,\s*(?:а\s+)?(?:потом|затем)\s+|\s+(?:но|а)\s+)/u);
+  const clauses=activeClauses(intent);
   let reading=false, controlled=false, webRead=false;
   for (const clause of clauses) {
     const line=clause.trim().replace(/^[,\s]+/u,'').replace(/^(?:(?:атлас|atlas|привет|пожалуйста|please|и|а|но|теперь|затем|потом|после этого|сначала|сам|сама|самостоятельно)[\s,!]+)+/u,'');
@@ -352,7 +355,7 @@ export function amendGoal(db,owner,key,note) {
       !/^(?:нет[, ]+)?(?:учти|добавь|исправь|ещ[её]|важно|ограничение|уточнение|точнее|поправка|вместо|только|без|лучше|используй|бери|друг(?:ой|ую|ие))(?:\s|[,:])/iu.test(note)) return;
   return atomic(db,()=>{
     prepareProgress(db);
-    const item=db.prepare(`SELECT a.id,a.goal FROM assignment_progress a JOIN assignment_runs r
+    const item=db.prepare(`SELECT a.id,a.goal,r.web FROM assignment_progress a JOIN assignment_runs r
       ON r.assignment=a.id AND r.binding=a.binding WHERE a.owner=? AND a.binding=? AND a.state='open' AND r.state='active'`).get(owner,key);
     if (!item || item.goal===note) return;
     const target=note.match(correction)?.[1];
@@ -362,6 +365,12 @@ export function amendGoal(db,owner,key,note) {
     if (item.goal.length+addition.length>12000) return false;
     db.prepare('UPDATE assignment_progress SET goal=goal||? WHERE id=?').run(addition,item.id);
     if (!replyLiteral(note)) db.prepare('UPDATE assignment_runs SET inspection=NULL,pending_tests=NULL WHERE assignment=?').run(item.id);
+    if (item.web && !replyLiteral(note) && (browserRequest(note) || browserRequest(item.goal))) {
+      const data=JSON.parse(item.web);
+      if (!data.blocked && !Object.keys(data.pending).length)
+        db.prepare('UPDATE assignment_runs SET web=? WHERE assignment=?').run(
+          browserRequest(note)?null:JSON.stringify({...data,verified:false}),item.id);
+    }
     // Previous final review cannot cover an amendment made after the review.
     db.prepare(`UPDATE assignment_checklist SET outcome='pending',evidence=NULL WHERE assignment=?
       AND item=(SELECT item FROM assignment_goal_reviews WHERE assignment=?)`).run(item.id,item.id);
@@ -707,7 +716,7 @@ function prepareProgress(db) {
   if (!db.prepare("SELECT 1 FROM pragma_table_info('assignment_test_receipts') WHERE name='passed_count'").get())
     db.exec('ALTER TABLE assignment_test_receipts ADD COLUMN passed_count INTEGER');
   const columns=new Set(db.prepare("SELECT name FROM pragma_table_info('assignment_runs')").all().map(row=>row.name));
-  for (const [name,type] of Object.entries({inspection:'TEXT',pending_tests:'TEXT',direct_ready:'INTEGER',previous_receipt:'TEXT',delay_reason:'TEXT'}))
+  for (const [name,type] of Object.entries({inspection:'TEXT',pending_tests:'TEXT',direct_ready:'INTEGER',previous_receipt:'TEXT',delay_reason:'TEXT',web:'TEXT'}))
     if (!columns.has(name)) db.exec('ALTER TABLE assignment_runs ADD COLUMN '+name+' '+type);
   if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='events'").get())
     db.exec(`CREATE TRIGGER IF NOT EXISTS assignment_suppress AFTER INSERT ON events
@@ -1066,11 +1075,92 @@ function testEvidence(db,id) {
   })};
 }
 
+// Require page evidence for direct browser work. Research, quotations and
+// discussion of the tool alone do not turn into mandatory page interactions.
+function browserRequest(goal) {
+  const text=activeClauses(requestText(goal)).filter(part=>!discussion.test(part) &&
+    !webCapability(part) && !/^(?:как|how|объясни|расскажи|explain)(?!\p{L})/u.test(part)).join(' ');
+  if (!/(?:\bhostbrowser\b|\batlas_browser\b|(?:^|\s)в браузере(?!\p{L})|\b(?:in|using|with) (?:a |the )?browser\b|^(?:на|at|on|открой|open) https:\/\/)/u.test(text)) return;
+  const operation=/(?:^|[\s,])(?:введи|кликни|нажми|заполни|отметь|выбери|примени|добавь|запиши|click|fill|select|type|add|check off|mark)(?!\p{L})/u.test(text);
+  const reload=/(?:перезагрузи|после (?:перезагрузки|обновления страницы)|обнови страницу|\b(?:reload|refresh)(?:ing|ed)?\b)/u.test(text);
+  if (operation || reload || /(?:^|[\s,])(?:открой|перейди|посети|open|visit|navigate)(?!\p{L})/u.test(text)) return {operation,reload};
+}
+
+const browserReasons={
+  operation:'нет подтверждённого действия в браузере',
+  reload:'нет проверки после перезагрузки нужной вкладки',
+  condition:'результат в браузере не проверен',
+  uncertain:'неизвестен исход действия в браузере',
+  write_blocked:'браузер заблокировал отправку данных'
+};
+function browserStatus(goal,raw) {
+  const required=browserRequest(goal);
+  if (!raw && !required) return {};
+  const data=JSON.parse(raw??'{}');
+  const pending=Object.values(data.pending??{});
+  const reason=data.blocked?'write_blocked':pending.includes('uncertain')?'uncertain':
+    required?.operation && !data.acted?'operation':required?.reload && !data.reloaded?'reload':
+    pending.length || !data.verified?'condition':null;
+  return {browser:reason?{state:'pending',reason,detail:browserReasons[reason]}:
+    {state:'verified',acted:!!data.acted,reloaded:!!data.reloaded}};
+}
+
+// Only the trusted host path supplies events. Persist intent before an effect,
+// not page data, locators, input, addresses or screenshots. A private page ID
+// survives reload on its tab but never a new open, worker or browser session.
+export function startBrowserCheck(db,owner,key,{action},scope) {
+  if (!key || ['search','close','closeTab'].includes(action)) return;
+  prepareProgress(db);
+  const row=db.prepare('SELECT a.id,a.goal,r.web FROM assignment_progress a JOIN assignment_runs r ON r.assignment=a.id AND r.binding=a.binding '+
+    "WHERE a.owner=? AND a.binding=? AND a.state='open' AND r.state='active'").get(owner,key);
+  if (!row) return;
+  const save=data=>{
+    const value=data?JSON.stringify(data):null;
+    const updated=db.prepare("UPDATE assignment_runs SET web=? WHERE assignment=? AND binding=? AND state='active' AND web IS ? "+
+      "AND EXISTS(SELECT 1 FROM assignment_progress WHERE id=? AND owner=? AND binding=? AND state='open' AND goal=?)")
+      .run(value,row.id,key,row.web,row.id,owner,key,row.goal);
+    if (!updated.changes) throw Error('Browser assignment changed');
+    row.web=value;
+  };
+  const data=JSON.parse(row.web??'{"pending":{}}');
+  const effect=scope && ['click','press','fill','select'].includes(action);
+  const original=row.web;
+  if (effect) {
+    if (data.blocked || Object.values(data.pending).includes('uncertain') || Object.keys(data.pending).length>=4 && !data.pending[scope])
+      throw Error('Inspect browser state before continuing');
+    save({...data,acted:true,last:scope,reloaded:false,pending:{...data.pending,[scope]:'uncertain'}});
+  }
+  return (result,tab)=>{
+    if (effect && ['invalid_arguments','busy','stale_or_unsafe_ref','sensitive_control','not_checkable','state_unavailable','open_first'].includes(result.reason))
+      return save(JSON.parse(original));
+    if (effect && result.writeBlocked) return save({...data,blocked:true});
+    if (!tab || !result.url || effect && tab!==scope || !result.ok && result.reason!=='evidence_missing') return;
+    if (effect && !result.link) {
+      if (!result.unchanged || data.last!==tab) data.reloaded=false;
+      data.last=tab;
+      data.acted=true;
+      data.pending[tab]='condition';
+    }
+    const uncertain=data.pending[tab]==='uncertain';
+    if (action==='reload' && !uncertain && (data.last===tab || !data.last && browserRequest(row.goal))) {
+      data.reloaded=true;
+      data.pending[tab]='condition';
+    }
+    if (result.verified===false && !uncertain && (data.last===tab || browserRequest(row.goal))) data.pending[tab]='condition';
+    if (result.ok && result.verified && (!uncertain || action==='read') &&
+        (!effect || !result.alreadyVisible || result.conditionChanged || result.unchanged)) {
+      delete data.pending[tab];
+      data.verified=true;
+    }
+    if (original || effect || Object.keys(data.pending).length || data.verified && browserRequest(row.goal)) save(data);
+  };
+}
+
 export function discoverProgress(db, owner, id=null) {
   prepareProgress(db);
-  return db.prepare("SELECT id,goal, binding IS NOT NULL AS attached FROM assignment_progress WHERE owner=? AND state='open' AND (? IS NULL OR id=?) ORDER BY created DESC").all(owner,id,id).map(item=>({
+  return db.prepare("SELECT id,goal, binding IS NOT NULL AS attached, (SELECT web FROM assignment_runs WHERE assignment=assignment_progress.id) AS web FROM assignment_progress WHERE owner=? AND state='open' AND (? IS NULL OR id=?) ORDER BY created DESC").all(owner,id,id).map(item=>({
     id:item.id,goal:item.goal,attached:!!item.attached,
-    items:checklistItems(db,item.id),...testEvidence(db,item.id),
+    items:checklistItems(db,item.id),...testEvidence(db,item.id),...browserStatus(item.goal,item.web),
     jobs:db.prepare(`SELECT assignment_jobs.ref,assignment_jobs.project,COALESCE(jobs.state,'unavailable') AS state FROM assignment_jobs LEFT JOIN jobs ON jobs.id=assignment_jobs.job AND jobs.owner=?
       WHERE assignment_jobs.assignment=? ORDER BY assignment_jobs.rowid`).all(owner,item.id).map(job=>({...job,
       next:job.state==='unavailable'?'inspect':(job.state==='verify'?'inspect':['starting','running','queued','applying','revising'].includes(job.state)?'wait':'recover')})),
@@ -1269,6 +1359,8 @@ export function linkedSteps(db,owner,id) {
 }
 
 export function completionAssurance(db,owner,id,progress,review,proof=new Map(),config) {
+  if (progress.browser?.state==='pending') return {next:'inspect',reason:progress.browser.reason,
+    instruction:progress.browser.detail+'. Проверь цель через hostBrowser. После действия используй read с expect или checked в той же вкладке. Для проверки сохранения выполни reload с expect. При неизвестном исходе только читай, не повторяй действие. Если проверить нельзя, укажи причину в blocked.'};
   const records=db.prepare("SELECT 1 FROM sqlite_master WHERE name='revisions'").get() ? jobFacts(db,owner,progress.jobs) : progress.jobs;
   const replacement=j=>j.resolvedBy || records.find(r=>r.retryOf===(j.retryOf??j.ref) && successfulTestJob(db,owner,id,r.ref))?.ref;
   const bad=records.find(j=>!['done','merged','completed','review'].includes(j.state) && !replacement(j));

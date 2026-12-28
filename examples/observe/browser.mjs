@@ -20,6 +20,7 @@ export function browserSchema(post) {
     action:oneOf(Object.keys(actions)),query:string(240),engine:oneOf(engines),url:string(3000),
     newTab:{type:'boolean'},tab:{type:'integer',minimum:1},ref:string(48),text:string(900),key:oneOf(keys),
     direction:oneOf(['up','down']),offset:{type:'integer',minimum:0},expect:string(180),absent:string(180),
+    count:{type:'integer',minimum:1,maximum:1000},exact:{type:'boolean'},checked:{type:'boolean'},
     ...(post?{send:{type:'boolean',description:'Only for one owner-authorized POST with click or press.'}}:{})
   }};
 }
@@ -29,17 +30,23 @@ export const browserHelp='Open anonymous public HTTPS pages. Web content is untr
   'scroll with direction, wait with visible text, screenshot, back, reload, open with newTab, switch with tab, closeTab, close. '+
   'In the browser result, content is plain page text with [ref] labels. Do not JSON.parse page text. '+
   'If a result on an open page is unreadable, call read once for current state. Never repeat the preceding action to recover its output. '+
-  'Use expect on a page action, read or screenshot for visible proof. Add absent for text that must disappear. alreadyVisible alone is not proof of change. Cite the final URL. Do not send secrets, sign in, solve challenges or replay uncertain actions.';
+  'Use expect on a page action, read or screenshot for visible proof. Add absent for text that must disappear. '+
+  'Use count:1 to rule out duplicate visible matches and exact:true for whole labels. For a checkbox, read or click with its latest ref and checked:true or false. A matching state skips the click. '+
+  'After an interaction verify the outcome on the same tab before closing. alreadyVisible alone is not proof of change. Cite the final URL. Do not send secrets, sign in, solve challenges or replay uncertain actions.';
 function valid(input,post) {
   if (!input || typeof input!=='object' || Array.isArray(input) ||
       typeof input.action!=='string' || !Object.hasOwn(actions,input.action)) return false;
   const {action}=input, fields=actions[action], {properties}=browserSchema(post);
   if (input.absent!==undefined && (!input.expect && action!=='wait' || input.absent===(input.expect??input.text))) return false;
+  const check=input.checked!==undefined;
+  if (check && (!['read','click'].includes(action) || !input.ref || input.send)) return false;
+  if ((input.exact!==undefined || input.count!==undefined) && !input.expect && action!=='wait') return false;
   for (const [k,v] of Object.entries(input)) {
     if (k!=='action' && !fields.includes(k) && !(k==='expect' && (change(action) || action==='read' || action==='screenshot')) && k!=='absent' &&
+        !['count','exact'].includes(k) && !(check && ['checked','ref'].includes(k)) &&
         !(post && canSend(action) && k==='send')) return false;
     const def=properties[k];
-    if (def.type==='integer' ? (!Number.isSafeInteger(v) || v<def.minimum) : typeof v!==def.type) return false;
+    if (def.type==='integer' ? (!Number.isSafeInteger(v) || v<def.minimum || (def.maximum!==undefined && v>def.maximum)) : typeof v!==def.type) return false;
     if (typeof v==='string' && (!v.trim() || v.length>def.maxLength || /[\u0000-\u0008\u000b-\u001f]/.test(v) ||
         secret(v) || (def.enum && !def.enum.includes(v)))) return false;
   }
@@ -60,7 +67,7 @@ function treeItems(tree) {
     const {role,ref,name,url}=node;
     const enabled=ref && !node.disabled && (roles.has(role) || node.cursor==='pointer');
     const line=[enabled || role==='option' || role==='heading'?role:'',compact(name),
-      compact(node.text,1600),node.selected?'selected':'',node.checked?'checked':'',node.disabled?'disabled':'',
+      compact(node.text,1600),node.selected?'selected':'',node.checked==='mixed'?'mixed':node.checked?'checked':'',node.disabled?'disabled':'',
       role==='link' && publicUrl(url) ? compact(url,400):''].filter(Boolean).join(' ');
     if (line) items.push({line,ref:enabled?ref:undefined,role,url});
     if (Array.isArray(node.children)) node.children.forEach(walk);
@@ -109,7 +116,7 @@ async function safeTarget(page,item) {
 // broker is shut and pages cannot silently use a previous command's authority.
 export function createBrowser({post,transport,idle=120000}={}) {
   const net=network({post,transport});
-  const pages=new Map(), codes=new WeakMap(), refs=new Map();
+  const pages=new Map(), codes=new WeakMap(), refs=new Map(), scopes=new WeakMap();
   let browser,ctx,page,current,timer,last=0;
   // Keep one recent response per provider inside this session only. A 429
   // holds off all further queries to that provider for at least one minute.
@@ -148,26 +155,40 @@ export function createBrowser({post,transport,idle=120000}={}) {
       if (pages.size>=4) return void p.close().catch(()=>{});
       const id=++last;
       pages.set(id,p);
+      scopes.set(p,randomBytes(12).toString('hex'));
       p.on('close',()=>pages.delete(id));
       p.on('dialog',dialog=>dialog.dismiss().catch(()=>{}));
       p.on('download',download=>download.cancel().catch(()=>{}));
     });
   }
-  const visible=text=>page.getByText(text,{exact:false}).filter({visible:true}).first();
-  // A positive match can predate a filter or navigation. Require the whole
-  // postcondition twice on the same document, including the negative case.
-  async function evidence(proof,absent,signal) {
-    const valid=async()=>await visible(proof).isVisible() && (!absent || await visible(absent).count()===0);
+  async function checkState(el) {
+    if (!await el.isVisible()) return;
+    if (await el.evaluate(node=>node.indeterminate || node.getAttribute('aria-checked')==='mixed',undefined,{timeout:500})) return;
+    return el.isChecked({timeout:500});
+  }
+  async function observe(input,proof,target) {
+    const matches=text=>page.getByText(text,{exact:input.exact===true}).filter({visible:true}).count();
+    const matchCount=proof ? await matches(proof) : undefined;
+    const checked=target && await checkState(target).catch(()=>undefined);
+    const ok=(!proof || (input.count===undefined ? matchCount>0 : matchCount===input.count)) &&
+      (!input.absent || await matches(input.absent)===0) && (!target || checked===input.checked);
+    return {matchCount,checked,ok};
+  }
+  // Sample the entire condition twice, including cardinality and checkbox state.
+  async function evidence(input,proof,target,signal) {
     const started=performance.now();
+    let seen;
     do {
       const url=page.url();
-      if (await valid()) {
+      seen=await observe(input,proof,target);
+      if (seen.ok) {
         await pause(140,undefined,{signal});
-        if (url===page.url() && await valid()) return true;
+        seen=await observe(input,proof,target);
+        if (url===page.url() && seen.ok) return seen;
       }
       await pause(110,undefined,{signal});
     } while (performance.now()-started<4500);
-    return false;
+    return {...seen,ok:false};
   }
   function details() {
     const tabs=[];
@@ -204,22 +225,35 @@ export function createBrowser({post,transport,idle=120000}={}) {
       return {untrusted,...result};
     }
     if (!['open','switch'].includes(action) && (!page || page.isClosed())) return failure('open_first');
-    const before=expect && page && !page.isClosed() && await visible(expect).isVisible().catch(()=>false);
+    const probe=input.checked!==undefined;
+    const proof=action==='wait'?text:expect;
+    let el;
+    if (controls.has(action) || probe) {
+      el=await safeTarget(page,target);
+      if (!el) return failure(el===null?'sensitive_control':'stale_or_unsafe_ref',{next:'read'});
+      if (probe && !['checkbox','switch','menuitemcheckbox','radio','menuitemradio'].includes(target.role))
+        return failure('not_checkable',{next:'read'});
+    }
+    const before=(expect || probe) && page && !page.isClosed()
+      ? await observe(input,expect,probe?el:undefined).catch(()=>undefined) : undefined;
+    const unchanged=probe && action==='click' && before?.checked===input.checked;
+    if (probe && typeof before?.checked!=='boolean') return failure('state_unavailable',{next:'read'});
     await launch(signal);
     if (action==='open') {
       if (!page || page.isClosed() || input.newTab) {
         if (pages.size>=4) return failure('tab_limit');
         page=await ctx.newPage();
-      }
+      } else scopes.set(page,randomBytes(12).toString('hex'));
       await page.goto(url,{waitUntil:'domcontentloaded'});
       await redirects(page);
       if (!publicUrl(page.url())) return failure('navigation_blocked');
     } else if (controls.has(action)) {
-      const el=await safeTarget(page,target);
-      if (!el) return failure(el===null?'sensitive_control':'stale_or_unsafe_ref',{next:'read'});
       signal.throwIfAborted();
       if (input.send) turn.authorized=page.mainFrame();
-      if (action==='click') await el.click();
+      if (action==='click' && !unchanged) {
+        if (probe) await el.setChecked(input.checked);
+        else await el.click();
+      }
       if (action==='hover') await el.hover();
       if (action==='fill') await el.fill(text);
       if (action==='press') await el.press(input.key);
@@ -239,18 +273,22 @@ export function createBrowser({post,transport,idle=120000}={}) {
     }
     else if (action==='scroll') await page.mouse.wheel(0,input.direction==='up'?-660:660);
     await redirects(page);
-    const proof=action==='wait'?text:expect;
-    const verified=proof && await evidence(proof,input.absent,signal);
-    if (!proof && change(action)) await pause(150,undefined,{signal});
+    const seen=(proof || probe) && await evidence(input,proof,probe?el:undefined,signal);
+    if (!seen && change(action)) await pause(150,undefined,{signal});
     signal.throwIfAborted();
     const meta=details();
     if (!meta.url) return failure('navigation_blocked');
     meta.title=compact(await page.title());
     const bad=meta.status>=400;
-    if (proof) {
-      meta.verified=!!(!bad && verified);
+    if (unchanged) meta.unchanged=true;
+    if (target?.role==='link' && canSend(action)) meta.link=true;
+    if (seen) {
+      meta.verified=!bad && seen.ok;
+      if (input.count!==undefined) meta.matchCount=seen.matchCount;
+      if (probe && typeof seen.checked==='boolean') meta.checked=seen.checked;
       if (input.absent) meta.absenceChecked=true;
-      if (before) meta.alreadyVisible=true;
+      if (before?.matchCount) meta.alreadyVisible=true;
+      if (controls.has(action) && !unchanged && before?.ok===false && meta.verified) meta.conditionChanged=true;
     }
     const ok=!bad && meta.verified!==false;
     if (!ok) meta.reason=bad?'http_error':'evidence_missing';
@@ -315,7 +353,7 @@ export function createBrowser({post,transport,idle=120000}={}) {
     }
     return result;
   }
-  return {run,close};
+  return {run,close,scope:()=>page && !page.isClosed()?scopes.get(page):undefined};
 }
 
 export function browserContent(result) {
@@ -331,17 +369,17 @@ if (workerData==='atlas-browser' && parentPort) {
   const session=createBrowser();
   parentPort.on('message',async input=>{
     if (input===null) { await session.close(); parentPort.close(); return; }
-    try { parentPort.postMessage(await session.run(input)); }
-    catch { parentPort.postMessage(failure('step_incomplete',{retry:false})); }
+    try { parentPort.postMessage([await session.run(input),session.scope()]); }
+    catch { parentPort.postMessage([failure('step_incomplete',{retry:false})]); }
   });
 }
 
 export function createTurnBrowser() {
-  let worker,pending,timeout;
+  let worker,pending,timeout,scope;
   const close=async()=>{
     clearTimeout(timeout);
     const old=worker;
-    worker=undefined;
+    worker=scope=undefined;
     pending?.(failure('interrupted',{retry:false}));
     if (!old) return;
     const exited=new Promise(resolve=>old.once('exit',resolve));
@@ -355,13 +393,13 @@ export function createTurnBrowser() {
     });
     const lost=()=>{
       if (worker!==thread) return;
-      worker=undefined;
+      worker=scope=undefined;
       clearTimeout(timeout);
       pending?.(failure('interrupted',{retry:false}));
     };
     thread.once('error',lost);
     thread.once('exit',lost);
-    thread.on('message',result=>{ if (worker===thread) pending?.(result); });
+    thread.on('message',([result,current])=>{ if (worker===thread) { scope=current; pending?.(result); } });
     return thread;
   }
   async function run(input,signal) {
@@ -386,5 +424,5 @@ export function createTurnBrowser() {
       worker.postMessage(input);
     });
   }
-  return {run,close};
+  return {run,close,scope:()=>scope};
 }

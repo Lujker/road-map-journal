@@ -387,7 +387,7 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subs
       jobs.forEach(j=>j.sourceId='job:'+j.ref);
       const review=db.prepare('SELECT item FROM assignment_goal_reviews WHERE assignment=?').get(id)?.item;
       const waits=db.prepare('SELECT ref FROM assignment_waits WHERE assignment=? ORDER BY ref').all(id).map(w=>w.ref);
-      return {goal:a.goal,items:a.items,review,jobs,steps,testReceipts:a.testReceipts??[],commands:a.commands,uncertain:a.uncertain,endReturnedWait:waits.includes(''),waitRefs:waits.filter(Boolean)};
+      return {goal:a.goal,items:a.items,review,jobs,steps,...(a.browser?{browser:a.browser}:{}),testReceipts:a.testReceipts??[],commands:a.commands,uncertain:a.uncertain,endReturnedWait:waits.includes(''),waitRefs:waits.filter(Boolean)};
     };
     const snapshot=()=>{
       try { return readFacts(); }
@@ -405,6 +405,7 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subs
       : unknown ? 'неизвестен исход команды '+unknown.id+'. Повторный запуск исключён'
       : facts?.uncertain && db.prepare("SELECT 1 FROM assignment_test_receipts WHERE assignment=? AND kind='hostTests' AND passed IS NULL").get(id)
         ? 'неизвестен исход теста. Повторный запуск исключён'
+      : facts?.browser?.state==='pending' ? facts.browser.detail+'. Сеанс браузера завершён. Действие не повторялось'
       : !facts ? 'повреждена запись плана' : input.length>40000 ? 'объём записей превышает 40 000 символов'
       : sensitive.test(input) ? 'в записях возможны секретные данные' : null;
     const pendingItems=facts?.items.filter(i=>i.outcome==='pending' && i.item!==facts.review);
