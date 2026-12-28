@@ -848,6 +848,39 @@ test('the current chat keeps its next action after a question, pause or lost del
   assert.equal(progress(reopen()),saved);
 });
 
+test('browser status survives restart without exposing page values or treating an old check as current',async t=>{
+  const {sessionProgress,progressCard}=await import('./notify.mjs');
+  const {startBrowserCheck,checklist,finishGoal}=await import('./assignment.mjs');
+  const {d,reopen}=fixture(t),key=JSON.stringify(['me','chat','run']),scope='b'.repeat(24);
+  const id=beginProgress(d,'me',key,'В браузере добавь private и проверь после перезагрузки',undefined,true,{criteria:['private']},Date.now()-85000);
+  const web=(db,action)=>startBrowserCheck(db,'me',key,{action},scope)({url:'https://test.example/private',ok:true,verified:true},scope);
+  web(d,'click');
+  const sent=[];
+  const tick=db=>progressCard(db,'me',async(text,ref)=>{sent.push({text,ref});return '71'});
+  await tick(d);
+  assert.match(sent[0].text,/Осталось сверить страницу/);
+  web(d,'reload');
+  const db=reopen();
+  const status=()=>sessionProgress(db,'me','chat');
+  assert.match(status(),/проверено после перезагрузки/);
+  assert.doesNotMatch(status(),/example|private|bbbb/);
+  assert.ok(!sessionProgress(db,'other','chat'));
+  web(db,'click');
+  assert.doesNotMatch(status(),/проверено после/);
+  web(db,'reload');
+  checklist(db,'me',key,{item:1,outcome:'done',evidence:'Проверено содержимое страницы'});
+  const check=finishGoal(db,'me',key);
+  checklist(db,'me',key,{item:check.item.item,outcome:'done',evidence:'Выполнены все пункты'});
+  assert.equal(finishGoal(db,'me',key,undefined,false,'Проверено содержимое страницы.').closed,true);
+  await tick(db);
+  await tick(db);
+  assert.equal(sent.length,2);
+  assert.equal(sent[1].ref,'71');
+  assert.match(sent[1].text,/Итог готов[\s\S]*Временная вкладка · проверено после перезагрузки/);
+  assert.ok(sent[1].text.includes('/atlas result '+id));
+  assert.doesNotMatch(sent[1].text,/example|private|bbbb/);
+});
+
 test('reading activity belongs to a single binding; a running isolated check is not a lost receipt',async t=>{
   const {sessionProgress,progressCard}=await import('./notify.mjs');
   const {d}=fixture(t),k=JSON.stringify(['me','chat','r']),start=Date.now()-22000;

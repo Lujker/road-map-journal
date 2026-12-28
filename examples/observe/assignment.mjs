@@ -473,6 +473,17 @@ export function registerConsent(api,openJobs,identify,isFull,blocked,onEnd,onSto
           turn.finalDigest=digest(event.lastAssistantMessage);
         if (turn.initial==='persistent' && !turn.registered && !turn.askedToBegin && turn.goal) {
           turn.askedToBegin=true;
+          // A direct browser task needs an observable result even if the
+          // model skipped begin entirely. Use the existing handoff so an
+          // unsupported success claim cannot escape after the last retry.
+          if (direct && !ctx.isGroup && ctx.senderIsOwner!==false && browserRequest(turn.goal) &&
+              (!event.runId || event.runId===ctx.runId) && (!event.sessionKey || event.sessionKey===ctx.sessionKey)) {
+            ensureProgress(db,owner,turn.key,turn.goal);
+            turn.registered=true;
+            turn.mode='persistent';
+            return {action:'revise',reason:'Нет проверки в браузере.',retry:{idempotencyKey:'atlas-start',maxAttempts:1,
+              instruction:'Use begin with criteria, then hostBrowser and verify the outcome before end. Never replay a completed or uncertain action. If verification is impossible, record the blocker.'}};
+          }
           return {action:'revise',reason:'Уточни, осталось ли поручение без исполнения.',retry:{idempotencyKey:'atlas-start',maxAttempts:1,
             instruction:'Check what was already done. Never replay a completed or uncertain action. Only if actionable work remains, begin, record all requirements and finish the remaining work. For a completed request, stop, question, refusal, missing permission or discussion just answer. Never infer consent from routing.'}};
         }
@@ -1103,6 +1114,22 @@ function browserStatus(goal,raw) {
     pending.length || !data.verified?'condition':null;
   return {browser:reason?{state:'pending',reason,detail:browserReasons[reason]}:
     {state:'verified',acted:!!data.acted,reloaded:!!data.reloaded}};
+}
+
+// The same summary feeds the quiet card and /atlas now. An older install
+// can have a run table without this optional field until the first migration.
+export function browserHint(db,owner,id,final) {
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('assignment_runs') WHERE name='web'").get()) return;
+  const row=db.prepare('SELECT a.goal,r.web FROM assignment_progress a JOIN assignment_runs r ON r.assignment=a.id '+
+    'WHERE a.owner=? AND a.id=? AND r.web IS NOT NULL').get(owner,id);
+  if (!row) return;
+  const {browser}=browserStatus(row.goal,row.web);
+  if (browser.state==='verified') {
+    if (browser.reloaded) return '🌐 Временная вкладка · проверено после перезагрузки';
+    if (final) return '🌐 Проверено во временной вкладке';
+  }
+  if (browser.reason==='write_blocked') return '🌐 Сайт запросил отправку данных · действие остановлено';
+  if (!final && browser.reason==='reload') return '🌐 Осталось сверить страницу после перезагрузки';
 }
 
 // Only the trusted host path supplies events. Persist intent before an effect,

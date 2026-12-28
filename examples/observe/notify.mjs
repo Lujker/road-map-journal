@@ -1,5 +1,5 @@
 import { copyHints } from './rmj.mjs';
-import { resultStatus, runLabels, savedAnswer, waitHint } from './assignment.mjs';
+import { resultStatus, runLabels, savedAnswer, waitHint, browserHint } from './assignment.mjs';
 import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -138,6 +138,8 @@ function progressText(db,owner,a,now,live=false,activity) {
   if (read?.files) lines.push('📄 Открыто файлов · '+read.files+(live && read.pages>read.files?' · фрагментов · '+read.pages:''));
   if (read?.webPages) lines.push('🌐 Страниц · '+read.webPages+
     (read.webChecks?' · проверено условий · '+read.webChecks:''));
+  const web=browserHint(db,owner,a.id,final);
+  if (web) lines.push(web);
   // Launches and successful test cases are different quantities. Only show a
   // total when every successful run reported a count, including after upgrades.
   if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='assignment_test_receipts'").get()) {

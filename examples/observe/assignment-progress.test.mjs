@@ -78,6 +78,37 @@ test('local plans survive restart, remain owner scoped and gate finish', () => {
   } finally { if (db) db.close(); rmSync(dir,{recursive:true,force:true}); }
 });
 
+test('a direct persistent browser goal cannot leak an ungrounded final after a missing begin',t=>{
+  const dir=mkdtempSync('/tmp/atlas-browser-goal-'), path=join(dir,'db');
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const open=()=>new DatabaseSync(path), hooks={}, owner='telegram:7';
+  const ctx={sessionKey:'s',runId:'run',trigger:'user',senderId:'7',channel:'telegram'};
+  const key=JSON.stringify([owner,ctx.sessionKey,ctx.runId]);
+  let turn;
+  const goal='В браузере открой страницу, добавь две записи и проверь после перезагрузки.';
+  registerConsent({on:(name,fn)=>{hooks[name]=fn},runtime:{config:{current:()=>({})}}},open,
+    (_,channel,id)=>channel==='telegram'&&id==='7'?owner:null,()=>true,()=>false,undefined,undefined,()=>turn);
+  const event={lastAssistantMessage:'Всё готово'};
+  for (const extra of [{isGroup:true},{senderIsOwner:false},{abortSignal:{aborted:true}},{senderId:'8'}]) {
+    turn={key,goal,initial:'persistent'};
+    hooks.before_agent_finalize(event,{...ctx,...extra});
+    assert.ok(!turn.registered);
+  }
+  turn={key,goal,initial:'persistent'};
+  const response=hooks.before_agent_finalize(event,ctx);
+  assert.match(response.retry.instruction,/hostBrowser/);
+  assert.equal(turn.registered,true);
+  assert.equal(hooks.before_agent_finalize(event,ctx).action,'revise');
+  for(const kind of ['block','final'])
+    assert.equal(hooks.reply_payload_sending({kind,payload:{text:event.lastAssistantMessage}},ctx)?.cancel,true);
+  const db=open();
+  try {
+    assert.equal(db.prepare('SELECT count(*) n FROM assignment_progress').get().n,1);
+    assert.ok(beginProgress(db,owner,key,goal,undefined,true,{criteria:['Проверить страницу']}));
+    assert.equal(db.prepare('SELECT count(*) n FROM assignment_progress').get().n,1);
+  } finally {db.close();}
+});
+
 test('finalize revises only an authorized run with exactly bound progress', () => {
   const dir=mkdtempSync('/tmp/atlas-finalize-'), path=join(dir,'db');
   try {
