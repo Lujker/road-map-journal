@@ -36,6 +36,71 @@ function fixture(t) {
   return { home, dir, workspace, bin, run, setup, plan, root, guide, atlas, launch, env };
 }
 
+test('standalone tools need no agent or board and can gain a role without reinstalling', t => {
+  const f = fixture(t);
+  if (!f) return;
+  rmSync(f.workspace, { recursive: true });
+  assert.equal(f.plan('tools').roadctl, 'install');
+  assert.equal(JSON.parse(f.guide('0\nнет\n').stdout).mode, 'preview');
+  assert.equal(existsSync(join(f.bin, 'roadctl')), false);
+  assert.notEqual(f.setup('tools', '--host', 'cli', '--apply').status, 0);
+  const result = f.guide('0\nда\n');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(result.stdout).source, 'off');
+  assert(!existsSync(f.dir));
+  assert(!existsSync(join(f.home, '.config/systemd/user')));
+  const launcher = join(f.bin, 'roadctl');
+  const before = statSync(launcher);
+  assert.equal(f.plan('--doctor').profile, false);
+  assert.equal(f.plan('tools', '--apply').roadctl, 'reuse');
+  assert.equal(f.plan('assistant', '--apply').roadctl, 'reuse');
+  assert.equal(statSync(launcher).ino, before.ino);
+});
+
+test('one project can serve a client before any role exists and keeps its binding afterwards', t => {
+  const f = fixture(t);
+  if (!f) return;
+  const fail = (...args) => assert.notEqual(f.atlas(...args).status, 0);
+  const ok = (...args) => {
+    const result = f.atlas(...args);
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  fail('mcp', '--root', f.root, '--apply');
+  ok('tools', '--apply');
+  fail('mcp', '--root', f.root, '--project', 'demo');
+  fail('mcp', '--root', f.bin);
+  const plan = ok('mcp', '--root', '.');
+  assert.equal(plan.standalone, true);
+  assert.equal(plan.project, 'demo');
+  assert(!existsSync(plan.directory));
+  writeFileSync(join(f.bin, 'npm'), `#!/bin/sh
+sdk=node_modules/@modelcontextprotocol/sdk
+mkdir -p "$sdk/dist/esm/server"
+touch "$sdk/dist/esm/server/index.js" "$sdk/dist/esm/server/stdio.js" "$sdk/dist/esm/types.js"
+echo '{"version":"1.32.2"}' > "$sdk/package.json"
+`, { mode: 0o700 });
+  const apply = () => ok('mcp', '--root', '.', '--apply');
+  assert.equal(apply().installation, 'install');
+  assert.equal(apply().installation, 'reuse');
+  assert.equal(ok('doctor').mcp, true);
+  assert.equal(ok('doctor').profile, false);
+  assert.equal(ok('connect', 'mcp').mcpServers['atlas-rmj'].command, plan.launcher);
+  assert.deepEqual(ok('remove').paths, [plan.launcher, plan.directory]);
+  const receipt = ok('connect', 'codex', '--apply').backup;
+  assert.equal(dirname(receipt), plan.directory);
+  assert(!existsSync(f.dir));
+  assert.equal(ok('doctor').ok, true);
+  fail('remove');
+  assert.equal(ok('assistant', '--root', '.', '--apply').source, 'off');
+  assert.equal(ok('doctor').profile, true);
+  assert.equal(ok('connect', 'codex')['action'], 'unchanged');
+  assert.equal(ok('connect', 'codex', '--undo', '--apply').backup, receipt);
+  assert.equal(existsSync(receipt), false);
+  assert.equal(apply().installation, 'reuse');
+  assert.equal(ok('remove').paths.length, 3);
+});
+
 test('assistant previews without writes, bootstraps roadctl only and preserves custom settings', t => {
   const f = fixture(t);
   if (!f) return;
@@ -366,13 +431,13 @@ test('manual coordinator needs no service and cannot start scheduled work', t =>
 test('one selected host prepares one trigger and never runs discovery candidates', t => {
   const f = fixture(t);
   if (!f) return;
-  const hosts = ['openclaw', 'hermes', 'codex', 'dsh'];
+  const hosts = ['openclaw', 'hermes', 'codex', 'dsh', 'claude'];
   const marker = join(f.home, 'invoked');
   assert.match(f.setup('employee', '--host', 'hermes').stderr, /not found/);
   for (const host of hosts)
     writeFileSync(join(f.bin, host), '#!/bin/sh\ntouch "$HOME/invoked"\n', { mode: 0o700 });
   const inventory = f.plan('--discover');
-  assert.deepEqual(inventory.wakeSources, { openclaw: 'native', hermes: 'hermes', codex: 'timer', dsh: 'timer', cli: 'timer' });
+  assert.deepEqual(inventory.wakeSources, { openclaw: 'native', hermes: 'hermes', codex: 'timer', dsh: 'timer', claude: 'timer', cli: 'timer' });
   for (const host of hosts) {
     assert.ok(inventory.available.includes(host));
     const plan = f.plan('employee', '--host', host);

@@ -55,11 +55,18 @@ without creating duties, enabling schedules or connecting a host.
 
 ### Set up your own installation
 
-Run `./atlas` for the Russian walkthrough.
-Choose a role, a project if needed and one goal. Review the preview and
+Run `./atlas` for the Russian walkthrough. Choose **0** for boards only, or
+choose a role, a project if needed and one goal. Review the preview and
 confirm to write the files. The interactive guide suggests a first task.
 Redirecting its output returns the plan as JSON. Keep this local because it
 contains paths and project names.
+
+For boards only you can also run `./atlas tools` to preview, then
+`./atlas tools --apply`. It prepares the shared roadctl command without
+a role, project, scheduler, model or client settings. Check the installation
+with `./atlas doctor` and the current project with `roadctl where`.
+A later role reuses the same verified files. If you already have a client,
+[connect a single existing board](#follow-a-task-from-another-client).
 
 For an agent, `./atlas --discover` returns JSON with
 local clients, roles and project candidates. It matches the names and
@@ -244,7 +251,7 @@ does not change the executor. Manual and suggestion-only profiles stay off.
 |---|---|---|
 | `openclaw` | `native` | OpenClaw service plugin |
 | `hermes` | `hermes` | Script for Hermes cron without a model |
-| `codex`, `dsh` or generic `cli` | `timer` | One systemd user timer and service |
+| `codex`, `dsh`, `claude` or generic `cli` | `timer` | One systemd user timer and service |
 
 **OpenClaw.** Add the generated `index.mjs` path to `plugins.load.paths`,
 allow and enable `atlas-wake` in the existing configuration, then restart
@@ -361,18 +368,23 @@ names, paths, local preferences and other user-controlled data.
 
 ## Follow a task from another client
 
-From the RMJ checkout, select **one trusted project** already configured
-in Atlas. Replace `demo` with its board name. A connected client can read
-goals, handoffs, recent log text, claims and owner instructions for that project.
+Choose **one trusted project**. A connected client can read goals, handoffs,
+recent log text, claims and owner instructions for that project. Start in
+the RMJ checkout on Linux or WSL with Node 24+ and npm.
 
-```sh
-./atlas mcp --project demo
-./atlas mcp --project demo --apply
-./atlas doctor
-```
+| Starting point | Preview | Apply |
+| --- | --- | --- |
+| Existing RMJ board, no assistant role | `./atlas tools` | `./atlas tools --apply` |
+| Share that board from its project folder | `./atlas mcp --root ~/projects/demo` | `./atlas mcp --root ~/projects/demo --apply` |
+| Already have a role with a mapped project | `./atlas mcp --project demo` | `./atlas mcp --project demo --apply` |
 
-The first command previews. The second uses npm to install SDK 1.32.2
-with lifecycle scripts disabled in `~/.local/share/atlas-rmj-mcp`.
+Choose one server setup. Use the same option when you run it again.
+The standalone form uses the board selected by `roadctl where`. It creates
+no role or timer. Check `./atlas doctor` for `mcp: true` and `profile: false`.
+You can add a role later without replacing the standalone server.
+
+Applying the server setup uses npm to install SDK 1.32.2 with lifecycle
+scripts disabled in `~/.local/share/atlas-rmj-mcp`.
 It prepares `~/.local/bin/atlas-rmj-mcp` for all clients. Repeating the
 command reuses matching files without downloading anything. A different
 project or edited installation requires manual review.
@@ -383,7 +395,10 @@ to other operations are rejected.
 
 ### Register one client
 
-Choose `openclaw`, `hermes`, `codex` or `dsh` in the default user profile.
+Choose `openclaw`, `hermes`, `codex`, `claude` (Claude Code) or `dsh` in the
+default user profile. `./atlas connect mcp` prints a stdio JSON entry for
+other clients without touching their settings. Merge only the named server
+into the intended profile. Treat launcher paths as local configuration.
 The optional editor uses Python 3, PyYAML for YAML and Python 3.11+ or
 tomli for existing TOML. It accepts plain OpenClaw JSON. Use the native
 commands below for other formats or custom paths.
@@ -406,13 +421,23 @@ filters RMJ to `card` and `assignment`, and the scoped Hub reader to
 these names. Deny rules and per-agent restrictions still apply. In a fresh
 session check the available tools and try a read. A skill alone cannot
 grant MCP access.
-The preview names the server, config and backup. Applying saves a private
-copy of the previous file beside the Atlas profile. Protect these backups
-as credentials. Restart the client session to load the settings. Verify
-with the check column below. No scheduler is started.
+The preview names the server, config and undo record. For Claude Code,
+`./atlas connect claude --apply` registers the server in the default
+`~/.claude.json` at **user scope**, across projects. Close the client before
+editing. A private receipt holds the entry fingerprint. Undo preserves
+unrelated state and refuses a changed server entry. For a different scope,
+use the native command with your chosen scope or the JSON entry.
 
-To restore the previous file, add `--apply` to the undo preview. Undo
-registrations in reverse order. An intervening edit stops restoration.
+For a simple insertion into TOML or YAML, the record keeps offsets and
+checksums. For more complex changes, including OpenClaw JSON rewrites,
+it can contain the previous file. Keep all records private. The standalone
+server keeps its records beside its installation. Profile registrations
+use the Atlas config directory. Older full backups are supported.
+
+Restart the client session, check the connection, then request one known
+card by exact ID. To restore settings, append `--apply` to the undo preview.
+Undo stacked registrations in reverse order. Changed files stop restoration
+unless the Claude Code change is outside the managed entry.
 Review it manually. Never copy client backups into portable presets.
 
 Manual registration is also available.
@@ -422,6 +447,7 @@ Manual registration is also available.
 | OpenClaw | `openclaw mcp add atlas-rmj --command "$HOME/.local/bin/atlas-rmj-mcp"` | `openclaw mcp probe atlas-rmj --json` |
 | Hermes | `hermes mcp add atlas-rmj --command "$HOME/.local/bin/atlas-rmj-mcp"` | `hermes mcp test atlas-rmj` |
 | Codex | `codex mcp add atlas-rmj -- "$HOME/.local/bin/atlas-rmj-mcp"` | `codex mcp get atlas-rmj` checks settings |
+| Claude Code | `claude mcp add --scope user --transport stdio atlas-rmj -- "$HOME/.local/bin/atlas-rmj-mcp"` | `claude mcp get atlas-rmj` |
 | DSH | Add the patch below once to `~/.dsh/cordis.patch.yml` | `dsh --profile headless --dump-config` checks settings |
 
 ```yaml

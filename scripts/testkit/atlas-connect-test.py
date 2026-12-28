@@ -97,6 +97,41 @@ class Connect(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.call('codex', '--list-extensions', '--apply')
 
+    def test_claude_keeps_live_state_and_no_second_copy_of_user_settings(self):
+        path = cli.HOME / '.claude.json'
+        path.write_text('{"apiKey":"private-value","mcpServers":{"other":{"command":"keep"}}}')
+        path.chmod(0o600)
+        preview = self.call('claude')
+        backup = Path(preview['backup'])
+        self.assertFalse(backup.exists())
+        self.call('claude', '--apply')
+        self.assertNotIn('private-value', backup.read_text())
+        data = json.loads(path.read_text())
+        self.assertEqual(data['mcpServers']['atlas-rmj'], self.entry)
+        data['theme'] = 'light'
+        path.write_text(json.dumps(data))
+        self.assertEqual(self.call('claude', '--apply')['action'], 'unchanged')
+        self.call('claude', '--reader', '--apply')
+        self.call('claude', '--undo', '--apply')
+        updated = json.loads(path.read_text())
+        self.assertEqual(updated['theme'], 'light')
+        self.assertEqual(set(updated['mcpServers']), {'other', 'atlas-reader'})
+        updated['mcpServers']['atlas-reader']['command'] = 'edited'
+        changed = json.dumps(updated)
+        path.write_text(changed)
+        with self.assertRaises(SystemExit):
+            self.call('claude', '--reader', '--undo', '--apply')
+        self.assertEqual(path.read_text(), changed)
+
+    def test_generic_mcp_is_configuration_only(self):
+        self.assertEqual(self.call('mcp')['mcpServers'], {'atlas-rmj': self.entry})
+        self.assertEqual(self.call('mcp', '--reader', '--reader-name', 'ops')['mcpServers'],
+                         {'atlas-reader-ops': self.entry})
+        for flag in ('--apply', '--undo', '--list-extensions'):
+            with self.assertRaises(SystemExit):
+                self.call('mcp', flag)
+        self.assertEqual(list(cli.ATLAS.iterdir()), [])
+
     def test_clients(self):
         for host, settings in [
             ('codex', '# keep\n[features]\nname = "private-value"\n'),
@@ -115,6 +150,9 @@ class Connect(unittest.TestCase):
                 self.assertEqual(path.read_text(), settings)
                 self.assertEqual(self.call(host, '--reader', '--apply')['action'], 'add')
                 self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
+                if host != 'openclaw':
+                    self.assertIn('insertion', json.loads(backup.read_text()))
+                    self.assertNotIn('private-value', backup.read_text())
                 changed = path.read_text()
                 self.assertIn('private-value', changed)
                 self.assertIn('atlas-reader', changed)
@@ -129,7 +167,7 @@ class Connect(unittest.TestCase):
                 self.assertFalse(backup.exists())
 
     def test_stacked_registrations_undo_in_reverse_with_no_initial_configuration(self):
-        for host in cli.CLIENTS:
+        for host in set(cli.CLIENTS) - {'claude'}:  # Entry-scoped undo tested separately.
             with self.subTest(host=host):
                 path = cli.HOME / cli.CLIENTS[host][0]
                 self.call(host, '--apply')
@@ -178,6 +216,28 @@ class Connect(unittest.TestCase):
             self.call('openclaw', *flags, '--undo', '--apply')
             self.assertEqual(path.read_text(), initial)
         self.assertNotIn('tools', json.loads(cli.edit('openclaw', '{}', 'atlas-reader', self.entry)))
+
+    def test_changed_launcher_is_never_reported_unchanged(self):
+        for host in cli.CLIENTS:
+            with self.subTest(host=host):
+                self.entry['command'] = '/original'
+                self.call(host, '--apply')
+                self.entry['command'] = '/replacement'
+                with self.assertRaisesRegex(SystemExit, 'differs'):
+                    self.call(host, '--apply')
+                self.call(host, '--undo', '--apply')
+
+    def test_undo_record_restores_exact_unicode_and_refuses_damage(self):
+        before = '# ключи\r\n' + '# protected\n' * 20000
+        after = before + 'new = true\n'
+        record = cli.undo_record(before, after, 0o600)
+        self.assertLess(len(json.dumps(record)), 256)
+        self.assertEqual(cli.original_text(after, record), before)
+        record['insertion'][0] = 0
+        with self.assertRaisesRegex(SystemExit, 'undo record'):
+            cli.original_text(after, record)
+        old = dict(before=before, after=hashlib.sha256(after.encode()).hexdigest())
+        self.assertEqual(cli.original_text(after, old), before)
 
     def test_existing_openclaw_server_without_grants_is_not_reported_ready(self):
         path = cli.HOME / cli.CLIENTS['openclaw'][0]

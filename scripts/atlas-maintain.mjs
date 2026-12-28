@@ -25,13 +25,16 @@ export function maintain(options, { remove, from, apply }) {
   if (!health.ok) throw Error([...health.problems, ...health.missing, 'Check ./atlas doctor before maintenance.'].join(' '));
   const result = { mode: apply ? 'applied' : 'preview', action: remove ? 'remove' : 'update' };
   if (remove) {
-    if (readdirSync(directory).some(file => file.includes('.bak-atlas-')))
+    const files = health.profile ? readdirSync(directory) : [];
+    const mcp = join(home, '.local/share/atlas-rmj-mcp');
+    const mcpFiles = health.mcp ? readdirSync(mcp) : [];
+    if ([...files, ...mcpFiles].some(file => file.includes('.bak-atlas-')))
       throw Error('Undo client registrations first with ./atlas connect HOST --undo.');
     const known = ['profile.md', 'local.json', ...health.readers.map(name => 'hub-' + name + '.json'), ...Object.keys(options.triggerFiles(health.source, health.tasksProject && !health.tasksLocal).files)];
-    if (readdirSync(directory).some(file => !known.includes(file))) throw Error('Review extra files in the Atlas directory.');
-    const paths = [directory];
-    if (health.mcp) paths.push(join(home, '.local/bin/atlas-rmj-mcp'), join(home, '.local/share/atlas-rmj-mcp'));
-    if (health.mcp && readdirSync(paths[2]).some(file => !managedMcpFiles.includes(file))) throw Error('Review extra MCP files.');
+    if (files.some(file => !known.includes(file))) throw Error('Review extra files in the Atlas directory.');
+    const paths = health.profile ? [directory] : [];
+    if (health.mcp) paths.push(join(home, '.local/bin/atlas-rmj-mcp'), mcp);
+    if (mcpFiles.some(file => !managedMcpFiles.includes(file))) throw Error('Review extra MCP files.');
     if (paths.some(path => realpathSync(path) !== path)) throw Error('Review redirected installation paths.');
     const archives = [];
     if (apply) {
@@ -73,7 +76,7 @@ export function maintain(options, { remove, from, apply }) {
     throw Error('Installed roadctl changed. Check ./atlas doctor.');
   if (plan.length) syncRoadctl(home, source);
   if (changes.length) {
-    const backup = mkdtempSync(directory + '.before-update-');
+    const backup = mkdtempSync((health.profile ? directory : join(home, '.local/share/atlas-rmj-mcp')) + '.before-update-');
     report.backup = backup;
     writeFileSync(join(backup, 'files.json'), JSON.stringify(report.files), { mode: 0o600, flag: 'wx' });
     for (const [i, { path, before, data }] of changes.entries()) {

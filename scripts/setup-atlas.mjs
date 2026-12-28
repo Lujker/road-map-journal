@@ -1,18 +1,15 @@
 #!/usr/bin/env node
 // Prepare one private installation. Only the owner activates the chosen trigger.
-import { accessSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
-import { basename, dirname, isAbsolute, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { discover, guide, preparedReader, readerConfig, readerName, wakeSources } from './atlas-onboarding.mjs';
-import { boardRequires, compareVersions, findBoard, parseHours } from './roadctl.mjs';
-import { fingerprint, readInstalledJson } from './roadctl/fingerprint.mjs';
+import { discover, guide, preparedReader, projectBinding, readerConfig, readerName, roadctlPlan, wakeSources } from './atlas-onboarding.mjs';
+import { boardRequires, compareVersions, parseHours } from './roadctl.mjs';
 import { maintain } from './atlas-maintain.mjs';
 import { inspectAtlas } from './atlas-health.mjs';
 import { needsBoardVersion } from './roadctl/supervise.mjs';
-import { launcherTarget } from './roadctl/doctor-checks.mjs';
 import { readConductor } from './roadctl/launch.mjs';
-import { syncLauncher, syncRoadctl } from './update-installed.mjs';
 import { executable } from '../examples/observe/host.mjs';
 import { checkService, valid, validateBehavior } from '../examples/observe/rmj.mjs';
 
@@ -21,17 +18,20 @@ const roles = {
   employee: 'Follow the agreed recurring duties. Report exceptions and ask before expanding scope.',
   coordinator: 'Use RMJ to check project status, advance authorized work and surface owner decisions.',
 };
+const clients = Object.keys(wakeSources).filter(name => name !== 'cli');
 const usage = `./atlas
+./atlas tools [--apply]  (roadctl only, no profile or schedule)
 ./atlas doctor
 ./atlas tasks
 ./atlas repair [--apply]
 ./atlas update [--from PREVIOUS_CHECKOUT] [--apply]
 ./atlas remove [--apply]
-./atlas mcp --project NAME [--apply]
+./atlas mcp (--root DIR | --project NAME) [--apply]
 ./atlas control PLUGIN_DIR PROJECT PROFILE [--stage]
-./atlas connect openclaw|hermes|codex|dsh --list-extensions
-./atlas connect openclaw|hermes|codex|dsh [--reader [--reader-name NAME]] [--undo] [--apply]
-./atlas connect openclaw|hermes|codex|dsh --extension NAME [--tool TOOL ...] [--undo] [--apply]
+./atlas connect mcp [--reader [--reader-name NAME] | --extension NAME]  (print JSON only)
+./atlas connect ${clients.join('|')} --list-extensions
+./atlas connect ${clients.join('|')} [--reader [--reader-name NAME]] [--undo] [--apply]
+./atlas connect ${clients.join('|')} --extension NAME [--tool TOOL ...] [--undo] [--apply]
 ./atlas reply --board DIR --assignment ID --status
 ./atlas draft [--reader-name NAME] bind CONNECTOR | check | verify ID | status | pause | resume
 ./atlas reply [--reader-name NAME] --board DIR --assignment ID --max CONNECTOR (--link MESSAGE_ID [--days 1..30] | --message MESSAGE_ID)
@@ -46,7 +46,7 @@ const usage = `./atlas
 ./atlas --discover
 ./atlas --export-preset
 ./atlas ROLE --export-preset [BEHAVIOR]
-./atlas [ROLE] [--preset FILE] [BEHAVIOR] [--root DIR ...] [--host openclaw|hermes|codex|dsh|cli] [--machine NAME] [--tasks-project NAME] [--goal TEXT] [--hub-reader [--reader-name NAME] [--hub-port PORT]] [--apply]
+./atlas [ROLE] [--preset FILE] [BEHAVIOR] [--root DIR ...] [--host ${clients.join('|')}|cli] [--machine NAME] [--tasks-project NAME] [--goal TEXT] [--hub-reader [--reader-name NAME] [--hub-port PORT]] [--apply]
 ROLE = assistant | employee | coordinator
 BEHAVIOR = [--level manual|suggest|authorized] [--work-hours HOURS] [--quiet-hours HOURS]`;
 const home = homedir();
@@ -57,15 +57,8 @@ const example = file => readFileSync(new URL('../examples/' + file, import.meta.
 function projectConfig(roots, source, role, machine, selectedBoard, warnings) {
   const config = { projects: Object.create(null) };
   for (const path of roots) {
-    const root = realpathSync(path);
-    if (!statSync(root).isDirectory()) throw Error('Expected a project directory');
-    const board = findBoard(root);
-    if (!board) throw Error('No RMJ board for ' + root + '. Check roadctl where or omit --root for assistant.');
-    if (selectedBoard && board !== selectedBoard) throw Error('Project selection conflicts with roadctl where. Check the board mapping.');
-    const project = basename(dirname(board));
-    const workspace = dirname(dirname(dirname(board)));
-    if (!valid(project) || join(workspace, 'projects', project, 'board') !== realpathSync(board) ||
-        (config.workspace && workspace !== config.workspace) || Object.hasOwn(config.projects, project))
+    const { root, board, project, workspace } = projectBinding(path, selectedBoard);
+    if ((config.workspace && workspace !== config.workspace) || Object.hasOwn(config.projects, project))
       throw Error('Choose distinct projects in one central RMJ workspace');
     config.workspace = workspace;
     config.projects[project] = { root };
@@ -119,6 +112,10 @@ async function main() {
   } });
   if (values.help) return console.log(usage);
   if (process.platform !== 'linux' || Number(process.versions.node.split('.')[0]) < 24) throw Error('Requires Linux or WSL and Node 24+');
+  if (positionals[0] === 'tools') {
+    if (positionals.length !== 1 || Object.keys(values).some(key => key !== 'apply')) throw Error(usage);
+    return tools(Boolean(values.apply));
+  }
   if (values['export-preset']) {
     if (!positionals.length && Object.keys(values).length === 1)
       return validateBehavior(JSON.parse(readFileSync(join(directory, 'local.json'), 'utf8')).behavior, parseHours);
@@ -127,7 +124,7 @@ async function main() {
     return behaviorFor(positionals[0], values);
   }
   const dirs = [join(home, '.local/bin'), ...(process.env.PATH ?? '').split(':').filter(isAbsolute)];
-  const available = [...Object.keys(wakeSources).filter(name => name !== 'cli'), 'systemctl'].filter(name => executable(name, dirs));
+  const available = [...clients, 'systemctl'].filter(name => executable(name, dirs));
   const installed = ['local.json', 'profile.md'].every(name => lstatSync(join(directory, name), { throwIfNoEntry: false })?.isFile());
   const options = { home, directory, available, projectConfig, triggerFiles };
   const inspect = (apply = false) => inspectAtlas({ ...options, apply });
@@ -175,7 +172,7 @@ async function main() {
         ? 'Add a named reader with --hub-reader --reader-name NAME --apply.' : !reader && choices.readerFiles
         ? 'Add the Hub client separately with --hub-reader --apply.' : 'Keep using your existing profile.' };
     }
-    return guide(available, choices, (role, options) => prepare(role, options, available), preset);
+    return guide(available, choices, (role, options) => prepare(role, options, available), preset, tools);
   }
   if (installed && !positionals.length && values['hub-reader'] &&
       Object.keys(values).every(key => ['hub-reader', 'hub-port', 'reader-name', 'apply'].includes(key))) {
@@ -228,6 +225,12 @@ exec '${node}' "$HOME/.config/road-map-journal/atlas/rmj.mjs" --hermes
   return { files, next };
 }
 
+function tools(apply) {
+  const { installTools, ...components } = roadctlPlan();
+  if (apply) installTools();
+  return { mode: apply ? 'prepared' : 'preview', ...components, source: 'off', next: 'roadctl where' };
+}
+
 function prepare(role, values, available) {
   if (!Object.hasOwn(roles, role) || (role !== 'employee' && values.machine !== undefined) ||
       ((values['hub-port'] !== undefined || values['reader-name'] !== undefined) && !values['hub-reader']) ||
@@ -265,28 +268,14 @@ function prepare(role, values, available) {
   if (source !== 'off' && existingTimers.length)
     next = 'Existing unit files found (activity unknown). Reconcile or stop old triggers before activating Atlas. ' + next;
 
-  const helper = join(home, '.local/share/road-map-journal/roadctl.mjs');
-  const launcher = syncLauncher(home, helper, { apply: false });
-  if (launcher.action !== 'install' && launcherTarget(launcher.file, home) !== helper) throw Error('Existing roadctl launcher differs. Review scripts/update-installed.mjs --roadctl.');
-  const install = !existsSync(helper);
-  if (install && ['roadctl.mjs', 'roadctl', 'installed.json'].some(file => lstatSync(join(dirname(helper), file), { throwIfNoEntry: false })))
-    throw Error('Partial roadctl installation. Review scripts/update-installed.mjs --roadctl.');
-  if (!install) {
-    if (config.tasksProject && !['task-list', 'task-schedules'].every(name => existsSync(join(dirname(helper), 'roadctl', name + '.mjs'))))
-      throw Error('Update roadctl before enabling /tasks.');
-    accessSync(helper, constants.R_OK);
-    const lib = dirname(helper);
-    if (readInstalledJson(lib)?.sha !== fingerprint(lib).sha) throw Error('Check roadctl files with ./atlas doctor or scripts/update-installed.mjs --roadctl.');
-  }
-  if (launcher.action !== 'install') accessSync(launcher.file, constants.X_OK);
+  const { installTools, ...components } = roadctlPlan(config.tasksProject);
   const existing = lstatSync(directory, { throwIfNoEntry: false });
   if (existing && (!existing.isDirectory() || Object.entries(files).some(([file, data]) => {
     const path = join(directory, file);
     return !lstatSync(path, { throwIfNoEntry: false })?.isFile() || readFileSync(path, 'utf8') !== data;
   }))) throw Error('Existing Atlas setup differs. Review ' + directory + ' before changing it. No files replaced.');
   if (values.apply) {
-    if (install) syncRoadctl(home, join(import.meta.dirname, 'roadctl.mjs'));
-    if (launcher.action === 'install') syncLauncher(home, helper);
+    installTools();
     if (!existing) {
       mkdirSync(dirname(directory), { recursive: true, mode: 0o700 });
       const stage = mkdtempSync(directory + '.tmp-');
@@ -300,7 +289,7 @@ function prepare(role, values, available) {
     : config.tasksProject && !config.tasksLocal ? 'Какие поручения сейчас открыты и что выполняется по расписанию?'
     : roots.length ? 'Read the selected RMJ board and suggest one next step.' : 'Describe a goal and ask for a short plan.';
   return { mode: values.apply ? 'prepared' : 'preview', role, host, source, available, existingTimers, directory,
-    roadctl: install ? 'install' : 'reuse', launcher: launcher.action === 'install' ? 'install' : 'reuse', hint: launcher.hint,
+    ...components,
     config, files: Object.keys(files), warnings, firstTask, next };
 }
 

@@ -5,6 +5,7 @@ import { homedir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { projectBinding, roadctlPlan } from './atlas-onboarding.mjs';
 
 const home = homedir();
 const target = join(home, '.local/share/atlas-rmj-mcp');
@@ -30,7 +31,7 @@ function checkSdk(dir) {
     throw Error('MCP SDK is missing or differs.');
 }
 
-function installation(name, upgrade) {
+function selected(name) {
   if (!name || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(name)) throw Error('Usage: ./atlas mcp --project NAME [--apply]');
   const path = join(home, '.config/road-map-journal/atlas/local.json');
   const settings = stat(path);
@@ -41,10 +42,14 @@ function installation(name, upgrade) {
   catch { throw Error('Check Atlas local.json or run ./atlas first.'); }
   const project = Object.hasOwn(input.projects ?? {}, name) && input.projects[name];
   if (!project || !isAbsolute(input.workspace ?? '') || !isAbsolute(project.root ?? '')) throw Error('Selected project or workspace is invalid in Atlas local.json');
-  const config = json({ workspace: input.workspace, projects: { [name]: { root: project.root, allowWorkDetails: true } } });
+  return { workspace: input.workspace, root: project.root, project: name };
+}
+
+function installation({ workspace, root, project: name }, standalone, upgrade) {
+  const config = json({ workspace, projects: { [name]: { root, allowWorkDetails: true } } });
   const contents = Object.fromEntries(files.map(file => [file, readFileSync(new URL(file, source), 'utf8')]));
   contents['local.json'] = config;
-  contents['package.json'] = json({ private: true, dependencies: { '@modelcontextprotocol/sdk': version } });
+  contents['package.json'] = json({ private: true, ...(standalone && { atlasStandalone: true }), dependencies: { '@modelcontextprotocol/sdk': version } });
   const existing = stat(target);
   if (existing) {
     if (!existing.isDirectory() || existing.uid !== process.getuid() || (existing.mode & 0o777) !== 0o700 ||
@@ -60,15 +65,25 @@ function installation(name, upgrade) {
 export function inspectMcp(upgrade) {
   if (!stat(target) && !stat(launcher)) return false;
   const config = JSON.parse(readFileSync(join(target, 'local.json'), 'utf8'));
-  installation(Object.keys(config.projects)[0], upgrade);
+  const [name] = Object.keys(config.projects);
+  const standalone = JSON.parse(readFileSync(join(target, 'package.json'), 'utf8')).atlasStandalone === true;
+  installation(standalone ? projectBinding(config.projects[name].root) : selected(name), standalone, upgrade);
   if (!stat(launcher)) throw Error('Missing MCP launcher.');
   return true;
 }
 
 function main() {
-  const { values } = parseArgs({ options: { project: { type: 'string' }, apply: { type: 'boolean' } } });
-  const name = values.project;
-  const { contents, existing } = installation(name);
+  const { values } = parseArgs({ options: { project: { type: 'string' }, root: { type: 'string' }, apply: { type: 'boolean' } } });
+  if (!!values.root === !!values.project) throw Error('Usage: ./atlas mcp (--root DIR | --project NAME) [--apply]');
+  const standalone = !!values.root;
+  const binding = standalone ? projectBinding(values.root) : selected(values.project);
+  const name = binding.project;
+  if (standalone) {
+    const { roadctl, launcher } = roadctlPlan();
+    if (roadctl !== 'reuse' || launcher !== 'reuse')
+      throw Error('Check ./atlas tools and install roadctl with ./atlas tools --apply first.');
+  }
+  const { contents, existing } = installation(binding, standalone);
   for (const path of [join(home, '.local/share/road-map-journal/roadctl.mjs'), join(home, '.local/share/road-map-journal/roadctl/owner-questions-data.mjs'), join(home, '.local/bin/roadctl')]) {
     if (!existsSync(path)) throw Error('Required installed roadctl is missing: ' + path);
   }
@@ -89,7 +104,7 @@ function main() {
     }
     if (!stat(launcher)) writeFileSync(launcher, script, { mode: 0o700, flag: 'wx' });
   }
-  return { mode: values.apply ? 'prepared' : 'preview', project: name, directory: target, launcher,
+  return { mode: values.apply ? 'prepared' : 'preview', project: name, root: binding.root, standalone, directory: target, launcher,
     installation: existing ? 'reuse' : 'install', tools: ['card', 'assignment'], next: 'Preview ./atlas connect HOST for the desired client.' };
 }
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

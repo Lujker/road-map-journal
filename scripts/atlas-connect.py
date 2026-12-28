@@ -16,6 +16,7 @@ CLIENTS = {
     'codex': ('.codex/config.toml', 'CODEX_HOME'),
     'hermes': ('.hermes/config.yaml', 'HERMES_HOME'),
     'dsh': ('.dsh/cordis.patch.yml', 'DSH_HOME'),
+    'claude': ('.claude.json', 'CLAUDE_CONFIG_DIR'),
 }
 OPENCLAW_TOOLS = {'atlas-reader': ['search', 'describe', 'call'], 'atlas-rmj': ['card', 'assignment']}
 
@@ -143,6 +144,65 @@ def edit(host, text, name, entry, tools=None):
     return result
 
 
+def claude_change(text, name, entry, saved, undo):
+    # Claude rewrites unrelated state on launch. Track only our entry, never back up
+    # credentials or restore an older copy of the user's mutable session file.
+    doc = json.loads(text if text is not None else '{}', object_pairs_hook=unique)
+    require(isinstance(doc, dict), 'Check Claude Code settings.')
+    had_servers = 'mcpServers' in doc
+    servers = doc.setdefault('mcpServers', {})
+    require(isinstance(servers, dict), 'Check Claude Code mcpServers.')
+
+    def fingerprint(value):
+        return hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+    if saved is not None:
+        require(name in servers and fingerprint(servers[name]) == saved['entry'],
+                'Claude Code registration changed. Review it manually.')
+        if not undo:
+            require(servers[name] == entry, 'Registration differs. Undo it before reconnecting.')
+            return text, saved
+        del servers[name]
+        if not servers and not saved['had_servers']:
+            del doc['mcpServers']
+        if not doc and saved['created']:
+            return None, saved
+    else:
+        require(not undo, 'No managed registration to undo.')
+        require(name not in servers, 'Server name already configured.')
+        saved = dict(created=text is None, had_servers=had_servers, entry=fingerprint(entry))
+        servers[name] = entry
+    return json.dumps(doc, ensure_ascii=False, indent=2, allow_nan=False) + '\n', saved
+
+
+def digest(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def undo_record(before, after, mode):
+    # TOML and YAML usually only need a single insertion. Do not copy the
+    # client's other servers or credentials when we can reconstruct exact bytes.
+    record = dict(mode=mode, after=digest(after))
+    if before is not None and len(after) > len(before):
+        start = len(os.path.commonprefix([before, after]))
+        end = start + len(after) - len(before)
+        if after[end:] == before[start:]:
+            return dict(record, insertion=[start, end], original=digest(before))
+    return dict(record, before=before)
+
+
+def original_text(text, record):
+    require(text is not None and digest(text) == record['after'],
+            'Client changed since registration. Review the backup or undo later changes first.')
+    if 'insertion' not in record:
+        return record['before']  # Also reads full backups from earlier versions.
+    start, end = record['insertion']
+    original = text[:start] + text[end:]
+    require(0 <= start < end <= len(text) and digest(original) == record['original'],
+            'Invalid client undo record. Review the configuration manually.')
+    return original
+
+
 def read(path):
     require(path.resolve() == path, 'Refusing redirected configuration paths.')
     if not path.exists():
@@ -171,7 +231,7 @@ def write(path, previous, content, mode):
 
 def main():
     parser = argparse.ArgumentParser(prog='./atlas connect', allow_abbrev=False)
-    parser.add_argument('host', choices=CLIENTS)
+    parser.add_argument('host', choices=[*CLIENTS, 'mcp'])
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument('--reader', action='store_true')
     selection.add_argument('--list-extensions', action='store_true')
@@ -181,6 +241,8 @@ def main():
     for flag in ['undo', 'apply']:
         parser.add_argument('--' + flag, action='store_true')
     args = parser.parse_args()
+    if args.host == 'mcp':
+        require(not (args.undo or args.apply or args.list_extensions), 'Generic MCP prints a snippet only.')
     if args.reader_name is not None:
         require(args.reader and re.fullmatch(r'[a-z][a-z0-9-]{0,23}', args.reader_name),
                 'Use --reader-name NAME with --reader and a valid profile name.')
@@ -202,11 +264,6 @@ def main():
         suffix = ' --tool TOOL' if args.host == 'openclaw' else ''
         print(json.dumps({'extensions': sorted(names), 'next': './atlas connect ' + args.host + ' --extension NAME' + suffix}))
         return
-    file, *overrides = CLIENTS[args.host]
-    path = HOME / file
-    for key in overrides:
-        expected = path if key.endswith('_PATH') else path.parent
-        require(not os.environ.get(key) or Path(os.environ[key]) == expected, 'Review custom client paths manually.')
     name = 'atlas-reader' if args.reader else 'atlas-rmj'
     if args.reader_name:
         name += '-' + args.reader_name
@@ -221,48 +278,66 @@ def main():
                     all(re.fullmatch(r'[A-Za-z0-9_-]{1,64}', t) for t in args.tool),
                     'List each permitted OpenClaw tool once with --tool NAME.')
     tools = args.tool or OPENCLAW_TOOLS.get('atlas-reader' if args.reader else name)
+    if args.host != 'mcp':
+        file, *overrides = CLIENTS[args.host]
+        path = HOME / file
+        for key in overrides:
+            expected = path if key.endswith('_PATH') else path.parent
+            require(not os.environ.get(key) or (args.host != 'claude' and Path(os.environ[key]) == expected),
+                    'Review custom client paths manually. Use ./atlas connect mcp for a snippet.')
     if not args.undo:
         entry = extension_server(args.extension) if args.extension else server(args.reader, args.reader_name)
-    backup = ATLAS / (args.host + '.bak-' + name)
+    if args.host == 'mcp':
+        print(json.dumps({'mcpServers': {name: entry}}, ensure_ascii=False, indent=2))
+        return
+    filename = args.host + '.bak-' + name
+    backup = ATLAS / filename
+    if name == 'atlas-rmj':
+        # No dummy Atlas profile for a standalone board server. A later role
+        # must continue to recognise the same undo record.
+        local = HOME / '.local/share/atlas-rmj-mcp' / filename
+        if not ATLAS.exists() or local.exists():
+            require(not backup.exists(), 'Review duplicate client undo records.')
+            backup = local
     if path.parent.exists():
         parent = path.parent.stat()
         require(parent.st_uid == os.getuid() and not parent.st_mode & 0o022, 'Expected a private client directory.')
     text = read(path)
     saved = read(backup)
-    action = 'undo' if args.undo else 'add'
+    require(saved is not None or not args.undo, 'No managed registration to undo.')
     if saved is not None:
         require(not backup.stat().st_mode & 0o077, 'Check backup permissions.')
-        record = json.loads(saved)
-        require(text is not None and hashlib.sha256(text.encode()).hexdigest() == record['after'],
-                'Client changed since registration. Review the backup or undo later changes first.')
-        if args.undo:
-            if args.apply:
-                if record['before'] is None:
-                    require(read(path) == text, 'Client changed during undo.')
-                    path.unlink()
-                else:
-                    write(path, text, record['before'], record['mode'])
-                backup.unlink()
-        else:
-            if args.extension:
-                require(edit(args.host, record['before'] or '', name, entry, tools) == text,
-                        'Registration differs. Undo it before changing tools.')
-            action = 'unchanged'
+    record = json.loads(saved) if saved is not None else None
+    action = 'undo' if args.undo else 'unchanged' if saved is not None else 'add'
+    mode = stat.S_IMODE(path.stat().st_mode) if text is not None else None
+    if args.host == 'claude':
+        result, record = claude_change(text, name, None if args.undo else entry, record, args.undo)
+        mode = 0o600 if mode is None else mode & 0o600
+    elif saved is not None:
+        result, mode = original_text(text, record), record['mode']
     else:
-        require(not args.undo, 'No managed registration to undo.')
         result = edit(args.host, text or '', name, entry, tools)
-        if args.apply:
-            mode = stat.S_IMODE(path.stat().st_mode) if text is not None else None
-            record = dict(before=text, mode=mode, after=hashlib.sha256(result.encode()).hexdigest())
-            write(backup, None, json.dumps(record), 0o600)
-            try:
-                write(path, text, result, 0o600)
-            except BaseException:
-                if read(path) == text:
-                    backup.unlink()
-                raise
+        record = undo_record(text, result, mode)
+        mode = 0o600
+    if args.apply and action == 'undo':
+        if result is None:
+            require(read(path) == text, 'Client changed during undo.')
+            path.unlink()
+        else:
+            write(path, text, result, mode)
+        backup.unlink()
+    elif args.apply and action == 'add':
+        write(backup, None, json.dumps(record), 0o600)
+        try:
+            write(path, text, result, mode)
+        except BaseException:
+            if read(path) == text:
+                backup.unlink()
+            raise
     output = dict(mode='applied' if args.apply else 'preview', action=action, host=args.host,
                   config=str(path), backup=str(backup), server=name)
+    if args.host == 'claude':
+        output['scope'] = 'user'
     if args.extension and not args.undo:
         output['launcher'] = str(HOME / '.local/bin' / (args.extension + '-mcp'))
         output['scope'] = 'selected tools' if tools else 'all tools exposed by launcher'
@@ -272,6 +347,9 @@ def main():
             allowed = json.loads(text).get('tools', {}).get('allow', [])
             require(not allowed or set(output['tools']).issubset(allowed),
                     'Old OpenClaw registration lacks tool grants. Review tools.allow or undo and reconnect.')
+    if action == 'unchanged' and args.host != 'claude':
+        require(edit(args.host, result or '', name, entry, tools) == text,
+                'Registration differs. Undo it before reconnecting or changing tools.')
     print(json.dumps(output))
 
 

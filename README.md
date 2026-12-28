@@ -43,6 +43,15 @@ roadctl doctor
 
 Add `~/.local/bin` to your `PATH` if needed. For board location, registry, hooks, daily use and updates, follow the [setup guide](skills/road-map-journal/references/setup.md). The skill works without the helper or hooks.
 
+### Start with one board on this branch
+
+On Linux or WSL with Node 24+, run `./atlas` in the `p7.2-managed` checkout. Choose **0** for roadctl only. If you already use an agent, you can share a single project's cards without adding a role or scheduler.
+
+1. Preview `./atlas tools`, then run `./atlas tools --apply`.
+2. Run `./atlas mcp --root ~/projects/demo` with the path to your existing project. Append `--apply` to install. This step needs npm and registry access.
+3. Check `./atlas doctor`. Preview `./atlas connect codex` or choose `claude`, `openclaw`, `hermes` or `dsh`. Use `--apply` to edit the default client profile. `./atlas connect mcp` prints a snippet for other clients.
+4. Ask for a known card by ID in a new session. See [registration and undo](examples/observe/README.md#register-one-client).
+
 ### Try Atlas (preview branch)
 
 On Linux or WSL with Node 24+:

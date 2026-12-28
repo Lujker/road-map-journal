@@ -1,12 +1,16 @@
 import { isDeepStrictEqual } from 'node:util';
-import { lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
+import { accessSync, constants, existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { workspaceBoards, workspaceRoots } from './roadctl.mjs';
+import { findBoard, workspaceBoards, workspaceRoots } from './roadctl.mjs';
 import { valid } from '../examples/observe/rmj.mjs';
 
-export const wakeSources = { openclaw: 'native', hermes: 'hermes', codex: 'timer', dsh: 'timer', cli: 'timer' };
+import { fingerprint, readInstalledJson } from './roadctl/fingerprint.mjs';
+import { launcherTarget } from './roadctl/doctor-checks.mjs';
+import { syncLauncher, syncRoadctl } from './update-installed.mjs';
+
+export const wakeSources = { openclaw: 'native', hermes: 'hermes', codex: 'timer', dsh: 'timer', claude: 'timer', cli: 'timer' };
 
 const home = homedir();
 const bridge = join(home, '.local/bin/social-mcp-hub-bridge');
@@ -46,6 +50,45 @@ export function readerConfig(port = '18880', name) {
   } };
 }
 
+// Both a standalone installation and a role use this exact integrity check.
+export function roadctlPlan(tasksProject) {
+  const helper = join(home, '.local/share/road-map-journal/roadctl.mjs');
+  const launcher = syncLauncher(home, helper, { apply: false });
+  if (launcher.action !== 'install' && launcherTarget(launcher.file, home) !== helper) throw Error('Existing roadctl launcher differs. Review scripts/update-installed.mjs --roadctl.');
+  const install = !existsSync(helper);
+  if (install && ['roadctl.mjs', 'roadctl', 'installed.json'].some(file => lstatSync(join(dirname(helper), file), { throwIfNoEntry: false })))
+    throw Error('Partial roadctl installation. Review scripts/update-installed.mjs --roadctl.');
+  if (!install) {
+    if (tasksProject && !['task-list', 'task-schedules'].every(name => existsSync(join(dirname(helper), 'roadctl', name + '.mjs'))))
+      throw Error('Update roadctl before enabling /tasks.');
+    accessSync(helper, constants.R_OK);
+    const lib = dirname(helper);
+    if (readInstalledJson(lib)?.sha !== fingerprint(lib).sha) throw Error('Check roadctl files with ./atlas doctor or scripts/update-installed.mjs --roadctl.');
+  }
+  if (launcher.action !== 'install') accessSync(launcher.file, constants.X_OK);
+  return {
+    roadctl: install ? 'install' : 'reuse', launcher: launcher.action === 'install' ? 'install' : 'reuse', hint: launcher.hint,
+    installTools() {
+      if (install) syncRoadctl(home, join(import.meta.dirname, 'roadctl.mjs'));
+      if (launcher.action === 'install') syncLauncher(home, helper);
+    },
+  };
+}
+
+// The same resolution rules apply to a standalone server and a role.
+export function projectBinding(path, selectedBoard) {
+  const root = realpathSync(path);
+  if (!statSync(root).isDirectory()) throw Error('Expected a project directory');
+  const board = findBoard(root);
+  if (!board) throw Error('No RMJ board for ' + root + '. Check roadctl where or omit --root for assistant.');
+  if (selectedBoard && board !== selectedBoard) throw Error('Project selection conflicts with roadctl where. Check the board mapping.');
+  const project = basename(dirname(board));
+  const workspace = dirname(dirname(dirname(board)));
+  if (!valid(project) || join(workspace, 'projects', project, 'board') !== realpathSync(board))
+    throw Error('Choose a project in a central RMJ workspace');
+  return { root, board, project, workspace };
+}
+
 export function discover() {
   const workspace = workspaceRoots()[0];
   const projects = [];
@@ -78,7 +121,7 @@ export function discover() {
   return { projects, readerFiles, readerNames };
 }
 
-export async function guide(available, choices, prepare, preset) {
+export async function guide(available, choices, prepare, preset, tools) {
   const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
   const lines = input[Symbol.asyncIterator]();
   async function ask(prompt) {
@@ -98,8 +141,19 @@ export async function guide(available, choices, prepare, preset) {
       values['work-hours'] = preset.workHours;
       values['quiet-hours'] = preset.quietHours;
     } else {
-      const role = await ask('Роль [1 помощник / 2 сотрудник / 3 координатор, Enter — 1]') || '1';
-      if (!/^[123]$/.test(role)) throw Error('Choose a role from 1 to 3.');
+      const role = await ask('Начало [0 только доски RMJ / 1 помощник / 2 сотрудник / 3 координатор, Enter — 1]') || '1';
+      if (role === '0') {
+        const plan = tools(false);
+        console.error('Только roadctl для работы с досками. Без профиля агента, таймера и изменения проектов.');
+        console.error(plan.roadctl === 'install' ? 'Установка в ~/.local/share/road-map-journal.' : 'Будет использован установленный roadctl.');
+        if (plan.launcher === 'install') console.error('Запуск через ~/.local/bin/roadctl.');
+        const apply = /^(да|yes|y)$/i.test(await ask('Подготовить инструменты? [да/нет, Enter — нет]'));
+        const result = apply ? tools(true) : plan;
+        if (!process.stdout.isTTY) return result;
+        if (apply && result.hint) console.log(result.hint);
+        return console.log(apply ? 'Готово. В каталоге проекта выполните roadctl where.' : 'Файлы не изменены.');
+      }
+      if (!/^[123]$/.test(role)) throw Error('Choose a mode from 0 to 3.');
       name = ['assistant', 'employee', 'coordinator'][Number(role) - 1];
     }
     const { projects, readerFiles } = choices;
@@ -167,6 +221,10 @@ export async function guide(available, choices, prepare, preset) {
     if (!process.stdout.isTTY) return result;
     if (!confirmed) return console.log('Отменено. Файлы не изменены.');
     console.log('Файлы готовы. Откройте profile.md в своей агентной оболочке.');
+    if (Object.keys(selectedProjects).length === 1) {
+      console.log('Чтобы дать своему агенту чтение доски, начните с ./atlas mcp --project ' + Object.keys(selectedProjects)[0]);
+      console.log('Подключение без изменения настроек клиента — ./atlas connect mcp после подготовки.');
+    }
     if (scheduled) console.log('Мастер не менял расписание. Перед активацией проверьте прежние запуски.');
     if (plan.source === 'hermes') console.log('Для Hermes используйте atlas-rmj.sh в задании cron с --no-agent.');
     if (values['hub-reader']) console.log('Проверьте доступные операции профиля ' + readerName(values['reader-name']) + ' в выбранной оболочке.');
