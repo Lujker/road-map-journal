@@ -943,6 +943,14 @@ the chat and model prompts. Missing dependencies, failed checks, an unavailable
 reviewer, an invalid verdict or objections block the merge. A passing run and
 a positive review still require the owner's decision. An empty proposal finishes without a merge.
 
+Automatic source discovery looks for a source file and its matching test.
+When one project has no usable pair, the same turn can check the next
+eligible project within the four-project limit. The default `all` mode
+keeps unverified suggestions in history, including during delayed delivery.
+Reviewed work, completed diagnostics and blockers can reach Telegram or VK.
+Choose `ideas` to receive suggestions or to allow single-file analysis.
+Changing back to `all` cannot turn an ideas-only suggestion into a change.
+
 For idle initiatives, the controller runs the original tests before asking
 for a change. When a proposed defect is not caught by those tests, one of the
 existing four developer turns supplies a temporary regression case. Atlas

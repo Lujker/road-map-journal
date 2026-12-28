@@ -507,7 +507,7 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
     }
     return;
   }
-  const {snapshot,card,cardTitle,...args}=JSON.parse(item.args);
+  const {snapshot,card,cardTitle,ideasOnly,...args}=JSON.parse(item.args);
   const p=args.project;
   const idle=item.delivery==='idle';
   if (!idle && (options.allowPlan ?? options.allowWork)===false) return;

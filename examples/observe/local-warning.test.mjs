@@ -35,11 +35,13 @@ function fixture(t,channel='telegram') {
       .run(id,'owner',scope,JSON.stringify({project:'atlas',mode,task:id}),delivery,'job-'+id);
   };
   const complete=id=>db.prepare("UPDATE jobs SET state='completed',result='IDEA: полезная идея',updated=? WHERE id=?").run(Date.now(),'job-'+id);
-  return {db,scope,messages,send,tick,add,complete};
+  const ideas=()=>localControl(db,config,'owner',{action:'localPreference',task:'ideas'});
+  return {db,scope,messages,send,tick,add,complete,ideas};
 }
 
-test('фоновый анализ сообщает только итог без повторов',async t=>{
+test('в режиме идей фоновый анализ сообщает только итог без повторов',async t=>{
   const f=fixture(t);
+  f.ideas();
   f.add('work');
   await f.tick(null);
   assert.equal(f.messages.length,0);
@@ -51,8 +53,9 @@ test('фоновый анализ сообщает только итог без 
   assert.match(f.messages[0],/полезная идея/);
 });
 
-test('тихое завершение сохраняется до отложенной сводки',async t=>{
+test('в режиме идей тихое завершение сохраняется до отложенной сводки',async t=>{
   const f=fixture(t);
+  f.ideas();
   f.add('quiet');
   f.complete('quiet');
   await f.tick(null);
@@ -63,6 +66,17 @@ test('тихое завершение сохраняется до отложен
   await f.tick(f.send); await f.tick(f.send);
   assert.equal(f.messages.length,1);
   assert.match(f.messages[0],/полезная идея/);
+});
+
+for (const channel of ['telegram','vk']) test('автоматический анализ не рассылает непроверенную идею даже позднее · '+channel,async t=>{
+  const f=fixture(t,channel);
+  f.add('work'); f.complete('work');
+  await f.tick(f.send);
+  f.db.prepare("UPDATE idle_history SET at=? WHERE id='work'").run(Date.now()-7*60*60*1000);
+  f.ideas();
+  await f.tick(f.send);
+  assert.deepEqual(f.messages,[]);
+  assert.equal(f.db.prepare("SELECT delivery FROM local_work WHERE id='work'").get().delivery,'internal');
 });
 
 test('BLOCKED без задания сообщает причину один раз',async t=>{

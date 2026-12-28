@@ -61,8 +61,9 @@ function complete(f, row) {
   f.db.prepare("UPDATE local_work SET phase='bound',job=? WHERE id=?").run('analysis-job',row.id);
 }
 
-test('collects only newly recorded results with eligible jobs and notifies once',async t=>{
+test('ideas mode collects only newly recorded results with eligible jobs and notifies once',async t=>{
   const f=fixture(t), args=JSON.stringify({project:'atlas',mode:'analysis'}), messages=[];
+  f.control({action:'localPreference',task:'ideas'});
   const add=(id,job,reason='')=>f.db.prepare("INSERT INTO local_work(id,owner,scope,args,phase,delivery,job,reason) VALUES(?,'owner','scope',?,'done','idle',?,?)").run(id,JSON.stringify({...JSON.parse(args),task:id}),job,reason);
   const job=f.db.prepare('INSERT INTO jobs(id,owner,project,state,result,updated) VALUES(?,?,?,?,?,?)');
   job.run('fresh','owner','atlas','completed','IDEA: полезная идея',Date.now());
@@ -819,7 +820,9 @@ test('explicit source references in an authorized card outrank the title without
   assert.equal(work.mode,'analysis');
 });
 test('late quota refusal keeps one idle item through restart, then checks again and starts once',async t=>{
-  const f=fixture(t), row=await analysisReady(f), messages=[], starts=[];
+  const f=fixture(t), messages=[], starts=[];
+  f.control({action:'localPreference',task:'ideas'});
+  const row=await analysisReady(f);
   let db=f.db, deny=true;
   const tick=()=>localTick(db,f.config,'owner',()=>{},async text=>{messages.push(text);return 'receipt';},{
     allowWork:true,channel:'telegram',memory:2**31,
@@ -1544,4 +1547,75 @@ test('live initiative status follows the same owner, access and queue without sh
   assert.equal(current(),undefined);
   assert.equal(db.prepare("SELECT count(*) n FROM idle_attempts").get().n,1);
   assert.equal(db.prepare("SELECT count(*) n FROM idle_history").get().n,0);
+});
+
+test('automatic discovery skips an unpaired document and reaches a testable project in the same window',async t=>{
+  const f=fixture(t), {config,db}=f;
+  const docs=join(config.workspace,'manual');
+  mkdirSync(docs);
+  const git=(...args)=>execFileSync('git',args,{cwd:docs});
+  git('init','-q','-b','main');
+  writeFileSync(join(docs,'guide.html'),'<p>Local example</p>');
+  git('add','guide.html');
+  git('-c','user.name=Test','-c','user.email=test@example.org','commit','-qm','docs');
+  config.projects.alpha={...config.projects.atlas,root:docs};
+  config.reviewedProjects.add('alpha');
+  const scan=ideasOnly=>readSnapshot('initiative',[docs,'main','alpha',null,new Set(),{ideasOnly}],new URL('./idle-initiative.mjs',import.meta.url));
+  assert.deepEqual((await scan(true)).files,['guide.html']);
+  await f.tick(); f.advance(); await f.tick();
+  assert.equal(f.rows().length,1);
+  const work=JSON.parse(f.rows()[0].args);
+  assert.equal(work.project,'atlas');
+  assert.deepEqual(work.files,['src/api.mjs','src/api.test.mjs']);
+  assert.equal(db.prepare('SELECT count(*) n FROM idle_attempts').get().n,1);
+  assert.equal(db.prepare('SELECT count(*) n FROM idle_pairs').get().n,1);
+  assert.equal(await scan(false),undefined);
+});
+
+test('unsupported analysis stays in history across a restart, a quiet digest and both transports',async t=>{
+  const f=fixture(t), {db,config}=f;
+  const check=()=>{}, scope=()=> 'same';
+  for(const kind of ['FIX','IDEA','RESEARCH']){
+    const args=JSON.stringify({mode:'analysis',project:'atlas',files:['guide.html'],task:kind});
+    db.prepare("INSERT INTO jobs(id,owner,project,state,result,updated) VALUES(?,'owner','atlas','completed',?,?)")
+      .run(kind,kind+': Есть предположение без проверки.',Date.now());
+    db.prepare("INSERT INTO local_work(id,owner,scope,args,phase,delivery,job) VALUES(?,'owner','same',?,'done','idle',?)").run(kind,args,kind);
+  }
+  assert.deepEqual(collectIdle(db,config,'owner',check,scope),[]);
+  assert.equal(f.rows().length,3);
+  assert.ok(f.rows().every(r=>r.delivery==='internal'));
+  assert.equal(idleStatus(db,'owner',config).history.length,3);
+  // A pre-upgrade record may still be waiting for immediate or delayed delivery.
+  db.prepare("UPDATE local_work SET delivery='recorded'").run();
+  const next=openJobs(join(config.workspace,'state'));t.after(()=>next.close());
+  for(let i=0;i<13;i++)f.advance();
+  let sent=0;
+  for(const channel of ['telegram','vk'])
+    await notifyIdleResults(next,config,'owner',['FIX','IDEA','RESEARCH'],check,scope,channel,async()=>{sent++;return 'receipt';});
+  assert.equal(sent,0);
+  assert.equal(digest(next,'owner',false),null);
+  assert.equal(digest(next,'owner',true),null);
+  assert.equal(next.prepare('SELECT sum(announced) n FROM idle_history').get().n,0);
+  // A real controller diagnostic remains deliverable beside the old model notes.
+  const diagnostic=JSON.stringify({project:'',mode:'diagnostic'});
+  next.prepare("INSERT INTO local_work(id,owner,scope,args,phase,delivery) VALUES('probe','owner','environment',?,'done','recorded')").run(diagnostic);
+  next.prepare("INSERT INTO idle_history(id,owner,project,kind,text,at) VALUES('probe','owner','','RESEARCH','Диагностика выполнена.',?)").run(Date.now());
+  assert.deepEqual(digest(next,'owner',true).ids,['probe']);
+  await notifyIdleResults(next,config,'owner',['probe'],check,scope,'vk',async text=>{
+    assert.match(text,/Диагностика выполнена/);sent++;return 'receipt';
+  });
+  assert.equal(sent,1);
+  assert.equal(digest(next,'owner',true),null);
+});
+
+test('switching from ideas to automatic work never promotes a pending suggestion to development',async t=>{
+  const f=fixture(t);
+  f.control({action:'localPreference',task:'ideas'});
+  const row=await analysisReady(f);
+  complete(f,row);
+  f.control({action:'localPreference',task:'all'});
+  await f.tick();
+  assert.equal(f.rows().length,1);
+  assert.equal(f.rows()[0].delivery,'internal');
+  assert.equal(digest(f.db,'owner',true),null);
 });

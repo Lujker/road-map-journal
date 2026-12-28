@@ -34,13 +34,14 @@ test('assignment plans are retained without a separate report; unrelated plans s
   assert.equal(advancePlans(db,'owner').plan.id,'foreign');
 });
 
-function tickFixture(t) {
+function tickFixture(t,ideas=false) {
   const root=mkdtempSync(join(tmpdir(),'atlas-report-'));
   const db=openJobs(join(root,'state'));
   t.after(()=>{db.close();rmSync(root,{recursive:true,force:true});});
   const config={workspace:root,fullAccess:true,directLaunch:true,reviewedProjects:new Set(['atlas']),
     projects:{atlas:{root,allowDevelop:true,allowEdits:true,trustedBranch:'main'}}};
   localControl(db,config,'owner',{action:'localResume'});
+  if (ideas) localControl(db,config,'owner',{action:'localPreference',task:'ideas'});
   const add=(id,state,result,reason='',edit=null)=>{
     db.prepare('INSERT INTO jobs(id,owner,project,state,result,edit,updated) VALUES(?,?,?,?,?,?,?)')
       .run('job-'+id,'owner','atlas',state,result,edit && JSON.stringify(edit),Date.now());
@@ -74,8 +75,8 @@ test('одиночный план не показывает команду и п
   assert.doesNotMatch(messages[0],/Улучшить обработку запросов/);
 });
 
-test('localTick combines plan steps and digest in one Telegram response',async t=>{
-  const f=tickFixture(t), messages=[];
+for (const ideas of [true,false]) test('localTick combines plan steps with eligible notices in Telegram · '+(ideas?'ideas':'all'),async t=>{
+  const f=tickFixture(t,ideas), messages=[];
   f.add('a','review','Кандидат проверен\nТесты: пройдены','',{tree:'tree',verdict:'ok',answer:'ok'});
   f.add('b','review','Нет подтверждения','Нет независимого ревью');
   f.db.prepare('INSERT INTO local_plans VALUES(?,?,?,?,?,?)').run('plan','owner','Улучшить обработку запросов','atlas','rev',0);
@@ -90,7 +91,8 @@ test('localTick combines plan steps and digest in one Telegram response',async t
   assert.match(messages[0],/Шаг 1/);
   assert.match(messages[0],/Шаг 2/);
   assert.match(messages[0],/Нет независимого ревью/);
-  assert.match(messages[0],/Дополнительная идея/);
+  assert.equal(messages[0].includes('Дополнительная идея'),ideas);
+  assert.equal(f.db.prepare("SELECT delivery FROM local_work WHERE id='idle'").get().delivery,ideas?'sent':'recorded');
 });
 
 test('localTick sends plain VK and does not repeat after a lost receipt',async t=>{
