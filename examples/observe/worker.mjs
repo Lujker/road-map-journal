@@ -193,8 +193,10 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
       : edit ? await ask(job.agent,prompt) : await analyze(job,project.root,files,prompt,ask,budget,progress);
     if (!edit || answer.state !== 'completed') {
       state = answer.state;
-      if (edit && state==='failed' && checkIssue(answer.checkFailure))
+      if (edit && state==='failed' && checkIssue(answer.checkFailure)) {
+        if (group && ['combined','planChanged'].includes(answer.checkFailure)) progress(checkIssue(answer.checkFailure));
         db.prepare("UPDATE jobs SET edit=json_set(edit,'$.checkFailure',?) WHERE id=? AND state='running'").run(answer.checkFailure,id);
+      }
       if (!edit && state==='blocked') progress('Недостаточно резерва подписки для продолжения анализа.');
       if (initiative && state==='blocked') pauseForReserve(answer.checkFailure==='assertion'
         ? 'Тест показал расхождение. Исправление не проверено.' : 'Работа над правкой остановлена.');

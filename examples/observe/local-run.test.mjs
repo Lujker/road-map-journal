@@ -227,7 +227,7 @@ async function combinedPlan(t,repair,shared=false) {
   const rev=git('rev-parse','HEAD');
   const old=git('worktree','list','--porcelain');
   action('localResume');
-  const steps=names.map((name,i)=>({task:'Improve '+name,acceptance:'Checked '+name,files:[name+'.mjs'],
+  const steps=names.map((name,i)=>({task:'Improve '+name+'. Internal details.',acceptance:'Checked '+name,files:[name+'.mjs'],
     tests:[(shared?'a':name)+'.test.mjs'],after:i===1?[1]:i===2?[2]:[]}));
   const plan=()=>localControl(db,config,'owner',{action:'persistentPlan',project:'demo',task:'Keep the shared limit',steps});
   assert.equal(plan().queued,true);
@@ -295,7 +295,11 @@ for (const repair of [false,true]) test('dependent steps verify transitive patch
   assert.equal(calls.filter(([,who])=>who==='review').length,repair?4:3);
   assert.equal(messages.length,1);
   assert.match(messages[0],/совместн/iu);
-  assert.doesNotMatch(messages[0],/export default|2\.5|\.mjs|Вопрос к тебе/);
+  assert.doesNotMatch(messages[0],/export default|2\.5|\.mjs|Вопрос к тебе|Internal details/);
+  assert.match(messages[0],/Совместно проверены шаги 1, 2 · 2 теста/);
+  assert.ok(messages[0].includes('/atlas status '+status.steps[2].ref));
+  assert.equal(messages[0].split('Тесты и ревью прошли').length,2);
+  if (!repair) assert.equal(db.prepare('SELECT result FROM jobs WHERE ref=?').get(status.steps[2].ref).result,'Совместная проверка шагов не прошла.');
   assert.match(messages[0],repair?/Подтверждено 4 из 4/:/Подтверждено 3 из 4/);
   assert.match(messages[0],repair?/[\x60]\/atlas status [a-f0-9]{10}[\x60]/:/Совместная проверка шагов не прошла/);
   if (!repair) assert.doesNotMatch(messages[0],/\*\*|\x60/);

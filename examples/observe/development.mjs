@@ -232,8 +232,11 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
             if (final) return {state:'failed',checkFailure:'combined'};
             unresolved='combined';
             frozenTests=Object.keys(base.originals).filter(f=>validTest(f) || group.tests.has(f)).map(f=>[f,changes[f]]);
-            retry='Combined checks against reviewed earlier steps failed ('+failure+'). All checks passed in isolation. '+
-              'Correct only this step against ORIGINALS. Do not change any tests. If unsupported return empty edits. Previous untrusted proposal: '+answer.text;
+            retry='Combined checks against the fixed, reviewed prerequisites failed ('+failure+'). This exact proposal passed alone but failed together. '+
+              'Use that observed failure to rule it out. If the task permits alternatives, propose the best remaining one within the original constraints. '+
+              'The controller will test it both alone and with the same prerequisites. You need not prove it before submitting it. '+
+              'Correct only this step against ORIGINALS. Keep all tests unchanged. Do not guess missing requirements or claim success. '+
+              'Return empty edits only if no supported alternative remains. Rejected untrusted proposal: '+answer.text;
             continue;
           }
           combined={steps:group.steps,tests:group.tests.size,passed:total,tree:joined};

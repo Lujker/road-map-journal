@@ -301,19 +301,20 @@ function planReport(plan,rows,telegram=false) {
     label(goal),'Подтверждено '+(steps.length-blocked.length)+' из '+steps.length].filter(Boolean).join('\n');
   const lines=steps.map((step,i)=>{
     const args=JSON.parse(rows[i].args);
-    const task=!plan.initiative && label(args.task?.split(' · Критерий:')[0]);
+    const task=!plan.initiative && label(args.task?.split(' · Критерий:')[0].split(/[.!?](?:\s+|$)/u,1)[0]);
     const heading=(step.state==='blocked'?'⚠️':step.state==='reviewed'?'✅':'ℹ️')+' '+(task?step.position+'. '+task:'Шаг '+step.position);
     const proof=step.combined;
     const detail=step.state==='blocked' ? localSafe(step.reason,155) || 'Нужна сверка результата.' :
       step.state==='inspected' ? localSafe(reportLine(rows[i].result),155) || 'Анализ завершён.' :
-      proof ? combinedText(proof)+' Ревью пройдено.' :
-      'Правка прошла тесты и ревью.';
-    return heading+'\n'+detail;
+      proof ? combinedText(proof) : '';
+    return detail ? heading+'\n'+detail : heading;
   });
-  const focus=blocked[0] ?? steps.findLast(s=>s.state==='reviewed') ?? steps.at(-1);
+  const reviewed=steps.filter(s=>s.state==='reviewed');
+  const focus=blocked[0] ?? reviewed.findLast(s=>s.combined) ?? reviewed.at(-1) ?? steps.at(-1);
   const command=/^[a-f0-9]{10}$/.test(focus?.ref) ? '/atlas status '+focus.ref : '';
   const next=command && 'Подробнее о шаге '+focus.position+' · '+(telegram?'`'+command+'`':command);
-  return [top,...lines,next,'Локально · без слияния и публикации'].filter(Boolean).join('\n\n');
+  const review=reviewed.length ? 'Тесты и ревью прошли · '+reviewed.map(s=>s.position).join(', ') : '';
+  return [top,lines.join('\n'),review,next,'Локально · без слияния и публикации'].filter(Boolean).join('\n\n');
 }
 
 // Forward one line only. formatLocal applies the same redaction to all channels.

@@ -24,7 +24,10 @@ const issues=new Map([
   ['failed','Тесты завершились с ошибкой.']
 ]);
 export const checkIssue=reason=>issues.get(reason);
-export const combinedText=({steps,passed})=>'Совместно проверены шаги '+steps.join(', ')+'. Тесты прошли ('+passed+').';
+export function combinedText({steps,passed}) {
+  const count=new Intl.PluralRules('ru').select(passed);
+  return 'Совместно проверены шаги '+steps.join(', ')+' · '+passed+' '+(count==='one'?'тест':count==='few'?'теста':'тестов');
+}
 
 // An empty patch says nothing about whether a change was needed.
 // Only report the outcome observed by the runner, never a model's summary.
