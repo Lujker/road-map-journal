@@ -957,7 +957,7 @@ test('short notifications end at a complete finding before a clipped sentence in
 
 const isolated={skip:process.platform!=='linux' || !existsSync('/usr/bin/bwrap')};
 // Real scheduler, checks, isolated Git worktree, ledger and worker. Only model and channel are doubles.
-async function exerciseIdea(t,{after,branch=false,changeSource=false,approve=true,channel='telegram',python=false,noop=false,missing=false,fix,found,reserve=async()=>true,proof=['n >= 2','n > 2'],empty=false,oldFailure=false}={}) {
+async function exerciseIdea(t,{after,branch=false,split,changeSource=false,approve=true,channel='telegram',python=false,noop=false,missing=false,fix,found,reserve=async()=>true,proof=['n >= 2','n > 2'],empty=false,oldFailure=false}={}) {
   const {work}=await import('./worker.mjs');
   const f=fixture(t), root=f.config.workspace;
   const git=(...args)=>execFileSync('git',args,{cwd:root,encoding:'utf8'}).trim();
@@ -1031,6 +1031,14 @@ async function exerciseIdea(t,{after,branch=false,changeSource=false,approve=tru
       const extra=python?(oldFailure?'    n = 2\n    def test_b(self): self.assertTrue(accepts(3))\n':'    def test_b(self): self.assertTrue(accepts(2))\n'):
         oldFailure?"input=2;\ntest('second',()=>assert.ok(accepts(3)));\n":
         empty?"test('second',()=>assert.equal(2,2));\n":"test('second',()=>assert.ok(accepts(2)));\n";
+      if (split) {
+        const first=developers.length===1;
+        if (!first) assert.match(prompt,/one contiguous block of new lines.*imports/);
+        const prefix=python?'import math\n':"import 'node:os';\n";
+        const base=split==='rewrite'?original.replace('accepts(3)','accepts(9)'):original;
+        const output=(first || split==='twice'?prefix:'')+base+extra;
+        return {state:'completed',text:JSON.stringify({summary:'Добавлена проверка.',edits:[{file:testFile,before:original,after:output}]})};
+      }
       const edits=after===null?[]:[{file:testFile,before:original,after:after??original+extra}];
       if (changeSource) edits.push({file:source,before:'// fixture',after:'// updated'});
       return {state:'completed',text:JSON.stringify({summary:'Добавлена проверка границы.',edits:noop?[]:edits})};
@@ -1130,6 +1138,32 @@ test('a passing assertion that misses the disabled branch stays silent',isolated
   const {last,messages,git}=await exerciseIdea(t,{branch:true,proof,empty:true});
   assert.equal(last.state,'completed');assert.equal(JSON.parse(last.edit).noChange,'controlMissed');
   assert.deepEqual(messages,[]);assert.equal(git('for-each-ref','refs/atlas/initiatives/'),'');
+});
+
+for (const python of [false,true]) test('a split test can be corrected once within its current job · '+(python?'Python':'Node'),isolated,async t=>{
+  const {last,developers,seen,messages,git,testFile,revision}=await exerciseIdea(t,{python,split:'once'});
+  assert.equal(last.state,'review',last.result);
+  const edit=JSON.parse(last.edit);
+  assert.equal(developers.length,2);assert.equal(seen.length,1);
+  assert.equal(messages.length,1);assert.equal(edit.addedTests.detected,true);
+  assert.equal(git('diff','--name-only',revision,edit.localCommit),testFile);
+  assert.doesNotMatch(git('show',edit.localCommit+':'+testFile),/node:os|import math/);
+  assert.doesNotMatch(last.edit,/node:os|import math/);
+});
+for (const split of ['twice','rewrite','reserve']) test('a split test never runs or reaches review before repair · '+split,isolated,async t=>{
+  const {last,developers,seen,messages,git,f}=await exerciseIdea(t,{split,reserve:async()=>split!=='reserve'});
+  assert.equal(last.state,split==='twice'?'completed':split==='reserve'?'blocked':'failed');
+  assert.equal(developers.length,split==='twice'?2:1);assert.equal(seen.length,0);
+  assert.equal(git('for-each-ref','refs/atlas/initiatives/'),'');
+  assert.equal(JSON.parse(last.edit).candidate,undefined);
+  assert.doesNotMatch(last.edit,/node:os/);
+  if (split==='twice') {
+    assert.equal(JSON.parse(last.edit).noChange,'splitTest');
+    assert.match(idleStatus(f.db,'owner').history[0].text,/один блок/);
+    assert.deepEqual(messages,[]);
+  } else {
+    assert.equal(messages.length,1);assert.doesNotMatch(messages[0],/Ревью пройдено|Добавлен тест/);
+  }
 });
 
 test('a saved local test keeps the checked tree and only the owner can release it',isolated,async t=>{

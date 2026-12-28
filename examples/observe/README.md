@@ -986,6 +986,9 @@ in total. Atlas reconstructs a disabled guard with a fixed false literal
 inside the isolated check only. A passing original suite, one new assertion
 failure on the control, and a repeat on clean and altered copies are required
 before keeping the new test locally. A miss or ambiguous outcome stays in history.
+If the developer puts new lines in separate places, Atlas can request a
+single contiguous insertion on an existing correction turn. Every old line
+must remain in order. The split draft is never saved as a candidate or run.
 
 The controller removes the temporary checkout after checks and retains the
 proposed edits and Git tree ID. At merge it rebuilds the exact tree and checks

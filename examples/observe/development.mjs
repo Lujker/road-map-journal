@@ -3,13 +3,22 @@ import { checkIssue, countChecks, unchangedText, validTest } from './checks.mjs'
 import { editPrompt, parseEdits } from './edits.mjs';
 
 // Both durable coverage and a disposable reproduction must keep every old line.
-function requireInsertion(original,changed) {
+function requireInsertion(original,changed,detectSplit=false) {
   const before=original.split('\n'), after=changed.split('\n');
   const extra=after.length-before.length;
   let at=0;
   while (at<before.length && before[at]===after[at]) at++;
-  if (extra<=0 || before.slice(at).some((line,i)=>line!==after[at+extra+i]))
+  if (extra<=0 || before.slice(at).some((line,i)=>line!==after[at+extra+i])) {
+    // Only a draft with all original lines in order can be reformatted.
+    // It must return through the normal validator before it is saved or run.
+    if (detectSplit && extra>0) {
+      let next=at;
+      for (let i=at;i<after.length && next<before.length;i++)
+        if (after[i]===before[next]) next++;
+      if (next===before.length) return null;
+    }
     throw Error('Expected additional test lines');
+  }
   return line=>line>at && line<=at+extra;
 }
 
@@ -234,12 +243,20 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
           target??=paths[0];
           if (paths.length!==1 || paths[0]!==target) throw Error('Initiative scope changed');
           if (edit.tests.includes(target)) {
-            added=requireInsertion(base.originals[target],changes[target]);
+            added=requireInsertion(base.originals[target],changes[target],!unresolved && !edit.recheck);
             if (initialFailure) {
               progress(checkIssue(initialFailure)+' Исходные тесты не прошли.');
               return {state:'failed',checkFailure:initialFailure};
             }
             if (!Number.isSafeInteger(initial) || initial<1) throw Error('Unconfirmed baseline');
+            if (!added) {
+              if (retry || turn===3) return unchanged('splitTest');
+              progress('Собираю новый тест в один блок. Прежние строки останутся без изменений.');
+              retry='The draft inserts lines at separate locations. Return one contiguous block of new lines including imports. '+
+                'Keep the same test and all existing lines. In Python put required imports inside the new method. '+
+                'Return the complete proposal against ORIGINALS or empty edits. Previous untrusted proposal: '+answer.text;
+              continue;
+            }
             baseline=initial;
           }
         }

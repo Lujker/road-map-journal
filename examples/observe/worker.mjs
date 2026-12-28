@@ -177,6 +177,7 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
       if (edit.reviewer==='astra' && (!initiative || job.agent!=='terra')) throw Error('Not an idle review');
       if (initiative) goal.push(
         'The project is read-only. Use fresh temporary directories for writes, even on failure. '+
+        'For a new test insert only one contiguous block of lines, including any imports. In Python put imports inside the new method. '+
         'Test observable behavior without altering the environment or mocking the check itself. '+
         'For rejections, verify the specific cause. The same exit status or missing output can come from an unrelated permission error.');
       goal.push('Required checks: ' + JSON.stringify(edit.tests), 'Read-only test sources: ' + JSON.stringify(base.tests));
