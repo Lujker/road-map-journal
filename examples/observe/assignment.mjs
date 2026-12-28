@@ -43,7 +43,7 @@ function normalizeRequest(input) {
 // Distinguish an explicit interaction from asking how the browser works.
 // The route is a hint only. The runtime still checks the live grant and URL.
 const pageObject=/(?:https?:\/\/|(?:^|[\s,])(?:браузер|страниц|сайт|вкладк|ссылк|кнопк|фильтр|пол[ея]|форм[уы]|скриншот|интернет|веб-|checkbox|textbox|browser|page|website|button|tab\b|link\b))/u;
-const pageStep=/(?:^|[\s,])(?:открой|перейди|введи|кликни|нажми|заполни|переключись|прокрути|примени|перезагрузи|отметь|выбери|загрузи|добавь|создай|проверь|поищи|найди|покажи|пришли|open|click|fill|select|scroll|verify|search)(?!\p{L})/gu;
+const pageStep=/(?:^|[\s,])(?:открой|перейди|введи|кликни|нажми|заполни|переключись|прокрути|примени|перезагрузи|отметь|выбери|загрузи|добавь|создай|проверь|поищи|найди|покажи|пришли|open|click|fill|select|scroll|verify|search|find)(?!\p{L})/gu;
 const webCapability=text=>pageObject.test(text) && /^(?:(?:ты )?(?:с?можешь|умеешь)(?: ли)? (?:ты )?(?:работать|искать|пользоваться|открывать|нажимать|взаимодействовать)|как (?:агент|бот|ты) (?:работает|работаешь))(?!\p{L})/u.test(text);
 const pageControl=text=>pageObject.test(text) && /^(?:открой|перейди|нажми|кликни|введи|заполни|прокрути|переключись|перезагрузи|примени|open|click|fill|scroll)(?!\p{L})/u.test(text);
 
@@ -130,7 +130,7 @@ export function initialMode(input) {
     // Distinguish one control followed by a status check (handled above)
     // from a control followed by a second requested operation.
     if (controlOnly(line)) {
-      if (reading || controlled) return 'persistent';
+      if (reading || controlled || webRead) return 'persistent';
       controlled=true;
       continue;
     }
@@ -140,9 +140,13 @@ export function initialMode(input) {
     if (followup>0 && controlOnly(line.slice(0,followup))) return 'persistent';
     if (/^(?:вернись|веди|возьми на себя|контролируй) .*?(?:после|до|пока|когда) |^проверь,? почему /u.test(line)) return 'persistent';
     if (/^(?:давай )?(?:(?:перейдем|приступим) к (?:следующему |новому )?этапу|проверим|исследуем|протестируем|изучим|сравним|выполним|проанализируем)(?!\p{L})/u.test(line)) return 'persistent';
-    if (pageObject.test(line)) {
-      if ((line.match(pageStep)?.length??0)>=2) return 'persistent';
-      if (pageControl(line) || /^(?:найди|поищи|search)(?!\p{L})/u.test(line)) webRead=true;
+    // A named source need not contain the word "site". Keep "find it"
+    // as a quick read and carry the object into "then open it".
+    const lookup=/^(?:найди|поищи|search|find)(?!\p{L})/u.test(line);
+    if (lookup || webRead || pageObject.test(line)) {
+      const steps=line.match(pageStep)?.length??0;
+      if (steps>=2 || (webRead && steps)) return 'persistent';
+      if (lookup || pageControl(line)) webRead=true;
     }
     if (instruction.test(line) || /(?:^|[\s,])(?:сравни|сопоставь|сверь|compare|cross-check)(?:те)?\s+.*(?:\p{L}{2}|_)/u.test(line)) return 'persistent';
     if (/^(?:(?:нам|мне) )?(?:нужен|требуется|(?:хочу|желаю)(?: получить)?) (?:[\p{L}-]+ ){0,2}(?:отчет (?:по|с|об?) |(?:анализ|аудит|разбор|исследование)(?!\p{L}))|^помоги (?:мне )?(?:разобраться|понять .+причин[уы])(?!\p{L})/u.test(line)) return 'persistent';
