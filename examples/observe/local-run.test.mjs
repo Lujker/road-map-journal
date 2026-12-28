@@ -245,7 +245,8 @@ async function combinedPlan(t,repair,shared=false) {
         assert.match(prompt,/combined/i);
         assert.doesNotMatch(prompt,/a\+b\+c|2\.5/);
       }
-      change?.(dev,job);
+      if (change?.(dev,job,prompt)==='empty')
+        return {state:'completed',text:JSON.stringify({summary:'Cannot inspect prerequisites',edits:[]})};
       const after='export default '+(dev && attempt++ && repair?'0.5':'1');
       return {state:'completed',text:JSON.stringify(dev?
         {summary:'updated',edits:[{file:name+'.mjs',before:'export default 0',after}]}:
@@ -308,6 +309,34 @@ for (const repair of [false,true]) test('dependent steps verify transitive patch
   assert.equal(starts.length,4);
   assert.equal(db.prepare('SELECT count(*) n FROM direct_jobs WHERE merge_allowed<>0 OR local_only<>1').get().n,0);
 });
+
+for (const supported of [true,false]) test('dependent steps can try an allowed alternative after an empty reply: '+supported,
+  {skip:process.platform!=='linux'||!existsSync('/usr/bin/bwrap')},async t=>{
+    const {run,edits,calls}=await combinedPlan(t,true);
+    const first=await run('a',(dev,job,prompt)=>{
+      if (dev) assert.doesNotMatch(prompt,/fixed prerequisites/);
+    });
+    assert.equal(first.state,'review');
+    assert.equal((await run('b')).state,'review');
+    let attempts=0;
+    const third=await run('c',(dev,job,prompt)=>{
+      if (!dev) return;
+      assert.doesNotMatch(prompt,/a\+b\+c|2\.5|[ab]\.mjs/);
+      if (++attempts===1) return 'empty';
+      if (attempts===2) {
+        assert.match(prompt,/fixed prerequisites/);
+        assert.match(prompt,/empty proposal/);
+        if (!supported) return 'empty';
+      }
+      if (attempts===3) assert.match(prompt,/Combined checks against/);
+    });
+    assert.equal(attempts,supported?3:2);
+    assert.equal(third.state,supported?'review':'completed');
+    assert.equal(calls.filter(([step,who])=>step==='c' && who==='review').length,supported?1:0);
+    if (supported) assert.deepEqual(edits[2].combined.steps,[1,2,3]);
+    else assert.equal(edits[2].tree,undefined);
+    assert.equal((await run('free')).state,'review');
+  });
 
 test('dependent steps reject a silent drop in a shared suite, even on exit zero',
   {skip:process.platform!=='linux'||!existsSync('/usr/bin/bwrap')},async t=>{

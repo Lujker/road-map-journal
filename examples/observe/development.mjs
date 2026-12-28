@@ -155,19 +155,27 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
         rememberFailure(trial.text);
       }
       let unresolved=initialFailure ?? (probe?'assertion':undefined);
+      const together=!!group?.prior.length;
+      let clarify=false;
       for (let turn = probe ? 1 : 0; turn < 4; turn++) {
         if (stopped) return {state:'stopped'};
         if (group && !group.current()) return {state:'failed',checkFailure:'planChanged'};
         if (turn && !await budget(job.agent)) return {state:'blocked',checkFailure:unresolved};
-        const options = !retry && sources.length && evidence.length < 2
+        const canInspect = !retry && !clarify && sources.length && evidence.length < 2;
+        const options = canInspect
           ? ['Alternatively return one JSON object to inspect read-only context: {"action":"search","query":"literal"} or {"action":"read","file":"path","start":1}.',
             'Only these context paths may be queried: ' + JSON.stringify(sources)]
           : [];
+        if (together && !retry) {
+          options.push('The controller will test your proposal alone and then with fixed prerequisites outside your scope. You need not see their contents or predict the result.');
+          if (clarify) options.push('Reconsider the empty proposal once. If the task explicitly permits alternatives, submit its preferred candidate for verification. A failed combined check can guide one correction. Do not invent requirements. If no justified edit is possible, keep edits empty.');
+          else options.push('If the task permits alternatives, propose the best allowed candidate for testing. Do not claim it passed.');
+        }
         const answer = edit.recheck ? {state:'completed',text:edit.recheck} : await ask(job.agent, [prompt, ...options, ...evidence, retry].join('\n'));
         if (stopped) return {state:'stopped'};
         if (answer.state !== 'completed') return answer;
         if (group && !group.current()) return {state:'failed',checkFailure:'planChanged'};
-        if (options.length && answer.text.trimStart().startsWith('{')) {
+        if (canInspect && answer.text.trimStart().startsWith('{')) {
           const request = JSON.parse(answer.text);
           if (Object.hasOwn(request,'action')) {
             progress('Изучение согласованных файлов · ' + (evidence.length + 1));
@@ -178,6 +186,13 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
         }
         const { changes } = parseEdits(answer.text, base.originals);
         if (!Object.keys(changes).length) {
+          // Incomplete visibility is intentional. Clarify once inside the
+          // existing turn limit, leaving the repair slot for a real failure.
+          if (together && !clarify && !unresolved && !retry && !edit.recheck && turn<3) {
+            clarify=true;
+            progress('Пока нет правки. Сверяю допустимые варианты с критерием шага.');
+            continue;
+          }
           // An empty proposal cannot resolve a witnessed failure. Spend the
           // ordinary correction attempt at most once, within the same budget.
           if (!unresolved) return initial ? unchanged('noProposal') : answer;
@@ -240,7 +255,7 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
         if (stopped) return {state:'stopped'};
         if (tree && probe) evidence.push('That same temporary test passed on the candidate alongside the unchanged original suite. Review the validity of the example independently.');
         let combined;
-        if (tree && group?.prior.length) {
+        if (tree && together) {
           progress('Совместная проверка шагов '+group.steps.join(', ')+'.');
           if (!group.current()) return {state:'failed',checkFailure:'planChanged'};
           let total=0, joined;
