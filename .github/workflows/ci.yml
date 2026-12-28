@@ -11,7 +11,7 @@ jobs:
         with:
           node-version: 22
       - name: Node tests
-        run: node --test scripts/update-installed.test.mjs
+        run: node --test scripts/update-installed.test.mjs examples/observe/assignment.test.mjs examples/observe/browser.test.mjs
       - name: roadctl tests
         run: node --test scripts/roadctl.test.mjs
       - name: roadctl module tests

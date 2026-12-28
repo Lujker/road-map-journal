@@ -1,3 +1,4 @@
+import { launchChromium } from './browser-runtime.mjs';
 import { createRequire } from 'node:module';
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
@@ -20,16 +21,8 @@ export async function renderPage(cwd, page, chrome = browser(), inspection) {
   const temp = mkdtempSync('/tmp/atlas-render-');
   try {
     writeFileSync(join(temp,'empty'),'');
-    const args = ['--die-with-parent','--unshare-all','--clearenv','--setenv','HOME','/tmp',
-      '--setenv','LANG','C.UTF-8','--proc','/proc','--dev','/dev','--tmpfs','/tmp',
-      '--symlink','usr/lib','/lib','--symlink','usr/lib64','/lib64'];
-    for (const dir of ['/usr/lib','/usr/lib64','/usr/share/fonts','/usr/share/fontconfig','/etc/fonts'])
-      args.push('--ro-bind',dir,dir);
-    args.push('--ro-bind',chrome,'/chrome','--ro-bind',cwd,'/work','--ro-bind',join(temp,'empty'),'/work/.git',
-      '--chdir','/work','--','/chrome/chrome-headless-shell','--headless','--disable-gpu',
-      '--disable-dev-shm-usage','--remote-debugging-pipe','--hide-scrollbars','--no-first-run');
     inspection?.signal.throwIfAborted();
-    const instance = await chromium.launch({executablePath:'/usr/bin/bwrap',args,env:{},timeout:10000,ignoreDefaultArgs:true});
+    const instance = await launchChromium(chromium,chrome,[[cwd,'/work'],[join(temp,'empty'),'/work/.git']]);
     const stop=()=>{ void instance.close().catch(()=>{}); };
     inspection?.signal.addEventListener('abort',stop,{once:true});
     try {

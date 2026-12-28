@@ -52,6 +52,11 @@ On Linux or WSL with Node 24+, run `./atlas` in the `p7.2-managed` checkout. Cho
 3. Check `./atlas doctor`. Preview `./atlas connect codex` or choose `claude`, `openclaw`, `hermes` or `dsh`. Use `--apply` to edit the default client profile. `./atlas connect mcp` prints a snippet for other clients.
 4. Ask for a known card by ID in a new session. See [registration and undo](examples/observe/README.md#register-one-client).
 
+### Inspect a website without a board
+
+On Linux x64 or WSL with Node 24+, try `./atlas browser search "Playwright locators"`. The public query goes to Parallel. Append `wiki` or `github` for a specific source. Keep private data out.
+For interactive pages, run `./atlas browser install` (about 130 MB), `./atlas browser doctor`, then `./atlas browser open https://demo.playwright.dev/todomvc/`. The [browser guide](examples/observe/README.md#browser-for-a-foreground-owner-or-an-mcp-client) covers agent setup, explicit permissions, checks and session cleanup.
+
 ### Try Atlas (preview branch)
 
 On Linux or WSL with Node 24+:

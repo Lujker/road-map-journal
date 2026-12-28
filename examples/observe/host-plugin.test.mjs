@@ -121,6 +121,10 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       const hooks={}, turn={sessionKey:'telegram:private',runId:crypto.randomUUID()};
       plugin.register({registerInteractiveHandler(handler){interactive=handler},registerService(s){service=s},agent:{events:{registerAgentEventSubscription(s){hooks.settled=s.handle}}},on(name,fn){hooks[name]=fn},registerTool(f,n){if(n.name==='atlas_task')tool=f},registerCommand(c){if(c.name==='atlas')cmd=c},runtime});
       const api=tool.create({...turn,config,messageChannel:'telegram',requesterSenderId:'7',senderIsOwner:true,assertInvocationCurrent(){}});
+      assert.ok(api.parameters.properties.action.enum.includes('localPreference'));
+      assert.ok(!api.parameters.properties.action.enum.includes('hostBrowser'));
+      assert.equal(api.parameters.properties.web,undefined);
+      assert.equal((await api.execute('browser-denied',{action:'hostBrowser',web:{action:'read'}})).isError,true);
       const args={action:'hostTerminal',project:'demo',files:['demo.test.mjs'],command:'node --version; wc -l demo.test.mjs; test ! -e /home && test ! -e /run/user && test ! -e /mnt/c'};
       const call=async (a,id='check')=>JSON.parse((await api.execute(id,a)).content[0].text);
     `;

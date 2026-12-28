@@ -21,6 +21,7 @@ const roles = {
 const clients = Object.keys(wakeSources).filter(name => name !== 'cli');
 const usage = `./atlas
 ./atlas tools [--apply]  (roadctl only, no profile or schedule)
+./atlas browser doctor | install | search QUERY [web|wiki|github] | open URL | mcp
 ./atlas doctor
 ./atlas tasks
 ./atlas repair [--apply]

@@ -1,0 +1,236 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { network, publicUrl, publicIP } from './browser-network.mjs';
+import { browserInstalled } from './browser-runtime.mjs';
+import { createBrowser } from './browser.mjs';
+import { setTimeout as pause } from 'node:timers/promises';
+
+test('web only accepts public HTTPS names, safe DNS answers and narrow launch grants',()=>{
+  for (const url of ['file:///tmp/x','data:text/html,test','http://anything.org','javascript:alert(1)',
+    'https://localhost','https://[::1]/','https://0x7f000001','https://127.0.0.1.nip.local','https://a.org:8080',
+    'https://x:p@a.org','https://hello.org/?api_key=abc','https://example.org/?%74oken=secret','https://test.localhost'])
+    assert.equal(publicUrl(url),undefined,url);
+  for (const ip of ['0.0.0.0','10.1.2.3','127.2.3.4','192.0.2.3','::1','::ffff:127.0.0.1','172.16.0.3',
+    '192.168.10.11','100.65.0.1','224.3.4.5','169.254.169.254','198.18.96.5','203.0.113.1','255.255.255.255'])
+    assert.equal(publicIP(ip),false,ip);
+  assert.equal(publicIP('93.184.216.34'),true);
+  assert.equal(publicUrl('https://www.example.org/x?view=test').hostname,'www.example.org');
+  for (const post of ['https://localhost/path','https://example.org/path?q=1','https://example.org/path#x','*'])
+    assert.throws(()=>network({post}));
+});
+
+test('tool input cannot widen policy or supply JS, transport, secrets or local paths',async()=>{
+  const b=createBrowser();
+  for (const input of [{},{action:'eval',code:'1+1'},{action:'click',ref:'x',send:true},
+    {action:'fill',ref:'x',text:'password=12345'},{action:'search',query:'test',engine:'unknown'},
+    {action:'search',query:'x',transport:'test'},{action:'open',url:'https://demo.test/',post:'https://demo.test/save'},
+    {action:'wait',text:null},{action:'read',offset:-1},{action:'screenshot',file:'/tmp/x'},{action:'toString'}])
+    assert.equal((await b.run(input)).reason,'invalid_arguments');
+});
+
+const home='https://demo.test/', post=home+'save';
+const demo='<!doctype html><meta charset="utf-8"><title>Расписание</title>'+
+  '<form action="/save" method="post"><label>Город<input name="city"></label>'+
+  '<label>Время<select name="time"><option>Утро</option><option>Вечер</option></select></label>'+
+  '<button>Сохранить</button></form><input type=password aria-label="Пароль">'+
+  '<button onclick="this.textContent=\'Готово\'">Выбрать</button>'+
+  '<button onclick="setTimeout(()=>this.textContent=\'Ответ готов\',350)">Ждать</button>'+
+  '<a href="/detail">Подробнее</a><a href="/detail" target="_blank">Вкладка</a>'+
+  '<a href="http://127.0.0.1/">Локальный</a><a href="/redirect">Переход</a>';
+const html=(text,status=200,headers={})=>({status,headers:{'content-type':'text/html; charset=utf-8',...headers},body:Buffer.from(text)});
+function fixture(t,opts={}) {
+  const calls=[];
+  const transport=async input=>{
+    const {url,method,body}=input;
+    calls.push([method,url.href,body?.toString()]);
+    if (url.pathname==='/redirect') return html('',302,{location:'http://127.0.0.1/'});
+    if (url.pathname==='/next') return html('',302,{location:'/detail'});
+    if (url.pathname==='/detail') return html('<h1>Описание курса</h1>');
+    if (url.pathname==='/save') {
+      if (opts.uncertain) throw Error();
+      return html('<h1>Заявка 42 принята</h1>',201);
+    }
+    if (url.hostname==='mcp.parallel.ai') {
+      const {id,method:op,params}=JSON.parse(body);
+      if (op==='notifications/initialized') return html('',202);
+      if (id===2 && params.arguments.objective==='blocked') return html('challenge',403);
+      const result=id===1?{protocolVersion:'2025-11-25',capabilities:{tools:{}}}
+        :{structuredContent:{results:[{title:'Наш курс',url:home},{title:'bad',url:'file:///tmp/x'}]}};
+      return html('event: message\ndata: '+JSON.stringify({jsonrpc:'2.0',id,result})+'\n\n');
+    }
+    return html(demo);
+  };
+  const b=createBrowser({transport,...opts});
+  t.after(()=>b.close());
+  return {run:b.run,calls};
+}
+function ref(result,label) {
+  const line=result.content?.split('\n').find(l=>l.includes(label) && l.startsWith('['));
+  assert.ok(line,'missing '+label+' in '+JSON.stringify(result).slice(0,600));
+  return line.slice(1,line.indexOf(']'));
+}
+const live={skip:!browserInstalled() && 'Run ./atlas browser install for isolated Chromium checks'};
+
+test('real DOM search, scoped references, controls, asynchronous proof, tabs and images',live,async t=>{
+  const {run,calls}=fixture(t);
+  const search=await run({action:'search',query:'курсы'});
+  assert.deepEqual(search.sources,[{title:'Наш курс',url:home}]);
+  assert.equal((await run({action:'search',query:'blocked'})).reason,'search_unavailable');
+  const first=await run({action:'open',url:search.sources[0].url});
+  const old=ref(first,'Город');
+  const second=await run({action:'fill',ref:old,text:'Тула'});
+  assert.match(second.content,/Тула/);
+  assert.equal((await run({action:'click',ref:old})).reason,'stale_or_unsafe_ref');
+  const read=()=>run({action:'read'});
+  const selected=await run({action:'select',ref:ref(await read(),'Время'),text:'Вечер'});
+  assert.match(selected.content,/Вечер selected/);
+  assert.equal((await run({action:'fill',ref:ref(selected,'Пароль'),text:'ab'})).reason,'sensitive_control');
+  const clicked=await run({action:'click',ref:ref(await read(),'Выбрать'),expect:'Готово'});
+  assert.equal(clicked.verified,true);
+  await run({action:'click',ref:ref(clicked,'Ждать')});
+  const ready=await run({action:'wait',text:'Ответ готов'});
+  assert.equal(ready.verified,true);
+  const picture=await run({action:'screenshot'});
+  assert.equal(Buffer.from(picture.image.data,'base64').subarray(0,3).toString('hex'),'ffd8ff');
+  assert.equal((await run({action:'click',ref:ref(await read(),'Локальный')})).ok,false);
+  const opened=await run({action:'click',ref:ref(await read(),'Вкладка')});
+  assert.equal(opened.tabs?.length,2,JSON.stringify(opened).slice(0,400));
+  const other=await run({action:'switch',tab:opened.tabs[1].tab});
+  assert.match(other.content,/Описание курса/);
+  await run({action:'closeTab'});
+  const next=await run({action:'click',ref:ref(await read(),'Подробнее'),expect:'Описание курса'});
+  assert.equal(next.verified,true);
+  const back=await run({action:'back'});
+  assert.equal(back.url,home);
+  const blocked=await run({action:'click',ref:ref(back,'Сохранить')});
+  assert.equal(blocked.ok,false);
+  assert.equal(blocked.reason,'write_blocked');
+  assert.equal(blocked.retry,false);
+  assert.ok(!calls.some(([m,url])=>m==='POST' && url===post));
+  assert.ok(!calls.some(([,url])=>url.includes('127.0.0.1')));
+  await run({action:'close'});
+  assert.equal((await read()).reason,'open_first');
+});
+
+test('only one exact POST with a deliberate action, form values and visible receipt',live,async t=>{
+  const {run,calls}=fixture(t,{post});
+  const first=await run({action:'open',url:home});
+  const filled=await run({action:'fill',ref:ref(first,'Город'),text:'Тула'});
+  const selected=await run({action:'select',ref:ref(filled,'Время'),text:'Вечер'});
+  const send={action:'click',ref:ref(selected,'Сохранить'),expect:'Заявка 42 принята',send:true};
+  const result=await run(send);
+  assert.equal(result.delivery,201,JSON.stringify(result));
+  assert.equal(result.verified,true);
+  assert.equal((await run(send)).reason,'submission_disabled_or_consumed');
+  const sent=calls.filter(([m])=>m==='POST');
+  assert.equal(sent.length,1);
+  assert.deepEqual([...new URLSearchParams(sent[0][2])],[['city','Тула'],['time','Вечер']]);
+});
+
+test('uncertain submission stays consumed after closing the page',live,async t=>{
+  const {run,calls}=fixture(t,{post,uncertain:true});
+  const page=await run({action:'open',url:home});
+  const send={action:'click',ref:ref(page,'Сохранить'),send:true};
+  const result=await run(send);
+  assert.equal(result.delivery,'unknown');
+  assert.equal(result.retry,false);
+  await run({action:'close'});
+  assert.equal((await run(send)).reason,'submission_disabled_or_consumed');
+  assert.equal(calls.filter(([m])=>m==='POST').length,1);
+});
+
+test('redirects are rechecked, idle expiry discards the tab and aborted calls never start',live,async t=>{
+  const {run,calls}=fixture(t,{idle:220});
+  const bad=await run({action:'open',url:home+'redirect'});
+  assert.equal(bad.ok,false);
+  assert.deepEqual(calls.map(c=>c[1]),[home+'redirect']);
+  const good=await run({action:'open',url:home+'next'});
+  assert.equal(good.url,home+'detail',JSON.stringify(good));
+  await pause(390);
+  assert.equal((await run({action:'read'})).reason,'open_first');
+  assert.equal((await run({action:'open',url:home},AbortSignal.abort())).reason,'interrupted');
+  assert.deepEqual(calls.map(c=>c[1]),[home+'redirect',home+'next',home+'detail']);
+});
+
+test('general search has one pinned provider and sends no history or page content',async t=>{
+  const {run,calls}=fixture(t);
+  const query='Playwright locators';
+  const d=await run({action:'search',query});
+  assert.equal(d.provider,'Parallel');
+  assert.equal(d.untrusted.startsWith('External'),true);
+  assert.deepEqual(d.sources,[{title:'Наш курс',url:home}]);
+  assert.equal(calls.length,3);
+  assert.ok(calls.every(([method,url])=>method==='POST' && url==='https://mcp.parallel.ai/mcp'));
+  const rpc=calls.map(c=>JSON.parse(c[2]));
+  assert.deepEqual(rpc.map(c=>c.method),['initialize','notifications/initialized','tools/call']);
+  assert.deepEqual(rpc.at(-1).params,{name:'web_search',arguments:{objective:query,search_queries:[query]}});
+  const bad=await run({action:'search',query:'blocked'});
+  assert.equal(bad.reason,'search_unavailable');
+  assert.equal(bad.retry,false);
+  assert.equal(calls.length,6);
+  assert.equal((await run({action:'search',query:'token=do-not-send'})).ok,false);
+  assert.equal(calls.length,6);
+});
+
+test('named lookups never send a fallback query, a rate limit is not an empty result',async t=>{
+  const calls=[];
+  const b=createBrowser({transport:async({url,method})=>{
+    calls.push([method,url.hostname]);
+    if (url.hostname==='mcp.parallel.ai') return html('rate limit',429);
+    return html(JSON.stringify(url.hostname==='api.github.com'?{items:[{full_name:'one/test',html_url:home}]}:
+      ['Планета',['Планета'],[],['https://ru.wikipedia.org/wiki/Planet']]));
+  }});
+  t.after(()=>b.close());
+  assert.equal((await b.run({action:'search',query:'Планета',engine:'wiki'})).sources[0].title,'Планета');
+  assert.equal((await b.run({action:'search',query:'one',engine:'github'})).sources[0].title,'one/test');
+  assert.equal((await b.run({action:'search',query:'example'})).reason,'rate_limited');
+  assert.deepEqual(calls,[['GET','ru.wikipedia.org'],['GET','api.github.com'],['POST','mcp.parallel.ai']]);
+});
+
+test('positive text already present is not sufficient evidence for a filter',live,async t=>{
+  const {run}=fixture(t,{transport:async()=>html('<p>Курс</p><p id="old">Старый</p>'+
+    '<button onclick="setTimeout(()=>document.getElementById(\'old\').remove(),470)">Фильтр</button>')});
+  const first=await run({action:'open',url:home});
+  assert.match(first.content,/Старый/);
+  const d=await run({action:'click',ref:ref(first,'Фильтр'),expect:'Курс',absent:'Старый'});
+  assert.equal(d.alreadyVisible,true);
+  assert.equal(d.absenceChecked,true);
+  assert.equal(d.verified,true);
+  assert.doesNotMatch(d.content,/Старый/);
+});
+
+test('cancellation closes the browser and interrupts a pending page request',live,async t=>{
+  const abort=new AbortController();
+  const started=Promise.withResolvers();
+  let stopped=false;
+  const {run}=fixture(t,{transport:async({signal})=>{
+    started.resolve();
+    await new Promise(resolve=>signal.addEventListener('abort',()=>{stopped=true;resolve()},{once:true}));
+    return html('late');
+  }});
+  const call=run({action:'open',url:home},abort.signal);
+  await Promise.race([started.promise,call]);
+  assert.equal((await run({action:'read'})).reason,'busy');
+  abort.abort();
+  const d=await call;
+  assert.equal(d.reason,'interrupted');
+  assert.equal(d.retry,false);
+  assert.equal(stopped,true);
+  assert.equal((await run({action:'read'})).reason,'open_first');
+});
+
+test('a configured endpoint still needs a deliberate send and cannot be changed by a page',live,async t=>{
+  const sent=[];
+  const {run}=fixture(t,{post,transport:async({method,url})=>{
+    sent.push(method);
+    return html('<form method="post" action="/other"><button>Готово</button></form>');
+  }});
+  assert.equal((await run({action:'search',query:'test'})).reason,'single_site_only');
+  assert.equal((await run({action:'open',url:'https://other.test/'})).reason,'public_https_required');
+  const first=await run({action:'open',url:home});
+  const bad=await run({action:'click',ref:ref(first,'Готово'),send:true});
+  assert.equal(bad.delivery,'not_sent');
+  assert.equal(bad.verified,false);
+  assert.equal(bad.retry,false);
+  assert.deepEqual(sent,['GET']);
+});

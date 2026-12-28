@@ -14,6 +14,8 @@ import { countChecks, validTest, dependencyWarnings } from './checks.mjs';
 import { openJobs } from './jobs.mjs';
 import { ownerKey } from './rmj.mjs';
 
+import { browserInstalled } from './browser-runtime.mjs';
+import { createBrowser } from './browser.mjs';
 import { renderPage } from './visual.mjs';
 import { fileActions, exchange } from './host-files.mjs';
 import { serviceActions, serviceAction } from './host-services.mjs';
@@ -222,15 +224,17 @@ export function globalAccess(db,owner,key) {
 
 const capabilities={hostTerminal:'terminal',hostPreview:'preview'};
 const operations=['hostExec','hostCheck','hostService','hostSystem','hostTests',...Object.keys(capabilities)];
-export const systemActions=[...fileActions,...serviceActions];
-function systemPolicy(owner,cfg,config) {
+export const systemActions=[...fileActions,...serviceActions,'hostBrowser'];
+function systemPolicy(owner,cfg,config,global) {
   const channel=['telegram','vk'].find(name=>cfg && pilotOwner(cfg,name)===owner);
   const local=channel && config?.hostControl?.[channel];
   if (!local || cfg.tools?.elevated?.enabled!==false) return {actions:[]};
   const services=Array.isArray(local.services)?local.services:[];
   const roots=local.exchange;
   const folders=['linux','windows'].filter(key=>typeof roots?.[key]==='string' && roots[key].startsWith('/'));
-  return {services,roots,folders,actions:systemActions.filter(a=>fileActions.includes(a)?folders.length>0:services.length>0)};
+  return {services,roots,folders,actions:systemActions.filter(a=>a==='hostBrowser'
+    ? global===true && local.browser===true && browserInstalled()
+    : fileActions.includes(a)?folders.length>0:services.length>0)};
 }
 
 function permitted({scope,projects,global},op) {
@@ -263,14 +267,14 @@ export function active(db) {
 
 export function hostStatus(db,owner,cfg,direct=true,config) {
   const grant=direct && (!cfg || configuredOwner(cfg,owner))?lease(db,owner):null, current=active(db);
-  const policy=grant?.projects?systemPolicy(owner,cfg,config):{actions:[]};
+  const policy=grant?.projects?systemPolicy(owner,cfg,config,grant.global):{actions:[]};
   return {profile:!direct||blocked(db)||restricted(db,owner)?'RESTRICTED':grant?.global?'FULL_ACCESS':grant?.projects?'ATLAS_FULL':'TRUSTED',
     mode:grant?.projects?'projects':grant?'pilot':'off',fullAccess:!!grant?.global,unrestrictedHost:!!grant?.global,expires:grant?.expires??undefined,
     projectCount:grant?.projects?.length,systemPrivileges:false,
     projectsPrepared:direct && !blocked(db) && !!db.prepare('SELECT 1 FROM host_pilot WHERE owner=? AND instance=? AND boot=?').get(owner,instance,pendingGrant),
     adapters:adapterStatus(cfg),running:current?.owner===owner?current.action:undefined,
     operations:grant?operations.filter(op=>permitted(grant,op)).concat(policy.actions):[],
-    system:policy.actions.length?{services:policy.services,exchange:policy.folders}:undefined,
+    system:policy.actions.some(a=>a!=='hostBrowser')?{services:policy.services,exchange:policy.folders}:undefined,
     recent:db.prepare('SELECT at,action,outcome FROM host_audit WHERE owner=? ORDER BY rowid DESC LIMIT 6').all(owner)};
 }
 
@@ -347,6 +351,18 @@ export function priorCommand(db,assignment,binding,call,fingerprint,repeatTest,i
     throw Error('Unconfirmed test operation');
 }
 
+// A live turn holds only its own browser. A new lease cannot reuse a page
+// from a previous grant, even if the gateway kept the same tool instance.
+async function browse({turn,web},token,signal) {
+  if (!turn || !web) throw Error();
+  if (turn.browser && turn.browser.token!==token) {
+    await turn.browser.close();
+    delete turn.browser;
+  }
+  turn.browser??={...createBrowser(),token};
+  return turn.browser.run(web,signal);
+}
+
 export async function pilotAction(db,owner,action,guard,signal,request) {
   const native=systemActions.includes(action);
   if (!native && !operations.includes(action)) throw Error('Unknown operation');
@@ -357,7 +373,7 @@ export async function pilotAction(db,owner,action,guard,signal,request) {
     log(db,owner,action,'denied');
     return {ran:false,reason:'pilot_off'};
   }
-  const policy=native && grant.projects?systemPolicy(owner,request.cfg,request.config):null;
+  const policy=native && grant.projects?systemPolicy(owner,request.cfg,request.config,grant.global):null;
   if (native?!policy?.actions.includes(action):!projectAllowed(grant,action,request)) {
     log(db,owner,action,'denied');
     return {ran:false,reason:'project_not_granted'};
@@ -411,7 +427,8 @@ export async function pilotAction(db,owner,action,guard,signal,request) {
       request={...request,onStart:revision=>{finishTest=startHostTest(db,owner,id,request,revision);}};
     log(db,owner,action,'started');
     const runAction={hostExec,hostCheck:probe,hostService:gatewayState,hostSystem:systemInfo,hostTests:projectTests,hostTerminal:sessionRequest,hostPreview:sessionRequest}[action];
-    const result=fileActions.includes(action)?await exchange(action,request,policy.roots,controller.signal)
+    const result=action==='hostBrowser'?await browse(request,token,controller.signal)
+      :fileActions.includes(action)?await exchange(action,request,policy.roots,controller.signal)
       :native?await serviceAction(action,request.target,controller.signal,policy.services)
       :await runAction(verify,controller.signal,id,request,owner,token,action);
     const ready=verify();
@@ -424,7 +441,7 @@ export async function pilotAction(db,owner,action,guard,signal,request) {
       result.testsPassed=passed;
     }
     finishTest?.(result);
-    log(db,owner,action,result.passed===false?'test_failed':['hostTerminal','hostExec'].includes(action)&&result.exitCode!==0?'command_failed':'ok');
+    log(db,owner,action,result.ok===false?'unverified':result.passed===false?'test_failed':['hostTerminal','hostExec'].includes(action)&&result.exitCode!==0?'command_failed':'ok');
     return action==='services'?{ran:true,services:result}:{ran:true,...result,...(request?.receipt?{operation:id}:{})};
   } catch {
     log(db,owner,action,'interrupted_or_failed');

@@ -6,6 +6,23 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { request, decide, current, finishGoal, revokeAll, initialMode, advanceMode, quickTopic } from './assignment.mjs';
 
+test('browser capability, lookup, direct action and a verified workflow are different requests',()=>{
+  const examples={
+    chat:['Как агент работает в браузере?','Ты можешь открывать страницы и искать в интернете?',
+      'Объясни, как нажать кнопку и отправить форму', 'Только обсудим, как открыть сайт и проверить форму'],
+    quick:['Найди ссылку на документацию Playwright','Открой https://example.org/ и скажи заголовок',
+      'Поищи в интернете описание Chromium'],
+    action:['Кликни по кнопке «Показать ещё»','Переключись на вкладку с отчётом','Открой сайт example.org'],
+    persistent:['На тестовой странице создай два пункта, отметь выполненным первый и проверь фильтры',
+      'Заполни форму в браузере, выбери город и проверь результат',
+      'Поищи в интернете два источника и сверь факты','Найди сайт. Открой вкладку.',
+      'Ты умеешь работать в браузере? Открой сайт и проверь фильтры']
+  };
+  for (const [mode,queries] of Object.entries(examples)) for (const query of queries) assert.equal(initialMode(query),mode,query);
+  assert.equal(advanceMode('chat','hostBrowser'),'action');
+  assert.equal(advanceMode('persistent','hostBrowser'),'persistent');
+});
+
 test('consent is exclusive, owner scoped, and persistent', () => {
   const dir = mkdtempSync(join(tmpdir(), 'assignment-'));
   try {

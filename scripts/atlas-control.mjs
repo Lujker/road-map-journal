@@ -13,7 +13,7 @@ import { installedIsolation } from '../examples/observe/host-adapters.mjs';
 import { executable } from '../examples/observe/host.mjs';
 import { profileCommand, readConductor } from './roadctl/launch.mjs';
 
-const modules = 'index local-lease local-run idle-initiative assignment release host-access host-files host-services host-terminal host-adapters board-read analysis-context analysis-session proposal rmj jobs projects autonomy l4 l4-merge queue-control trusted-merge select-agent units limits worker runner glm edits review checkout worktree checks development parallel explore dsh deepseek accounting visual events notify profile journal journal-gate';
+const modules = 'index local-lease local-run idle-initiative assignment release host-access host-files host-services host-terminal host-adapters board-read analysis-context analysis-session proposal rmj jobs projects autonomy l4 l4-merge queue-control trusted-merge select-agent units limits worker runner glm edits review checkout worktree checks development parallel explore dsh deepseek accounting visual browser browser-network browser-runtime events notify profile journal journal-gate';
 const bundle = ['openclaw.plugin.json', ...modules.split(' ').map(name => name + '.mjs')];
 
 // Resolve executables exactly as the restricted launcher would. Never execute a template or probe.

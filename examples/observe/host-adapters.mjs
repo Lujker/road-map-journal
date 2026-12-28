@@ -54,6 +54,8 @@ export async function adapterDoctor(cfg,signal) {
   status.browser.offlineRendererPresent = executable(browser()+'/chrome-headless-shell');
   status.browser.nativePresent = ['/usr/bin/chromium','/usr/bin/chromium-browser','/usr/bin/google-chrome'].some(executable);
   status.browser.nativeAccess = status.browser.access;
+  const {browserInstalled}=await import('./browser-runtime.mjs');
+  status.browser.isolatedInstalled=browserInstalled();
   status.mcp.reachable = 'unverified';
   status.elevated.currentProcessElevated = typeof process.geteuid === 'function' && process.geteuid() === 0;
   status.sandbox=!!await probe('/usr/bin/bwrap',['--unshare-all','--die-with-parent','--ro-bind','/usr','/usr',

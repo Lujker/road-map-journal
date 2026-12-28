@@ -52,6 +52,12 @@ roadctl doctor
 3. Проверьте `./atlas doctor`. Выполните `./atlas connect codex` или выберите `claude`, `openclaw`, `hermes` либо `dsh`. Изменения вносятся только с `--apply`. Для другого клиента `./atlas connect mcp` напечатает настройки.
 4. В новой сессии попросите агента прочитать знакомую карточку по номеру. [Подробности и отмена подключения](examples/observe/README.md#register-one-client).
 
+### Проверить сайт без доски или бота
+
+На Linux x64 или в WSL с Node.js 24+ попробуйте `./atlas browser search "Playwright locators"`. Фразу получит Parallel. Для поиска по Википедии или GitHub укажите последним аргументом `wiki` или `github`. Не вводите личные данные.
+
+Для работы со страницами установите необязательный модуль командой `./atlas browser install` (около 130 МБ). Проверьте `./atlas browser doctor` и откройте `./atlas browser open https://demo.playwright.dev/todomvc/`. [Инструкция для бота и клиентов MCP](examples/observe/README.md#browser-for-a-foreground-owner-or-an-mcp-client) описывает временный профиль, разрешения, проверку формы и завершение сеанса.
+
 ### Попробовать Atlas (предварительная ветка)
 
 Для Linux или WSL с Node 24+:

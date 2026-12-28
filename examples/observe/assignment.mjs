@@ -40,6 +40,13 @@ function normalizeRequest(input) {
   return input.trim().toLowerCase().replace(/ё/gu,'е').replace(/\s+/gu,' ').replace(/^(?:(?:атлас|atlas|привет|пожалуйста|please)[ ,!]+)+/u,'');
 }
 
+// Distinguish an explicit interaction from asking how the browser works.
+// The route is a hint only. The runtime still checks the live grant and URL.
+const pageObject=/(?:https?:\/\/|(?:^|[\s,])(?:браузер|страниц|сайт|вкладк|ссылк|кнопк|фильтр|пол[ея]|форм[уы]|скриншот|интернет|веб-|checkbox|textbox|browser|page|website|button|tab\b|link\b))/u;
+const pageStep=/(?:^|[\s,])(?:открой|перейди|введи|кликни|нажми|заполни|переключись|прокрути|примени|перезагрузи|отметь|выбери|загрузи|добавь|создай|проверь|поищи|найди|покажи|пришли|open|click|fill|select|scroll|verify|search)(?!\p{L})/gu;
+const webCapability=text=>pageObject.test(text) && /^(?:(?:ты )?(?:с?можешь|умеешь)(?: ли)? (?:ты )?(?:работать|искать|пользоваться|открывать|нажимать|взаимодействовать)|как (?:агент|бот|ты) (?:работает|работаешь))(?!\p{L})/u.test(text);
+const pageControl=text=>pageObject.test(text) && /^(?:открой|перейди|нажми|кликни|введи|заполни|прокрути|переключись|перезагрузи|примени|open|click|fill|scroll)(?!\p{L})/u.test(text);
+
 // Recognize a single control with its object and optional status check.
 // This is a hint, never permission to pick a target or perform the action.
 function controlOnly(text) {
@@ -58,6 +65,7 @@ function controlOnly(text) {
   if (/(?:^| )(?:если|потом|затем|и|а|но|не)(?= |$)|[?!;]|\.\s/u.test(operation)) return false;
   if (/^(?:запиши|сохрани) в журнал(?:е)?[ ,]+[^,.]+$|^создай (?:[\p{L}-]+ )?файл [^,]+$/u.test(operation)) return true;
   if (operation.includes(',')) return false;
+  if (pageControl(operation)) return true;
   const settings=operation.replace(/ (?:в инициативах|в настройках инициатив)$/u,'');
   if (/^(?:сними|убери|сбрось|установи|поставь|задай|измени) (?:ограничение по фокусу|фокус(?: (?:на|с) (?:(?:одного|проект[ае]?) )?[\p{L}\d_.-]+)?)$/u.test(settings)) return true;
   if (/^(?:разреши|включи|запрети|выключи|верни) инициативы (?:в|для) (?:проект[ае]? )?[\p{L}\d_.-]+$/u.test(settings) ||
@@ -106,18 +114,18 @@ export function initialMode(input) {
   if (quickTopic(input)) return 'quick';
   const intent=normalizeRequest(input).replace(/^(?:ну,? (?:и )?|а )/u,'').replace(/«[^»]*»|“[^”]*”|"[^"]*"|`[^`]*`/gu,' _ ');
   if (/(?:завтра|позже|потом) попрошу|когда-нибудь|когда я решу,? (?:я )?попрошу|только (?:обсудим|обсуждение|в теории)|(?:если|когда) я (?:попрошу|скажу|разрешу|подтвержу)|only discuss/u.test(intent)) return 'chat';
-  const brief=asksForFacts(intent)?'quick':'chat';
+  const brief=webCapability(intent)?'chat':asksForFacts(intent)?'quick':'chat';
   if (/(?:не сейчас|не (?:начинай|приступай)(?: сейчас| пока| ничего| к работе)?(?=$|[,;.!?])|не выполняй (?:эту работу|ничего)|ничего (?:пока )?не делай|не (?:надо|нужно) ничего делать|not now)(?!\p{L})/u.test(intent)) return brief;
   if (controlOnly(intent)) return 'action';
   if (/^пока не .+ не (?:останавливайся|прерывайся|завершай)(?!\p{L})/u.test(intent)) return 'persistent';
   const clauses=intent.replace(/(?<!не) (?=хочу,? чтобы? ты )/gu,'; ').replace(/(?:^|[\s,])(?:не (?:надо |нужно |стоит )?|do not |don't )[\p{L}-]+[^,;.!?]*/gu,' ')
     .split(/(?:[?!.;]\s+|,\s*(?:а\s+)?(?:потом|затем)\s+|\s+(?:но|а)\s+)/u);
-  let reading=false, controlled=false;
+  let reading=false, controlled=false, webRead=false;
   for (const clause of clauses) {
     const line=clause.trim().replace(/^[,\s]+/u,'').replace(/^(?:(?:атлас|atlas|привет|пожалуйста|please|и|а|но|теперь|затем|потом|после этого|сначала|сам|сама|самостоятельно)[\s,!]+)+/u,'');
     // Evaluate the condition before treating "как" as a question.
     if (/^(?:как закончишь,|(?:когда|как только|после того как) [^,?!.;]+,|после (?:выхода|установки|запуска|завершения|обновления|окончания) [^?!.;]+) (?:проверь|пришли|сообщи|зафиксируй|напомни|вернись|запусти)(?!\p{L})/u.test(line)) return 'persistent';
-    if (discussion.test(line) || /^(?:как|what|how|is it possible to)(?!\p{L})/u.test(line)) continue;
+    if (webCapability(line) || discussion.test(line) || /^(?:как|what|how|is it possible to)(?!\p{L})/u.test(line)) continue;
     if (/^(?:напиши|уведоми|сообщи|пришли|дай знать)(?: [^.;!?]*)? (?:после того,? как|когда|как только|по завершении) /u.test(line)) return 'persistent';
     // Distinguish one control followed by a status check (handled above)
     // from a control followed by a second requested operation.
@@ -132,6 +140,10 @@ export function initialMode(input) {
     if (followup>0 && controlOnly(line.slice(0,followup))) return 'persistent';
     if (/^(?:вернись|веди|возьми на себя|контролируй) .*?(?:после|до|пока|когда) |^проверь,? почему /u.test(line)) return 'persistent';
     if (/^(?:давай )?(?:(?:перейдем|приступим) к (?:следующему |новому )?этапу|проверим|исследуем|протестируем|изучим|сравним|выполним|проанализируем)(?!\p{L})/u.test(line)) return 'persistent';
+    if (pageObject.test(line)) {
+      if ((line.match(pageStep)?.length??0)>=2) return 'persistent';
+      if (pageControl(line) || /^(?:найди|поищи|search)(?!\p{L})/u.test(line)) webRead=true;
+    }
     if (instruction.test(line) || /(?:^|[\s,])(?:сравни|сопоставь|сверь|compare|cross-check)(?:те)?\s+.*(?:\p{L}{2}|_)/u.test(line)) return 'persistent';
     if (/^(?:(?:нам|мне) )?(?:нужен|требуется|(?:хочу|желаю)(?: получить)?) (?:[\p{L}-]+ ){0,2}(?:отчет (?:по|с|об?) |(?:анализ|аудит|разбор|исследование)(?!\p{L}))|^помоги (?:мне )?(?:разобраться|понять .+причин[уы])(?!\p{L})/u.test(line)) return 'persistent';
     if (/^(?:давай )?(?:сразу )?(?:(?:начни|начинай|начнем|продолжим|выполним|веди|проведи|проведем|составь|напиши|нуж(?:ен|на|но)) (?:[\p{L}-]+ ){0,3}(?:наблюдени|улучшени|развити|доработк|замер|измерени|обзор|план(?!\p{L})|тест|скрипт|модул|программ|работ[уы]|исследовани|расследовани|аудит|диагностик|проверк|разработк)|(?:найди|определи|выясни)(?: (?:[\p{L}-]+ ){0,2}(?:ошибк|причин|различи|отличи|расхождени)|,? (?:что|почему|где) ))/u.test(line)) return 'persistent';
@@ -146,7 +158,7 @@ export function initialMode(input) {
     }
     if (/(?:проведи|помоги|нужен|нужно|запусти|run) .*(?:анализ|аудит|исследование|разбор|тесты|тестирование|tests|pytest)|(?:^| )(?:хочу|прошу|нужно|надо|хотелось бы),? чтобы? ты (?:(?:сама?|самостоятельно) )?(?:нашел|нашла|(?:разобрал|продолж[иа]л|исправил|сделал|обновил|выпустил|реализовал|доработал|проверил|исследовал|довел|выяснил|разработал|написал|сопоставил|выбрал)а?)(?!\p{L})/u.test(line)) return 'persistent';
     if (reading && (infinitive.test(line) || /^(?:что|сколько|где|како\p{L}*|верни|напиши|перечисли|приведи|обобщи|опиши|укажи|покажи|сообщи|what|which|report)(?!\p{L})/u.test(line))) return 'persistent';
-    const inspecting=/^(?:в (?:проекте|репозитории|каталоге|папке) [\p{L}\d._/-]+,? )?(?:внимательно )?(?:проверь|посмотри|прочитай|изучи|оцени|проанализируй|найди|перезапусти|останови|запусти|подними|поставь|включи|выключи|check|review)(?!\p{L})/u.test(line);
+    const inspecting=/^(?:в (?:проекте|репозитории|каталоге|папке) [\p{L}\d._/-]+,? )?(?:внимательно )?(?:проверь|посмотри|прочитай|изучи|оцени|проанализируй|найди|поищи|перезапусти|останови|запусти|подними|поставь|включи|выключи|check|review)(?!\p{L})/u.test(line);
     // A request to reach a decision after examining alternatives is work,
     // even if there is no write action and the final reply should be short.
     if ((reading || inspecting) && /(?:^|[ ,])(?:выбери|обоснуй|посоветуй|порекомендуй|предложи|помоги выбрать|сформулируй|оцени риски)(?!\p{L})/u.test(line)) return 'persistent';
@@ -158,7 +170,7 @@ export function initialMode(input) {
     if (/(?:^|[\s,])(?:составь|посчитай|верни|напиши|опиши|приведи|обобщи|дай|выдай|подтверди|подведи|перечисли|пересчитай|убедись|анализ|до завершения|report|verify|кажд(?:ый|ое|ую|ые|ого|ом)|через \d+|раз в|до (?:первого|конца|окончания))(?!\p{L})|критическ\p{L}* оценк|нуж\p{L}* (?:рекомендации|отчет|выводы)/u.test(line) ||
         /(?:^| )(?:нескольк\p{L}*|разн\p{L}*|об[ае]|дв[аеух]|тр[иех]|[2-9]|\d{2,})\s+(?:[\p{L}-]+\s+){0,2}(?:источник|файл|проект|модул|тест|набор|сценари|стать)| (?:проверь|перезапусти|запусти|сообщи|покажи)(?!\p{L})/u.test(line)) return 'persistent';
   }
-  return brief;
+  return webRead?'quick':brief;
 }
 
 export const guidance={
@@ -169,7 +181,7 @@ export const guidance={
 };
 
 const durableActions=new Set(['begin','checklist','launch','persistentPlan','localGoal','revise','recheck','integrate','finish','merge','push','hostExec','batch','next']);
-const singleActions=new Set(['hostTests','localPause','localAck','localResume','localPreference','setMode','halt','rollback','journalLog','fileCreate','fileCopy','serviceStart','serviceStop','serviceRestart','prepare','localPlan']);
+const singleActions=new Set(['hostBrowser','hostTests','localPause','localAck','localResume','localPreference','setMode','halt','rollback','journalLog','fileCreate','fileCopy','serviceStart','serviceStop','serviceRestart','prepare','localPlan']);
 export function advanceMode(mode,action) {
   if (mode==='persistent' || durableActions.has(action)) return 'persistent';
   if (mode==='action' || singleActions.has(action)) return 'action';
