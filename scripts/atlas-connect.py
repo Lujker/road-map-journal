@@ -88,6 +88,17 @@ def extension_server(name):
 
 
 def edit(host, text, name, entry, tools=None):
+    try:
+        return render_config(host, text, name, entry, tools)
+    except ModuleNotFoundError as e:
+        if e.name not in ('yaml', 'tomli'):
+            raise
+        need = 'PyYAML' if e.name == 'yaml' else 'Python 3.11+ или tomli для Python 3.10'
+        hint = ' Готовая настройка без записи — ./atlas connect mcp browser' if name == 'atlas-browser' else ''
+        raise SystemExit('Для проверки существующих настроек нужен ' + need + '. Файл не изменён.' + hint)
+
+
+def render_config(host, text, name, entry, tools=None):
     # Parse before and after the edit. Preserve TOML and YAML comments verbatim.
     if host == 'openclaw':
         doc = json.loads(text or '{}', object_pairs_hook=unique)

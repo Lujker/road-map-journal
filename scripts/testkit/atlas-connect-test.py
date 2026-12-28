@@ -64,6 +64,26 @@ class Connect(unittest.TestCase):
                     self.assertFalse(backup.exists())
                     self.assertFalse(cli.ATLAS.exists())
 
+    def test_browser_missing_parsers_do_not_rewrite_existing_config(self):
+        real_import = __import__
+
+        def missing(name, *args, **kwargs):
+            if name in ('tomllib', 'tomli', 'yaml'):
+                raise ModuleNotFoundError(name, name=name)
+            return real_import(name, *args, **kwargs)
+
+        with patch.object(cli, 'browser_server', return_value=self.entry):
+            for host, package in [('codex', 'tomli'), ('hermes', 'PyYAML'), ('dsh', 'PyYAML')]:
+                path = cli.HOME / cli.CLIENTS[host][0]
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('# private-value\n')
+                for flags in [(), ('--apply',)]:
+                    with patch('builtins.__import__', side_effect=missing):
+                        with self.assertRaisesRegex(SystemExit, package + '.*atlas connect mcp browser'):
+                            self.call(host, 'browser', *flags)
+                    self.assertEqual(path.read_text(), '# private-value\n')
+                    self.assertFalse((cli.HOME / '.local/share/atlas').exists())
+
     def test_browser_scope_rejects_mixed_registration(self):
         for flags in [['--reader'], ['--extension', 'stock'], ['--tool', 'delete'],
                       ['--list-extensions'], ['--reader-name', 'sales']]:

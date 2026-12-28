@@ -60,6 +60,8 @@ roadctl doctor
 
 Для работы со страницами установите необязательный модуль командой `./atlas browser install` (около 130 МБ). Проверьте `./atlas browser doctor` и откройте `./atlas browser open https://demo.playwright.dev/todomvc/`. [Инструкция для бота и клиентов MCP](examples/observe/README.md#browser-for-a-foreground-owner-or-an-mcp-client) описывает временный профиль, разрешения, проверку формы и завершение сеанса.
 
+Для проверки существующих файлов TOML нужен Python 3.11+ или tomli. Для YAML потребуется PyYAML.
+
 Для агента запустите `./atlas browser install --mcp`, затем `./atlas connect codex browser`. Подставьте имя из `./atlas clients`. Посмотрите, какие файлы изменятся, и добавьте `--apply` только для подключения. Удалить запись можно командой `./atlas connect codex browser --undo --apply`. Для другого клиента `./atlas connect mcp browser` выводит JSON. Для браузера не нужны доска, роли и расписание.
 
 ### Попробовать Atlas (предварительная ветка)
