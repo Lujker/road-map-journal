@@ -225,6 +225,19 @@ test('dependency warnings inspect committed tests and use fixed codes', t => {
   assert.deepEqual(dependencyWarnings(repo,revision,['plain.test.mjs']),[]);
 });
 
+test('identify the declaring test before a long TAP footer without retaining text',{skip}, async t=>{
+  const dir=worktree(t,{
+    'cases.test.mjs':"import assert from 'node:assert/strict';\nimport test from 'node:test';\n"+
+      "function helper(){assert.equal(1,2)}\ntest('private-heading',helper);\n"+
+      "for(let i=0;i<120;i++)test('later '+i,()=>{});\n",
+    'outer.test.mjs':"import assert from 'node:assert/strict';\nimport test from 'node:test';\n"+
+      "test('private-heading',()=>{throw new Error('ordinary error')});",
+  });
+  await assert.rejects(runChecks(dir,['cases.test.mjs']),e=>
+    e.reason==='assertion' && e.testLine===4 && e.passedBeforeFailure===120 && !JSON.stringify(e).includes('private-heading'));
+  await assert.rejects(runChecks(dir,['outer.test.mjs']),e=>e.reason!=='assertion' && !e.testLine);
+});
+
 test('deepStrictEqual object statuses are bounded and do not leak other values', {skip}, async t=>{
   const source = (actual, expected) => `import assert from 'node:assert/strict';
 import test from 'node:test';

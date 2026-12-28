@@ -33,6 +33,12 @@ export function combinedText({steps,passed}) {
 // Only report the outcome observed by the runner, never a model's summary.
 const unchanged=new Map([
   ['noControl','Не удалось подтвердить пользу нового теста на контрольной ошибке.'],
+  ['controlMissing','Ревью не указало контрольную ошибку, чтобы подтвердить пользу нового теста.'],
+  ['controlInvalid','Нельзя безопасно воспроизвести предложенную ошибку и подтвердить пользу нового теста.'],
+  ['controlCovered','Прежние тесты уже ловят эту ошибку. Подтвердить пользу нового теста не удалось.'],
+  ['controlMissed','На контрольной ошибке оба набора прошли. Подтвердить пользу нового теста не удалось.'],
+  ['controlWrongCase','Упал прежний тест. Подтвердить пользу нового теста не удалось.'],
+  ['controlUncertain','Не удалось воспроизвести однозначный результат и подтвердить пользу нового теста.'],
   ['noExample','Не удалось подобрать воспроизводимый пример.'],
   ['passedProbe','Дополнительный тест не подтвердил ошибку.'],
   ['noProposal','Польза правки не подтверждена.']
@@ -115,6 +121,12 @@ class Checks(unittest.TextTestResult):
         self.passed += 1
 
 result = unittest.TextTestRunner(resultclass=Checks).run(suite)
+if len(result.failures) == 1 and not result.errors:
+    case = result.failures[0][0]
+    method = getattr(type(case), getattr(case, '_testMethodName', ''), None)
+    code = getattr(method, '__code__', None)
+    if code and code.co_filename == path:
+        print('atlas-failed-line', code.co_firstlineno, file=sys.stderr)
 print('atlas-passed', result.passed, file=sys.stderr)
 sys.exit(0 if result.wasSuccessful() and result.passed > 0 else 1)
 `;
@@ -150,8 +162,19 @@ const run = (args, ms, signal) => new Promise((resolve, reject) => {
   const cancel = () => child.kill('SIGKILL');
   signal?.addEventListener('abort',cancel,{once:true});
   // Retain only the TAP footer in memory. An all-skipped run is inconclusive.
-  let tail = '';
-  child.stdout?.on('data', chunk => { tail = (tail + chunk).slice(-4096); });
+  // Bind a failure to the declaring test, not to an arbitrary helper in
+  // its stack. A long suite may move the diagnostic out of the TAP footer.
+  const file = args.at(-1);
+  const escaped = file.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const definition=new RegExp("^([ \\t]+)location: '/work/"+escaped+
+    ":(\\d{1,7}):\\d{1,7}'\\r?\\n\\1failureType: 'testCodeFailure'\\r?$","m");
+  let tail = '', testLine, asserted=false;
+  child.stdout?.on('data', chunk => {
+    const output=tail+chunk;
+    if (!testLine && output.includes('testCodeFailure')) testLine=Number(definition.exec(output)?.[2]);
+    if (/^[ \t]+code: 'ERR_ASSERTION'\r?$/m.test(output)) asserted=true;
+    tail=output.slice(-4096);
+  });
   let stderr = '';
   child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-4096); });
   let timedOut = false;
@@ -169,9 +192,7 @@ const run = (args, ms, signal) => new Promise((resolve, reject) => {
         : /ModuleNotFoundError|ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND/.test(output) ? 'dependency'
         : (/Ran 0 tests/.test(output) || (code===0 && /^# pass 0$/m.test(output))) ? 'empty'
         : /SyntaxError/.test(output) ? 'syntax'
-        : /AssertionError|ERR_ASSERTION/.test(output) ? 'assertion' : 'failed';
-      const file = args.at(-1);
-      const escaped = file.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        : asserted || /AssertionError|ERR_ASSERTION/.test(output) ? 'assertion' : 'failed';
       const location = new RegExp('(?:/work/|file:///work/)' + escaped + ':(\\d{1,7}):\\d{1,7}(?:[)\\s]|$)', 'm').exec(output);
       const actual = /^\s*actual: ['"]?(failed|unknown|done|completed|success)['"]?\s*$/m.exec(output);
       const expected = /^\s*expected: ['"]?(failed|unknown|done|completed|success)['"]?\s*$/m.exec(output);
@@ -202,7 +223,9 @@ const run = (args, ms, signal) => new Promise((resolve, reject) => {
       const singleAssertion=reason==='assertion' && code===1 && (node
         ? /^# fail 1$/m.test(tail) && /^# cancelled 0$/m.test(tail)
         : /^FAILED \(failures=1\)$/m.test(stderr));
+      if (!node) testLine=Number(/^atlas-failed-line (\d{1,7})\s*$/m.exec(stderr)?.[1]);
       reject(Object.assign(error(), {reason,...(singleAssertion && Number.isSafeInteger(passed) && {passedBeforeFailure:passed}),
+        ...(singleAssertion && testLine>0 && (!node || asserted) && {testLine}),
         ...(location && {line:Number(location[1])}),
         ...(actual && expected ? {actual:actual[1], expected:expected[1]} : objectStatuses)}));
     }

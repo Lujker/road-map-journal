@@ -10,6 +10,7 @@ function requireInsertion(original,changed) {
   while (at<before.length && before[at]===after[at]) at++;
   if (extra<=0 || before.slice(at).some((line,i)=>line!==after[at+extra+i]))
     throw Error('Expected additional test lines');
+  return line=>line>at && line<=at+extra;
 }
 
 // The reviewer points to one unique boundary. Reconstruct the alternative
@@ -36,27 +37,58 @@ export function controlSource(original,proof) {
   }
 }
 
-// An arbitrary failing process or a missing original success is not a counterexample.
-async function oneAssertion(check,baseline) {
-  try { await check(); }
-  catch (error) { return error.reason==='assertion' && error.passedBeforeFailure===baseline; }
-  return false;
+// A passing test that merely changes an existing case's setup is not
+// evidence. Only a single failure declared in the inserted lines counts.
+function assertionCase(error,baseline,added) {
+  if (error?.reason!=='assertion' || error.passedBeforeFailure!==baseline ||
+      !Number.isSafeInteger(error.testLine)) return 'controlUncertain';
+  return added(error.testLine) ? 'detected' : 'controlWrongCase';
+}
+async function checkAdded(check,baseline,added) {
+  try { return await check()===baseline+1 ? 'controlMissed' : 'controlUncertain'; }
+  catch (error) { return assertionCase(error,baseline,added); }
 }
 
-// A passing addition earns an automatic local ref only if the original suite
-// misses one controlled regression and the new suite catches that same one.
-export async function detectsRegression(job,edit,base,changes,proof,profile,current) {
+// The reviewer can identify two independent controls in one answer.
+// Reconstruct both before execution. Only try another on a conclusive miss.
+// All probes share the original 30 second budget and one disposable checkout.
+export async function regressionProof(job,edit,base,changes,proof,profile,current) {
   const [test]=edit.tests, counts=edit.addedTests;
   const sources=Object.keys(base.originals).filter(path=>path!==test);
-  if (sources.length!==1 || !changes[test] || counts.after!==counts.before+1) return false;
-  const [file]=sources, text=controlSource(base.originals[file],proof);
-  if (!text || !current()) return false;
+  if (sources.length!==1 || !changes[test] || counts.after!==counts.before+1) return 'controlUncertain';
+  if (proof==null || Array.isArray(proof) && !proof.length) return 'controlMissing';
+  if (!Array.isArray(proof)) return 'controlInvalid';
+  const choices=Array.isArray(proof[0]) ? proof : [proof];
+  if (choices.length>2) return 'controlInvalid';
+  const [file]=sources;
+  const controls=new Set(choices.map(pair=>controlSource(base.originals[file],pair)));
+  if (controls.has(undefined)) return 'controlInvalid';
+  const added=requireInsertion(base.originals[test],changes[test]);
+  const end=performance.now()+30000;
   return developInWorktree(edit.root,job.id,base,async cwd=>{
-    const check=probe=>countChecks(cwd,[test],15000,undefined,profile,probe,{file,text});
-    try {
-      if (await check()!==counts.before || !current()) return false;
-    } catch { return false; }
-    return await oneAssertion(()=>check(changes[test]),counts.before) && current();
+    const check=(probe,text)=>{
+      const ms=Math.min(15000,Math.floor(end-performance.now()));
+      if (ms<1 || !current()) throw Error();
+      return countChecks(cwd,[test],ms,undefined,profile,probe,text===undefined?undefined:{file,text});
+    };
+    let outcome='controlCovered';
+    for (const text of controls) {
+      try {
+        if (await check(undefined,text)!==counts.before) return 'controlUncertain';
+      } catch (error) {
+        if (error?.reason==='assertion') continue;
+        return 'controlUncertain';
+      }
+      outcome=await checkAdded(()=>check(changes[test],text),counts.before,added);
+      if (outcome==='controlMissed') continue;
+      if (outcome!=='detected') return outcome;
+      // The exact same addition must pass cleanly, then detect it again.
+      try { if (await check(changes[test])!==counts.after) return 'controlUncertain'; }
+      catch { return 'controlUncertain'; }
+      const repeat=await checkAdded(()=>check(changes[test],text),counts.before,added);
+      return repeat==='detected' && current() ? 'detected' : 'controlUncertain';
+    }
+    return outcome;
   });
 }
 
@@ -108,12 +140,13 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
         const {changes}=parseEdits(trial.text,base.tests);
         if (!Object.hasOwn(changes,testFile)) return unchanged('noExample');
         probe=changes[testFile];
-        requireInsertion(base.tests[testFile],probe);
+        const added=requireInsertion(base.tests[testFile],probe);
         try {
           const checked=await countChecks(cwd,edit.tests,undefined,undefined,testProfile,probe);
           return unchanged(checked>initial?'passedProbe':'noExample');
         } catch (error) {
           const reason=failureKind(error);
+          if (reason==='assertion' && assertionCase(error,initial,added)!=='detected') return unchanged('noExample');
           if (reason!=='assertion') {
             progress(checkIssue(reason)+' Ошибка не подтверждена.');
             return {state:'failed',checkFailure:reason};
@@ -153,12 +186,13 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
           retry='The previous proposal was empty. Recheck the observed failure ('+unresolved+'). Only correct a proven cause. Keep tests unchanged. If unsupported, leave edits empty.';
           continue;
         }
+        let added;
         if (initiative) {
           const paths=Object.keys(changes);
           target??=paths[0];
           if (paths.length!==1 || paths[0]!==target) throw Error('Initiative scope changed');
           if (edit.tests.includes(target)) {
-            requireInsertion(base.originals[target],changes[target]);
+            added=requireInsertion(base.originals[target],changes[target]);
             if (initialFailure) {
               progress(checkIssue(initialFailure)+' Исходные тесты не прошли.');
               return {state:'failed',checkFailure:initialFailure};
@@ -171,7 +205,7 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
           return {state:'failed',checkFailure:'combined'};
         saveCandidate(answer.text);
         const counts=[];
-        let failed, failure, detail, images, passed, passedBeforeFailure;
+        let failed, failure, detail, images, passed, detection;
         progress('Проверка в отдельном worktree · ' + edit.tests.join(', '));
         const tree = await candidate(changes, async dir => {
           for (const test of edit.tests) {
@@ -189,7 +223,7 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
             }
             catch (error) {
               failed = test;
-              passedBeforeFailure=error.passedBeforeFailure;
+              if (added) detection=assertionCase(error,baseline,added);
               detail = [Number.isSafeInteger(error?.line) && error.line > 0 ? 'line ' + error.line : '',
                 error?.actual && error?.expected ? 'actual=' + error.actual + ' expected=' + error.expected : ''].filter(Boolean).join(' · ');
               failure = failureKind(error);
@@ -250,14 +284,14 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
         // use the ordinary correction turn, only within the original pair.
         // Freeze the failing example and follow the same checks as a FIX.
         if (baseline && !retry && !edit.recheck && !probe && turn<3 &&
-            failure==='assertion' && passedBeforeFailure===baseline && target===testFile) {
+            detection==='detected' && target===testFile) {
           const files=Object.keys(base.originals);
           const source=files.find(file=>file!==testFile);
           if (files.length===2 && source && !validTest(source) && typeof base.originals[source]==='string') {
             progress('Новый тест выявил расхождение. Повторно проверяю исходную версию.');
-            const repeated=await oneAssertion(()=>countChecks(cwd,[testFile],undefined,undefined,testProfile,changes[testFile]),baseline);
+            const repeated=await checkAdded(()=>countChecks(cwd,[testFile],undefined,undefined,testProfile,changes[testFile]),baseline,added);
             if (stopped) return {state:'stopped'};
-            if (!repeated) return {state:'failed',checkFailure:failure};
+            if (repeated!=='detected') return {state:'failed',checkFailure:failure};
             probe=changes[testFile];
             baseline=undefined;
             target=source;

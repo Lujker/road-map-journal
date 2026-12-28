@@ -957,15 +957,17 @@ test('short notifications end at a complete finding before a clipped sentence in
 
 const isolated={skip:process.platform!=='linux' || !existsSync('/usr/bin/bwrap')};
 // Real scheduler, checks, isolated Git worktree, ledger and worker. Only model and channel are doubles.
-async function exerciseIdea(t,{after,changeSource=false,approve=true,channel='telegram',python=false,noop=false,missing=false,fix,found,reserve=async()=>true,proof=['n >= 2','n > 2'],empty=false}={}) {
+async function exerciseIdea(t,{after,changeSource=false,approve=true,channel='telegram',python=false,noop=false,missing=false,fix,found,reserve=async()=>true,proof=['n >= 2','n > 2'],empty=false,oldFailure=false}={}) {
   const {work}=await import('./worker.mjs');
   const f=fixture(t), root=f.config.workspace;
   const git=(...args)=>execFileSync('git',args,{cwd:root,encoding:'utf8'}).trim();
   const testFile=python?'src/test_api.py':'src/api.test.mjs',source=python?'src/api.py':'src/api.mjs';
   const original=fix ? "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport {value} from './api.mjs';\n"+
     (fix==='existing'?"test('old',()=>assert.equal(value(-1),0));\n":"test('old',()=>assert.equal(value(1),1));\n")
-    :missing?'import unavailable_private_module\n':python?"import unittest\nfrom api import accepts\nclass Test(unittest.TestCase):\n    def test_a(self): self.assertTrue(accepts(3))\n":
-    "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport {accepts} from './api.mjs';\ntest('first',()=>assert.ok(accepts(3)));\n";
+    :missing?'import unavailable_private_module\n':python?"import unittest\nfrom api import accepts\nclass Test(unittest.TestCase):\n"+
+      (oldFailure?"    n = 3\n    def test_a(self): self.assertTrue(accepts(self.n))\n":"    def test_a(self): self.assertTrue(accepts(3))\n"):
+    "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport {accepts} from './api.mjs';\n"+
+      (oldFailure?"let input=3;\ntest('first',()=>assert.ok(accepts(input)));\n":"test('first',()=>assert.ok(accepts(3)));\n");
   if (python) { git('rm','-q','src/api.mjs','src/api.test.mjs'); mkdirSync(join(root,'src'),{recursive:true}); }
   writeFileSync(join(root,source),fix?'export const value=x=>x;':found?'// Accept quantities of two or more.\nexport const accepts=n=>n > 2;\n':python?'def accepts(n): return n >= 2\n':'// fixture\nexport const accepts=n=>n >= 2;\n');
   writeFileSync(join(root,testFile),original);
@@ -1015,7 +1017,8 @@ async function exerciseIdea(t,{after,changeSource=false,approve=true,channel='te
         if (noop===true || (noop==='once' && !prompt.includes('previous proposal was empty'))) return proposal([]);
         return proposal([{file:source,before:'x=>x',after:fix==='wrong'?'x=>Number(x)':'x=>Math.max(0,x)'}]);
       }
-      const extra=python?'    def test_b(self): self.assertTrue(accepts(2))\n':
+      const extra=python?(oldFailure?'    n = 2\n    def test_b(self): self.assertTrue(accepts(3))\n':'    def test_b(self): self.assertTrue(accepts(2))\n'):
+        oldFailure?"input=2;\ntest('second',()=>assert.ok(accepts(3)));\n":
         empty?"test('second',()=>assert.equal(2,2));\n":"test('second',()=>assert.ok(accepts(2)));\n";
       const edits=after===null?[]:[{file:testFile,before:original,after:after??original+extra}];
       if (changeSource) edits.push({file:source,before:'// fixture',after:'// updated'});
@@ -1061,8 +1064,45 @@ for (const [label,opts] of [
   assert.equal(outcome.kind,'NO_CHANGE');
   assert.equal(outcome.delivery,'internal');
   assert.match(outcome.text,/пользу нового теста/i);
-  assert.equal(JSON.parse(last.edit).localCommit,undefined);
+  const edit=JSON.parse(last.edit);
+  assert.equal(edit.noChange,({'tautology':'controlMissed','already caught by original suite':'controlCovered',
+    'no control':'controlMissing','invalid control':'controlInvalid','unrelated boundary':'controlMissed'})[label]);
+  assert.equal(edit.localCommit,undefined);
+  assert.equal(edit.candidate,undefined);
+  assert.doesNotMatch(last.edit,/n >= 2|n < 2|run\(\)/);
 });
+for (const python of [false,true]) test('a control that fails an old case after a setup change does not certify the new test · '+(python?'Python':'Node'),isolated,async t=>{
+  const {last,messages,f,git}=await exerciseIdea(t,{oldFailure:true,python});
+  assert.equal(last.state,'completed');
+  assert.equal(JSON.parse(last.edit).noChange,'controlWrongCase');
+  assert.equal(git('for-each-ref','refs/atlas/initiatives/'),'');
+  assert.equal(messages.length,0);
+  assert.match(idleStatus(f.db,'owner').history[0].text,/прежн.*тест/iu);
+});
+
+for (const [label,variants] of [
+  ['already covered', [['n >= 2','n < 2'],['n >= 2','n > 2']]],
+  ['missed by both', [['n >= 2','n >= 1'],['n >= 2','n > 2']]],
+]) test('two control candidates use one review and one receipt · '+label,isolated,async t=>{
+  const {last,messages,seen,developers}=await exerciseIdea(t,{proof:variants});
+  assert.equal(last.state,'review');
+  assert.equal(seen.length,1);assert.equal(developers.length,1);
+  assert.equal(messages.length,1);
+  const edit=JSON.parse(last.edit);
+  assert.equal(edit.addedTests.detected,true);
+  assert.ok(edit.localCommit);
+  assert.doesNotMatch(last.edit,/n > 2|n < 2|n >= 1/);
+});
+
+for (const [name,proof] of [
+  ['too many',[['n >= 2','n > 2'],['n >= 2','n > 2'],['n >= 2','n > 2']]],
+  ['unsupported',[['n >= 2','n > 2'],['n >= 2','n + 4']]]
+]) test('an invalid control list cannot authorize a test · '+name,isolated,async t=>{
+  const {last,messages,git}=await exerciseIdea(t,{proof});
+  assert.equal(last.state,'completed');assert.equal(JSON.parse(last.edit).noChange,'controlInvalid');
+  assert.equal(messages.length,0);assert.equal(git('for-each-ref','refs/atlas/initiatives/'),'');
+});
+
 test('a saved local test keeps the checked tree and only the owner can release it',isolated,async t=>{
   const {last,git,f,revision,testFile,messages}=await exerciseIdea(t);
   const edit=JSON.parse(last.edit);
