@@ -64,7 +64,7 @@ function controlOnly(text) {
     .filter(part=>!/^(?:(?:сохрани|оставь) (?:текущий )?(?:фокус(?: и исключения)?|список исключений|исключения)|(?:фокус|исключения) не меняй|(?:сейчас )?никаких (?:задач|заданий) не запускай)$/u.test(part))
     .join(', ');
   const operation=single.replace(/(?<![, ])[, ]+пожалуйста(?=$|[, ])[ ,]*/gu,' ').trim()
-    .replace(/^(?:(?:можешь|сможешь|можно тебя попросить|прошу|пожалуйста|давай|сейчас|теперь|пока|временно|на время|снова|опять|заново|попробуй|еще раз|просто|только|в настройках инициатив)[, ]+)+/u,'')
+    .replace(/^(?:(?:можешь|сможешь|можно тебя попросить|прошу|обязательно|пожалуйста|давай|сейчас|теперь|пока|временно|на время|снова|опять|заново|попробуй|еще раз|просто|только|в настройках инициатив)[, ]+)+/u,'')
     .replace(/(?<![, ])[, ]+(?:а |и )?(?:затем |потом )?(?:(?:проверь|проверить|покажи|показать|сообщи|сообщить|скажи|сказать) (?:его |ее |их )?(?:статус|состояние)|(?:сообщи|скажи|напиши|подтверди),? (?:получилось ли|что (?:сделал[аи]?|готово)))$/u,'')
     // A channel and a duration can appear together, in either order. These
     // are ignored only for routing. The action still sees the full request.
@@ -162,7 +162,11 @@ function startsStep(part) {
   return inspection.test(part) || deliver.test(part) || instruction.test(part.split(' ',1)[0]) || controlOnly(part);
 }
 function activeClauses(intent) {
-  return intent.replace(/(?<!не) (?=хочу,? чтобы? ты )| (?:но|а) /gu,'; ')
+  // An imperative reminder with an infinitive is a positive obligation.
+  // Expose it before removing negative spans, including after a prohibition.
+  return intent.replace(/(^|[.!?;,] | и )(?:(?:и|только|еще) )?(?:не (?:забудь|забывай)(?:те)?|с?можешь не забыть) (?:также )?(?:(в браузере|через браузер) )?([\p{L}-]+)/gu,
+    (all,sep,where,verb)=>infinitive.test(verb)?(sep?'; ':'')+'обязательно '+verb+(where?' '+where:''):all)
+    .replace(/(?<!не) (?=хочу,? чтобы? ты )| (?:но|а) /gu,'; ')
     .replace(/(?:^|[\s,])(?:и )?(?:не (?:надо |нужно |стоит )?|do not |don't )[\p{L}-]+[^,;.!?]*/gu,negative=>{
       let active=false;
       const steps=negative.split(' и ').filter((part,i)=>{
@@ -225,19 +229,24 @@ export function initialMode(input) {
       if (steps>=2 || (webRead && steps)) return 'persistent';
       if (lookup || pageControl(line)) webRead=true;
     }
+    if (line.startsWith('обязательно ') && infinitive.test(line.slice('обязательно '.length))) return 'persistent';
     if (instruction.test(line) || /(?:^|[\s,])(?:сравни|сопоставь|сверь|compare|cross-check)(?:те)?\s+.*(?:\p{L}{2}|_)/u.test(line)) return 'persistent';
     if (/^(?:(?:нам|мне) )?(?:нужен|требуется|(?:хочу|желаю)(?: получить)?) (?:[\p{L}-]+ ){0,2}(?:отчет (?:по|с|об?) |(?:анализ|аудит|разбор|исследование)(?!\p{L}))|^помоги (?:мне )?(?:разобраться|понять .+причин[уы])(?!\p{L})/u.test(line)) return 'persistent';
     if (/^(?:давай )?(?:сразу )?(?:(?:начни|начинай|начнем|продолжим|выполним|веди|проведи|проведем|составь|напиши|нуж(?:ен|на|но)) (?:[\p{L}-]+ ){0,3}(?:наблюдени|улучшени|развити|доработк|замер|измерени|обзор|план(?!\p{L})|тест|скрипт|модул|программ|работ[уы]|исследовани|расследовани|аудит|диагностик|проверк|разработк)|(?:найди|определи|выясни)(?: (?:[\p{L}-]+ ){0,2}(?:ошибк|причин|различи|отличи|расхождени)|,? (?:что|почему|где) ))/u.test(line)) return 'persistent';
     const request=line.replace(/^(?:(?:нам|мне|ты) )?(?:нужно|надо|прошу|разрешаю|бы мог(?:ла)?|с?можешь(?: ли ты)?|можно (?:тебя )?попросить) (?:(?:пожалуйста|тебя|его|ее|сама?|самостоятельно|также|еще(?: раз)?|несколько раз|теперь|сначала) )*/u,'');
     // A stated preference alone is not an assignment. A chain of tasks can
     // also be expressed as a desired outcome, without imperative verbs.
-    const aim=request.replace(/^(?:(?:нам|мне) )?важно /u,'');
-    if (infinitive.test(aim) && !/^(?:подумать|объяснить|рассказать|обсудить|показать|сказать|подсказать|уточнить|ответить|узнать)(?!\p{L})/u.test(aim)) {
+    const desired=request.replace(/^(?:после [^!?;.]+? )?(?:(?:я|мы) )?(?:(?:еще|тоже|также) )?(?:бы (?:(?:еще|тоже|также) )?хотел[аи]?|хотел[аи]? бы|хотелось бы|хочу|хотим),? (?:(?:еще|тоже|также) )?/u,'');
+    const delegated=desired!==request && !/(?:^| )(?:сам[аи]?|самостоятельно|лично)(?!\p{L})/u.test(desired) &&
+      /^(?:проверить|посмотреть|протестировать|изучить|исследовать|сопоставить|сравнить|сверить|проанализировать|доработать|исправить|улучшить|реализовать|обновить|настроить)(?!\p{L})/u.test(desired);
+    const aim=delegated?desired:request.replace(/^(?:(?:нам|мне) )?важно /u,'');
+    if (infinitive.test(aim) && !/^(?:подумать|понять|научиться|объяснить|рассказать|обсудить|показать|сказать|подсказать|уточнить|ответить|узнать)(?!\p{L})/u.test(aim)) {
       if (request!==line && !/^(?:проверить|посмотреть)(?!\p{L})/u.test(request)) return 'persistent';
-      if (request!==line) reading=true;
+      if (request!==line || delegated) reading=true;
       if (aim.split(/(?: и |, (?:и |затем |потом )?)/u).slice(1).some(part=>infinitive.test(part.replace(/^(?:даже|также|самостоятельно|сразу|затем) /u,'')))) return 'persistent';
     }
-    if (/(?:проведи|помоги|нужен|нужно|запусти|run) .*(?:анализ|аудит|исследование|разбор|тесты|тестирование|tests|pytest)|(?:^| )(?:хочу|прошу|нужно|надо|хотелось бы),? чтобы? ты (?:(?:сама?|самостоятельно) )?(?:нашел|нашла|(?:разобрал|продолж[иа]л|исправил|сделал|обновил|выпустил|реализовал|доработал|проверил|исследовал|довел|выяснил|разработал|написал|сопоставил|выбрал)а?)(?!\p{L})/u.test(line)) return 'persistent';
+    const directed=desired!==request && /^чтобы? ты /u.test(desired)?'хочу '+desired:line;
+    if (/(?:проведи|помоги|нужен|нужно|запусти|run) .*(?:анализ|аудит|исследование|разбор|тесты|тестирование|tests|pytest)|(?:^| )(?:хочу|прошу|нужно|надо|хотелось бы),? чтобы? ты (?:(?:сама?|самостоятельно) )?(?:нашел|нашла|(?:разобрал|продолж[иа]л|исправил|сделал|обновил|выпустил|реализовал|доработал|проверил|исследовал|довел|выяснил|разработал|написал|сопоставил|выбрал)а?)(?!\p{L})/u.test(directed)) return 'persistent';
     if (reading && (infinitive.test(line) || /^(?:что|сколько|где|како\p{L}*|верни|перечисли|приведи|обобщи|what|which)(?!\p{L})/u.test(line))) return 'persistent';
     const inspecting=inspection.test(line);
     // A request to reach a decision after examining alternatives is work,
@@ -1197,12 +1206,27 @@ function testEvidence(db,id) {
   })};
 }
 
+// Keep browser evidence identical for "проверь" and "не забудь проверить".
+// Restrict conversion to affirmative reminders, never examples or capabilities.
+const browserVerbs=new Map(Object.entries({
+  проверить:'проверь',сверить:'сверь',сравнить:'сравни',прочитать:'прочитай',посмотреть:'посмотри',
+  найти:'найди',поискать:'поищи',открыть:'открой',перейти:'перейди',посетить:'посети',
+  нажать:'нажми',ввести:'введи',заполнить:'заполни',отметить:'отметь',выбрать:'выбери',
+  добавить:'добавь',применить:'примени',перезагрузить:'перезагрузи',обновить:'обнови',
+  приложить:'приложи',указать:'укажи',дать:'дай',прислать:'пришли'
+}));
+function browserClause(part) {
+  const text=part.trim();
+  return text.startsWith('обязательно ')?text.replace(/(^обязательно | и |, )([\p{L}-]+)/gu,
+    (all,sep,verb)=>browserVerbs.has(verb)?sep+browserVerbs.get(verb):all):text;
+}
+
 // Only explicit browser work needs these receipts. An ordinary research
 // request can use any source, including the owner's files.
 function browserRequest(goal) {
   if (!/(?:браузер|browser|https:)/iu.test(goal)) return;
   const {work}=replyRequirements(goal);
-  const clauses=activeClauses(requestText(normalizeRequest(work))).map(part=>part.trim()).filter(part=>!discussion.test(part) &&
+  const clauses=activeClauses(requestText(normalizeRequest(work))).map(browserClause).filter(part=>!discussion.test(part) &&
     !webCapability(part) && !/^(?:как|how|объясни|расскажи|explain)(?!\p{L})/u.test(part));
   const text=clauses.join(' ');
   const explicit=/(?:^|[\s,])(?:в браузере|через браузер|(?:через |using |use |with )?(?:hostbrowser|atlas_browser)|(?:in|using|with) (?:a |the )?browser)(?!\p{L})/u.test(text);

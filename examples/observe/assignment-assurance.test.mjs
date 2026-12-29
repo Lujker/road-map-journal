@@ -327,6 +327,41 @@ test('source checks survive a restart and an amendment cannot reuse the previous
   assert.equal(status().checked,0);
   assert.equal(status().reason,'pages');
 });
+test('a reminder in a status question still needs browser evidence before closing',t=>{
+  for(const note of [
+    'Что осталось по задаче? И не забудь проверить результат в браузере.',
+    'Не забудь проверить в браузере заголовок, хорошо?',
+    'Пожалуйста, не забудь в браузере проверить ответ.',
+    'Можешь не забыть проверить форму в браузере?',
+    'Не забывай проверить в браузере результат.'
+  ]) {
+    const {db,key,owner,id,a,status,step,end}=webRun(t,'Проверь результат сборки.');
+    assert.equal(status(),undefined);
+    amendGoal(db,owner,key,note);
+    assert.ok(discoverProgress(db,owner,id)[0].goal.includes(note));
+    assert.equal(status()?.state,'pending',note);
+    assert.equal(end().next,'inspect');
+    step('open',a,{verified:true});
+    assert.equal(status().state,'verified');
+  }
+  {
+    const {a,status,step,end}=webRun(t,'Не забудь открыть в браузере страницу, нажать кнопку и перезагрузить страницу.');
+    step('open',a,{verified:true});
+    assert.equal(end().next,'inspect');
+    step('click',a,{verified:true});
+    assert.equal(end().next,'inspect');
+    step('reload',a,{verified:true});
+    assert.equal(status().state,'verified');
+  }
+  for(const goal of [
+    'Не проверяй ничего в браузере. Подготовь отчёт.',
+    'Не забудь не открывать сайт в браузере.',
+    'Не забудь, что я просил не проверять в браузере.',
+    'Объясни фразу «Не забудь проверить сайт в браузере».',
+    'Позже я сам хотел бы проверить сайт в браузере.',
+    'Сравни две реализации. Не нужно открывать сайт и нажимать в браузере.'
+  ]) assert.equal(webRun(t,goal).status(),undefined,goal);
+});
 test('the browser requirement follows the owner request, including negation and read-only search',t=>{
   for(const goal of ['В браузере найди официальную документацию и прочитай раздел.',
     'Через браузер найди номер версии и сравни с прошлой.','Через hostBrowser найди статью и проверь заголовок.']) {
