@@ -1110,7 +1110,8 @@ test('Russian job and notice labels preserve state and keep notifications free o
   assert.match(detail,/test result/);
   assert.match(detail,/Обновлено .* МСК/);
   const list=await run('list');
-  assert.match(list,/🔎 Ожидает проверки · review/);
+  assert.match(list,/🔎 Ожидает проверки · [\w.-]+ · (?:terra|glm) · \d\d\.\d\d\.\d{4}/);
+  assert.match(list,/На проверку · 1 · \/atlas list review/);
   assert.ok(list.includes('/atlas status '+ref));
   assert.doesNotMatch(list,/handoff ID|stop ID/);
   assert.match(await run(''),/handoff ID/);

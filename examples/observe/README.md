@@ -1524,7 +1524,15 @@ Preview a request from the RMJ checkout with `./atlas try "Проверь сбо
 The CLI and Control share the [mode policy](persistent.md). Previewing never dispatches work.
 One operation and its confirmation stay together. A second operation or a deferred report
 calls for a goal. Status reads preserve completed checks. New constraints reopen the final review.
-In FULL_ACCESS, ask «Что осталось незавершённым?» or use `/atlas open` for
+In a private chat, `/atlas list` shows saved jobs, ten per page. Use
+`/atlas list 2` for older entries or `/atlas list review` for outstanding
+reviews and uncertain results. A history read never probes services or changes
+a job. Use `/atlas status ID` to recheck one job. The same read is available
+via `atlas_task` with `action=list` and optional string `page` such as
+`"2"`, `"review"` or `"review 2"`. Jobs are separate from ongoing goals.
+
+In FULL_ACCESS, ask «Что ждёт моего решения?» for outstanding reviews.
+Ask «Что осталось незавершённым?» or use `/atlas open` for
 a private, paged list. `/atlas now` shows progress and offers a one-use
 pause or continue control at a safe checkpoint. With `resume=owner` wait
 for the owner to continue. The control preserves evidence, access deadlines

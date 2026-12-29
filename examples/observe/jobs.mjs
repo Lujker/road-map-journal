@@ -17,7 +17,7 @@ import { readAnalysis, readEditBase, reviewActions, reviewCommand } from './revi
 import { deepseekModels } from './dsh.mjs';
 import { deepseekKey } from './deepseek.mjs';
 import { elapsed, usageSchema, formatReport, usageReport } from './accounting.mjs';
-import { eventSchema, eventCommand, jobLabel } from './events.mjs';
+import { eventSchema, eventCommand, jobLabel, jobLine, needsReview } from './events.mjs';
 import { capacityReason, reserve, reserveOrQueue } from './parallel.mjs';
 
 export const models = { terra: 'gpt-6.1-terra', glm: 'glm-5.3-flash', ...deepseekModels };
@@ -266,9 +266,57 @@ export async function subscriptionStatus(agent,observe=observeLimits) {
   return {agent,model,ready,reason:ready?undefined:'quota_reserve',measuredAt:q.measuredAt,windows:q.windows};
 }
 
+function savedState(job) {
+  return job.state==='draft' && Date.now()-job.created>=Math.min(ttl,uptime()*1000) ? 'expired' : job.state;
+}
+
+export const listCommand=/^list( review)?(?: ([1-9]\d{0,8}))?$/;
+const listDate=new Intl.DateTimeFormat('ru-RU',{timeZone:'Europe/Moscow'});
+
+// A history read must not probe services, reconcile jobs, preview edits or mark notices seen.
+// The totals and the page share a snapshot. Previewing a diff changes updated, never created.
+export function jobList(db,owner,request,controls) {
+  const match=listCommand.exec(request);
+  if (!match) return 'Укажите номер страницы, например /atlas list 2 или /atlas list review 2.';
+  const review=!!match[1], page=Number(match[2]??1), size=10;
+  const order=(review ? "CASE state WHEN 'verify' THEN 0 ELSE 1 END," : '')+'created DESC,rowid DESC';
+  const rows=db.prepare(`WITH totals AS (
+      SELECT count(*) AS total,count(*) FILTER (WHERE ${needsReview}) AS attention FROM jobs WHERE owner=:owner
+    ), slice AS (
+      SELECT rowid,ref,state,project,agent,created FROM jobs WHERE owner=:owner ${review?'AND '+needsReview:''}
+      ORDER BY ${order} LIMIT :size OFFSET :skip
+    ) SELECT * FROM totals LEFT JOIN slice ON true ORDER BY ${order}`).all({owner,size,skip:(page-1)*size});
+  const {attention,total}=rows[0], count=review?attention:total;
+  const pages=Math.max(1,Math.ceil(count/size));
+  const links=[], actions=[];
+  const base=review?'list review':'list';
+  function link(label,args) {
+    actions.push([label,args]);
+    links.push(label+' · /atlas '+args);
+  }
+  if (page>pages) link('Последняя страница',base+' '+pages);
+  else {
+    if (page>1) link('Назад',base+' '+(page-1));
+    if (page<pages) link('Далее',base+' '+(page+1));
+  }
+  if (review) link('Все задания','list');
+  else if (attention) link('На проверку · '+attention,'list review');
+  if (actions.length) controls?.(actions);
+  const title=review?'🔎 На проверку':'📋 История заданий';
+  const lines=page>pages ? ['Такой страницы нет.'] : !count ?
+    [review?'Сейчас ничего не ждёт проверки.':'📋 Нет заданий.'] :
+    rows.map(row=>{
+      const project=/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/.test(row.project??'') && !sensitive.test(row.project) ? row.project : '[скрыто]';
+      const agent=Object.hasOwn(models,row.agent)?row.agent:'';
+      const date=Number.isFinite(row.created) && Math.abs(row.created)<=8.64e15?listDate.format(row.created):'';
+      return jobLine({ref:row.ref,state:savedState(row)},' · '+[project,agent,date].filter(Boolean).join(' · ')+'\n');
+    });
+  const heading=count ? title+' · '+count+(pages>1 && page<=pages?'\nСтраница '+page+' из '+pages:'') : '';
+  return [heading,...lines,links.join('\n')].filter(Boolean).join('\n\n');
+}
+
 export async function status(db, job, manage = unit, fullAccess=false) {
-  let state = job.state;
-  if (state === 'draft' && Date.now() - job.created >= Math.min(ttl, uptime() * 1000)) state = 'expired';
+  let state = savedState(job);
   if (pending.includes(state)) {
     const actual = (await manage('status', job.id)).state;
     const current = getJob(db, job.owner, job.ref);
@@ -336,13 +384,8 @@ export async function command(db, config, owner, args, guard, manage = unit, bud
     return startAssignment(db, config, key, target, guard);
   }
   if (!action || action === 'list') {
-    const rows = db.prepare("SELECT * FROM jobs WHERE owner=? ORDER BY created DESC LIMIT 10").all(owner);
-    const lines = [];
-    for (const row of rows) {
-      const state=(await status(db,row,manage)).state;
-      lines.push([jobLabel(state),state,row.project,row.agent].join(' · ')+'\n/atlas status '+row.ref);
-    }
-    const list=lines.length ? ['📋 Задания',...lines].join('\n\n') : '📋 Нет заданий.';
+    guard?.();
+    const list=jobList(db,owner,args.trim().replace(/\s+/gu,' ') || 'list',action?controls:undefined);
     if (action || config.fullAccess) return list;
     return [list, 'Команды для задания · вместо ID подставь его номер',
       '/atlas show ID · /atlas brief ID · /atlas usage ID · /atlas screen ID',

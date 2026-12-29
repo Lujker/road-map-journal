@@ -41,7 +41,7 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       const tap=change=>callback.handler({...button,...change});
       for (const change of [{isGroup:true},{isForum:true},{threadId:3},{senderId:'8'},{conversationId:'8'},
         {accountId:'other'},{callbackId:''},{channel:'vk'},{senderIsOwner:false},{backgroundRun:true},
-        {auth:{isAuthorizedSender:false}},...['host off','mode full','apply test','rollback','merge 1234567890123456 x'].map(payload=>
+        {auth:{isAuthorizedSender:false}},...['host off','mode full','apply test','rollback','merge 1234567890123456 x','list review 0','list review stop'].map(payload=>
           ({callback:{...button.callback,payload}})),{callback:{...button.callback,chatId:'8'}},
           {callback:{...button.callback,namespace:'other'}},{callback:{...button.callback,messageId:-1}}])
         assert.equal((await tap(change)).handled,true);
@@ -49,6 +49,9 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       await tap({});
       assert.match(replies[0].text,/TRUSTED/);
       assert.equal(replies[1],'cleared');
+      await tap({callback:{...button.callback,payload:'list review 2'}});
+      assert.match(replies[2].text,/Такой страницы нет/);
+      assert.equal(replies[2].buttons[0].at(-1).callback_data,'atlas:list');
       const result=await cmd.handler({channel:'telegram',config,senderId:'7',isAuthorizedSender:true,args:''});
       assert.equal(result.channelData.telegram.buttons[0][0].callback_data,'atlas:now');
       const ctx={config,messageChannel:'telegram',requesterSenderId:'7',senderIsOwner:true,assertInvocationCurrent(){}};
@@ -74,9 +77,14 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       db.close();
       await cmd.handler({channel:'telegram',config,senderId:'7',isAuthorizedSender:true,args:'host off'});
       assert.equal((await call('hostCheck')).ran,false);
+      assert.equal(replies[3],'cleared');
+      assert.match(JSON.parse((await api.execute('list',{action:'list',page:'review'})).content[0].text),/ничего не ждёт проверки/);
+      assert.equal((await api.execute('mixed',{action:'list',page:'review 1 apply'})).isError,true);
       config.commands.ownerAllowFrom=[];
       await tap({});
-      assert.equal(replies.length,2);
+      await tap({callback:{...button.callback,payload:'list review 2'}});
+      assert.equal(replies.length,4);
+      assert.equal((await api.execute('revoked',{action:'list'})).isError,true);
       assert.equal((await api.execute('check',{action:'hostStatus'})).isError,true);
     `);
     const root=join(cwd,'demo');
@@ -175,12 +183,16 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.equal(await ask('Какой статус?'),undefined);
       assert.equal(await ask('Покажи последний итог'),undefined);
       assert.equal(await ask('Покажи открытые поручения'),undefined);
+      assert.equal(await ask('Что ждёт моего решения?'),undefined);
       const queue=(await import('./jobs.mjs')).openJobs();
       const {ownerKey}=await import('./rmj.mjs');
       const vkOwner=ownerKey(config,'vk','7');
       const put=queue.prepare("INSERT INTO jobs(id,ref,project,owner,state,task,created,updated) VALUES(?,?,'private',?,'queued','private',0,0)");
       put.run('vkjob','aaaabbbb11',vkOwner);
       put.run('tgjob','ccccdddd22',ownerKey(config,'telegram','7'));
+      assert.match(await call({action:'list',page:'1'}),/status ccccdddd22/);
+      assert.doesNotMatch(await call({action:'list'}),/aaaabbbb11/);
+      assert.match(await call({action:'list',page:'review 2'}),/Такой страницы нет/);
       const mine=await mode('vk','now');
       assert.match(mine,/В очереди\\n[/]atlas status aaaabbbb11\\n/);
       assert.doesNotMatch(mine,/private|ccccdddd22|Gateway|[\\x60*]/);
@@ -197,8 +209,12 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       queue.prepare("INSERT INTO restricted_owners VALUES(?)").run(vkOwner);
       assert.equal(await ask('Прогресс?'),undefined);
       assert.doesNotMatch(await mode('vk','now'),/aaaabbbb11/);
+      assert.doesNotMatch(await mode('vk','list'),/aaaabbbb11/);
       queue.prepare("DELETE FROM restricted_owners WHERE owner=?").run(vkOwner);
+      assert.match(await mode('vk','list'),/status aaaabbbb11/);
       queue.exec("INSERT INTO atlas_stop VALUES(1)");
+      assert.doesNotMatch(await mode('vk','list'),/aaaabbbb11/);
+      assert.equal((await api.execute('stopped',{action:'list'})).isError,true);
       assert.equal(await ask('Прогресс?'),undefined);
       assert.doesNotMatch(await mode('vk','now'),/aaaabbbb11/);
       queue.exec("DELETE FROM atlas_stop; DELETE FROM jobs WHERE id IN ('vkjob','tgjob')");
@@ -312,6 +328,25 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.ok(!(await ask(open,{sessionKey:'other'})).text.includes(work));
       assert.equal((await cmd.handler({...command,channel:'vk',args:'open 1',sessionKey:'vk:private'})).text,visible);
       const channelAction=(args,extra={})=>cmd.handler({...command,args,sessionKey:vkChat.sessionKey,...extra});
+      const pending='Что ждёт моего решения?';
+      clock.prepare("INSERT INTO jobs(id,ref,project,owner,state,task,created) VALUES('vk-review','abcdef1111','demo',?,'review','secret',0)").run(vkOwner);
+      const review=await channelAction('list review');
+      assert.match(review.text,/status abcdef1111/);
+      assert.equal(review.channelData.vk.buttons[0][0].callback_data,'/atlas list');
+      for(const q of [pending,'Покажи правки на проверку','Какие задания ждут проверки?']) {
+        assert.equal((await ask(q)).text,review.text);
+        assert.equal((await import('./assignment.mjs')).initialMode(q),'quick');
+      }
+      for(const q of ['Не показывай правки на проверку','«Что ждёт моего решения?»',pending+' И прими все правки.'])
+        assert.equal(await ask(q),undefined);
+      for(const context of [{isGroup:true},{accountId:'other'},{threadId:1},{isForum:true},{backgroundRun:true},{conversationId:'9'}]) {
+        assert.equal(await ask(pending,context),undefined);
+        for(const args of ['','list','list review 1']) assert.doesNotMatch((await channelAction(args,context)).text,/abcdef1111/);
+      }
+      assert.equal(await ask(pending,{replyToId:'5'}),undefined);
+      assert.equal(await ask(pending,{}, {conversationId:'9'}),undefined);
+      assert.equal(clock.prepare("SELECT state FROM jobs WHERE id='vk-review'").get().state,'review');
+      clock.exec("DELETE FROM jobs WHERE id='vk-review'");
       clock.prepare("UPDATE assignment_runs SET state='waiting' WHERE assignment=?").run(work);
       const now=await channelAction('now');
       const payload=now.channelData.vk.buttons[0][1].callback_data;
@@ -368,6 +403,9 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       {
         const db=(await import('./jobs.mjs')).openJobs();
         const owner=(await import('./rmj.mjs')).ownerKey(config,'telegram','7');
+        const pending='Что ждёт моего решения?';
+        assert.match((await dispatch(pending)).text,/ничего не ждёт проверки/);
+        assert.equal(await dispatch(pending+' Запусти всё.'),undefined);
         const open='Какие у меня открытые задачи?';
         assert.match((await dispatch(open)).text,/нет незавершённых/);
         assert.equal(await dispatch('Открытые задачи. Продолжи выполнение.'),undefined);

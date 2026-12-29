@@ -6,12 +6,12 @@ import { join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { claimNotice, hasNotice, noticeText, turnFinished } from './events.mjs';
-import { openJobs, status } from './jobs.mjs';
+import { openJobs, status, listCommand } from './jobs.mjs';
 import { restricted, globalAccess } from './host-access.mjs';
 
 // OpenClaw's Telegram command action only routes built-in commands reliably.
 // An Atlas callback has a narrow grammar and an authenticated plugin handler.
-export const isButton=value=>typeof value==='string' && /^(?:now|list|mode|(?:diff|discard|status) [a-f0-9]{10}|(?:result|more|merge|apply) [a-f0-9]{16}|(?:hold|continue) [a-f0-9]{16}-[a-f0-9]{12})$/.test(value);
+export const isButton=value=>typeof value==='string' && (listCommand.test(value) || /^(?:now|mode|(?:diff|discard|status) [a-f0-9]{10}|(?:result|more|merge|apply) [a-f0-9]{16}|(?:hold|continue) [a-f0-9]{16}-[a-f0-9]{12})$/.test(value));
 
 export function commandControls(channel,actions) {
   if (!actions?.length || !['telegram','vk'].includes(channel)) return {};

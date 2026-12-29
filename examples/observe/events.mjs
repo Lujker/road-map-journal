@@ -29,7 +29,7 @@ export function jobLabel(state) {
 }
 
 // Notifications contain only fixed labels and a validated public reference.
-function jobLine(event,separator) {
+export function jobLine(event,separator) {
   const ref=typeof event?.ref==='string' && /^[a-f0-9]{10}$/.test(event.ref) ? event.ref : null;
   return jobLabel(event?.state)+separator+(ref?'/atlas status '+ref:'/atlas list');
 }
@@ -39,12 +39,14 @@ export function noticeText(events) {
   return ['🔔 События заданий',...events.map(event=>jobLine(event,' · '))].join('\n');
 }
 
+export const needsReview="state IN ('review','verify')";
+
 // A new queue entry must not hide an older unresolved result.
 function queueRows(db,owner) {
   return db.prepare(`SELECT ref,state,count(*) OVER () AS total,
-      count(*) FILTER (WHERE state IN ('review','verify')) OVER () AS attention
+      count(*) FILTER (WHERE ${needsReview}) OVER () AS attention
     FROM jobs WHERE owner=?
-    AND state IN ('queued','starting','running','applying','revising','paused','review','verify')
+    AND (state IN ('queued','starting','running','applying','revising','paused') OR ${needsReview})
     ORDER BY CASE state WHEN 'verify' THEN 0 WHEN 'review' THEN 1 ELSE 2 END,
       updated DESC,rowid DESC LIMIT 3`).all(owner);
 }
@@ -60,6 +62,7 @@ export function channelStatus(db,owner,onlyActive=false) {
     (total>1 && attention?'\n'+(attention===1?'Требует':'Требуют')+' проверки · '+attention:'');
   return [heading,
     ...(total ? rows.map(row=>jobLine(row,'\n')) : ['Сейчас нет активных заданий.']),
+    ...(attention?['На проверку · /atlas list review']:[]),
     total>rows.length ? 'Все задания · /atlas list' : 'История · /atlas list',
     watching?'🔔 Оповещения включены\n/atlas events':'🔕 Оповещения выключены\n/atlas watch on'
   ].join('\n\n');
@@ -198,8 +201,9 @@ export function metricsText(db,owner,channels,limits) {
   return ['🩺 Состояние Atlas',channels,
     'Исполнитель · '+model,...(quota??['Проверить лимиты · /atlas metrics live']),
     'Очередь · '+total+'   Нужна проверка · '+attention,
+    attention && 'Посмотреть задания · /atlas list review',
     'Открыто · '+(current.open??0)+'   Ожидание · '+(current.waiting??0)+'   На паузе · '+(current.held??0),
-    current.blocked && 'С блокировкой · '+current.blocked+'   /atlas open',
+    current.open && ((current.blocked?'С блокировкой · '+current.blocked:'Открытые поручения')+'   /atlas open'),
     'Тесты открытых поручений · успешных запусков '+(tests.passed??0)+' · ошибок '+(tests.failed??0)+' · без итога '+(tests.pending??0),
     uncertain && '⚠ Доставка без подтверждения · записей '+uncertain+' · без повторной отправки',
     rows.length?'\n⏱ Время внутри Atlas · без сети канала':'Измерений ходов пока нет.',

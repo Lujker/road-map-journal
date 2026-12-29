@@ -23,6 +23,62 @@ function fixture(t) {
   return { d, add, root, reopen() { d.close(); return d = openJobs(root); } };
 }
 
+test('history and reviews use the same private snapshot, with no probes, edits or acknowledgements', async t=>{
+  const {add,reopen}=fixture(t);
+  const {command,jobList}=await import('./jobs.mjs');
+  const {isButton,commandControls}=await import('./notify.mjs');
+  const ref=n=>n.toString(16).padStart(10,'0');
+  // Seventeen early decisions, one recent decision and an older unsettled process.
+  for (let n=1;n<=178;n++) add('me',ref(n),n===3?'verify':n<=17 || n===178?'review':
+    n===176?'running':n===177?'draft':'done',1,179-n);
+  add('other',ref(179),'review',2);
+  const d=reopen();
+  d.prepare("UPDATE jobs SET agent='private',project=?,edit='not JSON' WHERE ref=?").run('private\n/atlas stop '+ref(179),ref(175));
+  const snapshot=()=>d.prepare('SELECT total_changes() n').get().n;
+  const before=snapshot();
+  const ids=text=>[...text.matchAll(/\/atlas status ([a-f0-9]{10})/g)].map(m=>m[1]);
+  const all=Array.from({length:178},(_,i)=>ref(178-i));
+  const decisions=[ref(3),ref(178),...all.slice(-17).filter(id=>id!==ref(3))];
+  for (const [request,want] of [['list',all],['list review',decisions]]) {
+    const pages=Math.ceil(want.length/10);
+    const got=[];
+    for (let p=1;p<=pages;p++) {
+      let actions;
+      const text=await command(d,{},'me',request+' '+p,()=>{},()=>assert.fail('service probe'),undefined,false,a=>{actions=a});
+      assert.ok(text.includes('Страница '+p+' из '+pages));
+      if (p===1) assert.equal(text,jobList(d,'me',request));
+      assert.doesNotMatch(text,/private|secret|stop|discard|apply|\/atlas diff|undefined/);
+      assert.ok(text.length<2000);
+      if (request==='list' && p===1) assert.match(text,/Срок истёк[\s\S]+В работе[\s\S]+скрыто/);
+      got.push(...ids(text));
+      const nav=actions.map(([,value])=>value);
+      assert.equal(nav.includes(request+' '+(p+1)),p<pages);
+      assert.equal(nav.includes(request+' '+(p-1)),p>1);
+      assert.ok(nav.includes(request==='list'?'list review':'list'));
+      for (const channel of ['telegram','vk']) {
+        const shown=copyHints({text},channel).text;
+        const buttons=commandControls(channel,actions).channelData[channel].buttons[0];
+        assert.deepEqual(buttons.map(b=>b.callback_data),nav.map(arg=>(channel==='telegram'?'atlas:':'/atlas ')+arg));
+        for (const arg of nav) {
+          const quote=channel==='telegram'?'\x60':'';
+          assert.ok(shown.includes(quote+'/atlas '+arg+quote));
+        }
+      }
+    }
+    assert.deepEqual(got,want);
+  }
+  assert.match(jobList(d,'me','list review 3'),/Последняя страница · \/atlas list review 2/);
+  assert.match(jobList(d,'empty','list review'),/ничего не ждёт проверки/);
+  for (const bad of ['list 0','list 02','list -1','list 1 review','list review 2 apply','list review\n2','list 9999999999']) {
+    assert.equal(isButton(bad),false);
+    assert.deepEqual(ids(jobList(d,'me',bad)),[]);
+  }
+  assert.equal(snapshot(),before);
+  d.exec("UPDATE jobs SET state='discarded' WHERE owner='me' AND state='review'");
+  assert.match(jobList(d,'me','list review 2'),/Такой страницы нет/);
+  assert.deepEqual(ids(jobList(d,'me','list review')),[ref(3)]);
+});
+
 test('private queue puts unresolved results before new arrivals, with counts scoped to this chat', t=>{
   const {d,add,reopen}=fixture(t);
   assert.equal(channelStatus(d,'me',true),undefined);
@@ -36,6 +92,7 @@ test('private queue puts unresolved results before new arrivals, with counts sco
   assert.equal(status,channelStatus(db,'me'));
   assert.match(status,/Задания в этом диалоге · 6\nТребуют проверки · 2/);
   assert.deepEqual([...status.matchAll(/status (\d+)/g)].map(m=>m[1]),['2000000000','1000000000','6000000000']);
+  assert.match(status,/На проверку · \/atlas list review/);
   assert.match(status,/Все задания · \/atlas list/);
   const commands=status.split('\n').filter(line=>line.startsWith('/atlas status'));
   assert.equal(commands.length,3);
@@ -571,6 +628,7 @@ test('metrics keep failures, holds, slow turns and missing receipts visible with
   const summary=read('me',[{agent:'terra',ready:true},{agent:'glm',ready:false,reason:'quota_reserve'}]);
   assert.match(summary,/медиана 10 мс · 95% до 19 мс/);
   assert.match(summary,/Очередь · 1.*Нужна проверка · 1/);
+  assert.match(summary,/\/atlas list review/);
   assert.match(summary,/На паузе · 1/);
   assert.match(summary,/С блокировкой · 1/);
   assert.match(summary,/ошибок 1/);

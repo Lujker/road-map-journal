@@ -21,7 +21,7 @@ import { mandate, integrate } from './l4.mjs';
 import { queueControl } from './queue-control.mjs';
 import { readFileSync } from 'node:fs';
 import { proposalSchema, propose } from './proposal.mjs';
-import { subscriptionStatus, recoverJob, savedWork, waitForJob, command, draft, launch, preflight, getJob, models, openJobs, status } from './jobs.mjs';
+import { subscriptionStatus, recoverJob, savedWork, waitForJob, command, draft, launch, preflight, getJob, models, openJobs, status, jobList, listCommand } from './jobs.mjs';
 import { trustedMerge } from './trusted-merge.mjs';
 import { allows, routineStatus, workPolicy, copyHints, ownerKey, registerTasks, registerWake } from './rmj.mjs';
 import { workingDiff, sensitive, findPaths, sourcePage } from './checkout.mjs';
@@ -367,13 +367,14 @@ export default {
         // A queued reply also stalls the next inbound message in the same chat.
         // Keep exact read-only questions off a running turn's delivery queue.
         let adapter;
-        const localReply=topic==='progress' || topic==='result' || topic==='open';
+        const localReply=topic==='progress' || topic==='result' || topic==='open' || topic==='reviews';
         if (full && (localReply || runningTurn(owner,ctx.sessionKey))) {
           try { adapter=await api.runtime.channel?.outbound?.loadAdapter?.(ctx.channelId); }
           catch { /* No send attempted. Normal delivery is still available. */ }
           if (!allowed()) return {handled:true};
         }
         const at=Date.now(), read=()=>{
+          if (topic==='reviews') return jobList(db,owner,'list review');
           if (topic==='open') return openGoalsText(db,owner,ctx.sessionKey,personalSession(ctx,ctx.channelId));
           const running=runningTurn(owner,ctx.sessionKey);
           if (topic==='progress' || (running?.initial==='persistent' && !running.registered))
@@ -503,6 +504,8 @@ export default {
           const page=/^open(?: ([1-9]\d{0,3}))?$/.exec(control);
           const report=/^result\s+([0-9a-f]{16})$/.exec(control);
           const checkpoint=/^(hold|continue) ([0-9a-f]{16})-[0-9a-f]{12}$/.exec(control);
+          const listing=!control || /^list(?:\s|$)/.test(control);
+          if (listing && (stopped(db) || !directChat(ctx,channel) || ctx.threadId!=null || ctx.isForum)) throw Error();
           const reviewing=/^(?:diff|more|merge|apply|discard|status|refresh)(?:\s|$)/.test(control);
           if ((report || page || checkpoint || control==='now' || reviewing) && !directChat(ctx,channel)) throw Error();
           const sender=String(ctx.senderId).replace(new RegExp('^'+channel+':'),'');
@@ -706,6 +709,7 @@ export default {
           const text = (control?'':'/atlas now — ход работы, пауза и продолжение между шагами\n/atlas open — незавершённые поручения\n/atlas mode — режим доступа в этом канале\n') + await command(db, ownerConfig(db,local(),owner), owner, ctx.args || '', guard,
             undefined,undefined,false,buttons=>{ actions=buttons; });
           guard();
+          if (listing && (stopped(db) || restricted(db,owner))) throw Error();
           return { text, ...commandControls(channel,actions) };
         } catch {
           return {text:button?'Не удалось подтвердить действие. Открой актуальное состояние через /atlas list.':refusal};
@@ -770,7 +774,7 @@ export default {
           command: {type:'string',minLength:1},
           task: { type: 'string', maxLength: 1000 },
           mode: { type: 'string', enum: ['analysis','edit','develop'] },
-          page: { type: 'string', maxLength: 140 },
+          page: { type: 'string', maxLength: 140, description:'For list use "2", "review" or "review 2" to read job history or items requiring attention. For hostPreview use the file path.' },
           context: { type: 'array', items: { type: 'string' }, maxItems: 8, uniqueItems: true },
           tests: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 4, uniqueItems: true },
           files: { type: 'array', items: { type: 'string' }, maxItems: 4 },
@@ -1073,7 +1077,15 @@ export default {
               });
             }
             else if (args.action === 'status') result = await status(db, getJob(db, owner, args.ref),undefined,access().fullAccess);
-            else if (['list','usage','brief','events'].includes(args.action)) {
+            else if (args.action==='list') {
+              const request=args.page===undefined?'list':'list '+args.page;
+              if (args.ref!==undefined || (args.page!==undefined && typeof args.page!=='string') || !listCommand.test(request) ||
+                  stopped(db) || signal?.aborted || ctx.isForum || ctx.threadId!=null ||
+                  !directChat({...ctx,senderId:ctx.requesterSenderId},ctx.messageChannel) ||
+                  ownerKey(api.runtime.config.current(),ctx.messageChannel,ctx.requesterSenderId)!==owner) throw Error();
+              result=jobList(db,owner,request);
+            }
+            else if (['usage','brief','events'].includes(args.action)) {
               if (args.ref !== undefined && (typeof args.ref !== 'string' || !/^[a-f0-9]{10}$/.test(args.ref))) throw Error();
               result = await command(db, access(), owner, args.action + (args.ref ? ' '+args.ref : ''), () => ctx.assertInvocationCurrent());
             }
