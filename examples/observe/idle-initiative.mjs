@@ -111,13 +111,27 @@ const skips=new Map([
   ['SKIP: known','По оценке исполнителя, случай уже проверен.'],
   ['SKIP: no_signal','Исполнитель не нашёл проверяемой гипотезы.']
 ]);
+// The last confirmed stage is useful even when an older worker did not record
+// a failure code. Keep the draft itself and all free-form output out of reports.
+const rejected='Ревью отклонило правку. Ветка не изменена.';
+const unconfirmed='Не удалось подтвердить ответ ревьюера. Правка сохранена локально.';
+const incomplete='Проверка не завершена. Ветка не изменена.';
+const draft='Черновик сохранён. Итог проверки неизвестен. Ветка не изменена.';
+const stopReason=`CASE WHEN h.kind='BLOCKED' AND j.state='failed' AND j.project=h.project
+    AND w.reason='${incomplete}' AND json_valid(w.args) AND json_valid(j.edit)
+  THEN CASE WHEN json_extract(w.args,'$.mode')='develop' AND j.revision=json_extract(w.args,'$.snapshot')
+    AND j.files=json_extract(w.args,'$.files') AND json_type(j.edit,'$.candidate')='text'
+    AND length(json_extract(j.edit,'$.candidate'))>0 AND json_extract(j.edit,'$.checkFailure') IS NULL
+    THEN '${draft}' ELSE w.reason END ELSE w.reason END`;
 const why={
   known:'Уже проверено по оценке исполнителя', noSignal:'Нет гипотезы у исполнителя',
   skip:'Пропуск, причина не установлена', control:'Польза нового теста не доказана',
   refuted:'Пример не подтвердил ошибку', noProof:'Не хватило доказательств',
   unchanged:'Без правки, причина не установлена', dependency:'Нужна сверка зависимостей',
   quota:'Не подтверждён резерв подписки', conflict:'Пересечение работ',
-  check:'Технический сбой проверки', stopped:'Остановка, причина не установлена'
+  rejected:'Ревью отклонило правку', review:'Ответ ревьюера не удалось подтвердить',
+  draft:'Черновик сохранён, итог проверки неизвестен', check:'Технический сбой проверки',
+  stopped:'Остановка, причина не установлена'
 };
 
 function outcomeCause(row) {
@@ -131,6 +145,9 @@ function outcomeCause(row) {
   if (row.reason===refusalReasons.quota) return 'quota';
   if (row.reason===refusalReasons.conflict) return 'conflict';
   if (row.reason==='Нужна сверка зависимостей тестов.' || row.issue==='dependency') return 'dependency';
+  if (row.reason===rejected) return 'rejected';
+  if (row.reason===unconfirmed) return 'review';
+  if (row.reason===draft) return 'draft';
   return checkIssue(row.issue)?'check':'stopped';
 }
 
@@ -160,7 +177,7 @@ function weeklyOutcomes(db,owner,config,selection,now) {
     j.updated AS decidedAt,
     CASE WHEN json_valid(w.args) THEN json_extract(w.args,'$.mode') END AS mode,
     CASE WHEN h.kind='SKIP' AND j.state='completed' AND j.result IN ('SKIP: known','SKIP: no_signal') THEN j.result END AS skip,
-    CASE WHEN h.kind='BLOCKED' THEN w.reason END AS reason,
+    ${stopReason} AS reason,
     CASE WHEN h.kind='BLOCKED' AND j.state='blocked' THEN r.reason END AS refused,
     CASE WHEN h.kind='BLOCKED' AND j.state='failed' AND json_valid(j.edit) THEN json_extract(j.edit,'$.checkFailure') END AS issue,
     CASE WHEN h.kind='NO_CHANGE' AND j.state='completed' AND json_valid(j.edit) AND json_valid(w.args)
@@ -289,7 +306,7 @@ export function idleStatus(db, owner, config) {
   // checkout must not resurface through "last initiative" or the overview.
   const rows=db.prepare(`SELECT h.id,h.project,h.kind,h.text,h.at,h.announced,w.delivery,w.scope,j.ref,j.state AS jobState,
     ${reviewFields},
-    coalesce(nullif(w.reason,''),CASE r.reason WHEN 'quota' THEN ? WHEN 'conflict' THEN ? ELSE w.reason END) AS reason
+    coalesce(nullif(${stopReason},''),CASE r.reason WHEN 'quota' THEN ? WHEN 'conflict' THEN ? ELSE w.reason END) AS reason
     FROM idle_history h JOIN local_work w ON w.id=h.id AND w.owner=h.owner
     LEFT JOIN jobs j ON j.id=w.job AND j.owner=w.owner AND j.project=h.project
     LEFT JOIN local_refusals r ON r.job=j.id AND j.state='blocked' AND h.kind='BLOCKED'
@@ -410,10 +427,11 @@ function* candidates(blobs,card,signals) {
   };
   const relevant=files=>Math.max(...files.map(path=>score.get(path)??0));
   const pairs=[...sourcePairs(paths,blobs.keys())].filter(files=>!card || relevant(files));
-  // Bytes are only a tie-breaker. A multibyte file can still fit the text limit.
-  const large=pair=>Number(blobs.get(pair[0]).size+1+blobs.get(pair[1]).size>editInputLimit);
+  // Use 10% bands only for ties. A few bytes should not churn the order,
+  // and a multibyte file can still fit the controller's character limit.
+  const cost=([source,test])=>Math.ceil(10*(blobs.get(source).size+1+blobs.get(test).size)/editInputLimit);
   pairs.sort((a,b)=>(card?relevant(b)-relevant(a):0) ||
-    (signals.priority.get(b[1])??0)-(signals.priority.get(a[1])??0) || weight(b)-weight(a) || large(a)-large(b));
+    (signals.priority.get(b[1])??0)-(signals.priority.get(a[1])??0) || weight(b)-weight(a) || cost(a)-cost(b));
   // Only an explicit request for ideas can spend the turn on an untestable file.
   if (!pairs.length && !signals.ideasOnly) return;
   const rows=pairs.length ? pairs : paths.filter(path=>(!card || score.has(path)) && !validTest(path) &&
@@ -436,9 +454,9 @@ function testSignals(checks,revision,blobs) {
     if (!prior.has(path)) { prior.set(path,row);continue; }
     const last=prior.get(path);
     prior.set(path,null);
-    if (last?.passed!==0) continue;
+    if (last?.passed!==0 || row.id===last.id || ![row.id,last.id].every(id=>typeof id==='string' && /^[0-9a-f]{32}$/.test(id))) continue;
     if (row.passed===0) priority.set(path,2);
-    else if (row.passed===1 && [row.id,last.id].every(id=>typeof id==='string' && /^[0-9a-f]{32}$/.test(id)) && row.id!==last.id) {
+    else if (row.passed===1) {
       priority.set(path,1);
       conflicts.set(path,[row.id,last.id]);
     }
@@ -738,10 +756,10 @@ export function collectIdle(db, config, owner, check, scope) {
           const issue=pinned && row.job_project===args.project && row.state==='failed' && checkIssue(edit?.checkFailure);
           const reason=issue ? issue+(edit.candidate?' Правка сохранена локально.':
             ['assertion','syntax'].includes(edit.checkFailure)?' Исправление не получено.':' Правка не начата.')+' Ветка не изменена.'
-            : row.result?.startsWith('Ревью отклонило изменения') ? 'Ревью отклонило правку. Ветка не изменена.'
-            : edit?.reviewErrors?.length ? 'Не удалось подтвердить ответ ревьюера. Правка сохранена локально.'
+            : row.result?.startsWith('Ревью отклонило изменения') ? rejected
+            : edit?.reviewErrors?.length ? unconfirmed
             : row.state==='blocked' ? 'Проверка приостановлена. Изменения не применены.'
-            : 'Проверка не завершена. Ветка не изменена.';
+            : incomplete;
           db.prepare("UPDATE local_work SET reason=? WHERE id=? AND owner=?").run(reason,row.id,owner);
         }
         const counts=reviewed && edit.addedTests;
@@ -805,7 +823,7 @@ export async function notifyIdleResults(db,config,owner,ids,check,scope,channel,
   if (!['telegram','vk'].includes(channel) || typeof deliver!=='function') return;
   idleSchema(db);
   for (const id of ids) {
-    const row=db.prepare(`SELECT h.*,w.reason,w.args,w.scope,j.ref,
+    const row=db.prepare(`SELECT h.*,${stopReason} AS reason,w.args,w.scope,j.ref,
       ${reviewFields} FROM idle_history h
       JOIN local_work w ON w.id=h.id LEFT JOIN jobs j ON j.id=w.job AND j.owner=w.owner WHERE h.id=? AND h.owner=? AND w.owner=? AND w.delivery='recorded' AND h.announced=0 AND (h.kind!='REVIEW' OR j.state='review')`).get(id,owner,owner);
     if (!row) continue;
@@ -976,7 +994,7 @@ export function formatLocal(items,{title,telegram=true,summary=true,planSize=0}=
 // Background summaries use the existing sending/sent/uncertain receipt protocol.
 export function digest(db,owner,withReport,allow=()=>true) {
   const ideasOnly=settings(db,owner).task==='ideas';
-  const rows=db.prepare(`SELECT h.*,w.reason,w.scope,j.ref,
+  const rows=db.prepare(`SELECT h.*,${stopReason} AS reason,w.scope,j.ref,
     CASE WHEN json_valid(w.args) THEN json_extract(w.args,'$.mode') END AS mode,
     ${reviewFields}
     FROM idle_history h JOIN local_work w ON w.id=h.id

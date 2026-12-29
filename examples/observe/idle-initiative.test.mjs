@@ -1225,7 +1225,7 @@ test('a later pass, unknown outcome or mismatched input cannot claim a conflicti
   const scan=(checks,seen=[],decisions=[])=>readSnapshot('initiative',[root,'main','atlas',null,new Set(seen),
     {decisions,checks,rank:true}],new URL('./idle-initiative.mjs',import.meta.url));
   const ordinary=await scan([]);
-  for(const rows of [[pass,fail],[fail,{...pass,passed:null},pass],[fail,{...pass,id:fail.id}],
+  for(const rows of [[pass,fail],[fail,fail],[fail,{...fail,id:null}],[fail,{...pass,passed:null},pass],[fail,{...pass,id:fail.id}],
     [fail,{...pass,id:'source'}],[fail,{...pass,inputs:'["src/api.test.mjs","src/other.test.mjs"]'}],
     [fail,{...pass,revision:'1'.repeat(40)}]]) assert.deepEqual(await scan(rows),ordinary);
   const mixed=await scan([fail,pass],[ordinary.hash]);
@@ -1848,7 +1848,8 @@ test('initiative ranks bounded evidence, preserves RMJ precedence and eventually
   const decision=(state,files,extra={})=>({state,files:JSON.stringify(files),...extra});
   assert.deepEqual((await scan({decisions:[decision('discarded',zzz)]})).files,api);
   assert.deepEqual((await scan({decisions:[decision('merged',api)]})).files,api);
-  const checks=passed=>({inputs:JSON.stringify([api[1]]),revision,passed});
+  let count=0;
+  const checks=passed=>({id:(++count).toString(16).padStart(32,'0'),inputs:JSON.stringify([api[1]]),revision,passed});
   assert.deepEqual((await scan({checks:[checks(0),checks(0),checks(1)]})).files,api);
   // A past success is not a stronger signal than a new reproducible failure.
   const repeated=await scan({decisions:[decision('merged',zzz)],checks:[checks(0),checks(0)]});
@@ -1882,8 +1883,9 @@ test('a change with no matching recent test gets priority only on the evidence p
   assert.deepEqual((await scan()).files,pair('gap'));
   assert.deepEqual((await scan({rank:false})).files,pair('aaa'));
   assert.deepEqual((await scan({},{id:'A1',title:'aaa',paths:[pair('aaa')[0]]})).files,pair('aaa'));
-  const failed={inputs:JSON.stringify([pair('tests')[1]]),revision,passed:0};
-  assert.deepEqual((await scan({checks:[failed,failed]})).files,pair('tests'));
+  const failed={id:'a'.repeat(32),inputs:JSON.stringify([pair('tests')[1]]),revision,passed:0};
+  assert.deepEqual((await scan({checks:[failed,failed]})).files,pair('gap'));
+  assert.deepEqual((await scan({checks:[failed,{...failed,id:'b'.repeat(32)}]})).files,pair('tests'));
   assert.deepEqual((await scan({checks:[{...failed,passed:1},failed,failed]})).files,pair('gap'));
 });
 
@@ -1928,9 +1930,9 @@ test('test failure ranking reads only matching owner, project and revision',asyn
   a.run('own','owner',Date.now()); a.run('foreign','other',Date.now());
   const receipt=db.prepare("INSERT INTO assignment_test_receipts(id,assignment,kind,project,inputs,revision,passed) VALUES(?,?,'hostTests',?,?,?,?)");
   const input=JSON.stringify(['src/api.test.mjs']);
-  receipt.run('1','own','atlas',input,revision,0); receipt.run('2','own','atlas',input,revision,0);
-  receipt.run('3','foreign','atlas',input,revision,1); receipt.run('4','own','other-project',input,revision,1);
-  receipt.run('5','own','atlas',input,'a'.repeat(40),1);
+  receipt.run('1'.repeat(32),'own','atlas',input,revision,0); receipt.run('2'.repeat(32),'own','atlas',input,revision,0);
+  receipt.run('3'.repeat(32),'foreign','atlas',input,revision,1); receipt.run('4'.repeat(32),'own','other-project',input,revision,1);
+  receipt.run('5'.repeat(32),'own','atlas',input,'a'.repeat(40),1);
   await f.tick();
   const args=JSON.parse(f.rows().find(r=>r.phase==='ready').args);
   assert.deepEqual(args.files,['src/api.mjs','src/api.test.mjs']);
@@ -2231,4 +2233,56 @@ test('switching from ideas to automatic work never promotes a pending suggestion
   assert.equal(f.rows().length,1);
   assert.equal(f.rows()[0].delivery,'internal');
   assert.equal(digest(f.db,'owner',true),null);
+});
+
+test('an unfinished draft is identified only for the same failed check and never exposed or retried',async t=>{
+  const {weekSummary}=await import('./idle-initiative.mjs');
+  const f=fixture(t), {db,config}=f;
+  const row=await analysisReady(f);
+  complete(f,row);
+  const args={...JSON.parse(row.args),mode:'develop'};
+  db.prepare("UPDATE local_work SET args=?,phase='done',delivery='idle' WHERE id=?").run(JSON.stringify(args),row.id);
+  db.prepare("UPDATE jobs SET state='failed',edit=?,result='PRIVATE'").run(JSON.stringify({candidate:'PRIVATE'}));
+  collectIdle(db,config,'owner',()=>{},localScope);
+  const check=(code,part)=>{
+    const before=db.prepare('SELECT total_changes() n').get().n;
+    const {week,history}=idleStatus(db,'owner',config);
+    assert.deepEqual(week.causes,{[code]:1});
+    assert.equal(week.stopped,1);
+    assert.equal(week.ready,0);
+    const text=weekSummary(week);
+    assert.match(text,part);
+    assert.doesNotMatch(text+JSON.stringify(history),/PRIVATE|%/);
+    assert.equal(db.prepare('SELECT total_changes() n').get().n,before);
+    assert.equal(f.rows().length,1);
+    return history[0].reason;
+  };
+  assert.match(check('draft',/черновик/i),/черновик/i);
+  db.exec("UPDATE local_work SET reason='Проверка не завершена. Ветка не изменена.'");
+  assert.match(check('draft',/черновик/i),/черновик/i);
+  db.exec("UPDATE jobs SET revision='other'");
+  assert.doesNotMatch(check('stopped',/причина не установлена/i),/черновик/i);
+  db.prepare('UPDATE jobs SET revision=?,edit=?').run(args.snapshot,'{');
+  check('stopped',/причина не установлена/i);
+  db.prepare('UPDATE jobs SET edit=?').run(JSON.stringify({candidate:'PRIVATE',checkFailure:'timeout'}));
+  check('check',/сбой проверки/i);
+  db.exec("UPDATE local_work SET reason='Ревью отклонило правку. Ветка не изменена.'");
+  check('rejected',/ревью отклонило/i);
+  db.exec("UPDATE local_work SET reason='Не удалось подтвердить ответ ревьюера. Правка сохранена локально.'");
+  check('review',/ответ ревьюера/i);
+});
+
+test('equally useful checks prefer less input without changing the rotation or overriding two failures',async t=>{
+  const f=fixture(t), root=f.config.workspace;
+  const git=(...args)=>execFileSync('git',['-c','user.name=Test','-c','user.email=test@example.org',...args],{cwd:root,encoding:'utf8'}).trim();
+  const pair=name=>['src/'+name+'.mjs','src/'+name+'.test.mjs'];
+  for(const path of pair('aaa')) writeFileSync(join(root,path),'// '+'aaa'.repeat(3000));
+  git('add','src');git('commit','-qm','two comparable changes');
+  const revision=git('rev-parse','HEAD');
+  const scan=(rank,checks=[])=>readSnapshot('initiative',[root,'main','atlas',null,new Set(),
+    {rank,checks}],new URL('./idle-initiative.mjs',import.meta.url));
+  assert.deepEqual((await scan(true)).files,pair('api'));
+  assert.deepEqual((await scan(false)).files,pair('aaa'));
+  const failed=['a','b'].map(n=>({id:n.repeat(32),inputs:JSON.stringify([pair('aaa')[1]]),revision,passed:0}));
+  assert.deepEqual((await scan(true,failed)).files,pair('aaa'));
 });
