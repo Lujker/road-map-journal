@@ -743,16 +743,34 @@ test('a card without a path match does not spend a model run on unrelated files'
   assert.equal(f.db.prepare('SELECT count(*) n FROM jobs').get().n,0);
 });
 
-test('SKIP is retained for status without a notification',async t=>{
+test('only an explicit skip from a completed analysis is quiet, including an optional reason',async t=>{
   const f=fixture(t), row=await analysisReady(f);
   complete(f,row);
-  f.db.prepare("UPDATE jobs SET result='SKIP'").run();
-  f.db.prepare("UPDATE local_work SET phase='done' WHERE id=?").run(row.id);
-  const ids=collectIdle(f.db,f.config,'owner',()=>{},()=>row.scope);
-  let sends=0;
-  await notifyIdleResults(f.db,f.config,'owner',ids,()=>{},()=>row.scope,'telegram',async()=>{sends++;return 'receipt';});
-  assert.equal(sends,0);
-  assert.equal(f.db.prepare('SELECT kind FROM idle_history WHERE id=?').get(row.id).kind,'SKIP');
+  const scope=()=>row.scope,check=()=>{};
+  const skip='SKIP: явное требование уже проверено.';
+  for (const [result,state,expected] of [
+    ['SKIP','completed','SKIP'], [skip,'completed','SKIP'],
+    [skip,'failed','BLOCKED'], ['SKIP: ','completed','BLOCKED'],
+    ['SKIP: готово\nFIX: другое','completed','BLOCKED'],
+    ['SKIP: готово. IDEA: другое','completed','BLOCKED'],
+    ['SKIP: '+'x'.repeat(501),'completed','BLOCKED'], ['непонятно','completed','BLOCKED']
+  ]) {
+    f.db.exec('DELETE FROM idle_history');
+    f.db.prepare('UPDATE jobs SET result=?,state=?').run(result,state);
+    f.db.prepare("UPDATE local_work SET phase='done',delivery='idle' WHERE id=?").run(row.id);
+    const ids=collectIdle(f.db,f.config,'owner',check,scope);
+    const history=f.db.prepare('SELECT kind,text FROM idle_history WHERE id=?').get(row.id);
+    assert.equal(history.kind,expected,result);
+    assert.equal(f.rows().length,1);
+    assert.equal(ids.length,Number(expected==='BLOCKED'));
+    if (expected==='SKIP') {
+      assert.doesNotMatch(history.text,/явное требование/);
+      assert.equal(digest(f.db,'owner',true),null);
+      for (const channel of ['telegram','vk'])
+        await notifyIdleResults(f.db,f.config,'owner',[row.id],check,scope,channel,async()=>assert.fail('unexpected notice'));
+      assert.equal(f.db.prepare('SELECT announced FROM idle_history').get().announced,0);
+    }
+  }
 });
 
 test('idle preflight refusals have bounded delayed retries without a launch',async t=>{
