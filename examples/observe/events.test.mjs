@@ -38,7 +38,7 @@ test('attention groups only confirmed relationships and the last page survives r
   // 19 reviews, two grouped under one goal, one elsewhere, second goal
   // has an invalid link. The task titles are deliberately identical.
   const before=d.prepare('SELECT total_changes() n').get().n;
-  const pages=Array.from({length:5},(_,i)=>ask(d,i+1,actions=>{
+  const pages=Array.from({length:6},(_,i)=>ask(d,i+1,actions=>{
     for(const channel of ['telegram','vk']){
       const [buttons]=commandControls(channel,actions).channelData[channel].buttons;
       assert.ok(buttons.length<=3);
@@ -46,14 +46,14 @@ test('attention groups only confirmed relationships and the last page survives r
     }
   }));
   assert.match(pages[0],/^⚠️ Сверьте результат записи/);
-  assert.match(pages[0],/Всего · 18.*1 из 5/);
-  assert.match(pages[4],/Назад · \/atlas attention 4/);
-  assert.match(ask(d,20),/Последняя страница · \/atlas attention 5/);
+  assert.match(pages[0],/Всего · 18.*1 из 6/);
+  assert.match(pages[5],/Назад · \/atlas attention 5/);
+  assert.match(ask(d,20),/Последняя страница · \/atlas attention 6/);
   const all=pages.join('\n');
   for(const key of [ref(3),ref(6),ref(19),second]) assert.equal(all.split(key).length,2,key);
   for(const hidden of ['PRIVATE','secret',foreign,ref(4),ref(5),ref(20)]) assert.ok(!all.includes(hidden),hidden);
   assert.equal(d.prepare('SELECT total_changes() n').get().n,before);
-  assert.equal(ask(f.reopen(),5),pages[4]);
+  assert.equal(ask(f.reopen(),6),pages[5]);
   for (const bad of ['attention 0','attention 00','attention 5 stop','attention -1','attention 1.5','open 0'])
     assert.equal(isButton(bad),false,bad);
 });
@@ -1473,4 +1473,74 @@ test('a malformed owner binding cannot surface even an active count or mask a la
   const {d}=fixture(t);
   beginProgress(d,'me',JSON.stringify(['other','chat','r']),'private',undefined,true);
   assert.equal(sessionProgress(d,'me','chat',Date.now(),true),'');
+});
+
+test('the first plan notice is bound to one live Telegram turn and shares the normal delivery claim',async t=>{
+  const {notify,telegramPlanMs}=await import('./notify.mjs');
+  const {ownerKey}=await import('./index.mjs');
+  assert.ok(telegramPlanMs>3000 && telegramPlanMs<5000);
+  const channel={allowFrom:['7'],dmPolicy:'allowlist',groupPolicy:'disabled'};
+  const cfg={commands:{ownerAllowFrom:['telegram:7','vk:7']},channels:{telegram:channel,vk:channel}};
+  const owner=ownerKey(cfg,'telegram','7'),binding=JSON.stringify([owner,'mine','one']);
+  for(const mode of ['now','late','lost','stop','silent','revoke','disabled','single','ended','unrelated','duplicate']){
+    const {d,root}=fixture(t);
+    const id=beginProgress(d,owner,binding,mode==='silent'?'Работай без уведомлений':'PRIVATE',undefined,true,
+      {criteria:mode==='single'?['one']:['one','two']});
+    const second=JSON.stringify([owner,'other','two']);
+    beginProgress(d,owner,second,'PRIVATE',undefined,true,{criteria:['one','two']});
+    d.exec('UPDATE assignment_progress SET created=0');
+    d.prepare('UPDATE assignment_progress SET created=? WHERE id=?').run(Date.now()-telegramPlanMs-20,id);
+    if(mode==='ended')d.prepare("UPDATE assignment_runs SET state='sent' WHERE assignment=?").run(id);
+    let allowed=true,active=true;
+    const calls=[],fail=()=>{calls.push('wrong path');throw Error('wrong path')};
+    const run=()=>notify(()=>cfg,ownerKey,new AbortController().signal,fail,root,()=>mode!=='disabled',{
+      first:{owner,binding:mode==='unrelated'?'other':binding,current:()=>active},access:()=>allowed,exec:fail,
+      outbound:{loadAdapter:async()=>({sendText:async ctx=>{
+        if(mode==='stop')active=false;
+        if(mode==='revoke')allowed=false;
+        if(mode==='late')d.prepare("UPDATE assignment_progress SET state='closed' WHERE id=?").run(id);
+        ctx.assertDirectAdapterHandoff();
+        calls.push(ctx.text);
+        if(mode==='lost')throw Error('unknown');
+        return {messageId:'12',channel:'telegram',target:{kind:'chat',id:'7'}};
+      }})}
+    });
+    await Promise.all([run(),run()]);
+    if(mode==='duplicate')d.prepare("UPDATE assignment_checklist SET outcome='done' WHERE assignment=? AND item=1").run(id);
+    await run();
+    const expected=['now','lost','duplicate'].includes(mode);
+    assert.equal(calls.length,Number(expected),mode);
+    if(expected)assert.match(calls[0],/Готово 0\/2/);
+    const rows=d.prepare('SELECT assignment FROM progress_cards').all();
+    assert.deepEqual(rows.map(r=>r.assignment),expected?[id]:[],mode);
+  }
+});
+
+test('attention distinguishes an initiative, binds each review by reference and hides a revoked scope',async t=>{
+  const {attentionText}=await import('./notify.mjs');
+  const {localSchema}=await import('./local-run.mjs');
+  const {localScope,checkInitiativeResult}=await import('./idle-initiative.mjs');
+  const {d,add}=fixture(t);
+  const config={fullAccess:true,directLaunch:true,workspace:'/lab',reviewedProjects:new Set(['atlas']),
+    projects:{atlas:{allowEdits:true,allowDevelop:true,trustedBranch:'main'}}};
+  localSchema(d);
+  const ref='aa123ba456';
+  add('me',ref,'review',2);
+  add('me','ab11111111','review',1);
+  d.prepare("INSERT INTO local_work(id,job,owner,args,scope) VALUES('w',?,'me','{}',?)").run(ref.repeat(3),localScope(config,'atlas'));
+  d.prepare("INSERT INTO idle_history(id,owner,project,kind,text,at) VALUES('w','me','atlas','REVIEW','PRIVATE',1)").run();
+  const read=()=>{let choices;const text=attentionText(d,'me','chat',true,1,x=>{choices=x},config);return {text,choices}};
+  const before=read();
+  assert.match(before.text,/Инициатив[аы]/);
+  assert.match(before.text,/\/atlas status ab11111111/);
+  assert.doesNotMatch(before.text,/PRIVATE|\/lab|secret/);
+  assert.equal(before.choices[0][1],'status '+ref);
+  for(let i=0;i<5;i++)add('me','cc1111111'+i,'review',i+10);
+  assert.equal(read().text.match(/\/atlas status/g).length,3);
+  assert.equal(before.choices[0][1],'status '+ref);
+  checkInitiativeResult(d,'me',config,ref);
+  config.reviewedProjects.clear();
+  assert.throws(()=>checkInitiativeResult(d,'me',config,ref));
+  d.exec("UPDATE jobs SET state='discarded' WHERE ref LIKE 'cc%'");
+  assert.doesNotMatch(read().text,/Инициатив|aa123ba456/);
 });

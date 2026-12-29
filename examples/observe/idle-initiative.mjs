@@ -1,4 +1,4 @@
-import { confirmedReceipt } from './events.mjs';
+import { confirmedReceipt, needsReview } from './events.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { gitFor, readBase, sensitive, validPath } from './checkout.mjs';
 import { keepLocal } from './worktree.mjs';
@@ -157,14 +157,24 @@ function inSelection(config,projects,project,scope) {
 
 // A status button can outlive the project or the owner's access. Other
 // job types keep their own authorization rules, including standalone hosts.
-export function checkInitiativeResult(db,owner,config,ref) {
-  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='idle_history'").get()) return;
-  const item=db.prepare(`SELECT h.project,w.scope,j.project AS bound FROM jobs j
+export function initiativeAccess(db,owner,config,ref) {
+  const access=new Map();
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='idle_history'").get()) return access;
+  const rows=db.prepare(`SELECT j.id,h.project,w.scope,j.project AS bound FROM jobs j
     JOIN local_work w ON w.job=j.id AND w.owner=j.owner
     JOIN idle_history h ON h.id=w.id AND h.owner=w.owner
-    WHERE j.owner=? AND j.ref=?`).get(owner,ref);
-  if (item && (!config.fullAccess || !config.directLaunch || item.project!==item.bound ||
-      !inSelection(config,initiativeProjects(config,{}),item.project,item.scope))) throw Error('Initiative scope changed');
+    WHERE j.owner=? AND ${ref===undefined?'j.'+needsReview:'j.ref=?'}`);
+  let projects;
+  for (const item of rows.iterate(...(ref===undefined?[owner]:[owner,ref]))) {
+    const allowed=config?.fullAccess && config.directLaunch && item.project===item.bound &&
+      inSelection(config,projects??=initiativeProjects(config,{}),item.project,item.scope);
+    access.set(item.id,!!allowed);
+  }
+  return access;
+}
+export function checkInitiativeResult(db,owner,config,ref) {
+  for (const allowed of initiativeAccess(db,owner,config,ref).values())
+    if (!allowed) throw Error('Initiative scope changed');
 }
 
 // Count terminal checks only. The analysis and its follow-up share one outcome.

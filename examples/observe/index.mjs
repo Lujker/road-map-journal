@@ -7,7 +7,7 @@ const localActions=['persistentPlan','localGoal','localResume','localPlan','loca
 import { changeCheckpoint, steeringNote, goalLimits, gateway, amendGoal, referencedGoal, beginProgress, ensureProgress, startFileCheck, discoverProgress, trackLaunch, checklist, finishGoal, goalSchema, goalHelp } from './assignment.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { channelStatus, recordTurn, metricsText } from './events.mjs';
-import { attentionCommand, attentionText, commandControls, isButton, notify, sessionProgress, openGoalsText, resultText } from './notify.mjs';
+import { attentionCommand, attentionText, commandControls, isButton, notify, telegramPlanMs, sessionProgress, openGoalsText, resultText } from './notify.mjs';
 import { runLabels, quickTopic, initialMode, advanceMode, modeForTurn, modePolicy, registerConsent, binding, approved, current, recordWait, recoveryStatus } from './assignment.mjs';
 import { previewLog, recordLog } from './journal.mjs';
 import { publish, requestRollback, updateStatus } from './release.mjs';
@@ -229,6 +229,19 @@ export default {
   register(api) {
     // Routing hints are scoped to one admitted turn. A rebuild never resets an active goal.
     const turns=new Map();
+    let serviceSignal;
+    const notices=(signal,first)=>notify(()=>api.runtime.config.current(),ownerKey,signal,
+      undefined,undefined,()=>allows(local(),'notice'),{outbound:api.runtime.channel?.outbound,activity,first});
+    function firstCard(turn,id) {
+      const signal=serviceSignal;
+      if (!signal || signal.aborted || turn.firstCard) return;
+      const current=()=>turns.get(id)===turn && !turn.stopped && serviceSignal===signal && !signal.aborted;
+      // One quiet first card. A fast answer cancels it, the normal tick handles later edits.
+      const delay=Math.max(0,telegramPlanMs+20-(performance.now()-turn.since));
+      turn.firstCard=setTimeout(()=>{
+        if (current()) void notices(signal,{owner:turn.owner,binding:turn.key,current}).catch(()=>{});
+      },delay).unref();
+    }
     const activity=key=>{
       for (const turn of turns.values()) if (turn.key===key && turn.reads)
         return Object.fromEntries(Object.entries(turn.reads).map(([name,set])=>[name,set.size]));
@@ -262,6 +275,7 @@ export default {
       delete turn.browser;
       clearTimeout(turn.timer);
       clearTimeout(turn.expireGoal);
+      clearTimeout(turn.firstCard);
       let db;
       try {
         db=openJobs();
@@ -398,7 +412,7 @@ export default {
         }
         let actions;
         const at=Date.now(), read=()=>{
-          if (topic==='attention') return attentionText(db,owner,ctx.sessionKey,personalSession(ctx,ctx.channelId),1,value=>{actions=value});
+          if (topic==='attention') return attentionText(db,owner,ctx.sessionKey,personalSession(ctx,ctx.channelId),1,value=>{actions=value},ownerConfig(db,local(),owner));
           if (topic==='outcomes') return fastStatus(db,owner,ctx.channelId,topic,value=>{actions=value});
           if (topic==='reviews') return jobList(db,owner,'list review');
           if (topic==='open') return openGoalsText(db,owner,ctx.sessionKey,personalSession(ctx,ctx.channelId));
@@ -468,6 +482,7 @@ export default {
     api.registerService?.({
       id: 'atlas-events', apiVersion: 2,
       start({scheduler}) {
+        serviceSignal=scheduler.signal;
         watchGateway(scheduler.signal,turns);
         registerWake(scheduler,undefined,undefined,()=>workerPolicy().defer);
         if (api.logger?.info) {
@@ -486,8 +501,7 @@ export default {
           await maintain(local, () => api.runtime.config.current(), scheduler.signal, undefined, api.runtime.subagent);
         }});
         scheduler.schedule({id:'notify',delayMs:15000,everyMs:15000,async run() {
-          await notify(() => api.runtime.config.current(), ownerKey, scheduler.signal,
-            undefined, undefined, () => allows(local(), 'notice'), {outbound:api.runtime.channel?.outbound,activity});
+          await notices(scheduler.signal);
         }});
       },
     });
@@ -565,7 +579,7 @@ export default {
           if (attention) {
             if (!globalAccess(db,owner) || restricted(db,owner) || stopped(db) || !button && !ctx.sessionKey) throw Error();
             let actions;
-            const text=attentionText(db,owner,sessionKey,sessionKey===personal,Number(attention[1]??1),value=>{actions=value});
+            const text=attentionText(db,owner,sessionKey,sessionKey===personal,Number(attention[1]??1),value=>{actions=value},ownerConfig(db,local(),owner));
             guard();
             if (!globalAccess(db,owner) || restricted(db,owner) || stopped(db)) throw Error();
             return view({text,...commandControls(channel,actions)});
@@ -994,6 +1008,8 @@ export default {
                   }
                   if (turn) {
                     turn.registered=true;
+                    if (!assignmentKey && ctx.messageChannel==='telegram' &&
+                        (start?args.criteria:result.items)?.length>1) firstCard(turn,turnId(ctx));
                     if (result.goal) {
                       const limits=goalLimits(result.goal);
                       turn.privateWork||=limits.privateWork;

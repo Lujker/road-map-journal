@@ -6,7 +6,8 @@ import { join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { needsReview, claimNotice, hasNotice, noticeText, turnFinished } from './events.mjs';
-import { openJobs, status, listCommand, jobPageSize, reviewOrder } from './jobs.mjs';
+import { initiativeAccess } from './idle-initiative.mjs';
+import { openJobs, status, listCommand, reviewOrder } from './jobs.mjs';
 import { restricted, globalAccess } from './host-access.mjs';
 
 // OpenClaw's Telegram command action only routes built-in commands reliably.
@@ -252,7 +253,7 @@ function dialogGoals(db,owner,session,personal,limit=-1,offset=0,pending=false) 
 
 // Read the same owner-visible views as /open and /list review. A job id
 // alone is not a relationship. Never group requests by title or date.
-function attentionRows(db,owner,session,personal) {
+function attentionRows(db,owner,session,personal,config) {
   const has=name=>db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
   const goals=has('assignment_progress')?dialogGoals(db,owner,session,personal,-1,0,true):[];
   const byGoal=new Map(goals.map(g=>[g.id,g]));
@@ -273,8 +274,9 @@ function attentionRows(db,owner,session,personal) {
   const add=(rank,title,reason,label,args,ref)=>rows.push({rank,title,reason,label,args,ref});
   const reviews=db.prepare(`SELECT id,ref,state FROM jobs WHERE owner=? AND ${needsReview}
     ORDER BY ${reviewOrder}`).all(owner);
-  for (const [i,job] of reviews.entries()) {
-    job.position=i;
+  const initiatives=reviews.length && initiativeAccess(db,owner,config);
+  for (const job of reviews) {
+    if (initiatives.get(job.id)===false) continue;
     const group=links.get(job.id);
     if (group) {
       // A link to a goal in another conversation is never an unbound
@@ -290,10 +292,11 @@ function attentionRows(db,owner,session,personal) {
   function showReview(job) {
     const verify=job.state==='verify';
     const ref=typeof job.ref==='string' && /^[a-f0-9]{10}$/.test(job.ref)?job.ref:'';
-    const page=1+Math.floor(job.position/jobPageSize);
-    add(verify?0:3,verify?'⚠️ Сверьте результат записи':'📋 Нужен ваш просмотр',
-      verify?'Неизвестно, завершилась ли запись. Повторять её нельзя.':'Правка готова к проверке. Решение за вами.',
-      'К проверке','list review'+(page===1?'':' '+page),ref);
+    const initiative=initiatives.get(job.id);
+    add(verify?0:3,verify?'⚠️ Сверьте результат записи':initiative?'💡 Инициатива на проверке':'📋 Нужен ваш просмотр',
+      verify?'Неизвестно, завершилась ли запись. Повторять её нельзя.':
+        initiative?'Есть локальная правка. Решение о применении за вами.':'Правка готова к проверке. Решение за вами.',
+      'К проверке',ref?'status '+ref:'list review');
   }
   let index=0;
   for (const g of goals) {
@@ -338,16 +341,16 @@ function attentionRows(db,owner,session,personal) {
 }
 
 export const attentionCommand=/^attention(?: ([1-9]\d{0,8}))?$/;
-export function attentionText(db,owner,session,personal=false,page=1,controls) {
+export function attentionText(db,owner,session,personal=false,page=1,controls,config) {
   const empty='✅ Сейчас ваше участие не требуется.\nНет открытых поручений и правок на проверку.';
   if (!owner || !session) return empty;
   const snapshot=!db.isTransaction;
   let rows;
   if (snapshot) db.exec('BEGIN');
-  try { rows=attentionRows(db,owner,session,personal); }
+  try { rows=attentionRows(db,owner,session,personal,config); }
   finally { if (snapshot) db.exec('ROLLBACK'); }
   if (!rows.length) return empty;
-  const size=4,last=Math.ceil(rows.length/size),shown=rows.slice((page-1)*size,page*size);
+  const size=3,last=Math.ceil(rows.length/size),shown=rows.slice((page-1)*size,page*size);
   const actions=[],lines=[];
   const link=(title,args,primary=false)=>{
     lines.push(title+' · /atlas '+args);
@@ -486,7 +489,8 @@ function needsHint(db,owner,a) {
     latestRun(db,owner,key[1])?.id===a.id;
 }
 
-export async function progressCard(db, owner, deliver, guard=() => true,channel='telegram',activity) {
+export const telegramPlanMs=4500;
+export async function progressCard(db, owner, deliver, guard=() => true,channel='telegram',activity,firstBinding) {
   if (!['telegram','vk'].includes(channel)) return;
   const snapshot=channel==='vk';
   const required = ['assignment_progress','assignment_runs','assignment_checklist','assignment_jobs','jobs'];
@@ -516,6 +520,8 @@ export async function progressCard(db, owner, deliver, guard=() => true,channel=
            (r.state='sent' AND length(trim(r.receipt))>0 AND instr(c.rendered,?)>0))))) OR
        (a.state='archived' AND c.rendered NOT LIKE '📋 **Ход поручения**' || char(10) || 'Остановлено%'))))`).all(owner,uncertainDelivery,uncertainDelivery);
   for (const a of rows) {
+    if (firstBinding!==undefined && (snapshot || !firstBinding || a.binding!==firstBinding ||
+        a.card_assignment!=null || a.run_state!=='active' || a.state!=='open')) continue;
     if (goalLimits(a.goal??'').silent || a.run_state==='stopped') continue;
     const exists = a.card_assignment != null;
     // The VK plugin cannot edit a sent message. Offer a single dated
@@ -524,13 +530,12 @@ export async function progressCard(db, owner, deliver, guard=() => true,channel=
     if (exists && (typeof a.message_id !== 'string' || !/^[1-9][0-9]*$/.test(a.message_id))) continue;
     if (a.busy && now-a.busy < 90000) continue;
     const hint=!exists && needsHint(db,owner,a);
-    // Use the existing tick as soon as there is a multi-step plan to
-    // show. Keep single steps quiet and the non-editable VK update rare.
+    // The timer and regular tick share the same durable claim.
     const first=!exists && !hint;
-    if (first && (a.state!=='open' || now-a.created<(snapshot?30000:5000))) continue;
+    if (first && (a.state!=='open' || now-a.created<(snapshot?30000:telegramPlanMs))) continue;
     const card=progressText(db,owner,a,now,false,activity);
     if (!card || (first && (card.final || card.finishing ||
-        (!card.planned && now-a.created<(snapshot?60000:15000))))) continue;
+        (!card.planned && (firstBinding!==undefined || now-a.created<(snapshot?60000:15000)))))) continue;
     const text=snapshot
       ? '📋 Ход поручения на '+new Date(now).toLocaleTimeString('ru-RU',{timeZone:'Europe/Moscow',hour:'2-digit',minute:'2-digit'})+' МСК\n'+
         card.text+'\nОбновить · /atlas now'
@@ -579,14 +584,15 @@ export async function notify(current, ownerKey, signal, deliver=send, dir=join(h
       if (!match) continue;
       const [,channel,target] = match;
       const owner = ownerKey(current(),channel,target);
-      if (!owner) continue;
+      const first=opts.first;
+      if (!owner || (first && (channel!=='telegram' || first.owner!==owner || !first.binding || !first.current()))) continue;
       if (channel === 'telegram' || watching.get(owner)) {
         try {
           let adapter;
           const access=opts.access ?? globalAccess;
           // The VK transport may already be updating a native progress message.
           // Preserve a retrieval hint for a lost final response in either mode.
-          const active=hint=>!signal.aborted && ownerKey(current(),channel,target)===owner &&
+          const active=hint=>!signal.aborted && (!first || first.current()) && ownerKey(current(),channel,target)===owner &&
             (channel!=='vk' || hint || current().channels?.vk?.streaming?.mode!=='progress') &&
             !db.prepare('SELECT 1 FROM atlas_stop').get() && !restricted(db,owner) &&
             (channel==='telegram' || !!watching.get(owner));
@@ -629,10 +635,10 @@ export async function notify(current, ownerKey, signal, deliver=send, dir=join(h
               catch { return false; } // Nothing sent or claimed. Wait for a healthy transport.
             }
             return await access(db,owner,binding) && active(hint);
-          },channel,opts.activity);
+          },channel,opts.activity,first?.binding);
         } catch { /* Progress delivery must not interrupt ordinary notices. */ }
       }
-      if (!watching.get(owner)) continue;
+      if (first || !watching.get(owner)) continue;
       for (const job of db.prepare("SELECT * FROM jobs WHERE owner=? AND state IN ('starting','running')").all(owner))
         await status(db,job);
       if (signal.aborted || ownerKey(current(),channel,target) !== owner) continue;
