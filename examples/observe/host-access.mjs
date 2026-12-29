@@ -284,7 +284,7 @@ export function hostStatus(db,owner,cfg,direct=true,config) {
 async function hostExec(check,signal,id,{settings,command,receipt}) {
   check();
   const result=await runTerminal(settings?.root??homedir(),command,signal,true,receipt);
-  check();
+  // The caller rechecks the exact grant before returning output or a receipt.
   return {...result,output:sensitive.test(result.output)?'[sensitive output hidden]':result.output};
 }
 
@@ -401,17 +401,17 @@ export async function pilotAction(db,owner,action,guard,signal,request) {
   signal?.addEventListener('abort',abort,{once:true});
   // A read-only sandbox can wait for its original grant. Writes and shell
   // commands keep synchronous revocation checks. Never rerun an operation.
-  const verify=action!=='hostTests'?check:()=>{
-    const ready=grantClockWait(db,owner,controller.signal);
+  const settle=()=>{
+    const ready=verifyGrantTime(db,owner,controller.signal,grant);
     return ready ? ready.then(check) : check();
   };
+  const verify=action==='hostTests'?settle:check;
   let watch;
   try {
     // A clock step can occur between authorizing and claiming the operation.
     // Wait only before dispatch, keep the original slot and never retry a command.
-    const pending=verifyGrantTime(db,owner,signal,grant);
-    if (pending) (await pending)();
-    check();
+    const pending=settle();
+    if (pending) { await pending; check(); }
     watch=setInterval(()=>{try { verify()?.catch(abort); } catch { abort(); }},250);
     if (action==='hostExec' && request.progressKey) {
       const binding=request.progressKey;
@@ -440,7 +440,10 @@ export async function pilotAction(db,owner,action,guard,signal,request) {
       :fileActions.includes(action)?await exchange(action,request,policy.roots,controller.signal)
       :native?await serviceAction(action,request.target,controller.signal,policy.services)
       :await runAction(verify,controller.signal,id,request,owner,token,action);
-    const ready=verify();
+    // Nothing is running now. A bounded wait can preserve a finished
+    // operation after a time correction, never extend a live command.
+    clearInterval(watch);
+    const ready=settle();
     if (ready) { await ready; check(); }
     if (action==='hostExec' && request.receipt?.runner) {
       const row=db.prepare("SELECT project,revision FROM assignment_test_receipts WHERE id=?").get(id);

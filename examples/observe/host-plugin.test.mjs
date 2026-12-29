@@ -326,6 +326,26 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       Date.now=real;
       assert.ok(caughtUp?.text?.includes(work),'a quick read must wait out a small clock rollback');
       assert.deepEqual(clock.prepare('SELECT * FROM host_pilot WHERE owner=?').get(vkOwner),grant);
+      // A wall-clock correction after a completed shell command must not
+      // discard the test summary or run the command again.
+      const {pilotAction}=await import('./host-access.mjs');
+      const fs=await import('node:fs');
+      fs.writeFileSync('clock.test.mjs',"import test from 'node:test';test('once',()=>{});");
+      const exited=clock.prepare("SELECT o.pid FROM host_operation o JOIN assignment_commands c ON o.id=c.id WHERE c.exit_code=0");
+      let rollback;
+      Date.now=()=>{
+        const pid=exited.get()?.pid;
+        if (pid && !fs.existsSync('/proc/'+pid)) rollback??=performance.now();
+        return rollback!==undefined && performance.now()-rollback<20?grant.issued-30:Math.max(real(),grant.issued);
+      };
+      const ran=await pilotAction(clock,vkOwner,'hostExec',()=>{},undefined,
+        {command:'node --test clock.test.mjs',progressKey:key,call:'only-once'});
+      Date.now=real;
+      assert.ok(rollback!==undefined);
+      assert.equal(ran.testsPassed,true);
+      assert.deepEqual(clock.prepare('SELECT * FROM host_pilot WHERE owner=?').get(vkOwner),grant);
+      assert.equal(clock.prepare('SELECT count(*) n FROM assignment_commands WHERE assignment=?').get(work).n,1);
+      fs.unlinkSync('clock.test.mjs');
       const visible=(await ask(open)).text;
       assert.ok(visible.includes(work));
       assert.doesNotMatch(visible,/Проверить сборку/);
