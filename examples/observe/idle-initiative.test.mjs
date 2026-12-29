@@ -996,13 +996,13 @@ test('short notifications end at a complete finding before a clipped sentence in
 
 const isolated={skip:process.platform!=='linux' || !existsSync('/usr/bin/bwrap')};
 // Real scheduler, checks, isolated Git worktree, ledger and worker. Only model and channel are doubles.
-async function exerciseIdea(t,{after,branch=false,split,changeSource=false,approve=true,channel='telegram',python=false,noop=false,missing=false,fix,found,reserve=async()=>true,proof=['n >= 2','n > 2'],empty=false,oldFailure=false}={}) {
+async function exerciseIdea(t,{after,branch=false,split,changeSource=false,approve=true,channel='telegram',python=false,noop=false,missing=false,fix,found,reserve=async()=>true,proof=['n >= 2','n > 2'],citation,empty=false,oldFailure=false}={}) {
   const {work}=await import('./worker.mjs');
   const f=fixture(t), root=f.config.workspace;
   const git=(...args)=>execFileSync('git',args,{cwd:root,encoding:'utf8'}).trim();
   const testFile=python?'src/test_api.py':'src/api.test.mjs',source=python?'src/api.py':'src/api.mjs';
   const original=fix ? "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport {value} from './api.mjs';\n"+
-    (fix==='existing'?"test('old',()=>assert.equal(value(-1),0));\n":"test('old',()=>assert.equal(value(1),1));\n")
+    (fix==='existing'?"test('old',()=>assert.equal(value(-1),0));\n":"test('clamp at zero and preserve positives',()=>assert.equal(value(1),1));\n")
     :missing?'import unavailable_private_module\n':python?"import unittest\nfrom api import accepts\nclass Test(unittest.TestCase):\n"+
       (oldFailure?"    n = 3\n    def test_a(self): self.assertTrue(accepts(self.n))\n":"    def test_a(self): self.assertTrue(accepts(3))\n"):
     "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport {accepts} from './api.mjs';\n"+
@@ -1010,7 +1010,7 @@ async function exerciseIdea(t,{after,branch=false,split,changeSource=false,appro
   if (python) { git('rm','-q','src/api.mjs','src/api.test.mjs'); mkdirSync(join(root,'src'),{recursive:true}); }
   const alternate=python?'def special(n): return n==2\ndef accepts(n):\n    if special(n):\n        return True\n    return n >= 3\n':
     'const special=n=>n===2;\nexport function accepts(n){\n  if (special(n)) return true;\n  return n>=3;\n}\n';
-  writeFileSync(join(root,source),branch?alternate:fix?'export const value=x=>x;':found?'// Accept quantities of two or more.\nexport const accepts=n=>n > 2;\n':python?'def accepts(n): return n >= 2\n':'// fixture\nexport const accepts=n=>n >= 2;\n');
+  writeFileSync(join(root,source),branch?alternate:fix?'// Clamp negative values to zero.\nexport const value=x=>x;':found?'// Accept quantities of two or more.\nexport const accepts=n=>n > 2;\n':python?'def accepts(n): return n >= 2\n':'// fixture\nexport const accepts=n=>n >= 2;\n');
   writeFileSync(join(root,testFile),original);
   git('add','src');git('-c','user.name=Test','-c','user.email=test@example.org','commit','-qm','tests');
   const revision=git('rev-parse','HEAD'), seen=[], messages=[], pending=[], developers=[];
@@ -1032,6 +1032,7 @@ async function exerciseIdea(t,{after,branch=false,split,changeSource=false,appro
       if (agent!==row.agent) {
         if (found || (fix && fix!=='existing')) {
           assert.match(prompt,/same temporary test passed/i);
+          assert.match(prompt,/exact unchanged line/);
           assert.match(prompt,/extra-boundary/);
         }
         seen.push(agent);
@@ -1040,7 +1041,9 @@ async function exerciseIdea(t,{after,branch=false,split,changeSource=false,appro
         if (branch) assert.ok(prompt.includes(JSON.stringify(proof)));
         if (proof?.every(Number.isSafeInteger) && proof.length)
           assert.match(prompt,/numbers starting at 1.*n >= 2.*n > 2/);
-        return {state:'completed',text:JSON.stringify({approve,reason:'Проверил граничный случай.',...(coverage && proof!==null?{proof}:{})})};
+        const supporting=citation===undefined ? (found?'// Accept quantities of two or more.':'// Clamp negative values to zero.') : citation;
+        const evidence=coverage && proof!==null ? {proof} : approve && (found || (fix && fix!=='existing')) && supporting!==null ? {proof:supporting} : {};
+        return {state:'completed',text:JSON.stringify({approve,reason:'Проверил граничный случай.',...evidence})};
       }
       developers.push(agent);
       if (branch) {
@@ -1330,6 +1333,26 @@ for (const fix of ['existing','new']) test('an idle fix proves the failure and k
   assert.equal(messages.length,1);
   assert.match(messages[0],/Исправление проверено[\s\S]+До правки ошибка повторилась, после — нет/);
   assert.doesNotMatch(messages[0],/extra-boundary|api\.mjs/);
+});
+for (const [label,citation] of [
+  ['absent',null],['invented','// Unwritten policy.'],['partial','Clamp negative values to zero.'],
+  ['new source','export const value=x=>Math.max(0,x);'],['removed line','export const value=x=>x;'],
+  ['temporary example',"test('extra-boundary',()=>assert.equal(value(-1),0));"]
+]) test('an invented expectation cannot support a local fix · '+label,isolated,async t=>{
+  const {last,messages,f,git}=await exerciseIdea(t,{fix:'new',citation});
+  assert.equal(last.state,'completed',last.result);
+  const edit=JSON.parse(last.edit);
+  assert.equal(edit.noChange,'noContract');
+  for(const key of ['verdict','answer','candidate','tree','reproduced','localCommit'])assert.equal(edit[key],undefined);
+  assert.match(last.result,/Требование к результату не подтверждено/);
+  assert.equal(messages.length,0);
+  assert.equal(idleStatus(f.db,'owner',f.config).week.ready,0);
+  assert.equal(git('for-each-ref','--format=%(refname)','refs/atlas/initiatives/'),'');
+});
+test('a citation in an unchanged original test is checked without copying its source into the report',isolated,async t=>{
+  const {last,messages}=await exerciseIdea(t,{fix:'new',citation:"test('clamp at zero and preserve positives',()=>assert.equal(value(1),1));"});
+  assert.equal(last.state,'review',last.result);
+  assert.doesNotMatch(messages[0],/assert\.equal|extra-boundary/);
 });
 for (const fix of ['empty','comment','irrelevant','missing','rewrite','wrong']) test('a spurious or unsuccessful reproduction cannot reach review · '+fix,isolated,async t=>{
   const {last,seen,messages,developers,git,f}=await exerciseIdea(t,{fix});

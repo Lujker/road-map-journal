@@ -975,7 +975,10 @@ Changing back to `all` cannot turn an ideas-only suggestion into a change.
 
 For idle initiatives, the controller runs the original tests before asking
 for a change. When a proposed defect is not caught by those tests, one of the
-existing four developer turns supplies a temporary regression case. Atlas
+existing four developer turns supplies a temporary regression case. To approve
+a fix based on a new example, the reviewer must cite an unchanged supporting
+line from the original code or test for this input. Atlas verifies the citation.
+The reviewer judges its meaning and the owner decides whether to apply it. Atlas
 checks the inserted lines, overlays the case only in the isolated test process
 and requires an assertion failure on the original. The unchanged suite and
 the same extra case must pass on the candidate. The reviewer sees the probe.

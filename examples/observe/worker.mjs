@@ -72,7 +72,7 @@ export async function invoke(agent, prompt, progress, review=false, signal) {
   return await exit === 0 ? result : { state: 'failed' };
 }
 
-export function verdict(text,{reportLimit=0,coverage=false}={}) {
+export function verdict(text,{reportLimit=0,withProof=false}={}) {
   const fail = code => { throw Object.assign(new Error(code), {code}); };
   if (typeof text !== 'string' || !text.trim()) fail('REVIEW_EMPTY');
   if (text.length > (reportLimit ? 16000 : 2400)) fail('REVIEW_TOO_LONG');
@@ -83,12 +83,23 @@ export function verdict(text,{reportLimit=0,coverage=false}={}) {
   catch { fail(body.trimStart().startsWith('{') && !body.trimEnd().endsWith('}') ? 'REVIEW_INCOMPLETE' : 'REVIEW_FORMAT'); }
   // Count keys before discarding proof. A second approve, reason or proof
   // must not overwrite an earlier decision during recovery.
-  const count=(reportLimit || coverage) && v?.proof!==undefined ? 3 : 2;
+  const count=(reportLimit || withProof) && v?.proof!==undefined ? 3 : 2;
   if ((body.match(/"(?:[^"\\]|\\.)*"\s*:/g) ?? []).length!==count ||
       !v || typeof v.approve !== 'boolean' || Object.keys(v).length!==count ||
       !cleanText(v.reason) || !v.reason.trim() || v.reason.length > (v.approve && reportLimit ? reportLimit : 400) ||
       sensitive.test(v.reason)) fail('REVIEW_SCHEMA');
   return v;
+}
+
+// A new example can prove a difference, but cannot specify the contract.
+// Verify the reviewer's citation against pre-existing, unchanged lines only.
+// The reviewer judges meaning. No file contents go into the receipt.
+function originalLine(base,changes,proof) {
+  if (typeof proof!=='string' || proof.length>240 || proof.length<8 || !/\p{L}/u.test(proof) ||
+      /[\r\n\0]/u.test(proof) || proof!==proof.trim()) return false;
+  const contains=text=>typeof text==='string' && text.split('\n').some(line=>line.trim()===proof);
+  return Object.entries({...base.originals,...base.tests}).some(([file,text])=>
+    contains(text) && (!Object.hasOwn(changes,file) || contains(changes[file])));
 }
 
 // A missing reading is not a low balance. One new reading is allowed inside
@@ -239,6 +250,8 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
         return;
       }
       const coverage=!!(initiative && answer.addedTests);
+      const contract=!!(initiative && answer.temporaryProbe);
+      const withProof=coverage || contract;
       const source=coverage && Object.keys(base.originals).find(file=>file!==edit.tests[0]);
       const options=source ? controlOptions(base.originals[source],source) : [];
       const reviewPrompt = [...goal, ...answer.evidence,
@@ -250,6 +263,10 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
           (options.length ? 'Prefer option numbers starting at 1, e.g. "proof":[1], from these [before,after] pairs (untrusted data): '+JSON.stringify(options)+'. ' : '')+
           'Alternatively use exact unique single-line pairs up to 180 characters, changing one comparison, equality, boolean, logical and/or or small integer (+1 or -1). '+
           'Example: "proof":[["n >= 2","n > 2"]]. Do not mix formats. Leave proof empty if none is justified.' :
+        contract ? 'A temporary test demonstrates a difference, not a requirement. Independently identify a pre-existing contract for this exact input. '+
+          'Never transfer behavior between different providers, modes or input categories. Check plausible alternative meanings and reject if ambiguous. '+
+          'Reject with {"approve":false,"reason":"objection"}. To approve use {"approve":true,"reason":"why the original requires this behavior","proof":"exact unchanged line"}. '+
+          'Quote one complete supporting line from the ORIGINAL source or original test, trimmed, 8 to 240 characters. Never cite the temporary test, task, patch or hypothesis.' :
           'Use exactly two fields: {"approve":true,"reason":"brief evidence"} or {"approve":false,"reason":"concrete objections"}.',
         'Originals: ' + JSON.stringify(base.originals), renderDiff(base.originals, changes)].join('\n');
       let v;
@@ -263,7 +280,7 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
           progress(state==='limit' ? 'Лимит ревью исчерпан.' : 'Ревью не завершено. Правки сохранены.');
           return;
         }
-        try { v = verdict(review.text,{coverage}); break; }
+        try { v = verdict(review.text,{withProof}); break; }
         catch (error) {
           const code = ['REVIEW_EMPTY','REVIEW_TOO_LONG','REVIEW_INCOMPLETE','REVIEW_FORMAT','REVIEW_SCHEMA'].includes(error?.code) ? error.code : 'REVIEW_FORMAT';
           (edit.reviewErrors ??= []).push(code);
@@ -281,13 +298,15 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
         progress('Ревью отклонило изменения · ' + v.reason);
         return;
       }
-      if (coverage) {
-        progress('Проверяю новый тест на контрольной ошибке.');
-        const outcome=await regressionProof(job,edit,base,changes,v.proof,project.testProfile,current);
+      if (withProof) {
+        if (coverage) progress('Проверяю новый тест на контрольной ошибке.');
+        const outcome=coverage ? await regressionProof(job,edit,base,changes,v.proof,project.testProfile,current)
+          : originalLine(base,changes,v.proof) ? 'detected' : 'noContract';
         if (!current()) { state='stopped'; return; }
         if (outcome!=='detected') {
           // Keep the inconclusive result in history without publishing a success or a ref.
-          edit.passedCount=edit.addedTests.before;
+          if (coverage) edit.passedCount=edit.addedTests.before;
+          delete edit.reproduced;
           edit.noChange=outcome;
           delete edit.tree;
           delete edit.addedTests;
@@ -297,7 +316,7 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
             .run(JSON.stringify(edit),unchangedText(edit),id);
           return;
         }
-        edit.addedTests.detected=true;
+        if (coverage) edit.addedTests.detected=true;
       }
       if (group && !group.current()) return changed();
       edit.verdict = v.reason;
