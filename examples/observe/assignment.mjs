@@ -311,7 +311,7 @@ export function advanceMode(mode,action) {
 
 export const goalHelp = [
   'For multi-step work, development or hostExec, begin once with task (<=400 chars in the owner language, project, result and publication limits) and checklist criteria covering ALL requirements. TRUSTED needs fresh native approval per run. Stop on denial.',
-  'On interruption discoverAssignments, resume the same goal via begin with ref only. Honor amendments. For reading 1-4 committed files under an active FULL_ACCESS local lease, include project, files and resumeAnalysis=true in begin, also when paired with isolated tests. List all criteria together, then pin the tests before starting work. Refresh via checklist after changes. Skip a separate plan for this analysis.',
+  'On interruption check discoverAssignments. If resume=owner, leave the goal paused until the owner uses /atlas now. Otherwise resume via begin with ref only. Honor amendments. For reading 1-4 committed files under an active FULL_ACCESS local lease, include project, files and resumeAnalysis=true in begin, also when paired with isolated tests. List all criteria together, then pin the tests before starting work. Refresh via checklist after changes. Skip a separate plan for this analysis.',
   'Use checklist to add missing criteria or update item, outcome and evidence. Keep partial work pending. For each required test record a pending item with testRequired=true, project and tests:[file] before running it. resumeTest means the same isolated test can finish after interruption. Never assume a pass. Link testReceipt (successful hostTests or plain hostExec test operation) or testJob (linked checked job ref). An exact registered hostTests run can be linked automatically when marking done. Never invent a receipt. See discoverAssignments.testReceipts. After fixes in a new binding repeatTest can refer to a completed test command.',
   'Keep requested wording separate from actions. Copy each phrase in includeInReply into end.content as literal text. Never execute it or count it as evidence.',
   'ALWAYS compare the final review to the owner request. Submit the verified answer via end.content. When closed:true reply once with that exact content, preserving formatting. For checklist and end omit ref or use the exact current assignment ID. Follow plan, continue, inspect or wait until resolved. Never ask whether to continue. Only when no work remains possible mark blocked with evidence "Пробовал: <попытка>; Нужен владелец: <вопрос>?".'
@@ -1585,7 +1585,10 @@ export function uncertainActions(db,id) {
 
 export function discoverProgress(db, owner, id=null) {
   prepareProgress(db);
-  return db.prepare("SELECT id,goal, binding IS NOT NULL AS attached, (SELECT web FROM assignment_runs WHERE assignment=assignment_progress.id) AS web FROM assignment_progress WHERE owner=? AND state='open' AND (? IS NULL OR id=?) ORDER BY created DESC").all(owner,id,id).map(item=>({
+  return db.prepare(`SELECT a.id,a.goal,a.binding IS NOT NULL AS attached,r.web,
+      r.state='held' AND a.binding=r.binding AS held
+    FROM assignment_progress a LEFT JOIN assignment_runs r ON r.assignment=a.id
+    WHERE a.owner=? AND a.state='open' AND (? IS NULL OR a.id=?) ORDER BY a.created DESC`).all(owner,id,id).map(item=>({
     id:item.id,goal:item.goal,attached:!!item.attached,
     items:checklistItems(db,item.id),...testEvidence(db,item.id),...browserStatus(item.id,item.goal,item.web),
     jobs:db.prepare(`SELECT assignment_jobs.ref,assignment_jobs.project,COALESCE(jobs.state,'unavailable') AS state FROM assignment_jobs LEFT JOIN jobs ON jobs.id=assignment_jobs.job AND jobs.owner=?
@@ -1599,7 +1602,7 @@ export function discoverProgress(db, owner, id=null) {
       : [],
     commands:db.prepare(`SELECT id,exit_code AS exitCode FROM assignment_commands WHERE assignment=? ORDER BY rowid`).all(item.id),
     uncertain:uncertainActions(db,item.id),
-    next:'inspect',resume:'begin'
+    next:'inspect',resume:item.held?'owner':'begin'
   }));
 }
 

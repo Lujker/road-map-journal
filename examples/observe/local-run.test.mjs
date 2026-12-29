@@ -27,7 +27,7 @@ function fixture(t) {
   const messages=[],starts=[];
   const opts={memory:2**31,probe:async()=>({ready:true}),budget:async()=>true,
     manage:async (op,id,guard)=>{guard?.();starts.push(op);return {state:'running'};}};
-  const tick=(extra={},send=async text=>messages.push(text))=>localTick(db,config,'owner',()=>{},send,{...opts,...extra});
+  const tick=(extra={},send=async text=>'telegram:'+messages.push(text))=>localTick(db,config,'owner',()=>{},send,{...opts,...extra});
   return {db,action,tick,messages,starts,config,git};
 }
 
@@ -47,6 +47,7 @@ test('explicit local work stays non-mergeable by scheduler even with full access
   await tick(); await tick();
   assert.equal(messages.length,1);
   assert.match(messages[0],/Проверено локально/);
+  assert.equal(db.prepare('SELECT receipt FROM local_work').get().receipt,'telegram:1');
   assert.equal(db.prepare('SELECT announced FROM events').get().announced,1);
   assert.equal(git('rev-parse','HEAD'),base);
 });
@@ -57,6 +58,9 @@ test('tenth report does not stop the queue or prevent independent work',async t=
   action('localPlan');action('localPlan','Next');
   await tick({probe:async()=>({ready:false,reason:'conflict'})});
   await tick();await tick();
+  assert.equal(action('localStatus').count,10);
+  // A repeated platform ID must not inflate the count.
+  recordReport(db,'owner',s.generation,'telegram:1');
   assert.equal(action('localStatus').count,10);
   assert.equal(localState(db,'owner').state,'active');
   assert.ok(messages.every(message=>!/🔴.*ОСТАНОВЛЕНА/.test(message)));
@@ -103,6 +107,24 @@ test('expired lease stops the active unit and preserves a visible reason',async 
   assert.match(action('localStatus').notice,/ОСТАНОВЛЕНА/);
   assert.equal(action('localAck').state,'paused');
 });
+test('a fulfilled transport with no valid receipt pauses local delivery without inventing a report ID or repeating',async t=>{
+  for (const invalid of [undefined,{},false,'  ',0,-1,NaN]) {
+    const {db,action,tick}=fixture(t);
+    action('localResume');action('localPlan');
+    db.exec("UPDATE local_work SET phase='done',reason='Check finished'");
+    let sent=0;
+    const run=()=>tick({},async()=>{sent++;return invalid;});
+    await run();
+    const row=db.prepare('SELECT receipt,delivery FROM local_work').get();
+    assert.equal(row.delivery,'uncertain');
+    assert.equal(row.receipt,null);
+    assert.equal(action('localStatus').state,'paused');
+    assert.equal(db.prepare('SELECT count(*) n FROM local_lease_reports').get().n,0);
+    action('localResume');await run();
+    assert.equal(sent,1);
+  }
+});
+
 test('a lost report response never replays or leaves a stale lock',async t=>{
   const {db,action,tick,messages}=fixture(t);
   action('localResume');action('localPlan');

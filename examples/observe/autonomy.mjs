@@ -1,6 +1,7 @@
 import { InitiativeDeferred } from './idle-initiative.mjs';
 import { unit } from './units.mjs';
 import { checkpointTest, localTick, resumeInspection } from './local-run.mjs';
+import { confirmedReceipt } from './events.mjs';
 import { send, deliveryId } from './notify.mjs';
 import { initiativeCard, workPolicy } from './rmj.mjs';
 import { goalSchema, reportLimit, pairedPlan, replyLiteral, requiredReplyText, missingReplyText, missingBrowserLinks, ownsRun, claimUnsent, linkedSteps, stepStatus, completionAssurance, successfulTestJob, jobFacts, revokeAll, gateway, discoverProgress, checklist, finishGoal, ownerQuestion, questionText, missingTestReceipt, substantive, pendingDelivery } from './assignment.mjs';
@@ -283,8 +284,7 @@ function recoveryDecision(text,verdict,facts) {
 async function sendClaim(db,guard,deliver,signal,{id,key,text}) {
   try {
     if (guard()===false || signal.aborted || stopped(db)) throw Error();
-    const receipt=await deliver(text);
-    if (typeof receipt!=='string' || !receipt) throw Error();
+    const receipt=confirmedReceipt(await deliver(text));
     db.prepare("UPDATE assignment_runs SET state='sent',receipt=?,due=0 WHERE assignment=? AND binding=? AND state='sending'").run(receipt,id,key);
   } catch {
     db.prepare("UPDATE assignment_runs SET state='uncertain' WHERE assignment=? AND binding=? AND state='sending'").run(id,key);

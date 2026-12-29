@@ -548,6 +548,42 @@ test('concurrent ticks claim once and recheck consent and abort after async perm
 });
 
 
+test('metrics keep failures, holds, slow turns and missing receipts visible without revealing work or calling a model',async t=>{
+  const {metricsText,confirmedReceipt}=await import('./events.mjs');
+  const {localSchema}=await import('./local-run.mjs');
+  const {d,add}=fixture(t);
+  const read=(who='me',limits)=>metricsText(d,who,'Telegram · привязан   VK · нет привязки',limits);
+  const before=read();
+  assert.match(before,/нет замеров/);
+  assert.match(before,/Очередь · 0/);
+  assert.doesNotMatch(before,/⚠/);
+  localSchema(d);
+  for(const v of [null,undefined,{},false,[],NaN,Infinity,-1,0,'','  ','0','a\nb']) assert.throws(()=>confirmedReceipt(v));
+  for(const v of [1,'2','telegram:71','vk:29']) assert.equal(confirmedReceipt(v),String(v));
+  const id=beginProgress(d,'me',JSON.stringify(['me','secret dialog','r']),'secret goal',undefined,true);
+  d.prepare("UPDATE assignment_runs SET state='held' WHERE assignment=?").run(id);
+  d.prepare("INSERT INTO assignment_checklist VALUES(?,1,'sensitive','blocked','secret question?')").run(id);
+  d.prepare("INSERT INTO assignment_test_receipts(id,assignment,kind,passed) VALUES('t',?,'hostTests',0)").run(id);
+  d.prepare("INSERT INTO calls(owner,model,started,duration,result) VALUES('me','private model',?,20,'failed')").run(Date.now());
+  d.exec("INSERT INTO local_work(id,owner,scope,args,phase,delivery) VALUES('z','me','private','{}','done','uncertain')");
+  add('me','private','verify',Date.now());
+  for(let i=1;i<=20;i++)recordTurn(d,'me','secret-'+i,{initial:'quick',mode:'quick',started:0,finished:i,calls:0});
+  const summary=read('me',[{agent:'terra',ready:true},{agent:'glm',ready:false,reason:'quota_reserve'}]);
+  assert.match(summary,/медиана 10 мс · 95% до 19 мс/);
+  assert.match(summary,/Очередь · 1.*Нужна проверка · 1/);
+  assert.match(summary,/На паузе · 1/);
+  assert.match(summary,/С блокировкой · 1/);
+  assert.match(summary,/ошибок 1/);
+  assert.match(summary,/последний вызов не завершён успешно/);
+  assert.match(summary,/Terra · лимит доступен/);
+  assert.match(summary,/GLM · сохранён резерв/);
+  assert.match(summary,/Доставка без подтверждения · записей 1/);
+  assert.match(read('me',[{agent:'glm',reason:'unverified'}]),/лимит не подтверждён/);
+  assert.doesNotMatch(summary,/secret|private|sensitive|undefined|NaN/);
+  assert.ok(!summary.includes(id));
+  assert.equal(read('other'),before);
+});
+
 test('turn metrics deduplicate bindings, isolate owners and retain no binding', t => {
   const {d}=fixture(t);
   const turn={initial:'chat',mode:'persistent',started:100,finished:300,calls:2,waitMs:110};
@@ -556,7 +592,7 @@ test('turn metrics deduplicate bindings, isolate owners and retain no binding', 
   recordTurn(d,'me','secret binding',turn);
   recordTurn(d,'other','secret binding',turn);
   assert.deepEqual(turnStats(d,'me').map(x => ({...x})),
-    [{mode:'persistent',turns:1,avgMs:200,avgCalls:2,avgWaitMs:160,promotions:1}]);
+    [{mode:'persistent',turns:1,avgMs:200,avgCalls:2,avgWaitMs:160,promotions:1,p50Ms:200,p95Ms:200}]);
   assert.equal(turnStats(d,'other')[0].turns,1);
   assert.equal(turnStats(d,'other')[0].avgWaitMs,110);
   assert.doesNotMatch(JSON.stringify(d.prepare('SELECT * FROM turn_metrics').all()),/secret binding/);

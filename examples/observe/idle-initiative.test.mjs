@@ -105,6 +105,7 @@ test('ideas mode collects only newly recorded results with eligible jobs and not
   assert.equal(messages.length,2);
   assert.ok(messages.some(text=>text.includes('доступ отозван')));
   assert.ok(messages.some(text=>text.includes('полезная идея')));
+  assert.equal(f.db.prepare("SELECT count(*) n FROM local_work WHERE receipt='receipt'").get().n,2);
   assert.deepEqual(f.db.prepare("SELECT announced FROM idle_history WHERE id IN ('blocked','success') ORDER BY id").all().map(r=>r.announced),[1,1]);
   assert.ok(f.rows().every(r=>r.delivery==='recorded'));
 });
@@ -516,6 +517,8 @@ test('partially claimed digest rolls back before delivery',async t=>{
   await run();await run();
   assert.equal(calls,1);
   assert.ok(f.rows().every(r=>r.delivery==='sent'));
+  assert.equal(f.db.prepare("SELECT count(*) n FROM local_work WHERE receipt='receipt'").get().n,2);
+  assert.equal(f.db.prepare("SELECT count(*) n FROM idle_history WHERE announced=1").get().n,2);
 });
 
 test('three days of rolling forecasts, owner preferences and rotation outside Atlas',async t=>{
@@ -1155,6 +1158,10 @@ test('weekly results keep an older reviewed test visible without replaying, coun
   config.reviewedProjects.clear();
   assert.deepEqual(read().week,zero);
   config.reviewedProjects.add('atlas');
+  for(const state of ['sending','uncertain','sent']) {
+    db.prepare("UPDATE local_work SET delivery=? WHERE job=?").run(state,last.id);
+    assert.equal(read().week.ready,1,state);
+  }
   for(const [state,key] of [['merged','applied'],['discarded','declined']]){
     db.prepare("UPDATE jobs SET state=? WHERE id=?").run(state,last.id);
     const w=read().week;

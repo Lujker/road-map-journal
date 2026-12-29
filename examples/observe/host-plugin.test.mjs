@@ -434,6 +434,14 @@ test('new private installation defaults to TRUSTED, respects live identity and l
         assert.equal(await dispatch('Что осталось по задаче?',extra),undefined);
       }
       assert.match(await mode('now'),/Atlas Control/);
+      const stats=await mode('metrics');
+      assert.match(stats,/Состояние Atlas/);
+      assert.match(stats,/Telegram · привязан/);
+      assert.match(stats,/Проверить лимиты/);
+      for(const context of [{isGroup:true},{threadId:1},{backgroundRun:true},{conversationId:'9'}]) {
+        const response=await cmd.handler({channel:'telegram',config,senderId:'7',isAuthorizedSender:true,args:'metrics',...context});
+        assert.doesNotMatch(response.text,/Состояние Atlas/);
+      }
       const chat={...prompt,runId:'chat'};
       assert.match(hooks.before_prompt_build({currentUserMessage:'Объясни, зачем это нужно'},chat).prependContext,/Chat/);
       hooks.settled({...chat,data:{executionSettled:true,yielded:true}});

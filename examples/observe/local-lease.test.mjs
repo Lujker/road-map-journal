@@ -125,6 +125,8 @@ test('one Telegram receipt must agree with the channel, recipient and nested tra
   for (const bad of [{platformMessageIds:['72','72']},{raw:[{error:'failed',messageId:'72'}]},'pending'])
     assert.throws(()=>read({...plain,payload:{...plain.payload,receipt:bad}}),/unconfirmed/i);
   assert.equal(deliveryId('vk','7',{stdout:JSON.stringify({...plain,channel:'vk'})}),'vk:72');
+  for (const messageId of [' ',0,-1,'bad','1\n2']) assert.throws(()=>deliveryId('vk','7',
+    {stdout:JSON.stringify({action:'send',channel:'vk',dryRun:false,messageId})}));
   assert.throws(()=>parts({...split,parts:[...receipt.parts,{...second,raw:{...second.raw,chatId:'8'}}]}));
   assert.throws(()=>parts({...split,parts:[...receipt.parts,{...second,raw:{...second.raw,messageId:'75'}}]}));
   assert.throws(()=>parts({...split,platformMessageIds:['71','74']}));

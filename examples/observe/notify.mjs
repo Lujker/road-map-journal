@@ -70,7 +70,7 @@ export function deliveryId(channel,target,{stdout},editId) {
   const conflict=v=>v!=null && (v.ok===false || v.error || v.sentBeforeError ||
     (v.channel!=null && v.channel!==channel) || (v.chatId!=null && String(v.chatId)!==target) ||
     (v.messageId!=null && String(v.messageId)!==id) || (v.deliveryStatus!=null && v.deliveryStatus!=='sent'));
-  if (r.action!==(editId===undefined?'send':'edit') || r.channel!==channel || r.dryRun!==false || !id ||
+  if (r.action!==(editId===undefined?'send':'edit') || r.channel!==channel || r.dryRun!==false || !/^[1-9]\d*$/.test(id) ||
       [r,p,p?.result].some(conflict) || (channel==='telegram' && !telegramReceipt(p,target,id)))
     throw Error('Delivery unconfirmed');
   return channel+':'+id;

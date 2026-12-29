@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { localState, resumeLocal, pauseLocal, acknowledgeLocal, recordReport } from './local-lease.mjs';
+import { confirmedReceipt } from './events.mjs';
 import { launch, preflight } from './jobs.mjs';
 import { combinedText, validTest } from './checks.mjs';
 import { readSnapshot } from './review.mjs';
@@ -8,7 +9,7 @@ import { initiativeCard } from './rmj.mjs';
 import { unit } from './units.mjs';
 import { digest as scopeDigest, linkLocalPlan, stepStatus } from './assignment.mjs';
 
-import { localScope as scope, refusalReasons, idleSchema, idleStatus, preference, trusted, idleAllowed, discover, collectIdle, notifyIdleResults, digest, idleBusy, formatLocal, sourcePairs } from './idle-initiative.mjs';
+import { localScope as scope, refusalReasons, idleSchema, idleStatus, preference, trusted, idleAllowed, discover, collectIdle, notifyIdleResults, confirmLocalDelivery, digest, idleBusy, formatLocal, sourcePairs } from './idle-initiative.mjs';
 
 export function localSchema(db) {
   idleSchema(db);
@@ -26,7 +27,8 @@ export function localSchema(db) {
     CREATE TRIGGER IF NOT EXISTS local_suppress AFTER INSERT ON events
       WHEN EXISTS(SELECT 1 FROM local_work WHERE job=new.job_id)
       BEGIN UPDATE events SET announced=1 WHERE id=new.id; END;`);
-
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('local_work') WHERE name='receipt'").get())
+    db.exec('ALTER TABLE local_work ADD COLUMN receipt TEXT');
 }
 
 // Fixed scope from the owner, not instructions from repository text.
@@ -330,8 +332,7 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
     if (deliver && ['reports','expired'].includes(s.reason) && state().state==='paused' &&
         db.prepare("INSERT OR IGNORE INTO local_stop_notice(owner,generation) VALUES(?,?)").run(owner,s.generation).changes) {
       try {
-        const receipt=await deliver(stopText(s));
-        if (typeof receipt!=='string' || !receipt) throw Error('No receipt');
+        const receipt=confirmedReceipt(await deliver(stopText(s)));
         db.prepare("INSERT OR REPLACE INTO local_stop_delivery VALUES(?,?,'confirmed',?)").run(owner,s.generation,receipt);
       } catch {
         db.prepare("INSERT OR REPLACE INTO local_stop_delivery VALUES(?,?,'uncertain',NULL)").run(owner,s.generation);
@@ -434,7 +435,6 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
     try { check(project); return true; } catch { return false; }
   }) : null;
   if ((rows.length || note) && !canGroup && deliver) {
-    const id=randomUUID();
     if (rows.length) check(JSON.parse(rows[0].args).project);
     let body;
     if (final || options.channel) {
@@ -451,7 +451,12 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
     try {
       const changed=db.prepare("WITH busy AS MATERIALIZED (SELECT 1 FROM local_work WHERE owner=? AND delivery='sending') UPDATE local_work SET delivery='sending',next=? WHERE owner=? AND (delivery IS NULL OR delivery='recorded') AND id IN (SELECT value FROM json_each(?)) AND NOT EXISTS(SELECT 1 FROM busy)")
         .run(owner,Date.now()+120000,owner,batch).changes;
-      if (changed!==rows.length+(note?.ids.length??0)) {
+      // A digest and a direct initiative notification compete for the same
+      // claim. Roll back the batch if a single notice was claimed elsewhere.
+      const notices=note?.ids.length??0;
+      const claimed=notices && db.prepare(`UPDATE idle_history SET announced=-1 WHERE owner=? AND announced=0
+        AND id IN (SELECT value FROM json_each(?))`).run(owner,JSON.stringify(note.ids)).changes;
+      if (changed!==rows.length+notices || claimed!==notices) {
         db.exec('ROLLBACK');
         return;
       }
@@ -461,10 +466,10 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
       throw error;
     }
     try {
-      const receipt=await deliver(message);
-      s=recordReport(db,owner,s.generation,typeof receipt==='string'?receipt:id);
-      db.prepare("UPDATE local_work SET delivery='sent' WHERE owner=? AND delivery='sending' AND id IN (SELECT value FROM json_each(?))").run(owner,batch);
-      if (final && typeof receipt==='string' && receipt && db.prepare("SELECT 1 FROM sqlite_master WHERE name='assignment_runs'").get())
+      const receipt=confirmedReceipt(await deliver(message));
+      confirmLocalDelivery(db,owner,batch,receipt,true);
+      s=recordReport(db,owner,s.generation,receipt);
+      if (final && db.prepare("SELECT 1 FROM sqlite_master WHERE name='assignment_runs'").get())
         db.prepare(`UPDATE assignment_runs SET state='sent',receipt=? WHERE state='local_resumed'
           AND assignment IN (SELECT assignment FROM assignment_local_plans WHERE plan=?)
           AND NOT EXISTS (SELECT 1 FROM assignment_local_plans l JOIN local_steps s ON s.plan=l.plan

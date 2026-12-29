@@ -1,3 +1,4 @@
+import { confirmedReceipt } from './events.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { gitFor, readBase, sensitive, validPath } from './checkout.mjs';
 import { keepLocal } from './worktree.mjs';
@@ -118,21 +119,24 @@ function weeklyOutcomes(db,owner,config,{projects,focus},now) {
       AND h.kind IN ('REVIEW','NO_CHANGE','SKIP','BLOCKED','RESEARCH')
     ORDER BY h.at DESC,h.rowid DESC`).iterate(owner,now-7*86400000,now);
   for (const {scope,delivery,mode,...row} of rows) {
-    if (!focus && row.kind==='RESEARCH' && row.project==='' && scope==='environment' && mode==='diagnostic' && delivery==='recorded') {
+    // Older digests move recorded work through the delivery lifecycle.
+    // That transition cannot revoke or duplicate a verified finding.
+    const recorded=['recorded','sending','sent','uncertain'].includes(delivery);
+    if (!focus && row.kind==='RESEARCH' && row.project==='' && scope==='environment' && mode==='diagnostic' && recorded) {
       week.environment=(week.environment??0)+1;
       continue;
     }
     if ((!projects.sources.includes(row.project) && !projects.managed.includes(row.project)) ||
         scope!==localScope(config,row.project)) continue;
     if (row.kind==='REVIEW') {
-      if (mode!=='develop' || delivery!=='recorded') continue;
+      if (mode!=='develop' || !recorded) continue;
       if (row.jobState==='discarded') { week.declined++; continue; }
       if (row.jobState==='review') week.ready++;
       else if (row.jobState==='merged') week.applied++;
       else continue;
       week.latest??=row;
     } else if (row.kind==='RESEARCH') {
-      if (mode==='diagnostic' && delivery==='recorded') week.findings++;
+      if (mode==='diagnostic' && recorded) week.findings++;
     } else if (row.kind==='BLOCKED') week.stopped++;
     else week.unchanged++;
   }
@@ -627,6 +631,19 @@ export function collectIdle(db, config, owner, check, scope) {
   return ids;
 }
 
+// The same receipt belongs to every item of a single, previously claimed
+// digest. A direct initiative keeps its recorded state for review.
+export function confirmLocalDelivery(db,owner,batch,receipt,summary=false) {
+  transaction(db,()=>{
+    const expected=summary?'sending':'recorded';
+    const result=db.prepare(`UPDATE local_work SET receipt=?,delivery=? WHERE owner=? AND delivery=?
+      AND id IN (SELECT value FROM json_each(?))`).run(receipt,summary?'sent':expected,owner,expected,batch);
+    if (result.changes!==JSON.parse(batch).length) throw Error('Stale delivery claim');
+    db.prepare(`UPDATE idle_history SET announced=1 WHERE owner=? AND announced=-1
+      AND id IN (SELECT value FROM json_each(?))`).run(owner,batch);
+  });
+}
+
 export async function notifyIdleResults(db,config,owner,ids,check,scope,channel,deliver) {
   if (!['telegram','vk'].includes(channel) || typeof deliver!=='function') return;
   idleSchema(db);
@@ -651,9 +668,8 @@ export async function notifyIdleResults(db,config,owner,ids,check,scope,channel,
     if (!db.prepare("UPDATE idle_history SET announced=-1 WHERE id=? AND owner=? AND announced=0 AND EXISTS (SELECT 1 FROM local_work w WHERE w.id=idle_history.id AND w.owner=? AND w.delivery='recorded')").run(id,owner,owner).changes) continue;
     try {
       const actions=row.kind==='REVIEW' && row.ref ? reviewActions(row.ref) : undefined;
-      const receipt=await deliver(formatLocal([row],{summary:false,telegram:channel==='telegram'}),actions);
-      if ((typeof receipt==='string' && receipt.trim()) || (typeof receipt==='number' && receipt>0))
-        db.prepare('UPDATE idle_history SET announced=1 WHERE id=? AND owner=? AND announced=-1').run(id,owner);
+      const receipt=confirmedReceipt(await deliver(formatLocal([row],{summary:false,telegram:channel==='telegram'}),actions));
+      confirmLocalDelivery(db,owner,JSON.stringify([id]),receipt);
     } catch { /* A lost receipt must not cause another send. */ }
   }
 }

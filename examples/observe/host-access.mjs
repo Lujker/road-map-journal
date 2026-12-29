@@ -191,7 +191,7 @@ export function pinReadGrant(db,owner,signal) {
   };
 }
 
-function lease(db,owner,key) {
+function lease(db,owner,key,expand=true) {
   const grant=db.prepare('SELECT * FROM host_pilot WHERE owner=? AND instance=?').get(owner,instance);
   if (!grant || blocked(db) || restricted(db,owner) || process.platform!=='linux' || process.getuid()===0 || process.geteuid()===0 ||
       Date.now()<grant.issued) return null;
@@ -204,7 +204,10 @@ function lease(db,owner,key) {
         if (!configuredOwner(cfg,owner) || cfg.tools?.elevated?.enabled!==false ||
             config.directLaunch!==true || globalScope(config)!==grant.scope) return null;
         const manual=new Set(db.prepare("SELECT project FROM owner_access WHERE owner=? AND mode='manual'").all(owner).map(r=>r.project));
-        const projects=eligibleProjects(discoverProjects(config),true).filter(([name])=>!manual.has(name))
+        // Read-only owner checks still validate the live grant, its exact
+        // workspace and configured projects. Enumerate additional directories
+        // only for consumers of the per-project capabilities.
+        const projects=eligibleProjects(expand?discoverProjects(config):config,true).filter(([name])=>!manual.has(name))
           .map(([project,settings])=>projectScope({project,settings}));
         return {...grant,global:true,projects};
       } catch { return null; }
@@ -219,7 +222,7 @@ function lease(db,owner,key) {
 }
 
 export function globalAccess(db,owner,key) {
-  return lease(db,owner,key)?.global===true;
+  return lease(db,owner,key,false)?.global===true;
 }
 
 const capabilities={hostTerminal:'terminal',hostPreview:'preview'};

@@ -1524,8 +1524,15 @@ Preview a request from the RMJ checkout with `./atlas try "Проверь сбо
 The CLI and Control share the [mode policy](persistent.md). Previewing never dispatches work.
 One operation and its confirmation stay together. A second operation or a deferred report
 calls for a goal. Status reads preserve completed checks. New constraints reopen the final review.
-In FULL_ACCESS the direct owner can use /atlas now for current progress and
-/atlas metrics for per-mode measurements. A mode never grants access.
+In FULL_ACCESS, ask «Что осталось незавершённым?» or use `/atlas open` for
+a private, paged list. `/atlas now` shows progress and offers a one-use
+pause or continue control at a safe checkpoint. With `resume=owner` wait
+for the owner to continue. The control preserves evidence, access deadlines
+and scheduled checks. It cannot interrupt running tests or other queues.
+`/atlas metrics` shows local counts, median and 95th percentile latency.
+`/atlas metrics live` additionally checks Terra and GLM quotas. Telegram
+edits one progress card. With native VK progress enabled, Atlas suppresses
+the extra VK checkpoint. A mode never grants access.
 
 For Persistent work, call atlas_task begin with a short task
 including the repository and publication intent. Include criteria in the same
