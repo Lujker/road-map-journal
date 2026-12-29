@@ -8,7 +8,7 @@ import { isAbsolute, join } from 'node:path';
 
 // The scope can survive Gateway loss. Record only the shell exit code in the original job database.
 if (process.argv[1]===import.meta.filename && process.argv[2]==='--assignment') {
-  const [id,path,launcher]=process.argv.slice(3);
+  const [id,path,launcher,version]=process.argv.slice(3);
   const input=readFileSync(0,'utf8');
   const fingerprint=createHash('sha256').update(JSON.stringify([process.cwd(),input.slice(0,-1)])).digest('hex');
   const db=new DatabaseSync(path,{timeout:2000});
@@ -16,8 +16,8 @@ if (process.argv[1]===import.meta.filename && process.argv[2]==='--assignment') 
   if (!input.endsWith('\n') || !db.prepare(`UPDATE host_operation SET pid=?,started=? WHERE id=? AND pid=? AND action='hostExec'
       AND NOT EXISTS(SELECT 1 FROM atlas_stop) AND EXISTS(
         SELECT 1 FROM assignment_commands c JOIN assignment_progress a ON c.assignment=a.id AND c.binding=a.binding
-        WHERE c.id=host_operation.id AND a.owner=host_operation.owner AND a.state='open' AND c.exit_code IS NULL AND c.fingerprint=?)`)
-      .run(process.pid,started,id,Number(launcher),fingerprint).changes) process.exit(125);
+        WHERE c.id=host_operation.id AND a.owner=host_operation.owner AND a.state='open' AND c.exit_code IS NULL AND c.fingerprint=? AND length(a.goal)=?)`)
+      .run(process.pid,started,id,Number(launcher),fingerprint,Number(version)).changes) process.exit(125);
   const {status}=spawnSync('/bin/bash',['--login','-s'],{input,stdio:['pipe','inherit','inherit']});
   if (status!==null) db.prepare('UPDATE assignment_commands SET exit_code=? WHERE id=?').run(status,id);
   db.close();
@@ -54,7 +54,7 @@ export async function runTerminal(cwd, command, signal, host=false, receipt) {
       if (host) Object.assign(env,{USER:userInfo().username,LOGNAME:userInfo().username,SHELL:'/bin/bash',HOME:homedir(),LANG:'C.UTF-8',PATH:[dirname(process.execPath),join(homedir(),'.local/bin'),'/usr/local/bin','/usr/bin','/bin'].join(':')});
       const args = host ? ['--user','--scope','--quiet','--unit='+unit,
         '--','/usr/bin/nice','-n','10','/usr/bin/setpriv','--no-new-privs','--',
-        ...(receipt?[process.execPath,import.meta.filename,'--assignment',receipt.id,receipt.path,String(process.pid)]:['/bin/bash','--login','-s'])] : ['--user','--scope','--quiet','--unit='+unit,'-p','MemoryMax=384M','-p','TasksMax=24','-p','RuntimeMaxSec=20s',
+        ...(receipt?[process.execPath,import.meta.filename,'--assignment',receipt.id,receipt.path,String(process.pid),String(receipt.version)]:['/bin/bash','--login','-s'])] : ['--user','--scope','--quiet','--unit='+unit,'-p','MemoryMax=384M','-p','TasksMax=24','-p','RuntimeMaxSec=20s',
         '--','/usr/bin/nice','-n', '15', '/usr/bin/setpriv','--no-new-privs','--', '/usr/bin/prlimit', '--cpu=10', '--fsize=8388608', '--nofile=256', '--', '/usr/bin/bwrap',
         '--unshare-all', '--cap-drop','ALL','--die-with-parent', '--new-session', '--clearenv',
         '--setenv', 'PATH', '/runtime:/usr/bin:/bin', '--setenv', 'HOME', '/tmp', '--setenv', 'LANG', 'C.UTF-8',

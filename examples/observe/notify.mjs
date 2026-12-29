@@ -1,5 +1,5 @@
 import { copyHints } from './rmj.mjs';
-import { checkpointControl, resultStatus, uncertainActions, runLabels, savedAnswer, savedQuestions, recentDelivery, waitHint, browserHint, browserProgress } from './assignment.mjs';
+import { goalLimits, checkpointControl, resultStatus, uncertainActions, runLabels, savedAnswer, savedQuestions, recentDelivery, waitHint, browserHint, browserProgress } from './assignment.mjs';
 import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -498,7 +498,7 @@ export async function progressCard(db, owner, deliver, guard=() => true,channel=
     PRIMARY KEY(owner, assignment)
   )`);
   const now = Date.now();
-  const rows = db.prepare(`SELECT a.id, a.created, a.state, a.binding,
+  const rows = db.prepare(`SELECT a.id, a.goal, a.created, a.state, a.binding,
       r.state AS run_state, r.binding AS run_binding, r.answer, r.receipt,
       c.message_id, c.rendered, c.attempted, c.busy,
       c.assignment AS card_assignment
@@ -516,6 +516,7 @@ export async function progressCard(db, owner, deliver, guard=() => true,channel=
            (r.state='sent' AND length(trim(r.receipt))>0 AND instr(c.rendered,?)>0))))) OR
        (a.state='archived' AND c.rendered NOT LIKE '📋 **Ход поручения**' || char(10) || 'Остановлено%'))))`).all(owner,uncertainDelivery,uncertainDelivery);
   for (const a of rows) {
+    if (goalLimits(a.goal??'').silent || a.run_state==='stopped') continue;
     const exists = a.card_assignment != null;
     // The VK plugin cannot edit a sent message. Offer a single dated
     // checkpoint for opted-in long jobs, never a stream of stale cards.
@@ -538,10 +539,10 @@ export async function progressCard(db, owner, deliver, guard=() => true,channel=
     if (!await guard(a.binding,exists,hint)) continue;
     // Both loading the transport and formatting a send can yield to the final answer.
     const fresh=()=>{
-      const current=db.prepare(`SELECT a.id,a.created,a.state,a.binding,r.state AS run_state,
+      const current=db.prepare(`SELECT a.id,a.goal,a.created,a.state,a.binding,r.state AS run_state,
         r.binding AS run_binding,r.answer,r.receipt FROM assignment_progress a
         LEFT JOIN assignment_runs r ON r.assignment=a.id WHERE a.id=? AND a.owner=?`).get(a.id,owner);
-      if (!current || current.state!==a.state || current.binding!==a.binding ||
+      if (!current || current.goal!==a.goal || current.state!==a.state || current.binding!==a.binding ||
           current.run_state!==a.run_state || current.run_binding!==a.run_binding) return false;
       if (hint && !needsHint(db,owner,current)) return false;
       const latest=progressText(db,owner,current,now,false,activity);

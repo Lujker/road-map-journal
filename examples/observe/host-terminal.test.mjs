@@ -15,7 +15,11 @@ test('the command records its exit after launcher loss and a duplicate claim can
   const command='sleep 0.3; echo once >> count; exit 7';
   db.prepare("INSERT INTO assignment_commands VALUES('cmd',?,?,'call',?,NULL)").run(id,key,digest(JSON.stringify([cwd,command])));
   db.exec("INSERT INTO host_operation VALUES(1,'owner','cmd','hostExec',123,'start','boot')");
-  const args=[join(import.meta.dirname,'host-terminal.mjs'),'--assignment','cmd',db.location(),'123'];
+  const args=[join(import.meta.dirname,'host-terminal.mjs'),'--assignment','cmd',db.location(),'123',String('one task'.length)];
+  // The slot and command are still correct, but an amendment after scheduling
+  // must invalidate a child before it can acquire the slot or start the shell.
+  assert.throws(()=>execFileSync(process.execPath,[...args.slice(0,-1),'7'],{cwd,input:command+'\n'}),e=>e.status===125);
+  assert.equal(db.prepare("SELECT pid FROM host_operation WHERE id='cmd'").get().pid,123);
   execFileSync(process.execPath,['--input-type=module','-e',`
     import {spawn} from 'node:child_process';
     const child=spawn(process.execPath,process.argv.slice(1),{detached:true,stdio:['pipe','ignore','ignore']});

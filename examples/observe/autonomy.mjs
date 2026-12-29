@@ -4,7 +4,7 @@ import { checkpointTest, localTick, resumeInspection } from './local-run.mjs';
 import { confirmedReceipt } from './events.mjs';
 import { send, deliveryId } from './notify.mjs';
 import { initiativeCard, workPolicy } from './rmj.mjs';
-import { goalSchema, reportLimit, pairedPlan, replyLiteral, requiredReplyText, missingReplyText, missingBrowserLinks, ownsRun, claimUnsent, linkedSteps, stepStatus, completionAssurance, successfulTestJob, jobFacts, revokeAll, gateway, discoverProgress, checklist, finishGoal, ownerQuestion, questionText, missingTestReceipt, substantive, pendingDelivery } from './assignment.mjs';
+import { goalLimits, goalSchema, reportLimit, pairedPlan, replyLiteral, requiredReplyText, missingReplyText, missingBrowserLinks, ownsRun, claimUnsent, linkedSteps, stepStatus, completionAssurance, successfulTestJob, jobFacts, revokeAll, gateway, discoverProgress, checklist, finishGoal, ownerQuestion, questionText, missingTestReceipt, substantive, pendingDelivery } from './assignment.mjs';
 import { sourceProject } from './projects.mjs';
 import { active, globalAccess, grantClockWait, pilotAction, restricted, useTrusted } from './host-access.mjs';
 import { eligibleIds, queueControl } from './queue-control.mjs';
@@ -378,7 +378,7 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subs
       EXISTS (SELECT 1 FROM assignment_progress a WHERE a.id=assignment_runs.assignment AND a.owner=?)`).run(now,gateway,owner);
   const pending=deliver && guard()!==false && claimUnsent(db,owner);
   if (pending) return sendClaim(db,guard,deliver,signal,pending);
-  const rows=db.prepare(`SELECT r.* FROM assignment_runs r JOIN assignment_progress a
+  const rows=db.prepare(`SELECT r.*,a.goal FROM assignment_runs r JOIN assignment_progress a
     ON a.id=r.assignment AND a.binding=r.binding WHERE a.owner=? AND a.state='open'
     AND ((r.state IN ('active','checking') AND r.gateway<>?) OR (r.state IN ('waiting','checking') AND r.due<=?))
     ORDER BY r.due,a.created`).all(owner,gateway,Date.now());
@@ -594,6 +594,12 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subs
         const item=items.find(i=>i.outcome!=='done');
         if (item && reason.trim().endsWith('?')) checklist(db,owner,key,{item:item.item,outcome:'blocked',evidence:'Пробовал: сверить результаты; Нужен владелец: '+reason});
         db.prepare("UPDATE assignment_progress SET binding=NULL WHERE id=? AND binding=?").run(id,key);
+      }
+      if (goalLimits(row.goal).silent) {
+        db.prepare("UPDATE assignment_runs SET state=?,answer=?,direct_ready=0,due=0 WHERE assignment=? AND binding=?")
+          .run(done?'complete':'question',reason,id,key);
+        db.exec('COMMIT');
+        return;
       }
       db.prepare("UPDATE assignment_runs SET state='sending',answer=?,due=? WHERE assignment=? AND binding=?").run(reason,Date.now()+180000,id,key);
       pendingDelivery(db,key,'Атлас · '+id+'\n'+reason);

@@ -416,7 +416,7 @@ export async function pilotAction(db,owner,action,guard,signal,request) {
     if (action==='hostExec' && request.progressKey) {
       const binding=request.progressKey;
       const trusted=key && key===binding && approved(db,key);
-      const goal=db.prepare(`SELECT a.id FROM assignment_progress a LEFT JOIN assignment_runs r ON r.assignment=a.id AND r.binding=a.binding
+      const goal=db.prepare(`SELECT a.id,length(a.goal) AS version FROM assignment_progress a LEFT JOIN assignment_runs r ON r.assignment=a.id AND r.binding=a.binding
         WHERE a.owner=? AND a.binding=? AND a.state='open' AND (r.state='active' OR ?)`).get(owner,binding,Number(!!trusted));
       if (!goal) throw Error('Assignment no longer active');
       const fingerprint=digest(JSON.stringify([request.settings?.root??homedir(),request.command]));
@@ -428,7 +428,7 @@ export async function pilotAction(db,owner,action,guard,signal,request) {
       if (test && !sensitive.test(JSON.stringify([request.project,test.tests])))
         db.prepare(`INSERT INTO assignment_test_receipts(id,assignment,kind,project,inputs,revision)
           VALUES(?,?,'hostExec',?,?,?)`).run(id,goal.id,request.project??null,JSON.stringify(test.tests),request.project?testSnapshot(request.settings?.root):null);
-      request={...request,receipt:{id,path:db.location(),runner:test?.runner}};
+      request={...request,receipt:{id,path:db.location(),runner:test?.runner,version:goal.version}};
     }
     const files=startFileCheck(db,owner,request?.progressKey,action,request,policy);
     let finishTest;
