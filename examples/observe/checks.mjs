@@ -45,9 +45,12 @@ const unchanged=new Map([
   ['passedProbe','Дополнительный тест не подтвердил ошибку.'],
   ['noProposal','Польза правки не подтверждена.']
 ]);
+export function confirmedNoChange({noChange,passedCount}={}) {
+  if (unchanged.has(noChange) && Number.isSafeInteger(passedCount) && passedCount>0) return noChange;
+}
 export function unchangedText({noChange,passedCount}={}) {
-  const reason=unchanged.get(noChange);
-  if (!reason || !Number.isSafeInteger(passedCount) || passedCount<1) return 'Проверенной правки нет.';
+  const reason=unchanged.get(confirmedNoChange({noChange,passedCount}));
+  if (!reason) return 'Проверенной правки нет.';
   return reason+' Исходных тестов пройдено · '+passedCount+'.';
 }
 

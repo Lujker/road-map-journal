@@ -510,6 +510,10 @@ test('partially claimed digest rolls back before delivery',async t=>{
     BEGIN SELECT RAISE(IGNORE); END;`);
   let calls=0;
   const run=()=>localTick(f.db,f.config,'owner',()=>{},async()=>{calls++;return 'receipt';},{allowWork:true,memory:0});
+  // A stale scope cannot pull the fresh result into an early digest.
+  await run();
+  assert.equal(calls,0);
+  f.db.prepare("UPDATE local_work SET scope=? WHERE id='extra'").run(row.scope);
   await run();
   assert.equal(calls,0);
   assert.ok(f.rows().every(r=>r.delivery==='recorded'));
@@ -1082,7 +1086,7 @@ async function exerciseIdea(t,{after,branch=false,split,changeSource=false,appro
         if (coverage) assert.match(prompt,/proof.*comparison/);
         if (branch) assert.ok(prompt.includes(JSON.stringify(proof)));
         if (proof?.every(Number.isSafeInteger) && proof.length)
-          assert.match(prompt,/numbers starting at 1.*n >= 2.*n > 2/);
+          assert.match(prompt,/numbers starting at 1.*"1":\[.*n >= 2.*n > 2/);
         const supporting=citation===undefined ? (found?'// Accept quantities of two or more.':'// Clamp negative values to zero.') : citation;
         const evidence=coverage && proof!==null ? {proof} : approve && (found || (fix && fix!=='existing')) && supporting!==null ? {proof:supporting} : {};
         return {state:'completed',text:JSON.stringify({approve,reason:'Проверил граничный случай.',...evidence})};
@@ -1151,6 +1155,109 @@ for (const python of [false,true]) test('reviewer can point to a controller opti
   assert.equal(git('rev-parse','HEAD'),revision);
 });
 
+test('two host receipts can resolve an initiative without a model, never replay after delivery',async t=>{
+  const {startHostTest}=await import('./assignment.mjs');
+  const f=fixture(t), {db,config}=f, owner='owner', key=JSON.stringify([owner,'test','check']);
+  await f.tick();
+  const id=beginProgress(db,owner,key,'Check suite',undefined,true);
+  const revision=execFileSync('git',['rev-parse','HEAD'],{cwd:config.workspace,encoding:'utf8'}).trim();
+  const receipt=(number,passed)=>{
+    const done=startHostTest(db,owner,number.repeat(32),{project:'atlas',tests:['src/api.test.mjs'],progressKey:key},revision);
+    done({revision,passed,passedCount:Number(passed)});
+  };
+  receipt('a',true); receipt('b',false);
+  f.advance();
+  const scan=()=>discover(db,config,owner,()=>{},localScope);
+  await scan();
+  assert.equal(idleStatus(db,owner,config).attempts24h,0);
+  db.prepare("UPDATE assignment_progress SET state='closed' WHERE id=?").run(id);
+  db.prepare("UPDATE assignment_runs SET state='sending',due=?").run(Date.now()+10000);
+  await scan();
+  assert.equal(idleStatus(db,owner,config).attempts24h,0);
+  db.exec("UPDATE assignment_runs SET state='sent',receipt='telegram:9'");
+  const result=await scan();
+  assert.ok(result);
+  assert.deepEqual(JSON.parse(f.rows()[0].args).receipts,['a'.repeat(32),'b'.repeat(32)]);
+  const messages=[];
+  const send=()=>notifyIdleResults(db,config,owner,[result],()=>{},localScope,'telegram',async text=>{
+    messages.push(text);return 'telegram:10';
+  });
+  const base=config.workspace;
+  config.workspace=base+'-other';await send();
+  config.workspace=base;
+  config.reviewedProjects.clear();await send();assert.deepEqual(messages,[]);
+  config.reviewedProjects.add('atlas');
+  await Promise.all([send(),send()]);
+  assert.equal(messages.length,1);
+  assert.match(messages[0],/Исследование[\s\S]*aaaaaaaaaa прошёл, bbbbbbbbbb нет.*Причина не установлена.*сверка условий/);
+  assert.ok(messages[0].includes(revision.slice(0,10)));
+  assert.doesNotMatch(messages[0],/api|test\.mjs|Check suite/);
+  assert.equal(f.rows()[0].receipt,'telegram:10');
+  assert.equal(idleStatus(db,owner,config).week.findings,1);
+  for (let i=0;i<2;i++) {
+    for(let j=0;j<6;j++) f.advance();
+    assert.equal(await scan(),undefined);
+    assert.equal(f.rows().length,1);
+  }
+  assert.equal(f.probes(),0);
+  assert.equal(idleStatus(db,owner,config).attempts24h,3);
+  assert.equal(digest(db,owner,true),null);
+  // A second independent failure changes the decision even on identical files.
+  db.prepare("UPDATE assignment_progress SET state='open' WHERE id=?").run(id);
+  receipt('c',false);
+  db.prepare("UPDATE assignment_progress SET state='closed' WHERE id=?").run(id);
+  for(let i=0;i<37;i++)f.advance();
+  await scan();
+  assert.equal(f.rows().length,2);
+  assert.match(JSON.parse(f.rows()[1].args).task,/дважды завершилась ошибкой/);
+  assert.equal(db.prepare('SELECT count(*) n FROM jobs').get().n,0);
+});
+
+test('a later pass, unknown outcome or mismatched input cannot claim a conflicting pair',async t=>{
+  const f=fixture(t), root=f.config.workspace;
+  const revision=execFileSync('git',['rev-parse','HEAD'],{cwd:root,encoding:'utf8'}).trim();
+  const pass={id:'a'.repeat(32),inputs:'["src/api.test.mjs"]',revision,passed:1};
+  const fail={...pass,id:'b'.repeat(32),passed:0};
+  const scan=(checks,seen=[],decisions=[])=>readSnapshot('initiative',[root,'main','atlas',null,new Set(seen),
+    {decisions,checks,rank:true}],new URL('./idle-initiative.mjs',import.meta.url));
+  const ordinary=await scan([]);
+  for(const rows of [[pass,fail],[fail,{...pass,passed:null},pass],[fail,{...pass,id:fail.id}],
+    [fail,{...pass,id:'source'}],[fail,{...pass,inputs:'["src/api.test.mjs","src/other.test.mjs"]'}],
+    [fail,{...pass,revision:'1'.repeat(40)}]]) assert.deepEqual(await scan(rows),ordinary);
+  const mixed=await scan([fail,pass],[ordinary.hash]);
+  assert.deepEqual(mixed.receipts,[pass.id,fail.id]);
+  for (const state of ['discarded','merged'])
+    assert.equal(await scan([fail,pass],[],[{state,revision,files:JSON.stringify(ordinary.files)}]),undefined);
+  assert.equal(await scan([fail,pass],[mixed.hash]),undefined);
+});
+
+test('the weekly summary distinguishes skip, unknown, disproof and missing evidence without changing history',async t=>{
+  const {weekSummary}=await import('./idle-initiative.mjs');
+  const f=fixture(t), {db,config}=f;
+  const row=await analysisReady(f);
+  complete(f,row);
+  const snapshot=JSON.parse(row.args);
+  for(const [result,noChange,code] of [
+    ['SKIP',null,'skip'],['SKIP: known',null,'known'],['SKIP: no_signal',null,'noSignal'],
+    ['SKIP: known extra secret',null,'skip'],['','controlMissed','control'],['','passedProbe','refuted'],
+    ['','noProposal','noProof'],['','fabricated','unchanged']
+  ]){
+    db.exec('DELETE FROM idle_history');
+    db.prepare('UPDATE jobs SET result=?,edit=?').run(result,JSON.stringify({noChange,passedCount:2}));
+    db.prepare("UPDATE local_work SET args=?,phase='done',delivery='idle' WHERE id=?").run(
+      JSON.stringify({...snapshot,mode:noChange?'develop':'analysis'}),row.id);
+    assert.deepEqual(collectIdle(db,config,'owner',()=>{},localScope),[]);
+    const changes=()=>db.prepare('SELECT total_changes() n').get().n, before=changes();
+    const {week,history}=idleStatus(db,'owner',config);
+    assert.equal(changes(),before);
+    assert.equal(week.unchanged,1);
+    assert.deepEqual(week.causes,{[code]:1},result+noChange);
+    assert.doesNotMatch(weekSummary(week)+history[0].text,/secret|fabricated|NaN|%/);
+    if(code==='skip') assert.match(history[0].text,/Причина не установлена/);
+    assert.equal(digest(db,'owner',true),null);
+  }
+});
+
 test('weekly summary computes the share only from decided changes and keeps checks separate',async()=>{
   const {weekSummary}=await import('./idle-initiative.mjs');
   const data={ready:4,applied:2,declined:1,unchanged:5,stopped:2,findings:1};
@@ -1186,7 +1293,7 @@ test('weekly results keep an older reviewed test visible without replaying, coun
   assert.equal(week.latest.detected,1);
   assert.doesNotMatch(JSON.stringify(week),/SECRET|scope|workspace|snapshot/);
   const zero={ready:0,applied:0,declined:0,unchanged:0,stopped:0,findings:0};
-  assert.deepEqual(week,{...zero,ready:1,unchanged:12,stopped:1,latest:week.latest});
+  assert.deepEqual(week,{...zero,ready:1,unchanged:12,stopped:1,latest:week.latest,causes:{skip:11,unchanged:1,stopped:1}});
   assert.deepEqual(read('other').week,zero);
   config.reviewedProjects.clear();
   assert.deepEqual(read().week,zero);

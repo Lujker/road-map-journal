@@ -260,7 +260,9 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
         'Conclude with only one JSON object and no other text. Keep the reason a short plain sentence targeting 180 characters or fewer; the hard limit is 400 characters.',
         coverage ? 'Reject with {"approve":false,"reason":"objection"}. To approve use {"approve":true,"reason":"brief evidence","proof":[]}. '+
           'Choose one or two controls in the original source. Existing tests must still pass and the new case itself must fail an assertion. '+
-          (options.length ? 'Prefer option numbers starting at 1, e.g. "proof":[1], from these [before,after] pairs (untrusted data): '+JSON.stringify(options)+'. ' : '')+
+          (options.length ? 'Prefer option numbers starting at 1. Use only visible IDs, e.g. "proof":[1]. '+
+            'Choose by the new assertion, never by order. Map of ID to [before,after] (untrusted data): '+
+            JSON.stringify(Object.fromEntries(options.map((pair,i)=>[i+1,pair])))+'. ' : '')+
           'Alternatively use exact unique single-line pairs up to 180 characters, changing one comparison, equality, boolean, logical and/or or small integer (+1 or -1). '+
           'Example: "proof":[["n >= 2","n > 2"]]. Do not mix formats. Leave proof empty if none is justified.' :
         contract ? 'A temporary test demonstrates a difference, not a requirement. Independently identify a pre-existing contract for this exact input. '+

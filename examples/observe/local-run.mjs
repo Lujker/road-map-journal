@@ -429,9 +429,10 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
   const ready=db.prepare("SELECT 1 FROM local_work WHERE owner=? AND phase='ready' AND next<=?").get(owner,Date.now());
   const canGroup=!final && canStart && (options.allowPlan ?? options.allowWork)!==false && rows.length<4 && ready &&
     rows.every(row=>JSON.parse(row.args).snapshot && ['review','completed'].includes(row.state));
-  const note=enabled && deliver && !ready ? digest(db,owner,false,project=>{
+  const note=enabled && deliver && !ready ? digest(db,owner,false,(project,original)=>{
     if (!project) return !db.prepare('SELECT focus FROM idle_preferences WHERE owner=?').get(owner)?.focus;
-    if (!idleAllowed(db,owner,{project,mode:'analysis'}) || (!trusted(config,project) && !config.projects[project]?.rmjProfile)) return false;
+    if (!idleAllowed(db,owner,{project,mode:'analysis'}) || (!trusted(config,project) && !config.projects[project]?.rmjProfile) ||
+        scope(config,project)!==original) return false;
     try { check(project); return true; } catch { return false; }
   }) : null;
   if ((rows.length || note) && !canGroup && deliver) {
