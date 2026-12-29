@@ -863,6 +863,92 @@ test('VK sends one timestamped checkpoint for opted-in long tasks without repeat
   assert.equal(d.prepare('SELECT message_id FROM progress_cards WHERE assignment=?').get(id).message_id,'9');
 });
 
+test('open goals keep delivery, blockers and finished work separate across restart, without disclosing content',async t=>{
+  const {openGoalsText}=await import('./notify.mjs');
+  const {d,reopen}=fixture(t);
+  const chat='agent:main:telegram:direct:7';
+  const ask=(db=d,session=chat,personal=true,page=1)=>openGoalsText(db,'me',session,personal,page);
+  assert.match(ask(),/нет незавершённых/);
+  const add=(name,owner='me',session=chat,run=true)=>beginProgress(d,owner,JSON.stringify([owner,session,name]),
+    'PRIVATE details',undefined,run,{criteria:['PRIVATE one','PRIVATE two']});
+  const question=add('question'),unverified=add('answer'),blocked=add('blocked','me',chat,false);
+  const lost=add('lost','me',chat,false),unknown=add('unknown'),paused=add('pause');
+  d.prepare("UPDATE assignment_runs SET state='sent',receipt='PRIVATE receipt',answer='PRIVATE?' WHERE assignment=?").run(question);
+  d.prepare("UPDATE assignment_runs SET state='sent',receipt='PRIVATE receipt',answer='PRIVATE.' WHERE assignment=?").run(unverified);
+  d.prepare("UPDATE assignment_runs SET state='paused' WHERE assignment=?").run(paused);
+  d.prepare("UPDATE assignment_runs SET state='uncertain',answer='PRIVATE' WHERE assignment=?").run(unknown);
+  d.prepare("UPDATE assignment_checklist SET outcome='blocked',evidence='PRIVATE' WHERE assignment=? AND item=1").run(blocked);
+  d.prepare("UPDATE assignment_checklist SET outcome='done' WHERE assignment=? AND item=1").run(unverified);
+  d.exec('UPDATE assignment_progress SET binding=NULL');
+  const active=add('active'),foreign=add('foreign','other'),elsewhere=add('elsewhere','me','elsewhere');
+  const archived=add('archived'),closed=add('closed');
+  d.prepare("UPDATE assignment_progress SET state='archived' WHERE id=?").run(archived);
+  d.prepare("UPDATE assignment_progress SET state='closed' WHERE id=?").run(closed);
+  const corrupt=add('corrupt');
+  d.prepare("UPDATE assignment_runs SET binding='not-json' WHERE assignment=?").run(corrupt);
+  const before=()=>d.prepare('SELECT total_changes() n').get().n;
+  const n=before();
+  d.exec('PRAGMA query_only=ON');
+  const report=ask();
+  assert.equal(ask(),report);
+  assert.equal(before(),n);
+  assert.match(report,/Незавершённые поручения · 7/);
+  for(const id of [question,unverified,blocked,lost,unknown,paused,active]) assert.ok(report.includes(id));
+  for(const id of [foreign,elsewhere,corrupt,archived,closed,'PRIVATE']) assert.ok(!report.includes(id));
+  assert.match(report,/Нужен ответ/);
+  assert.ok(report.includes('/atlas result '+question));
+  assert.match(report,/1\/2.*Отправлено · итог не проверен/);
+  assert.match(report,/Нет записи запуска/);
+  assert.match(report,/Заблокировано · 1/);
+  assert.match(report,/Доставка не подтверждена/);
+  assert.match(report,/В работе/);
+  assert.match(report,/пауза|приостановлен/);
+  assert.ok(!ask(d,chat,false).includes(lost));
+  assert.match(ask(d,'unrelated',false),/нет незавершённых/);
+  assert.ok(!ask(d,'elsewhere',false).includes(question));
+  assert.equal(ask(reopen()),report);
+});
+
+test('an explicit result request recovers a legacy question but never the attempt, a secret or a superseded question',async t=>{
+  const {openGoalsText,resultText}=await import('./notify.mjs');
+  const {d}=fixture(t),key=JSON.stringify(['me','chat','lost']);
+  const id=beginProgress(d,'me',key,'PRIVATE task',undefined,true,{criteria:['one','two']});
+  const get=(owner='me')=>resultText(d,owner,{id});
+  const question='Какой из двух проектов выбрать?';
+  d.prepare("UPDATE assignment_checklist SET outcome='blocked',evidence=? WHERE item=1")
+    .run('Пробовал: PRIVATE; Нужен владелец: '+question);
+  d.prepare("UPDATE assignment_checklist SET outcome='blocked',evidence=? WHERE item=2")
+    .run('Пробовал: PRIVATE; Нужен владелец: password=PRIVATE123456789?');
+  d.exec("UPDATE assignment_runs SET state='sent',receipt='ok'");
+  assert.ok(!get().includes(question));
+  d.exec('UPDATE assignment_progress SET binding=NULL');
+  assert.ok(openGoalsText(d,'me','chat').includes('/atlas result '+id));
+  assert.ok(get().includes(question));
+  assert.doesNotMatch(get(),/PRIVATE|Итог проверен|Отправка подтверждена/);
+  assert.ok(!get('other').includes(question));
+  d.exec("UPDATE assignment_progress SET state='archived'");
+  assert.ok(!get().includes(question));
+});
+
+test('open goals bound page size and quarantine unknown operations even when an answer was sent',async t=>{
+  const {openGoalsText}=await import('./notify.mjs');
+  const {d}=fixture(t),ids=[];
+  for(let i=0;i<10;i++) ids.push(beginProgress(d,'me',JSON.stringify(['me','chat',i]),'PRIVATE',undefined,true));
+  d.exec("UPDATE assignment_progress SET binding=NULL; UPDATE assignment_runs SET state='sent',receipt='ok',answer='PRIVATE'");
+  d.prepare("INSERT INTO assignment_launches(assignment,fingerprint) VALUES(?,'PRIVATE')").run(ids[9]);
+  d.prepare("UPDATE assignment_runs SET web=? WHERE assignment=?").run(JSON.stringify({pending:{x:'uncertain'}}),ids[8]);
+  const page=n=>openGoalsText(d,'me','chat',false,n);
+  const first=page(1),last=page(2);
+  assert.equal(first.match(/Исход действия неизвестен/g)?.length,2);
+  assert.ok(first.includes('/atlas open 2'));
+  assert.ok(first.includes(ids[9])&&!first.includes(ids[0]));
+  assert.ok(last.includes(ids[0])&&!last.includes(ids[9]));
+  assert.ok(!last.includes('/atlas open 3'));
+  assert.ok(first.length<3000);
+  assert.doesNotMatch(first,/PRIVATE|повторите|запустить заново/i);
+  assert.match(page(3),/Страница недоступна/);
+});
+
 test('a late progress query can name only the last confirmed result of this owner and session', async t=>{
   const {sessionProgress}=await import('./notify.mjs');
   const {d,reopen}=fixture(t),key=JSON.stringify(['me','chat','run']),now=Date.now();

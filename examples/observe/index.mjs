@@ -7,7 +7,7 @@ const localActions=['persistentPlan','localGoal','localResume','localPlan','loca
 import { correction, amendGoal, referencedGoal, beginProgress, ensureProgress, discoverProgress, trackLaunch, checklist, finishGoal, goalSchema, goalHelp } from './assignment.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { channelStatus, recordTurn, turnStats } from './events.mjs';
-import { commandControls, isButton, notify, sessionProgress, resultText } from './notify.mjs';
+import { commandControls, isButton, notify, sessionProgress, openGoalsText, resultText } from './notify.mjs';
 import { runLabels, quickTopic, initialMode, advanceMode, modeForTurn, modePolicy, registerConsent, binding, approved, current, recordWait, recoveryStatus } from './assignment.mjs';
 import { previewLog, recordLog } from './journal.mjs';
 import { publish, requestRollback, updateStatus } from './release.mjs';
@@ -112,6 +112,11 @@ function scheduleText(i,s,work) {
       'Для запуска нужны свободные ресурсы и подходящая задача.');
   }
   return lines.join('\n');
+}
+
+function personalSession(ctx,channel) {
+  const sender=String(ctx.senderId).replace(new RegExp('^'+channel+':'),'');
+  return ctx.sessionKey==='agent:main:'+channel+':direct:'+sender;
 }
 
 function directChat(ctx,channel) {
@@ -335,7 +340,7 @@ export default {
       const owner=ownerKey(api.runtime.config.current(),ctx.channelId,ctx.senderId);
       if (!owner) return;
       const topic=quickTopic(event.content);
-      if ((topic==='result' || topic==='outcomes') && !directChat({...event,senderId:ctx.senderId},ctx.channelId)) return;
+      if ((topic==='result' || topic==='open' || topic==='outcomes') && !directChat({...event,senderId:ctx.senderId},ctx.channelId)) return;
       if (topic && (ctx.isForum || ctx.threadId!=null || event.isForum || event.threadId!=null)) return;
       if (!topic) {
         clearIncoming(owner);
@@ -359,13 +364,14 @@ export default {
         // A queued reply also stalls the next inbound message in the same chat.
         // Keep exact read-only questions off a running turn's delivery queue.
         let adapter;
-        const localReply=topic==='progress' || topic==='result';
+        const localReply=topic==='progress' || topic==='result' || topic==='open';
         if (full && (localReply || runningTurn(owner,ctx.sessionKey))) {
           try { adapter=await api.runtime.channel?.outbound?.loadAdapter?.(ctx.channelId); }
           catch { /* No send attempted. Normal delivery is still available. */ }
           if (!allowed()) return {handled:true};
         }
         const at=Date.now(), read=()=>{
+          if (topic==='open') return openGoalsText(db,owner,ctx.sessionKey,personalSession(ctx,ctx.channelId));
           const running=runningTurn(owner,ctx.sessionKey);
           if (topic==='progress' || (running?.initial==='persistent' && !running.registered))
             return progressReply(db,owner,ctx.sessionKey,at);
@@ -491,14 +497,17 @@ export default {
           guard();
           db = openJobs();
           const control = (ctx.args ?? '').trim();
+          const page=/^open(?: ([1-9]\d{0,3}))?$/.exec(control);
           const report=/^result\s+([0-9a-f]{16})$/.exec(control);
           const reviewing=/^(?:diff|more|merge|apply|discard|status|refresh)(?:\s|$)/.test(control);
-          if ((report || control==='now' || reviewing) && !directChat(ctx,channel)) throw Error();
+          if ((report || page || control==='now' || reviewing) && !directChat(ctx,channel)) throw Error();
           if (reviewing && !/^status\s/.test(control) &&
               (stopped(db) || (!button && typeof ctx.assertOwnerCurrent!=='function'))) throw Error();
-          if (report) {
+          if (report || page) {
             if (!globalAccess(db,owner) || restricted(db,owner) || stopped(db)) throw Error();
-            const text=resultText(db,owner,{id:report[1]});
+            if (page && (!ctx.sessionKey || ctx.threadId!=null || ctx.isForum)) throw Error();
+            const text=page ? openGoalsText(db,owner,ctx.sessionKey,personalSession(ctx,channel),Number(page[1]??1))
+              : resultText(db,owner,{id:report[1]});
             guard();
             return {text};
           }

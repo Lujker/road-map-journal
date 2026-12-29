@@ -28,6 +28,7 @@ function exactTopic(input,normalized) {
   const text=(normalized??normalizeRequest(input)).replace(/[?!.]+$/u,'');
   if (/^(?:покажи|открой|напомни) (?:последний (?:итог|результат)|(?:итог|результат) последнего поручения)$/u.test(text)) return 'result';
   const ask=text.replace(/^(?:ну,? (?:и )?|а |скажи,? |покажи )/u,'');
+  if (/^(?:что (?:у меня |у нас )?осталось незавершенным|(?:какие (?:у меня |у нас )?(?:есть )?)?(?:открытые|незавершенные) (?:задачи|поручения))$/u.test(ask)) return 'open';
   if (/^(?:какой |что за )?(?:сейчас |текущий )?(?:статус|прогресс)(?: сейчас| работы| задачи| поручения| по (?:моей )?задаче)?$/u.test(ask)) return 'progress';
   if (/^(?:есть (?:ли )?прогресс|ты (?:еще |сейчас )?работаешь|что с (?:задачей|поручением|проверкой)|на каком (?:ты )?(?:сейчас )?этапе(?: сейчас)?)$/u.test(ask)) return 'progress';
   if (/^как (?:дела с (?:задачей|проверкой)|(?:идет|продвигается)(?: (?:моя )?(?:работа|проверка|задача))?)$/u.test(ask)) return 'progress';
@@ -1361,12 +1362,17 @@ function browserStatus(id,goal,raw) {
 
 // The same summary feeds the quiet card and /atlas now. An older install
 // can have a run table without this optional field until the first migration.
-export function browserHint(db,owner,id,final) {
+export function browserProgress(db,owner,id) {
   if (!db.prepare("SELECT 1 FROM pragma_table_info('assignment_runs') WHERE name='web'").get()) return;
   const row=db.prepare('SELECT a.goal,r.web FROM assignment_progress a JOIN assignment_runs r ON r.assignment=a.id '+
     'WHERE a.owner=? AND a.id=? AND r.web IS NOT NULL').get(owner,id);
   if (!row) return;
-  const {browser}=browserStatus(id,row.goal,row.web);
+  return browserStatus(id,row.goal,row.web).browser;
+}
+
+export function browserHint(db,owner,id,final) {
+  const browser=browserProgress(db,owner,id);
+  if (!browser) return;
   if (browser.required && (browser.state==='verified' || browser.reason==='pages'))
     return (browser.refreshAll?'🌐 После перезагрузки · ':'🌐 Проверено страниц · ')+browser.checked+' из '+browser.required;
   if (browser.state==='verified') {
@@ -1502,6 +1508,12 @@ export function startBrowserCheck(db,owner,key,{action,url},scope) {
   };
 }
 
+export function uncertainActions(db,id) {
+  return db.prepare(`SELECT (SELECT count(*) FROM assignment_launches WHERE assignment=? AND ref IS NULL)
+      + (SELECT count(*) FROM assignment_commands WHERE assignment=? AND exit_code IS NULL)
+      + (SELECT count(*) FROM assignment_test_receipts WHERE assignment=? AND kind='hostTests' AND passed IS NULL) AS n`).get(id,id,id).n;
+}
+
 export function discoverProgress(db, owner, id=null) {
   prepareProgress(db);
   return db.prepare("SELECT id,goal, binding IS NOT NULL AS attached, (SELECT web FROM assignment_runs WHERE assignment=assignment_progress.id) AS web FROM assignment_progress WHERE owner=? AND state='open' AND (? IS NULL OR id=?) ORDER BY created DESC").all(owner,id,id).map(item=>({
@@ -1517,9 +1529,7 @@ export function discoverProgress(db, owner, id=null) {
           WHERE a.assignment=? GROUP BY p.id ORDER BY a.rowid`).all(owner,item.id).map(plan=>({...plan}))
       : [],
     commands:db.prepare(`SELECT id,exit_code AS exitCode FROM assignment_commands WHERE assignment=? ORDER BY rowid`).all(item.id),
-    uncertain:db.prepare(`SELECT (SELECT count(*) FROM assignment_launches WHERE assignment=? AND ref IS NULL)
-      + (SELECT count(*) FROM assignment_commands WHERE assignment=? AND exit_code IS NULL)
-      + (SELECT count(*) FROM assignment_test_receipts WHERE assignment=? AND kind='hostTests' AND passed IS NULL) AS n`).get(item.id,item.id,item.id).n,
+    uncertain:uncertainActions(db,item.id),
     next:'inspect',resume:'begin'
   }));
 }
@@ -1581,7 +1591,16 @@ export function asksOwner(db,id,answer) {
 
 function blockedQuestion(evidence) {
   const question=/^Пробовал:\s*\S[\s\S]*?;\s*Нужен владелец:\s*([\s\S]+)$/.exec(evidence??'')?.[1];
-  return !!question && ownerQuestion(question);
+  return question && ownerQuestion(question) ? question.trim() : null;
+}
+
+// A legacy turn can have a delivered question in the checklist but no
+// saved answer. Show only the question, on explicit request, never the notes.
+export function savedQuestions(db,owner,id) {
+  const questions=db.prepare(`SELECT c.evidence FROM assignment_checklist c JOIN assignment_progress a ON a.id=c.assignment
+    WHERE a.owner=? AND a.id=? AND a.binding IS NULL AND a.state='open' AND c.outcome='blocked' ORDER BY c.item`)
+    .all(owner,id).map(c=>blockedQuestion(c.evidence)).filter(q=>q && q.length<=600 && !sensitive.test(q));
+  return [...new Set(questions)].slice(0,4).join('\n');
 }
 
 // Bind command evidence to the state of tracked files, without storing

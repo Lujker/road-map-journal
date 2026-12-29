@@ -1,5 +1,5 @@
 import { copyHints } from './rmj.mjs';
-import { resultStatus, runLabels, savedAnswer, recentDelivery, waitHint, browserHint } from './assignment.mjs';
+import { resultStatus, uncertainActions, runLabels, savedAnswer, savedQuestions, recentDelivery, waitHint, browserHint, browserProgress } from './assignment.mjs';
 import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -78,6 +78,30 @@ export function deliveryId(channel,target,{stdout},editId) {
 
 const uncertainDelivery='Доставка не подтверждена · ответ сохранён';
 
+function planProgress(db,id) {
+  // A final comparison with the owner's goal is a verification phase,
+  // not another deliverable. Do not change the denominator at the end.
+  const review=db.prepare("SELECT 1 FROM sqlite_master WHERE name='assignment_goal_reviews'").get() &&
+    db.prepare('SELECT item FROM assignment_goal_reviews WHERE assignment=?').get(id);
+  // Keep the marks in plan order even when independent steps finish out of
+  // sequence. Only positions leave the controller, never titles or evidence.
+  const plan=db.prepare(`SELECT outcome,length(trim(evidence))>0 AS evidence
+    FROM assignment_checklist WHERE assignment=? AND item IS NOT ? ORDER BY item`).all(id,review?.item??null);
+  const pending=[], marks=[];
+  let done=0,partial=0,blocked=0;
+  const total=plan.length;
+  for (const {outcome,evidence} of plan) {
+    if (outcome==='done') { done++; marks.push('●'); }
+    else if (outcome==='blocked') { blocked++; marks.push('×'); }
+    else {
+      pending.push(marks.length+1);
+      if (evidence) partial++;
+      marks.push(evidence?'◐':'○');
+    }
+  }
+  return {review,pending,marks,done,partial,blocked,total};
+}
+
 // Direct answers and background edits must agree. Keep the two terminal
 // prefixes stable so an upgrade never reopens a card from an older release.
 function progressText(db,owner,a,now,live=false,activity) {
@@ -109,26 +133,7 @@ function progressText(db,owner,a,now,live=false,activity) {
     final = false;
   }
   if (!stage) return;
-  // A final comparison with the owner's goal is a verification phase,
-  // not another deliverable. Do not change the denominator at the end.
-  const review=db.prepare("SELECT 1 FROM sqlite_master WHERE name='assignment_goal_reviews'").get() &&
-    db.prepare('SELECT item FROM assignment_goal_reviews WHERE assignment=?').get(a.id);
-  // Keep the marks in plan order even when independent steps finish out of
-  // sequence. Only positions leave the controller, never titles or evidence.
-  const plan=db.prepare(`SELECT outcome,length(trim(evidence))>0 AS evidence
-    FROM assignment_checklist WHERE assignment=? AND item IS NOT ? ORDER BY item`).all(a.id,review?.item??null);
-  const pending=[], marks=[];
-  let done=0,partial=0,blocked=0;
-  const total=plan.length;
-  for (const {outcome,evidence} of plan) {
-    if (outcome==='done') { done++; marks.push('●'); }
-    else if (outcome==='blocked') { blocked++; marks.push('×'); }
-    else {
-      pending.push(marks.length+1);
-      if (evidence) partial++;
-      marks.push(evidence?'◐':'○');
-    }
-  }
+  const {review,pending,marks,done,partial,blocked,total}=planProgress(db,a.id);
   const read=!final && activity?.(a.binding);
   if (!final && !busy && a.run_state==='active') {
     if (total && total===done) stage=review?'Сверяю итог с исходной целью':'План выполнен · впереди итоговая сверка';
@@ -221,6 +226,52 @@ function latestRun(db,owner,session) {
       AND json_extract(r.binding,'$[1]')=? ORDER BY a.rowid DESC LIMIT 1`).get(owner,session);
 }
 
+// A delivery receipt proves transport, not goal completion. Never infer permission
+// to restart from an old checklist. Legacy rows without a run have no session
+// binding and are visible only in the authenticated default personal chat.
+export function openGoalsText(db,owner,session,personal=false,page=1) {
+  const empty='В этом диалоге нет незавершённых поручений.';
+  if (!owner || !session || !db.prepare("SELECT 1 FROM sqlite_master WHERE name='assignment_progress'").get()) return empty;
+  const limit=8;
+  const rows=db.prepare(`WITH visible AS (
+    SELECT a.rowid AS seq,a.id,a.created,a.binding,r.binding AS run,r.state,r.receipt,r.answer
+    FROM assignment_progress a LEFT JOIN assignment_runs r ON r.assignment=a.id
+    WHERE a.owner=? AND a.state='open' AND (a.binding IS NULL OR r.binding IS NULL OR a.binding=r.binding)
+  ) SELECT *,count(*) OVER () AS n FROM visible
+    WHERE CASE WHEN coalesce(binding,run) IS NULL THEN ?
+      WHEN json_valid(coalesce(binding,run)) THEN json_extract(coalesce(binding,run),'$[0]')=?
+        AND json_extract(coalesce(binding,run),'$[1]')=? ELSE 0 END
+    ORDER BY (binding IS NOT NULL) DESC,seq DESC LIMIT ? OFFSET ?`).all(owner,+personal,owner,session,limit,(page-1)*limit);
+  if (!rows.length) return page===1 ? empty : 'Страница недоступна. Начните с «Открытые поручения».';
+  const lines=['📋 Незавершённые поручения · '+rows[0].n];
+  for (const {id,created,binding,run,state,answer,receipt} of rows) {
+    const {total,done,blocked}=planProgress(db,id);
+    const result=resultStatus(db,id,'open',state,answer);
+    const time=new Date(created).toLocaleString('ru-RU',{timeZone:'Europe/Moscow',day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'});
+    const progress=total?done+'/'+total:'без плана';
+    const current=binding && binding===run && ['active','waiting','checking'].includes(state);
+    const question=!answer && blocked && !binding && savedQuestions(db,owner,id);
+    const available=question || answer?.trim() && ['sent','question','complete','sending','uncertain'].includes(state);
+    let status;
+    if (current) status=runLabels[state];
+    else if (uncertainActions(db,id) || browserProgress(db,owner,id)?.reason==='uncertain')
+      status='⚠️ Исход действия неизвестен · нужна сверка';
+    else if (state==='stopped') status='Остановлено владельцем';
+    else if (state==='paused' || state==='local_resumed') status=runLabels[state];
+    else if (state==='sending' || state==='uncertain') status='Доставка не подтверждена';
+    else if (result==='question' || question) status='💬 Нужен ответ';
+    else if (result==='unverified') status=receipt?.trim()?'Отправлено · итог не проверен':'Итог не проверен';
+    else status=run?'Работа прервана · нужна сверка':'Нет записи запуска · сверить план';
+    lines.push('',time+' · '+progress+' · '+status);
+    if (blocked) lines.push('Заблокировано · '+blocked);
+    lines.push(available?'/atlas result '+id:'№ '+id);
+  }
+  const left=rows[0].n-page*limit;
+  if (left>0) lines.push('','Ещё '+left+' · /atlas open '+(page+1));
+  lines.push('','Время по Москве. Команда /atlas result открывает ответ. Для сверки плана укажите номер поручения.');
+  return lines.join('\n');
+}
+
 export function resultText(db,owner,{id,session}) {
   if (!id) {
     const last=latestRun(db,owner,session);
@@ -229,7 +280,10 @@ export function resultText(db,owner,{id,session}) {
     id=last.id;
   }
   const saved=savedAnswer(db,owner,id);
-  if (!saved) return 'Сохранённого ответа для этого поручения нет.';
+  if (!saved) {
+    const questions=savedQuestions(db,owner,id);
+    return questions ? '💬 Вопрос из плана · '+id+'\n\n'+questions : 'Сохранённого ответа для этого поручения нет.';
+  }
   const delivery=saved.confirmed?'Отправка подтверждена':saved.state==='uncertain'?'Доставка не подтверждена':'Канал ещё не подтвердил отправку';
   const status=resultStatus(db,id,saved.goal,saved.state,saved.answer);
   const title=status==='verified'?'✅ Итог проверен':status==='question'?'💬 Нужен ответ':'⚠️ Результат не подтверждён';

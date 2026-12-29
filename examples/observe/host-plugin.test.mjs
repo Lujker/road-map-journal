@@ -174,6 +174,7 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.doesNotMatch(plain,/Gateway|Atlas Control|автономность|[\\x60*]/i);
       assert.equal(await ask('Какой статус?'),undefined);
       assert.equal(await ask('Покажи последний итог'),undefined);
+      assert.equal(await ask('Покажи открытые поручения'),undefined);
       const queue=(await import('./jobs.mjs')).openJobs();
       const {ownerKey}=await import('./rmj.mjs');
       const vkOwner=ownerKey(config,'vk','7');
@@ -229,6 +230,7 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       const work=beginProgress(clock,vkOwner,vkBinding,'Проверить сборку',undefined,true);
       assert.match(await mode('vk','mode full'),/ATLAS_FULL/);
       assert.equal(clock.prepare("SELECT binding FROM assignment_progress WHERE id=?").get(work).binding,vkBinding);
+      assert.equal(await ask('Что осталось незавершённым?'),undefined);
       assert.match(await mode('telegram','mode trusted'),/TRUSTED/);
       const issued=clock.prepare("SELECT issued FROM host_pilot WHERE boot='atlas-projects-v1'").get().issued;
       const actual=Date.now;
@@ -285,6 +287,38 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       return dir;
     };
     const first=capture('first');
+    cli('prepare-full','vk');
+    node('--input-type=module','-e',session+`
+      const command={channel:'vk',config,senderId:'7',isAuthorizedSender:true,assertOwnerCurrent(){}};
+      const mode=async args=>(await cmd.handler({...command,args})).text;
+      assert.match(await mode('mode full-access'),/FULL_ACCESS/);
+      const clock=(await import('./jobs.mjs')).openJobs();
+      const vkOwner=(await import('./rmj.mjs')).ownerKey(config,'vk','7');
+      const vkChat={channelId:'vk',conversationId:'7',senderId:'7',sessionKey:'vk:private',messageId:'99'};
+      const ask=(content,more={},event={})=>hooks.before_dispatch({content,isGroup:false,...event},{...vkChat,...more});
+      const {beginProgress,endProgress}=await import('./assignment.mjs');
+      const key=JSON.stringify([vkOwner,vkChat.sessionKey,'open-list']);
+      const work=beginProgress(clock,vkOwner,key,'Проверить сборку',undefined,true);
+      const open='Что осталось незавершённым?';
+      const visible=(await ask(open)).text;
+      assert.ok(visible.includes(work));
+      assert.doesNotMatch(visible,/Проверить сборку/);
+      assert.equal((await ask('Покажи открытые поручения')).text,visible);
+      for(const context of [{isGroup:true},{accountId:'other'},{threadId:2},{senderId:'8'},{conversationId:'9'}])
+        assert.equal(await ask(open,context),undefined);
+      assert.equal(await ask(open,{}, {conversationId:'9'}),undefined);
+      assert.equal(await ask(open+' И проверь всё снова.'),undefined);
+      assert.equal(await ask('«Открытые поручения»'),undefined);
+      assert.ok(!(await ask(open,{sessionKey:'other'})).text.includes(work));
+      assert.equal((await cmd.handler({...command,channel:'vk',args:'open 1',sessionKey:'vk:private'})).text,visible);
+      clock.prepare("INSERT INTO restricted_owners VALUES(?)").run(vkOwner);
+      assert.equal(await ask(open),undefined);
+      assert.ok(!(await cmd.handler({...command,channel:'vk',args:'open',sessionKey:'vk:private'})).text.includes(work));
+      clock.prepare("DELETE FROM restricted_owners WHERE owner=?").run(vkOwner);
+      endProgress(clock,vkOwner,key);
+      clock.close();
+      assert.match(await mode('host off'),/TRUSTED/);
+    `);
     assert.equal(JSON.parse(cli('prepare-full')).profile,'TRUSTED');
     const captured=(dir,code)=>node('--input-type=module','-e',session.replace('./index.mjs',dir+'/index.mjs')+`
       const mode=async args=>(await cmd.handler({channel:'telegram',config,senderId:'7',isAuthorizedSender:true,assertOwnerCurrent(){},args})).text;
@@ -310,6 +344,10 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       {
         const db=(await import('./jobs.mjs')).openJobs();
         const owner=(await import('./rmj.mjs')).ownerKey(config,'telegram','7');
+        const open='Какие у меня открытые задачи?';
+        assert.match((await dispatch(open)).text,/нет незавершённых/);
+        assert.equal(await dispatch('Открытые задачи. Продолжи выполнение.'),undefined);
+        assert.equal(await hooks.before_dispatch({content:open,conversationId:'9'},incoming),undefined);
         const ask='Что с последней инициативой?';
         assert.match((await dispatch(ask)).text,/инициатив пока нет/);
         const week='Что ты сделала сама за неделю?';
