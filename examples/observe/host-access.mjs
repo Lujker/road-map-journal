@@ -1,4 +1,4 @@
-import {approved,revokeOwner,digest,testSnapshot,startHostTest,startBrowserCheck} from './assignment.mjs';
+import {approved,revokeOwner,digest,testSnapshot,startHostTest,startBrowserCheck,startFileCheck} from './assignment.mjs';
 import { execFile, fork } from 'node:child_process';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -235,7 +235,7 @@ function systemPolicy(owner,cfg,config,global) {
   const services=Array.isArray(local.services)?local.services:[];
   const roots=local.exchange;
   const folders=['linux','windows'].filter(key=>typeof roots?.[key]==='string' && roots[key].startsWith('/'));
-  return {services,roots,folders,actions:systemActions.filter(a=>a==='hostBrowser'
+  return {channel,services,roots,folders,actions:systemActions.filter(a=>a==='hostBrowser'
     ? global===true && local.browser===true && browserInstalled()
     : fileActions.includes(a)?folders.length>0:services.length>0)};
 }
@@ -430,6 +430,7 @@ export async function pilotAction(db,owner,action,guard,signal,request) {
           VALUES(?,?,'hostExec',?,?,?)`).run(id,goal.id,request.project??null,JSON.stringify(test.tests),request.project?testSnapshot(request.settings?.root):null);
       request={...request,receipt:{id,path:db.location(),runner:test?.runner}};
     }
+    const files=startFileCheck(db,owner,request?.progressKey,action,request,policy);
     let finishTest;
     if (action==='hostTests' && request.progressKey && !sensitive.test(JSON.stringify([request.project,request.tests])))
       request={...request,onStart:revision=>{finishTest=startHostTest(db,owner,id,request,revision);}};
@@ -449,6 +450,7 @@ export async function pilotAction(db,owner,action,guard,signal,request) {
       result.testsPassed=passed;
     }
     finishTest?.(result);
+    files?.({...result,ran:true,...(request?.receipt?{operation:id}:{})});
     log(db,owner,action,result.ok===false?'unverified':result.passed===false?'test_failed':['hostTerminal','hostExec'].includes(action)&&result.exitCode!==0?'command_failed':'ok');
     return action==='services'?{ran:true,services:result}:{ran:true,...result,...(request?.receipt?{operation:id}:{})};
   } catch {

@@ -1,4 +1,6 @@
-import { constants as C } from 'node:fs';
+import { constants as C, closeSync, fstatSync, openSync, readSync, realpathSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { open, opendir, realpath, statfs } from 'node:fs/promises';
 import { sensitive } from './checkout.mjs';
 
@@ -62,4 +64,47 @@ export async function exchange(action,{target,destination,content},roots,signal)
     try { await file.writeFile(content); } finally { await file.close(); }
     return {created:target,bytes:Buffer.byteLength(content)};
   });
+}
+
+// Verification has no path traversal or general read interface. Only observe
+// a named file inside the directory of an already authorized operation.
+export function fileSnapshot(root, name) {
+  if (!root || root==='/' || typeof name!=='string' || !valid(name.replace(/\.(?:csv|json|zip)$/iu,'.txt'))) return;
+  let dir,fd;
+  try {
+    dir=openSync(root,C.O_RDONLY|C.O_DIRECTORY|C.O_NOFOLLOW);
+    const base='/proc/self/fd/'+dir;
+    if (realpathSync(base)!==root) return;
+    try { fd=openSync(base+'/'+name,C.O_RDONLY|C.O_NOFOLLOW|C.O_NONBLOCK); }
+    catch (e) { return e.code==='ENOENT'?null:undefined; }
+    const before=fstatSync(fd,{bigint:true});
+    if (!before.isFile() || before.nlink!==1n || before.size>1048576n) return;
+    const data=Buffer.alloc(Number(before.size)+1);
+    const size=readSync(fd,data,0,data.length,0);
+    const after=fstatSync(fd,{bigint:true});
+    if (BigInt(size)!==before.size || before.ctimeNs!==after.ctimeNs || after.nlink!==1n) return;
+    const bytes=data.subarray(0,size);
+    const hash=createHash('sha256').update(bytes).digest('hex');
+    if (/\.zip$/iu.test(name)) return {hash,bytes};
+    const text=new TextDecoder('utf-8',{fatal:true}).decode(bytes);
+    if (!sensitive.test(text) && !text.includes('\0')) return {hash,text};
+  } catch { /* Missing access, truncated or unsafe is never a proof. */ }
+  finally { if (fd!==undefined) closeSync(fd); if (dir!==undefined) closeSync(dir); }
+}
+
+// Read the directory and verify CRCs without extracting paths or executing
+// anything from the archive. Bound the total uncompressed work independently.
+export function readableArchive(bytes) {
+  try {
+    execFileSync('/usr/bin/python3',['-I','-S','-c',[
+      'import io,sys,zipfile',
+      'with zipfile.ZipFile(io.BytesIO(sys.stdin.buffer.read())) as z:',
+      ' files=z.infolist()',
+      ' if len(files)>256 or not any(not f.is_dir() for f in files): sys.exit(1)',
+      ' if sum(f.file_size for f in files)>8388608: sys.exit(1)',
+      ' if any(f.flag_bits&1 or f.compress_type not in (0,8) for f in files): sys.exit(1)',
+      ' if z.testzip() is not None: sys.exit(1)'
+    ].join('\n')],{input:bytes,env:{},stdio:['pipe','ignore','ignore'],timeout:1500,killSignal:'SIGKILL'});
+    return true;
+  } catch { return false; }
 }

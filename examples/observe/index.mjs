@@ -4,7 +4,7 @@ import { replyToReport, localState } from './local-lease.mjs';
 import { validTest } from './checks.mjs';
 import { checkpointTest, inspectionCheckpoint, localControl, localSchema, plans } from './local-run.mjs';
 const localActions=['persistentPlan','localGoal','localResume','localPlan','localPreference','localPause','localAck','localStatus'];
-import { changeCheckpoint, steeringNote, amendGoal, referencedGoal, beginProgress, ensureProgress, discoverProgress, trackLaunch, checklist, finishGoal, goalSchema, goalHelp } from './assignment.mjs';
+import { changeCheckpoint, steeringNote, amendGoal, referencedGoal, beginProgress, ensureProgress, startFileCheck, discoverProgress, trackLaunch, checklist, finishGoal, goalSchema, goalHelp } from './assignment.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { channelStatus, recordTurn, metricsText } from './events.mjs';
 import { attentionCommand, attentionText, commandControls, isButton, notify, sessionProgress, openGoalsText, resultText } from './notify.mjs';
@@ -940,7 +940,7 @@ export default {
                       else if (!start) throw Error('Local plan disabled');
                     } else if (!start) inspection=null;
                   }
-                  const original=!assignmentKey && turn?.goal;
+                  const original=turn?.goal;
                   if (start) {
                     const requested=args.task?.trim();
                     const task=args.ref===undefined?requested:referencedGoal(db,owner,args.ref);
@@ -948,7 +948,7 @@ export default {
                         (assignmentKey && current(db,key)?.goal!==task)) throw Error();
                     const initial=args.criteria===undefined?undefined:{criteria:args.criteria,inspection};
                     const id=beginProgress(db,owner,key,(!args.ref && original)||task,args.ref,!assignmentKey,initial,turn && timings(turn.since).started);
-                    if (args.ref && original && original!==task && amendGoal(db,owner,key,original)) turn.amended=true;
+                    if (args.ref && !assignmentKey && original && original!==task && amendGoal(db,owner,key,original)) turn.amended=true;
                     result={authorized:true,mode:assignmentKey?'TRUSTED':'FULL_ACCESS',scope:assignmentKey?'current_run':'owner',assignment:id,
                       next:initial?'continue':'checklist',...(args.ref?{goal:referencedGoal(db,owner,id)}:{})};
                   } else {
@@ -960,7 +960,7 @@ export default {
                       try { testCheckpoint=checkpointTest(db,config,owner,args); }
                       catch { /* The checklist remains usable outside a local lease. */ }
                     }
-                    result=checklist(db,owner,key,args,inspection,original,testCheckpoint);
+                    result=checklist(db,owner,key,args,inspection,assignmentKey?undefined:original,testCheckpoint);
                     if (testCheckpoint) result.resumeTest=true;
                   }
                   if (turn) turn.registered=true;
@@ -1032,7 +1032,7 @@ export default {
                   const fields=args.action==='fileCreate'?'action,content,target':args.action==='fileCopy'?'action,destination,target':noTarget?'action':'action,target';
                   if (Object.keys(args).sort().join(',')!==fields ||
                       (!noTarget && (typeof args.target!=='string' || args.target.length>160))) throw Error();
-                  result=await pilotAction(db,owner,args.action,guard,signal,{target:args.target,destination:args.destination,content:args.content,config,cfg:api.runtime.config.current()});
+                  result=await pilotAction(db,owner,args.action,guard,signal,{progressKey:key,target:args.target,destination:args.destination,content:args.content,config,cfg:api.runtime.config.current()});
                 }
                 else if (args.action==='hostPreview') {
                   if (Object.keys(args).sort().join(',')!=='action,files,page,project' ||
@@ -1064,6 +1064,7 @@ export default {
                       Object.keys(args).some(k=>!['action','project','files','offset','ref'].includes(k))) throw Error();
                   const {project,files:[file],ref,offset}=args;
                   const recheck=pinReadGrant(db,owner,signal);
+                  const finishRead=startFileCheck(db,owner,key,'source',{project,files:[file],settings});
                   const {revision,branch,page}=await readSnapshot('source',[settings.root,file,settings.trustedBranch,ref,offset]);
                   await recheck();
                   if (args.project!==project) throw Error();
@@ -1073,6 +1074,7 @@ export default {
                   const continueWith=page.nextOffset===null ? undefined :
                     {action:'source',project:args.project,files:[file],ref:revision,offset:page.nextOffset};
                   result={project:args.project,revision,branch,file,continueWith,...page};
+                  finishRead?.(result);
                 }
                 else if (args.action === 'workingDiff') result = workingDiff(settings,args.files,args.offset);
                 else if (args.action === 'recover') result = recoverJob(db,config,owner,args);

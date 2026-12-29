@@ -1,6 +1,8 @@
 import { randomBytes, createHash } from 'node:crypto';
 
 import { readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { fileSnapshot, readableArchive } from './host-files.mjs';
 import { gitFor, readBase, sensitive } from './checkout.mjs';
 import { checkIssue, validTest } from './checks.mjs';
 
@@ -553,10 +555,12 @@ export function registerConsent(api,openJobs,identify,isFull,blocked,onEnd,onSto
       if (ref!==undefined && task && task!==goal) return deny;
       prepare(db);
       if (db.prepare('SELECT 1 FROM assignments WHERE owner=?').get(key)) return deny;
+      const input=turnFor?.(ctx);
+      const original=ref===undefined && input?.key===key && input.goal;
       const item=request(db,key,goal);
       return {requireApproval:{
         title:'Atlas · Разрешить поручение?',
-        description:goal+'\nНа этот запуск — команды от вашего имени, файлы, сеть и Git, включая push. Без sudo.',
+        description:(original && original!==goal ? original+'\nПлан исполнителя · ':'')+goal+'\nНа этот запуск — команды от вашего имени, файлы, сеть и Git, включая push. Без sudo.',
         allowedDecisions:['allow-once','deny'], timeoutMs:120000,
         onResolution(decision) {
           withDb(db=>decide(db,key,item.id,decision==='allow-once' && Date.now()<until && !ctx.abortSignal?.aborted && !blocked(db,owner)));
@@ -607,16 +611,15 @@ export function registerConsent(api,openJobs,identify,isFull,blocked,onEnd,onSto
           turn.finalDigest=digest(event.lastAssistantMessage);
         if (turn.initial==='persistent' && !turn.registered && !turn.askedToBegin && turn.goal) {
           turn.askedToBegin=true;
-          // A direct browser task needs an observable result even if the
-          // model skipped begin entirely. Use the existing handoff so an
-          // unsupported success claim cannot escape after the last retry.
-          if (direct && !ctx.isGroup && ctx.senderIsOwner!==false && browserRequest(turn.goal) &&
+          // Keep the result gate even when the first response skipped begin.
+          const web=browserRequest(turn.goal);
+          if (direct && !ctx.isGroup && ctx.senderIsOwner!==false && (web || fileRequest(turn.goal)) &&
               (!event.runId || event.runId===ctx.runId) && (!event.sessionKey || event.sessionKey===ctx.sessionKey)) {
             ensureProgress(db,owner,turn.key,turn.goal);
             turn.registered=true;
             turn.mode='persistent';
-            return {action:'revise',reason:'Нет проверки в браузере.',retry:{idempotencyKey:'atlas-start',maxAttempts:1,
-              instruction:'Use begin with criteria, then hostBrowser and verify the outcome before end. Never replay a completed or uncertain action. If verification is impossible, record the blocker.'}};
+            return {action:'revise',reason:web?'Нет проверки в браузере.':'Результат не подтверждён операцией.',retry:{idempotencyKey:'atlas-start',maxAttempts:1,
+              instruction:'Use begin with criteria, then '+(web?'hostBrowser':'the authorized file tool')+' and verify the outcome before end. Never replay a completed or uncertain action. If verification is impossible, record the blocker.'}};
           }
           return {action:'revise',reason:'Уточни, осталось ли поручение без исполнения.',retry:{idempotencyKey:'atlas-start',maxAttempts:1,
             instruction:'Check what was already done. Never replay a completed or uncertain action. Only if actionable work remains, begin, record all requirements and finish the remaining work. For a completed request, stop, question, refusal, missing permission or discussion just answer. Never infer consent from routing.'}};
@@ -625,7 +628,7 @@ export function registerConsent(api,openJobs,identify,isFull,blocked,onEnd,onSto
       if (matches.length!==1) return;
       const owner=matches[0], key=binding(owner,ctx);
       if (blocked(db,owner) || !(isFull(db,owner) || approved(db,key))) return;
-      const noStart=turn?.askedToBegin && turn.registered && !turn.ids?.size && !!browserRequest(turn.goal??'');
+      const noStart=turn?.askedToBegin && turn.registered && !turn.ids?.size && (browserRequest(turn.goal??'') || fileRequest(turn.goal??''));
       return {action:'revise',reason:'Поручение ещё открыто.',retry:{instruction:'Продолжи поручение через checklist и end после промежуточного отчёта, сбоя или пустого патча до достижения цели или вопроса владельцу, не запуская дублирующие задачи.',idempotencyKey:noStart?'atlas-start':'atlas-goal',maxAttempts:noStart?1:3}};
     });
   });
@@ -846,6 +849,10 @@ function prepareProgress(db) {
   CREATE TABLE IF NOT EXISTS assignment_commands (
     id TEXT PRIMARY KEY, assignment TEXT NOT NULL, binding TEXT NOT NULL, call TEXT NOT NULL,
     fingerprint TEXT NOT NULL, exit_code INTEGER, UNIQUE(binding,call)
+  );
+  CREATE TABLE IF NOT EXISTS assignment_files (
+    assignment TEXT NOT NULL, scope TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL,
+    directory TEXT NOT NULL, version TEXT NOT NULL, PRIMARY KEY(assignment,scope,name,kind)
   );
   CREATE TABLE IF NOT EXISTS assignment_jobs (
     assignment TEXT NOT NULL, job TEXT NOT NULL, ref TEXT NOT NULL, project TEXT NOT NULL, PRIMARY KEY(assignment,job)
@@ -1299,7 +1306,11 @@ function browserRequest(goal) {
     !webCapability(part) && !/^(?:как|how|объясни|расскажи|explain)(?!\p{L})/u.test(part));
   const text=clauses.join(' ');
   const explicit=/(?:^|[\s,])(?:в браузере|через браузер|(?:через |using |use |with )?(?:hostbrowser|atlas_browser)|(?:in|using|with) (?:a |the )?browser)(?!\p{L})/u.test(text);
-  if (!explicit && !/(?:^|[\s,])(?:на|at|on|открой|open|посети|visit|go to) https:\/\//u.test(text)) return;
+  // Determine navigation from the action and its URL independently. A noun,
+  // line break or colon between them must not cancel the required proof.
+  const open=/(?:^|[\s,])(?:открой|перейди|посети|open|visit|navigate|go to)(?!\p{L})/u.test(text);
+  if (!explicit && !(open && text.includes('https://')) &&
+      !/(?:^|[\s,])(?:на|at|on|сайт[ае]?|страниц[аеу]|page|site):? https:\/\//u.test(text)) return;
   // A request for citations belongs to the reply. Keep "add a link to
   // the form" and other page edits visible to the interaction check.
   const cited=clauses.join('; ')
@@ -1307,7 +1318,6 @@ function browserRequest(goal) {
     .replace(/(^|[\s,])add ((?:the |a |both |source )*links?)(?: (?:to|in) (?:the )?(?:answer|report|reply))?(?=$|[,;.!?]| and )/gu,'$1include $2');
   const operation=/(?:^|[\s,])(?:введи|кликни|нажми|заполни|отметь|выбери|примени|добавь|запиши|click|fill|select|type|add|check off|mark)(?!\p{L})/u.test(cited);
   const reload=/(?:перезагрузи|после (?:перезагрузки|обновления страницы)|обнови (?:страницу|(?:обе|все) страницы)|\b(?:reload|refresh)(?:ing|ed)?\b)/u.test(text);
-  const open=/(?:^|[\s,])(?:открой|перейди|посети|open|visit|navigate|go to)(?!\p{L})/u.test(text);
   const lookup=/(?:^|[\s,])(?:найди|поищи|изучи|сравни|сверь|прочитай|посмотри|проверь|search|find|read|compare|verify|check)(?!\p{L})/u.test(text) &&
     !/(?:^|[\s,])(?:в коде|функци[юя]|метод|function|method) (?:hostbrowser|atlas_browser)\b/u.test(text);
   if (!operation && !reload && !open && !lookup) return;
@@ -1812,7 +1822,124 @@ export function linkedSteps(db,owner,id) {
     WHERE a.assignment=? ORDER BY a.rowid,s.position`).all(owner,id);
 }
 
-export function completionAssurance(db,owner,id,progress,review,proof=new Map(),config) {
+// Derive obligations from the request even if a model omits them from the
+// checklist. Quoted examples, excluded operations and reply literals are data.
+function fileRequest(goal) {
+  if (!/(?:файл|документ|архив|document|\.(?:txt|md|csv|json|zip))/iu.test(goal)) return;
+  const {work}=replyRequirements(goal);
+  const output=new Map(), sources=new Set();
+  let compare=false,dates=false,project;
+  const names=/(?:^|[\s(,:])((?:(?:windows|linux)\/)?[\p{L}\d_-][\p{L}\d_.-]{0,100}\.(?:csv|txt|md|json|zip))(?=$|[\s.,!?;:)])/giu;
+  const bare=work.replace(/[\x60"«“]((?:(?:windows|linux)\/)?[\p{L}\d_.-]+\.(?:csv|txt|md|json|zip))[\x60"»”]/giu,'$1');
+  const actual=new Map(Array.from(bare.matchAll(names),m=>[normalizeRequest(m[1]),m[1]]));
+  for (const part of activeClauses(requestText(normalizeRequest(bare)))) {
+    if (discussion(part) || /^(?:как|how|если бы|for example|пример)(?!\p{L})/u.test(part)) continue;
+    project??=part.match(/(?:^|[\s,])(?:проект[ае]?|project) ([\p{L}\d_-]+)/u)?.[1];
+    const files=Array.from(part.matchAll(names),m=>actual.get(m[1])).filter(Boolean);
+    const write=/(?:^|[\s,])(?:созда[тй]ь?|запиши|записать|сохрани(?:ть)?|подготов(?:ь|ить)|собери|собрать|исправ(?:ь|ить)|измени(?:ть)?|обнови(?:ть)?|замени(?:ть)?|скопируй|сделай|упакуй|create|write|save|build|fix|edit|update|copy)(?!\p{L})/u.exec(part);
+    if (write) {
+      // Only count output names, not source files in "copy A to B".
+      const copy=/скопируй|copy/u.test(write[0]);
+      const targets=copy?files.slice(-1):files;
+      const number=part.match(/(?:с (?:числом|суммой|итогом|значением)|with (?:value|number)) (-?\d+(?:[.,]\d+)?)/u)?.[1];
+      const edit=/исправ|измени|обнови|замени|fix|edit|update/u.test(write[0]);
+      for (const file of targets) output.set(file,{number,edit});
+    }
+    if (/(?:сравни(?:ть)?|сопоставь|compare)(?!\p{L})/u.test(part) &&
+        /(?:документ|версии файлов|documents?)/u.test(part) &&
+        (files.length>=2 || /(?:дв[еа]|2|two|об[ае]) /u.test(part))) {
+      compare=true;
+      for (const file of files) sources.add(file);
+      dates||=/(?:дат[аеуым]|dates?)/u.test(part);
+    }
+  }
+  if (output.size || compare) return {output,sources,compare,dates,project};
+}
+
+function fileRoot(scope,config) {
+  const [kind,key,folder]=scope;
+  if (!config?.fullAccess) return;
+  if (kind==='exchange') return config.hostControl?.[key]?.exchange?.[folder];
+  if (kind==='project') return key==null?homedir():config.projects?.[key]?.root;
+}
+const fileTarget=(scope,name)=>scope[0]==='exchange'?scope[2]+'/'+name:name;
+const wantedFile=(list,scope,name)=>list.has(fileTarget(scope,name)) || list.has(name);
+
+// The observation is made inside the existing grant, around one real tool call.
+// Never use a path, fingerprint, exit code or read result supplied as evidence
+// by the model. Only store short relative names, scope and digests.
+export function startFileCheck(db,owner,key,action,request,policy) {
+  if (!key || !['fileRead','fileCreate','fileCopy','hostExec','source'].includes(action) ||
+      !db.prepare("SELECT 1 FROM sqlite_master WHERE name='assignment_progress'").get()) return;
+  const bound=db.prepare("SELECT id,goal FROM assignment_progress WHERE owner=? AND binding=? AND state='open'");
+  const run=bound.get(owner,key), need=run && fileRequest(run.goal);
+  if (!need) return;
+  const reading=action==='fileRead' || action==='source';
+  const native=action.startsWith('file');
+  const [folder,target,...rest]=native?String(action==='fileCopy'?request.destination:request.target).split('/'):[null,request.files?.[0]];
+  if (rest.length || (native && !['linux','windows'].includes(folder))) return;
+  if (need.project && need.project!==normalizeRequest(request.project??'')) return;
+  const scope=native?['exchange',policy.channel,folder]:['project',request.project??null];
+  const root=native?policy.roots?.[folder]:(request.settings?.root??(!request.project?homedir():undefined));
+  const names=action==='hostExec'?[...need.output.keys()]:[target];
+  if (!root || names.length>12) return;
+  const captured=[];
+  for (const name of names) {
+    if (!name || (reading ? !need.compare || need.sources.size && !wantedFile(need.sources,scope,name)
+                         : !wantedFile(need.output,scope,name))) continue;
+    const before=fileSnapshot(root,name);
+    if (before!==undefined) captured.push({name,before});
+  }
+  if (!captured.length) return;
+  return result=>{
+    if (action==='source'?result.offset || result.nextOffset!==null :
+        !result.ran || result.replayed || (action==='hostExec' && result.exitCode!==0)) return;
+    if (action==='hostExec' && (!result.operation || !db.prepare('SELECT 1 FROM assignment_commands WHERE id=? AND assignment=? AND binding=? AND exit_code=0')
+        .get(result.operation,run.id,key))) return;
+    const current=bound.get(owner,key);
+    if (current?.id!==run.id || current.goal!==run.goal) return;
+    for (const {name,before} of captured) {
+      const after=fileSnapshot(root,name);
+      if (!after || (reading ? !after.text || after.text!==(result.untrustedText??result.text) || before?.hash!==after.hash
+                          : after.hash===before?.hash || !(after.bytes?readableArchive(after.bytes):after.text?.trim()))) continue;
+      db.prepare('INSERT OR REPLACE INTO assignment_files VALUES(?,?,?,?,?,?)')
+        .run(run.id,JSON.stringify(scope),name,reading?'read':before?'edit':'write',digest(root),after.hash);
+    }
+  };
+}
+
+function fileAssurance(db,id,goal,config,answer) {
+  const need=fileRequest(goal);
+  if (!need) return;
+  const {output,sources,compare,dates}=need;
+  const seen=new Set(),pending=new Set(output.keys()),missing=new Set(sources);
+  const receipts=db.prepare('SELECT * FROM assignment_files WHERE assignment=? ORDER BY rowid DESC LIMIT 25').all(id);
+  for (const row of receipts) {
+    let scope,root;
+    try { scope=JSON.parse(row.scope); root=fileRoot(scope,config); } catch { continue; }
+    if (!root || digest(root)!==row.directory || (need.project && (scope[0]!=='project' || normalizeRequest(scope[1]??'')!==need.project))) continue;
+    const target=fileTarget(scope,row.name);
+    const file=fileSnapshot(root,row.name);
+    if (!file || file.hash!==row.version) continue;
+    if (row.kind==='write' || row.kind==='edit') {
+      const match=pending.has(target)?target:row.name;
+      const requirement=output.get(match);
+      if (!requirement || (requirement.edit && row.kind!=='edit')) continue;
+      const {number}=requirement;
+      if (!number || file.text?.match(/-?\d+(?:[.,]\d+)?/gu)?.includes(number)) pending.delete(match);
+    } else if (compare && file.text && (!sources.size || wantedFile(sources,scope,row.name))) {
+      if (answer!==undefined && (!answer.includes(row.name) ||
+          (dates && !file.text.match(/\b(?:\d{4}[-./]\d{2}[-./]\d{2}|\d{2}[-./]\d{2}[-./]\d{4})\b/gu)?.some(d=>answer.includes(d))))) continue;
+      seen.add(row.version);
+      missing.delete(missing.has(target)?target:row.name);
+    }
+  }
+  if (pending.size) return {next:'inspect',reason:'file',instruction:'Нет проверенной версии результата '+[...pending][0]+'. Сверь путь, содержимое и последнюю запись. Не повторяй запись при неизвестном исходе. Если подтвердить нельзя, отметь blocked и укажи причину.'};
+  if (compare && (seen.size<2 || missing.size)) return {next:'inspect',reason:'documents',
+    instruction:'Прочти обе версии через source или fileRead. Укажи в итоге имена обоих документов'+(dates?' и даты из них':'')+'. Не подменяй недоступный документ предположением.'};
+}
+
+export function completionAssurance(db,owner,id,progress,review,proof=new Map(),config,answer) {
   if (progress.browser?.reason==='pages') return {next:'inspect',reason:'pages',
     instruction:progress.browser.detail+(progress.browser.refreshAll
       ? '. Для каждой оставшейся страницы выполни hostBrowser reload с expect. Не повторяй ввод.'
@@ -1854,6 +1981,8 @@ export function completionAssurance(db,owner,id,progress,review,proof=new Map(),
       }
     }
   }
+  const artifact=fileAssurance(db,id,progress.goal,config,answer);
+  if (artifact) return artifact;
   const items=progress.items.filter(i=>i.item!==review);
   const requested=testInstructions(progress.goal);
   const uncovered=new Set(requested.flatMap(text=>namedTests(text)));
@@ -1985,7 +2114,9 @@ export function finishGoal(db, owner, key, ref, archive=false, content, config) 
         closeConsent(db,key);
         return {closed:false,next:'blocked'};
       }
-      const problem=completionAssurance(db,owner,bound.id,progress,review?.item,undefined,config);
+      const answer=finalText(content,progress.items);
+      const problem=completionAssurance(db,owner,bound.id,progress,review?.item,undefined,config,
+        review && progress.items.every(item=>item.outcome==='done') ? answer : undefined);
       if (problem) return {closed:false,...problem};
       if (!review) {
         const number=progress.items.reduce((max,item)=>Math.max(max,item.item),0)+1;
@@ -2004,7 +2135,6 @@ export function finishGoal(db, owner, key, ref, archive=false, content, config) 
       const pending=progress.items.find(item=>item.outcome==='pending');
       if (pending) return {closed:false,next:'continue',item:pending,...replyFields(progress)};
       if (!progress.items.every(item=>item.outcome==='done')) return {closed:false,next:'inspect'};
-      const answer=finalText(content,progress.items);
       const missing=missingReplyText(progress,answer);
       if (missing || missingBrowserLinks(db,bound.id,progress.goal,answer)) return {
         closed:false,next:'continue',item:progress.items.find(i=>i.item===review.item),...replyFields(progress),

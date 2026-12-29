@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openJobs } from './jobs.mjs';
 import { localSchema } from './local-run.mjs';
-import { beginProgress, amendGoal, startBrowserCheck, checklist, discoverProgress, finishGoal, linkLocalPlan, recoveryStatus } from './assignment.mjs';
+import { beginProgress, amendGoal, startFileCheck, startBrowserCheck, checklist, discoverProgress, finishGoal, linkLocalPlan, recoveryStatus } from './assignment.mjs';
 import { resumeGoals } from './autonomy.mjs';
 import { nonEmptyTestRun } from './host-terminal.mjs';
 import { grantPilot, pilotAction, testCommand, priorCommand } from './host-access.mjs';
@@ -304,6 +304,11 @@ test('a single requested address stays case-sensitive after a greeting and a bro
   for(const goal of ['Пожалуйста, открой https://test.example/Board и проверь заголовок.',
     'В браузере открой https://test.example/Board и проверь заголовок.',
     'Открой в браузере https://test.example/Board и проверь заголовок.',
+    'Открой сайт https://test.example/Board и проверь заголовок.',
+    'Открой страницу:\nhttps://test.example/Board и проверь заголовок.',
+    'https://test.example/Board — открой эту страницу и проверь заголовок.',
+    'Проверь заголовок на странице https://test.example/Board.',
+    'Please open the page https://test.example/Board and verify the title.',
     'Please open https://test.example/Board and verify the title.']) {
     const {a,b,status,step,end}=webRun(t,goal);
     step('open',b,{url:'https://test.example/board',verified:true});
@@ -1028,5 +1033,92 @@ test('background does not close after a proof changes during verification',async
     assert.equal(sent,0,type);
     assert.notEqual(recoveryStatus(db,owner)[0].resultStatus,'verified',type);
     assert.equal(db.prepare('SELECT outcome FROM assignment_checklist WHERE assignment=? AND item=1').get(id).outcome,'pending',type);
+  }
+});
+
+function outputRun(t,goal) {
+  const {db,key,owner,id,dir}=setup(t,goal);
+  const config={fullAccess:true,projects:{demo:{root:dir}},hostControl:{telegram:{exchange:{linux:dir}}}};
+  const end=(text='Проверил результат',live=config)=>finishGoal(db,owner,key,undefined,false,text,live);
+  checklist(db,owner,key,{criteria:['Проверка'],item:1,outcome:'done',evidence:'Результат есть со слов исполнителя.'});
+  const observe=(file,contents,code=0)=>{
+    const call=startFileCheck(db,owner,key,'hostExec',{project:'demo',settings:config.projects.demo});
+    writeFileSync(join(dir,file),contents);
+    const operation='op'+db.prepare('SELECT count(*) n FROM assignment_commands').get().n;
+    db.prepare('INSERT INTO assignment_commands VALUES (?,?,?,?,?,?)').run(operation,id,key,operation,'fingerprint',code);
+    call?.({ran:true,operation,exitCode:code});
+  };
+  const reviewed=()=>{
+    const first=end();
+    assert.equal(first.next,'continue',JSON.stringify(first));
+    checklist(db,owner,key,{item:first.item.item,outcome:'done',evidence:'Повторно сверено с исходной целью.'});
+  };
+  return {db,key,owner,id,dir,end,config,observe,reviewed};
+}
+test('a named result requires a successful operation, the expected value and the same current bytes',t=>{
+  const x=outputRun(t,'Подготовь файл итогового отчёта report.txt с числом 1200 и сверь его содержимое.');
+  assert.equal(x.end().reason,'file');
+  x.observe('report.txt','1200',1);
+  assert.equal(x.end().reason,'file');
+  x.observe('report.txt','12000');
+  assert.equal(x.end().reason,'file');
+  x.observe('report.txt','Итог 1200');
+  x.reviewed();
+  assert.equal(x.end(undefined,{...x.config,fullAccess:false}).closed,false);
+  assert.equal(x.end(undefined,{...x.config,projects:{}}).closed,false);
+  const path=join(x.dir,'report.txt');
+  writeFileSync(path,'Новая версия 1200');
+  assert.equal(x.end().reason,'file');
+  rmSync(path);
+  assert.equal(x.end().reason,'file');
+  x.observe('report.txt','Подтверждённый итог 1200');
+  assert.equal(x.end().closed,true);
+});
+test('a repair needs a change to an existing file, not just its name or a fresh copy',t=>{
+  const x=outputRun(t,'Исправь в файле demo.txt ошибку в названии месяца, сохрани и проверь результат.');
+  x.observe('demo.txt','февраллл');
+  assert.equal(x.end().reason,'file');
+  x.observe('demo.txt','февраллл');
+  assert.equal(x.end().reason,'file');
+  x.observe('demo.txt','февраль');
+  x.reviewed();
+  assert.equal(x.end().closed,true);
+});
+test('a zip result must open and pass its contents check before completion', {skip:process.platform!=='linux'},t=>{
+  const x=outputRun(t,'Собери архив итогов report.zip и проверь, что он открывается.');
+  const zip=execFileSync('/usr/bin/python3',['-I','-S','-c','import sys,zipfile;z=zipfile.ZipFile(sys.stdout.buffer,"w");z.writestr("number.txt","1200");z.close()']);
+  const broken=Buffer.from(zip);
+  broken[broken.indexOf('1200')]^=1;
+  for (const data of [Buffer.from('PK'),broken]) {
+    x.observe('report.zip',data);
+    assert.equal(x.end().reason,'file');
+  }
+  x.observe('report.zip',zip);
+  x.reviewed();
+  assert.equal(x.end().closed,true);
+});
+test('declaring two documents and dates requires independent reads and attributable facts in the answer',t=>{
+  const x=outputRun(t,'Сравни две локальные версии документа по датам, составь отчёт и укажи источники.');
+  const {db,owner,key,config,dir}=x;
+  const read=(name,text,as=owner)=>{
+    writeFileSync(join(dir,name),text);
+    startFileCheck(db,as,key,'fileRead',{target:'linux/'+name},{channel:'telegram',roots:config.hostControl.telegram.exchange})?.({ran:true,untrustedText:text});
+  };
+  assert.equal(x.end().reason,'documents');
+  read('old.md','2025-03-10');
+  read('same.md','2025-03-10');
+  read('new.md','2026-01-19','not-owner');
+  assert.equal(x.end().reason,'documents');
+  read('new.md','2026-01-19');
+  x.reviewed();
+  assert.equal(x.end('Оба источника сегодня').reason,'documents');
+  assert.equal(x.end('old.md 2025-03-10 и new.md 2026-01-19').closed,true);
+});
+test('only actual file work creates obligations, never a quote, a prohibition or a reply literal',t=>{
+  for (const goal of ['Не создавай файл demo.txt. Напиши обычный ответ.','Как создать файл demo.txt?',
+      'Объясни команду «Сохрани файл demo.txt».','Посчитай 1200 минус 900 и пришли ответ текстом.']) {
+    const x=outputRun(t,goal);
+    x.reviewed();
+    assert.equal(x.end().closed,true,goal);
   }
 });

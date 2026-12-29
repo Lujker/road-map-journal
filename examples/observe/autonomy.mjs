@@ -561,7 +561,7 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subs
       if (!substantive(decision.reason) || (questionText(decision.reason).includes('?') && (decision.approve || !ownerQuestion(decision.reason)))) throw Error();
       if (!decision.approve && /продолж(ать|ить|аем)|continue\s*\?|(?:где|предоставьте|можете).*?(?:подтверждени|доказательств)/i.test(decision.reason)) throw Error();
     } catch { retry(); return; }
-    const verified=!problem && !completionAssurance(db,owner,id,{...facts,plans:[]},facts.review,decision?.evidence,config) && !facts.uncertain &&
+    const verified=!problem && !completionAssurance(db,owner,id,{...facts,plans:[]},facts.review,decision?.evidence,config,decision?.reason) && !facts.uncertain &&
       (facts.steps.length || facts.jobs.length || [...(decision?.evidence?.values()??[])].some(e=>e.testReceipt) || (facts.items.length && facts.items.every(i=>i.item===facts.review || i.outcome==='done' ||
         (requestedLiteral(i) && facts.testReceipts.some(t=>t.state==='completed')))));
     const done=decision?.approve && verified && !facts.items.some(i=>i.outcome==='blocked');
