@@ -84,7 +84,7 @@ function oneArtifact(operation) {
   if (/^(?:сделай|сделать)$/u.test(verb)) return /^(?:[\p{L}-]+ ){0,2}(?:копию|скриншот|снимок)(?!\p{L})/u.test(target);
   if (verb==='зафиксируй') return /^(?:[\p{L}-]+ ){0,2}(?:изменения|правки|патч)(?!\p{L})/u.test(target);
   if (verb==='проверь') return /^(?:этот|указанный|выбранный|прикрепленный) файл$/u.test(target);
-  if (/^(?:повтори|отправь|пришли)$/u.test(verb)) return /^(?:[\p{L}-]+ ){0,2}(?:результат|отчет|файл|документ)(?!\p{L})/u.test(target);
+  if (/^(?:повтори|отправь|пришли|перешли)$/u.test(verb)) return /^(?:мне )?(?:[\p{L}-]+ ){0,2}(?:результат|отчет|файл|документ|архив|снимок|фотографию|фото|скриншот|изображение|видео)(?!\p{L})/u.test(target);
   if (!artifactVerb.test(verb)) return false;
   if (verb==='покажи') return /^(?:мне )?(?:содержимое|текст) .+/u.test(target);
   if (/^(?:скопируй|перемести|переименуй)$/u.test(verb)) return / (?:в|из|на) /u.test(target);
@@ -112,7 +112,7 @@ function controlOnly(text) {
   if (/^(?:больше )?не продолжай (?:эту |текущую )?(?:работу|задачу|проверку|поручение)(?:,? останови (?:его|ее))?$/u.test(operation)) return true;
   if (/^(?:(?:pause|resume|stop)(?: (?:the |automatic )?(?:queue|tasks|notifications))?|стоп)$/u.test(operation)) return true;
   if (/(?:^| )(?:если|потом|затем|и|а|но|не)(?= |$)|[?!;]|\.\s/u.test(operation)) return false;
-  if (/^(?:запиши|сохрани|добавь) в журнал(?:е)?[ ,]+[^,.]+$/u.test(operation)) return true;
+  if (/^(?:запиши|сохрани|добавь|зафиксируй) в журнал(?:е)?[ ,]+[^,.]+$/u.test(operation)) return true;
   if (operation.includes(',')) return false;
   if (pageControl(operation)) return !hasSeveralSteps(operation);
   if (oneArtifact(operation)) return true;
@@ -128,7 +128,7 @@ function controlOnly(text) {
   const command=operation.replace(/^поставим /u,'поставь ').replace(/ на паузу| (?:с|из) паузы| в работу| еще раз/gu,'')
     .replace(/ (?:для |в )?(?:этого проекта|этом проекте)$/u,'');
   if (/^(?:поставь|поставить|сними|снять) /u.test(command) && command===operation) return false;
-  return /^(?:(?:включ|выключ|отключ|приостанов|останов|возобнов|восстанов|отмен|отлож)(?:и|ить|им)|прекрати|перестань (?:пока )?(?:запускать|выполнять|обрабатывать)|запусти|продолжи|переведи|поставь|поставить|сними|снять|верни|вернуть|прерви|прервать) (?:[\p{L}-]+ ){0,2}(?:(?:этот|текущий) проект|задач[уи]?|задани[еяй]|поручени[еяй]|(?:авто)?проверк[уи]|работ[уы]|(?:задания|задачи) в очереди|очередь|выполнение|паузу|активность|автономност[ьи]|автоматизацию|инициатив[уы]|инициативность|автообновление|уведомления(?: об инициативах)?|оповещения|запуски?|действия|(?:звук|отправку) (?:уведомлений|оповещений|отчетов)|(?:очередь|обработку|выполнение) (?:[\p{L}-]+ )?(?:очереди|задач|заданий|сообщений|проверок|работ))$/u.test(command);
+  return /^(?:(?:включ|выключ|отключ|приостанов|останов|возобнов|восстанов|отмен|отлож)(?:и|ить|им)|прекрати|перестань (?:пока )?(?:запускать|выполнять|обрабатывать)|запусти|продолжи|переведи|поставь|поставить|сними|снять|верни|вернуть|прерви|прервать) (?:[\p{L}-]+ ){0,2}(?:(?:этот|текущий) проект|задач[уи]?|задани[еяй]|поручени[еяй]|(?:авто)?проверк[уи]|работ[уы]|(?:задания|задачи) в очереди|очередь|выполнение|паузу|активность|автономност[ьи]|автоматизацию|инициатив[уы]|инициативность|автообновление|(?:уведомления|оповещения)(?: об инициативах| о (?:проверках|запусках|результатах))?|запуски?|действия|(?:звук|отправку) (?:уведомлений|оповещений|отчетов)|(?:очередь|обработку|выполнение) (?:[\p{L}-]+ )?(?:очереди|задач|заданий|сообщений|проверок|работ))$/u.test(command);
 }
 
 const wishLead=/^(?:после [^!?;.]+? )?(?:(?:я|мы) )?(?:(?:еще|тоже|также) )?(?:бы (?:(?:еще|тоже|также) )?хотел[аи]?|хотел[аи]? бы|хотелось бы|хочу|хотим),? (?:(?:еще|тоже|также) )?/u;
@@ -161,7 +161,7 @@ function asksForFacts(text) {
   if (/^если (?:я |бы |[\p{L}-]+(?:ть|ти)(?:ся|сь)? )/u.test(subject)) return false;
   if (/^(?:что (?:уже |было )?(?:сделано|готово|проверено)|что (?:происходит|произошло) с (?:моей |текущей )?(?:задачей|работой|поручением))(?!\p{L})/u.test(subject)) return true;
   if (/^како\p{L}* (?:сейчас |текущ\p{L}* )[\p{L}-]+ (?:задачи|поручения|работы)\?$/u.test(subject)) return true;
-  if (briefQuestion.test(subject) ||
+  if (recordList.test(subject) || briefQuestion.test(subject) ||
       /^(?:(?:выведи|покажи|открой|напомни|мне бы увидеть) (?:последний |текущий |предыдущий )?(?:результат|отчет|итог|ход работы)|(?:включен[аы]?|работает|активн[аы]?) ли)(?!\p{L})/u.test(subject)) return true;
   const question=text.endsWith('?');
   if (question && (stateQuestion.test(text) || recentQuestion.test(text))) return true;
@@ -172,17 +172,21 @@ function asksForFacts(text) {
 
 // Quoted titles are already masked. A receipt belongs to the same write.
 // Any further operation or deferred notification still needs a plan.
-const recordObject=/(?:^|[\s,])(?:задач[ауи]|поручени[ея]|дело|карточк[ауи]|черновик|task|draft)(?!\p{L})/u;
+const recordObject=/(?:^|[\s,])(?:задач[аеуи]|поручени[еюя]|дело|карточк[аеуи]|черновик|напоминани[еюя]|встреч[аеуи]|событи[еюя]|прием|task|draft|reminder|meeting)(?!\p{L})/u;
+const recordList=/^(?:выведи|покажи|открой) (?:мне )?список (?:[\p{L}-]+ ){0,2}(?:задач|карточек|поручений|дел|встреч|напоминаний)(?!\p{L})/u;
 const receiptDetail=/^(?:покажи|пришли|сообщи|уточни|скажи|верни|report|return) (?:(?:его|ее|подтвержденный|its|the) )?(?:статус|номер|id|status)(?: (?:и|and) (?:статус|номер|id|status))?[.!?]*$/u;
 function filingMode(text) {
   const request=text.replace(/^(?:(?:только|просто|прошу|пожалуйста|давай)[ ,]+)+/u,'');
-  if (!/^(?:сохрани|запиши|занеси|добавь|создай|save|add|create) /u.test(request)) return;
+  // A single record operation is still one action when its title
+  // contains verbs. A deferred execution or another operation is work.
+  const reminder=/^напомни(?:те)? (?:мне,? )?(?:завтра|сегодня|послезавтра|через |в \d|когда |после )/u.test(request);
+  if (!reminder && !/^(?:сохрани|запиши|занеси|добавь|создай|удали|отмени|закрой|измени|обнови|установи|переименуй|присвой|назначь|перенеси|сдвинь|поставь|save|add|create|reschedule|rename|delete)(?:те)? /u.test(request)) return;
   const [main,...other]=request.replace(/(?<![.!?])[.!?]+$/u,'').split(/[.!?;] +/u);
-  if (!recordObject.test(main) || pageObject.test(main)) return;
+  if ((!reminder && !recordObject.test(main)) || pageObject.test(main)) return;
   const [first,...more]=main.slice(main.indexOf(' ')+1).split(/,? (?:и|and) /u);
   const limit=/^(?:(?:только сохрани,? )?без запуска|(?:ничего )?не (?:запускай(?: исполнителя)?|отправляй заново)|do not run it)$/u;
   if (instruction.test(first) || /(?:^|[ ,])(?:а|если|когда|пока|потом|затем|после|then|when|until|if)(?!\p{L})/u.test(first) ||
-      /(?:^| )(?:две|два|три|четыре|несколько|\d+) (?:задач|дел|поручени|карточ)/u.test(first) ||
+      /(?:^| )(?:две|два|три|четыре|несколько|\d+) (?:задач|дел|поручени|карточ|встреч|событи|напоминани)/u.test(first) ||
       (more.length && !receiptDetail.test(more.join(' и ')))) return 'persistent';
   return other.every(part=>limit.test(part)||receiptDetail.test(part))?'action':'persistent';
 }
@@ -190,7 +194,7 @@ function filingMode(text) {
 // Preserve unmatched quote marks and keep scanning for other quote styles.
 // After a failed lookup no later opener of that style can have a closer.
 function requestText(normalized) {
-  const text=normalized.replace(/^(?:ну,? (?:и )?|[аи] )?(?:просто )?/u,'');
+  const text=normalized.replace(/^(?:ну,? (?:и )?|да, (?=с?можешь )|[аи] )?(?:просто )?/u,'');
   if (!/[«“"`]/u.test(text)) return text;
   const quotes={'«':'»','“':'”','"':'"','`':'`'};
   let result='',from=0;
@@ -347,11 +351,11 @@ export const modePolicy={
   },
   action:{
     detail:'Одно действие. Нужно подтвердить результат операции.',
-    guide:'Action. Confirm the target and authority. Clarify ambiguous intent or names. Keep the requested scope and duration. If unsupported, explain and stop. Otherwise act once and verify. For localPause and localResume use the returned state if conclusive, otherwise check localStatus. Never replay an uncertain action.'
+    guide:'Action. Check intent, target, permission and duration. Clarify ambiguity. Explain unsupported requests and stop. Act once and verify. For localPause/localResume check localStatus only if returned state is unclear. Never replay uncertain actions.'
   },
   persistent:{
     detail:'Долгая задача. Нужны этапы и проверка конечного результата.',
-    guide:'Persistent. Begin with task and criteria in one call or resume the same goal by ref. Continue until verified, stopped or genuinely blocked. Keep evidence on the checklist and use end for the final answer.'
+    guide:'Persistent. Begin once with criteria or resume by ref. Work until verified, stopped or genuinely blocked. End with evidence.'
   }
 };
 const modes=Object.keys(modePolicy);
@@ -366,10 +370,10 @@ export function advanceMode(mode,action) {
 }
 
 export const goalHelp = [
-  'For multi-step work or hostExec call begin once. Give task (one line, <=400 chars in owner language, project, result, limits) and all criteria. TRUSTED needs approval per run. Stop on denial.',
-  'On interruption check discoverAssignments first. If resume=owner wait for /atlas now. Otherwise begin with ref alone. Respect amendments. With a FULL_ACCESS lease, pin 1-4 committed files via begin(project,files,resumeAnalysis=true), refresh via checklist. No separate plan needed.',
-  'Update checklist item, outcome, evidence. Keep unfinished items pending. Before required tests set testRequired=true with project and tests:[file]. Pin even when paired with reads. resumeTest permits isolated recovery. Link successful testReceipt (operation) or checked testJob (ref). See discoverAssignments.testReceipts. Never infer a pass.',
-  'ALWAYS compare observed results to the amended request. Follow plan, continue, inspect or wait. Use current ref or omit it. Submit end.content with literal includeInReply as text only. On closed:true reply once verbatim unless withheld. Never ask to continue. Only when stuck use blocked with evidence "Пробовал: <попытка>; Нужен владелец: <вопрос>?".'
+  'For multi-step work or hostExec call begin(task,criteria) once. Keep task to one line in owner language, <=400 chars, project, result and limits. TRUSTED requires approval per run. Stop on denial.',
+  'After interruption check discoverAssignments. For resume=owner wait for /atlas now, else begin(ref) only. With FULL_ACCESS lease pin 1-4 committed files via begin(project,files,resumeAnalysis=true). Refresh via checklist.',
+  'Update checklist(item,outcome,evidence). Keep unfinished items pending. Pin each required test before running with testRequired=true, project and tests:[file], even alongside reads. resumeTest allows isolated recovery. Link a passed testReceipt (operation) or testJob (ref) from discoverAssignments. Never infer success.',
+  'ALWAYS verify against the amended goal. Follow plan, continue, inspect or wait. Use current ref or omit. Include literal includeInReply in plain end.content. On closed:true reply verbatim once unless withheld. Never ask to continue. Only when stuck use blocked evidence "Пробовал: <попытка>; Нужен владелец: <вопрос>?".'
 ].join(' ');
 
 function prepare(db) {
