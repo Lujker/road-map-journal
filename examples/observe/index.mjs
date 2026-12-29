@@ -350,6 +350,7 @@ export default {
           turn.revision=(turn.revision??0)+1;
           const limit=goalLimits(note);
           turn.stopped=trusted || !changed || limit.stop;
+          turn.restrictShell||=limit.privateWork;
           turn.privateWork||=limit.privateWork;
           turn.localOnly||=limit.local;
         }
@@ -885,7 +886,7 @@ export default {
                 ctx.assertInvocationCurrent();
                 if (turn && !readOnly && (turn.stopped || revision!==turn.revision ||
                     turn.privateWork && ['push','finish','journalLog','batch','next','submit'].includes(args.action) ||
-                    args.action==='hostExec' && (turn.localOnly || turn.privateWork && turn.amended) ||
+                    args.action==='hostExec' && (turn.localOnly || turn.restrictShell) ||
                     turn.localOnly && ['hostBrowser','launch','revise','recheck','persistentPlan','localGoal','localPlan'].includes(args.action))) throw Error('Owner updated the task');
                 const live = access();
                 const current=api.runtime.config.current();

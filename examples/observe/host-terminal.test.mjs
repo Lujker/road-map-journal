@@ -56,3 +56,33 @@ test('terminal runs in a read-only checkout and supports cancellation', async ()
     assert.ok(!scopes().includes(active[0]));
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 });
+
+test('the supervisor retains a checked file after losing the foreground connection',async t=>{
+  const cwd=mkdtempSync('/tmp/atlas-output-'),db=openJobs(cwd),owner='owner';
+  t.after(()=>{db.close();rmSync(cwd,{recursive:true,force:true})});
+  const goal='Создай файл result.txt с числом 1200 и сверь итог.';
+  const key=JSON.stringify([owner,'session','run']);
+  const id=beginProgress(db,owner,key,goal,undefined,true,{criteria:['Проверить итог']});
+  const command="printf '%s\\n' '1200 private-marker' > result.txt";
+  db.prepare("INSERT INTO assignment_commands VALUES('once',?,?,'call',?,NULL)").run(id,key,digest(JSON.stringify([cwd,command])));
+  db.exec("INSERT INTO host_operation VALUES(1,'owner','once','hostExec',123,'start','boot')");
+  const args=[join(import.meta.dirname,'host-terminal.mjs'),'--assignment','once',db.location(),'123',String(goal.length),'demo'];
+  execFileSync(process.execPath,args,{cwd,input:command+'\n'});
+  db.prepare("UPDATE assignment_runs SET gateway='dead' WHERE assignment=?").run(id);
+  const {resumeGoals}=await import('./autonomy.mjs');
+  const config={fullAccess:true,projects:{demo:{root:cwd}}};
+  const ask=async (_,prompt)=>{
+    assert(!prompt.includes('private-marker'));
+    const record=JSON.parse(prompt.split('\n').at(-1)).outputs[0];
+    assert.match(record.result,/result\.txt.*1200/);
+    return {state:'completed',text:JSON.stringify({approve:true,reason:'Сверено 1200',proof:[[1,record.sourceId,record.result]]})};
+  };
+  const sent=[];
+  const recover=()=>resumeGoals(db,owner,()=>true,async text=>{sent.push(text);return 'telegram:1'},
+    new AbortController().signal,{config,ask,budget:async()=>({ready:true})});
+  await recover();await recover();
+  assert.equal(sent.length,1);
+  assert.match(sent[0],/1200/);
+  assert.equal(db.prepare('SELECT state FROM assignment_progress').get().state,'closed');
+  assert.equal(db.prepare('SELECT count(*) n FROM assignment_commands').get().n,1);
+});

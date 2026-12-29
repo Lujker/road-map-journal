@@ -428,9 +428,9 @@ export async function pilotAction(db,owner,action,guard,signal,request) {
       if (test && !sensitive.test(JSON.stringify([request.project,test.tests])))
         db.prepare(`INSERT INTO assignment_test_receipts(id,assignment,kind,project,inputs,revision)
           VALUES(?,?,'hostExec',?,?,?)`).run(id,goal.id,request.project??null,JSON.stringify(test.tests),request.project?testSnapshot(request.settings?.root):null);
-      request={...request,receipt:{id,path:db.location(),runner:test?.runner,version:goal.version}};
+      request={...request,receipt:{id,path:db.location(),runner:test?.runner,version:goal.version,project:request.project}};
     }
-    const files=startFileCheck(db,owner,request?.progressKey,action,request,policy);
+    const files=native?startFileCheck(db,owner,request?.progressKey,action,request,policy):undefined;
     let finishTest;
     if (action==='hostTests' && request.progressKey && !sensitive.test(JSON.stringify([request.project,request.tests])))
       request={...request,onStart:revision=>{finishTest=startHostTest(db,owner,id,request,revision);}};
@@ -450,7 +450,7 @@ export async function pilotAction(db,owner,action,guard,signal,request) {
       result.testsPassed=passed;
     }
     finishTest?.(result);
-    files?.({...result,ran:true,...(request?.receipt?{operation:id}:{})});
+    files?.({...result,ran:true});
     log(db,owner,action,result.ok===false?'unverified':result.passed===false?'test_failed':['hostTerminal','hostExec'].includes(action)&&result.exitCode!==0?'command_failed':'ok');
     return action==='services'?{ran:true,services:result}:{ran:true,...result,...(request?.receipt?{operation:id}:{})};
   } catch {

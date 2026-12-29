@@ -1954,7 +1954,14 @@ export function startFileCheck(db,owner,key,action,request,policy) {
   };
 }
 
-function fileAssurance(db,id,goal,config,answer) {
+// Recovery can cite the same re-read version as the foreground gate. Never
+// forward file contents, absolute paths or a shell command to the reviewer.
+export function verifiedOutputs(db,id,goal,config) {
+  const outputs=[];
+  fileAssurance(db,id,goal,config,undefined,outputs);
+  return outputs;
+}
+function fileAssurance(db,id,goal,config,answer,outputs) {
   const need=fileRequest(goal);
   if (!need) return;
   const {output,sources,compare,dates}=need;
@@ -1972,7 +1979,12 @@ function fileAssurance(db,id,goal,config,answer) {
       const requirement=output.get(match);
       if (!requirement || (requirement.edit && row.kind!=='edit')) continue;
       const {number}=requirement;
-      if (!number || file.text?.match(/-?\d+(?:[.,]\d+)?/gu)?.includes(number)) pending.delete(match);
+      if (number && !file.text?.match(/-?\d+(?:[.,]\d+)?/gu)?.includes(number)) continue;
+      if (pending.delete(match) && outputs) {
+        const size=file.bytes?.length??Buffer.byteLength(file.text);
+        outputs.push({sourceId:'output:'+(outputs.length+1),state:'completed',version:row.version,
+          result:match+' · версия сверена · '+size+' байт'+(number?' · подтверждено значение '+number:'')});
+      }
     } else if (compare && file.text && (!sources.size || wantedFile(sources,scope,row.name))) {
       if (answer!==undefined && (!answer.includes(row.name) ||
           (dates && !file.text.match(/\b(?:\d{4}[-./]\d{2}[-./]\d{2}|\d{2}[-./]\d{2}[-./]\d{4})\b/gu)?.some(d=>answer.includes(d))))) continue;
