@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { request, decide, current, finishGoal, revokeAll, initialMode, advanceMode, quickTopic } from './assignment.mjs';
+import { request, decide, current, finishGoal, revokeAll, initialMode, advanceMode, modeForTurn, modePolicy, quickTopic } from './assignment.mjs';
 
 test('browser capability, lookup, direct action and a verified workflow are different requests',()=>{
   const examples={
@@ -30,6 +30,47 @@ test('browser capability, lookup, direct action and a verified workflow are diff
   for (const [mode,queries] of Object.entries(examples)) for (const query of queries) assert.equal(initialMode(query),mode,query);
   assert.equal(advanceMode('chat','hostBrowser'),'action');
   assert.equal(advanceMode('persistent','hostBrowser'),'persistent');
+});
+
+test('mode guidance can only advance, even after an unrelated read',()=>{
+  const rank=['chat','quick','action','persistent'];
+  assert.deepEqual(Object.keys(modePolicy),rank);
+  for (const [i,mode] of rank.entries()) {
+    assert.ok(modePolicy[mode].detail);
+    assert.ok(modePolicy[mode].guide.toLowerCase().startsWith(mode+'.'));
+    for (const [j,observed] of rank.entries())
+      assert.equal(modeForTurn(mode,observed),rank[Math.max(i,j)]);
+    for (const [action,j] of [['status',1],['localPause',2],['begin',3]])
+      assert.equal(advanceMode(mode,action),rank[Math.max(i,j)]);
+  }
+});
+
+test('one receipt stays atomic, independent requests share a goal, constraints keep their scope',()=>{
+  for (const first of ['Останови очередь','Перезапусти gateway','Возобнови работу']) {
+    assert.equal(initialMode(first+' и проверь статус.'),'action');
+    assert.equal(initialMode('Хорошо, теперь '+first+'.'),'action');
+    for (const join of [' и ','. Затем ',', потом ',', '])
+      for (const second of ['отключи уведомления','проверь журнал','пришли отчёт после завершения']) {
+        const input=first+join+second+'.';
+        assert.equal(initialMode(input),'persistent',input);
+        assert.equal(quickTopic(input),undefined,input);
+      }
+  }
+  for (const [mode,requests] of Object.entries({
+    chat:['Не надо менять режим и отключить уведомления.', 'Не выключай уведомления и не останавливай очередь.',
+      'Могу ли я перенести проект?', 'Есть ли ещё простор для оптимизации инициатив?',
+      'Что можно улучшить в этом режиме?', 'Could you explain how to fix the queue and restart it?',
+      'Скажи «Исправь и проверь» и “Включи очередь”', '«без пары "исправь и проверь" `отключи уведомления`'],
+    quick:['Проверь, активны ли Telegram и VK.', 'Покажи статус сборки', 'Сколько осталось времени'],
+    action:['Спасибо! Приостанови очередь.', 'Не меняй код и выключи уведомления.', 'Останови очередь и не меняй режим.'],
+    persistent:['Не меняй код и проверь оба проекта.', 'Проверь логи. Не меняй сервис и подготовь отчёт.',
+      'Не изменяй код но найди причину сбоя.', '«'.repeat(8000)+' Исправь ошибку и проверь её.',
+      'Проверь сборку и пришли отчёт.', 'Проверь соединение и отключи уведомления.',
+      'Посмотри код. Затем объясни, что улучшить.', 'Когда проверка завершится, включи уведомления.']
+  })) for (const input of requests) {
+    assert.equal(initialMode(input),mode,input);
+    assert.equal(quickTopic(input),undefined,input);
+  }
 });
 
 test('saving one record and checking its receipt do not imply execution',()=>{

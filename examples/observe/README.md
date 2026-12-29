@@ -1492,12 +1492,16 @@ has the gateway's OS identity, so it cannot protect against a compromised
 gateway. The terminal and offline renderer are separate from native OpenClaw
 exec, Windows GUI control and connected MCP accounts. Full Access stays off.
 
-### Conversational assignments (0.36)
+### Conversational assignments
 
-Use Chat for discussion, Quick for scoped reads and Action for a bounded control.
+Preview a request from the RMJ checkout with `./atlas try "Проверь сборку и пришли отчёт"`.
+The CLI and Control share the [mode policy](persistent.md). Previewing never dispatches work.
+One operation and its confirmation stay together. A second operation or a deferred report
+calls for a goal. Status reads preserve completed checks. New constraints reopen the final review.
 In FULL_ACCESS the direct owner can use /atlas now for current progress and
-/atlas metrics for per-mode measurements. See [routing and recovery](persistent.md).
-A mode is never a grant. For Persistent work, call atlas_task begin with a short task
+/atlas metrics for per-mode measurements. A mode never grants access.
+
+For Persistent work, call atlas_task begin with a short task
 including the repository and publication intent. Include criteria in the same
 call so that the initial goal and its checklist survive interruption together.
 Retrying the same start keeps the same items. Update them with checklist. Older

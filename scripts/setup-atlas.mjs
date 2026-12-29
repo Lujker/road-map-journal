@@ -123,18 +123,12 @@ async function main() {
       throw Error('Используйте ./atlas try "Проверь статус задачи"');
     // Let the same policy used in a real conversation classify the request.
     // No dispatch, config, history, executable probe or model is needed.
-    const { initialMode } = await import('../examples/observe/assignment.mjs');
-    const meaning={
-      chat:'Разговор. Ответ или уточнение без запуска работы.',
-      quick:'Быстрый ответ. Достаточно проверить факты или статус.',
-      action:'Одно действие. Нужно подтвердить результат операции.',
-      persistent:'Долгая задача. Нужны этапы и проверка конечного результата.',
-    };
+    const { initialMode, modePolicy } = await import('../examples/observe/assignment.mjs');
     const inputs=text ? [text] : ['Покажи список задач','Сохрани задачу «Проверить сборку» в журнале.',
       'Исследуй ошибку, исправь её и проверь тестами до готового результата'];
     const cases=inputs.map(request=>{
       const mode=initialMode(request);
-      return { ...(!text && {example:request}), mode, detail:meaning[mode] };
+      return { ...(!text && {example:request}), mode, detail:modePolicy[mode].detail };
     });
     const next='./atlas clients';
     if (!process.stdout.isTTY) return {mode:'preview',cases,next};

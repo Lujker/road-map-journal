@@ -411,6 +411,11 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.deepEqual(await readStatus({action:'discoverAssignments'}),[]);
       hooks.agent_end({},statusTurn);
       for(const [text,expected] of [
+        ['Проверь сборку и пришли отчёт.',true],
+        ['Не меняй код и проверь оба проекта.',true],
+        ['Не нужно менять код и выключить уведомления.',false],
+        ['Что можно улучшить в этом режиме?',false],
+        ['Останови очередь и отключи уведомления.',true],
         ['Сравни две выгрузки. Что изменилось?',true],
         ['Сравни first.csv и second.csv. Верни короткий отчёт.',true],
         ['Сравни две выгрузки, не публикуй. Что изменилось?',true],

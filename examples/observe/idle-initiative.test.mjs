@@ -223,6 +223,27 @@ test('idle analysis queues a develop task scoped to the source and its test',asy
   assert.deepEqual(develop[0].tests,['src/api.test.mjs']);
 });
 
+test('development receives the entire quoted hypothesis or nothing, never a partial instruction',async t=>{
+  for (const [detail,fits] of [['Проверь '+ '"'.repeat(275)+' границу без записи.',true],
+      ['Проверь '+ '"'.repeat(462)+' без изменения данных.',false]]) {
+    const f=fixture(t);
+    const row=await analysisReady(f);
+    complete(f,row);
+    f.db.prepare("UPDATE jobs SET result=? WHERE id='analysis-job'").run('IDEA: '+detail);
+    await f.tick();
+    const follow=f.rows().map(r=>JSON.parse(r.args)).filter(a=>a.mode==='develop');
+    assert.equal(follow.length,Number(fits));
+    if (fits) {
+      assert.ok(follow[0].task.endsWith(JSON.stringify(detail)));
+      assert.ok(follow[0].task.length<=1000);
+    }
+    const last=f.control({action:'localStatus'}).initiative.history[0];
+    assert.equal(last.text,detail);
+    if (!fits) assert.match(last.reason,/не помещается целиком/);
+    assert.deepEqual(f.db.prepare('select announced from idle_history').all().map(row=>row.announced),[0]);
+  }
+});
+
 test('ideas preference forbids FIX from becoming development work',async t=>{
   const f=fixture(t);
   f.control({action:'localPreference',task:'ideas'});
@@ -1641,6 +1662,9 @@ test('analysis gives priority to evidence available in the isolated test runner'
   assert.match(task,/Linux.*без сети/);
   assert.match(task,/FIX.*вход.*ожидаем/);
   assert.match(task,/IDEA.*границ/);
+  assert.match(task,/старые тесты.*новый.*ошибк/);
+  assert.match(task,/уже проверено.*SKIP/);
+  assert.doesNotMatch(task,/RESEARCH/);
   assert.match(task,/недоверенн/);
   assert.ok(task.length<=1000);
   assert.equal(f.rows().length,1);

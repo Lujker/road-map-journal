@@ -46,6 +46,8 @@ test('try uses the real routing decision without echoing or dispatching a reques
   };
   assert.deepEqual(preview().cases.map(c=>c.mode), ['quick','action','persistent']);
   for (const [text,mode] of [['Покажи список задач','quick'],['Сохрани задачу «PrivateTitle» в журнале.','action'],
+    ['Не меняй код и проверь оба проекта.','persistent'],['Есть ли способ улучшить режим?','chat'],
+    ['Спасибо! Останови очередь.','action'],['Останови очередь и отключи уведомления.','persistent'],
     ['Исследуй ошибку, исправь её и проверь тестами до готового результата','persistent'],['Привет','chat']]) {
     const report=preview(text);
     assert.equal(report.mode,'preview');

@@ -627,6 +627,36 @@ test('initial routing keeps events, requests, qualified controls and hypothetica
   }
 });
 
+test('status without punctuation preserves verification, a polite restriction survives a reopen',()=>{
+  const dir=mkdtempSync('/tmp/atlas-followup-'), path=join(dir,'db');
+  let db=new DatabaseSync(path);
+  try {
+    db.exec('CREATE TABLE jobs(id TEXT PRIMARY KEY, ref TEXT, project TEXT, owner TEXT, state TEXT)');
+    const initial='Проверь сборку и подготовь патч.';
+    const id=beginProgress(db,'owner','key',initial,undefined,true,{criteria:['Проверка']});
+    checklist(db,'owner','key',{item:1,outcome:'done',evidence:'Проверка пройдена'});
+    const review=finishGoal(db,'owner','key').item.item;
+    checklist(db,'owner','key',{item:review,outcome:'done',evidence:'Сверено'});
+    const read=()=>db.prepare('SELECT goal FROM assignment_progress WHERE id=?').get(id).goal;
+    const items=()=>checklist(db,'owner','key').items;
+    for (const note of ['Покажи статус сборки','Как идёт разработка','Сколько осталось времени']) {
+      assert.equal(amendGoal(db,'owner','key',note),undefined,note);
+      assert.equal(read(),initial);
+      assert.equal(items().at(-1).outcome,'done');
+    }
+    const limit='Пожалуйста, не публикуй патч, хорошо?';
+    assert.equal(amendGoal(db,'owner','key',limit),true);
+    db.close();
+    db=new DatabaseSync(path);
+    assert.equal(amendGoal(db,'owner','key',limit),undefined);
+    assert.equal(read().split(limit).length,2);
+    assert.equal(items()[0].evidence,'Проверка пройдена');
+    assert.equal(items().at(-1).outcome,'pending');
+    assert.equal(amendGoal(db,'owner','key','Покажи статус сборки и исправь ошибку.'),true);
+    assert.match(read(),/исправь ошибку/);
+  } finally { db.close(); rmSync(dir,{recursive:true,force:true}); }
+});
+
 test('owner corrections update the same active goal and invalidate the old review',()=>{
   const db=new DatabaseSync(':memory:');
   try {

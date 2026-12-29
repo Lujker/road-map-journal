@@ -8,7 +8,7 @@ import { correction, amendGoal, referencedGoal, beginProgress, ensureProgress, d
 import { setTimeout as delay } from 'node:timers/promises';
 import { channelStatus, recordTurn, turnStats } from './events.mjs';
 import { commandControls, isButton, notify, sessionProgress, resultText } from './notify.mjs';
-import { runLabels, quickTopic, initialMode, advanceMode, guidance, registerConsent, binding, approved, current, recordWait, recoveryStatus } from './assignment.mjs';
+import { runLabels, quickTopic, initialMode, advanceMode, modeForTurn, modePolicy, registerConsent, binding, approved, current, recordWait, recoveryStatus } from './assignment.mjs';
 import { previewLog, recordLog } from './journal.mjs';
 import { publish, requestRollback, updateStatus } from './release.mjs';
 import { createHash } from 'node:crypto';
@@ -279,10 +279,9 @@ export default {
           }
         } finally {db.close();}
       }
-      const hint=turn.mode==='chat' || turn.initial==='persistent' ||
-        (turn.initial==='action' && turn.mode==='quick') ? turn.initial : turn.mode;
+      const hint=modeForTurn(turn.initial,turn.mode);
       const route=/(?:\b(?:desktop|rmj|atlas host)\b|десктоп|доск[аеу]|поручени|карточк)/iu.test(goal??'') ? ' '+taskGuide : '';
-      return {prependContext:guidance[hint]+route+(turn.amended?' Review the new owner constraints in discoverAssignments before continuing. Update affected criteria.':'')+' '+resultGuide+' Guidance only. Follow the actual request. Escalate to Persistent for multi-step work in this turn. Never infer permission from a question.'};
+      return {prependContext:modePolicy[hint].guide+route+(turn.amended?' Review the new owner constraints in discoverAssignments before continuing. Update affected criteria.':'')+' '+resultGuide+' Follow the full request, including prohibitions. A question grants no permission. Use localStatus for Control, discoverAssignments for ongoing work. Use Persistent for multiple operations or a deferred result.'};
     });
     api.on?.('after_tool_call',(event,ctx)=>{
       const turn=turns.get(turnId(ctx));
