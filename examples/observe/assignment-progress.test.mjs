@@ -906,3 +906,98 @@ test('owner language in the four routing modes, including controls and limits',(
     if(mode!=='quick') assert.equal(quickTopic(text),undefined,text);
   }
 });
+
+test('one target, a question about it and a dependent step have different scopes',()=>{
+  const actions=[
+    'Запиши «три» в local.txt','Сохрани в файл «Ответ.txt» слово «готово»',
+    'Создай новую заметку с названием «Смета»','Сделай локальную копию отчёта',
+    'Запусти один тест на выбор режима','Перезапусти тестовый сервер',
+    'Добавь в план один пункт «Сверить версию»','Поставь на паузу очередь этого проекта',
+    'Прочитай документ Устав.md','Скачай только один файл по этой ссылке',
+    'Переименуй файл копия.txt в пример.txt','Сделай снимок открытой страницы',
+    'Покажи содержимое заметки Смета.md','Удали пустую строку из примера',
+    'Можешь выключить автоматические проверки на сегодня','Зафиксируй текущие изменения одним коммитом'
+  ];
+  for (const action of actions) {
+    for (const [prefix,expected] of [['','action'],['Терра, ','action'],['Объясни, как работает команда ','chat']]) {
+      const phrase=prefix+action+'.';
+      assert.equal(initialMode(phrase),expected,phrase);
+      assert.equal(quickTopic(phrase),undefined,phrase);
+    }
+    for (const phrase of ['Только обсуждаем. '+action,'Пример команды «'+action+'»','Не выполняй «'+action+'»'])
+      assert.equal(initialMode(phrase),'chat',phrase);
+    for (const phrase of [action+' и сравни два результата',action+'. Затем проверь оба проекта.'])
+      assert.equal(initialMode(phrase),'persistent',phrase);
+  }
+  for(const s of ['Пройди весь путь с установки до первой проверенной задачи. Исправляй сбои по ходу.',
+    'Проведи ревизию кода, убери лишнее и затем подтверди, что старые сценарии работают.',
+    'Сохрани отчёт, когда закончатся тесты','Переименуй файл и перезапусти сервер',
+    'Сделай копию файла и проверь её содержимое','Создай заметку и отправь её в чат'])
+    assert.equal(initialMode(s),'persistent',s);
+});
+
+test('direct status requires an exact subject, extra work is never swallowed',()=>{
+  for (const [text,topic] of [
+    ['Чем ты сейчас занимаешься?','progress'],['Как у нас дела с задачей?','progress'],
+    ['Можешь напомнить последний результат?','result'],['От меня сейчас что-нибудь требуется?','attention'],
+    ['Покажи, что ты сделала сама за семь дней.','outcomes'],
+  ]) {
+    assert.equal(quickTopic(text),topic,text);
+    assert.equal(initialMode(text),'quick',text);
+    assert.equal(quickTopic(text+' Дополнительно посмотри отчёт.'),undefined);
+  }
+  assert.equal(initialMode('Дай короткую сводку по очереди.'),'quick');
+  assert.equal(initialMode('Правильно ли я понял, что автономный режим работает без моего сообщения?'),'chat');
+});
+
+test('a concrete target cannot hide a batch, delay or new deliverable',()=>{
+  for (const phrase of ['Сохрани отчёт','Прочитай файл загрузки.csv','Переименуй файл A.txt в B.txt',
+    'Скопируй файл linux/a.txt в linux/b.txt','Сделай копию документа','Отправь документ']) {
+    assert.equal(initialMode(phrase),'action',phrase);
+    for(const tail of [' после завершения проверки',' и сразу проверь, что стало лучше',
+      ' и расскажи, что изменилось',' и составь таблицу показателей',' и подсчитай строки']) {
+      const whole=phrase+tail;
+      assert.equal(initialMode(whole),'persistent',whole);
+    }
+  }
+  for(const s of ['Сделай копию всех файлов','Запиши два пункта в план','Сохрани по файлу в каждой папке',
+    'Попробуй три способа установки и опиши, какой проще.',
+    'Просмотри журнал ошибок за неделю и составь таблицу причин.',
+    'Проверь архив, извлеки текстовые файлы, затем подсчитай строки.',
+    'Создай отчёт по квартальным показателям двух проектов','Напиши отчёт по данным из каталога',
+    'Прочитай файл и расскажи, что в нём']) assert.equal(initialMode(s),'persistent',s);
+  for (const s of ['Можешь сообщить статус текущей работы?','Какие изменения ждут проверки?'])
+    assert.equal(initialMode(s),'quick',s);
+});
+
+test('examples are data, even when the demonstration is not quoted',async()=>{
+  const {steeringNote}=await import('./assignment.mjs');
+  for(const intro of ['Например, ', 'Допустим, команда такая: ', 'Для примера: ',
+    'Вот пример: ','Пример команды: ','Это только пример: ','Предположим, я попросил: ']) {
+    for(const text of ['добавь строку в журнал','перезапусти шлюз и проверь оба канала',
+      'запусти тесты и отправь мне файл','не публикуй патч','не отправляй ответ','стоп']) {
+      const phrase=intro+text;
+      assert.equal(initialMode(phrase),'chat',phrase);
+      assert.equal(steeringNote(phrase),false,phrase);
+      assert.equal(quickTopic(phrase),undefined,phrase);
+    }
+  }
+  for(const text of ['Не нужно выполнять: разработай план и выпусти релиз',
+    'Не делай следующее: обнови проект и опубликуй.','Пока без действий. Пример запроса: исправь настройку и включи сборку.']) {
+    assert.equal(initialMode(text),'chat',text);
+  }
+  assert.equal(steeringNote('Пример команды: «осмотр». Не отправляй ответ.'),true);
+  assert.equal(steeringNote('Уточнение. Не публикуй патч.'),true);
+});
+
+test('counts and sequencing belong to the requested work, not the contents',()=>{
+  for(const s of ['Покажи содержимое заметки «Смета»','Скопируй a.py в b.py',
+    'Перемести данные в архивную папку','Создай файл 2026.txt','Запиши число 77 в журнал',
+    'Запусти один тест и только покажи статус','Запусти один тест на две вкладки',
+    'Сохрани этот отчёт, и ничего больше']) assert.equal(initialMode(s),'action',s);
+  for(const s of ['Поставь три задачи','Создай один файл, а затем добавь в него ещё строку.',
+    'Открой 2 сайта','Сделай 2 копии','Сохрани в файл 20 заметок','Прочитай 10 файлов',
+    'Создай две заметки','Открой три вкладки','Перемести данные и запусти сервер'])
+    assert.equal(initialMode(s),'persistent',s);
+  assert.equal(initialMode('Я пока только спрашиваю: разработай план'),'chat');
+});
