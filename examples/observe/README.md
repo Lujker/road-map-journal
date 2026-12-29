@@ -1347,8 +1347,10 @@ uncertain action just to obtain evidence.
 
 During a long direct assignment, ask `Прогресс?` or `Что осталось по задаче?`.
 Marks follow plan order. ● is done, ◐ has partial evidence, ○ is pending and ×
-is blocked. A direct reply lists up to five unfinished positions. The final goal
-review stays separate. If the verifier process is known to have exited, another
+is blocked. The reply lists up to five pending positions and the number left
+over, even before the first item is done. A reload hint can appear beside a
+count of checks in the current turn. These checks do not complete plan items
+or trigger extra card edits. The final goal review stays separate. If the verifier process is known to have exited, another
 worker can pick up the check on its next tick. A saved success can fulfil the
 exact pinned test under unchanged access, even after a second interruption.
 A claim with no receipt never triggers a replay. Scheduled waits still apply.

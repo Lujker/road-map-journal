@@ -162,6 +162,50 @@ test('sent open assignments distinguish questions from failures and update cards
   assert.match(log[3][0],/Требует внимания/);
 });
 
+test('all pending positions are visible on request even before the first result',async t=>{
+  const {sessionProgress}=await import('./notify.mjs');
+  for(const size of [1,5,6,40]) {
+    const {d}=fixture(t),k=JSON.stringify(['me','chat','run']);
+    beginProgress(d,'me',k,'private goal',undefined,true,{criteria:Array.from({length:size},(_,i)=>'private '+i)});
+    const read=()=>sessionProgress(d,'me','chat');
+    const before=d.prepare('SELECT total_changes() n').get().n;
+    const line=read().split('\n').find(s=>s.startsWith('Осталось проверить'));
+    const marks=['№1','№2','№3','№4','№5'].slice(0,size);
+    assert.equal(line,'Осталось проверить · '+marks.join(', ')+(size>5?' и ещё '+(size-5):''));
+    assert.ok(read().includes('Готово 0/'+size+' по плану'));
+    assert.doesNotMatch(read(),/private|№6/);
+    assert(!sessionProgress(d,'me','other'));
+    assert.equal(d.prepare('SELECT total_changes() n').get().n,before);
+  }
+});
+
+test('direct updates retain live browser checks during reload without extra background edits',async t=>{
+  const {sessionProgress,progressCard}=await import('./notify.mjs');
+  const {startBrowserCheck}=await import('./assignment.mjs');
+  for (const channel of ['telegram','vk']) {
+    const {d}=fixture(t),k=JSON.stringify(['me','chat','run']),scope='c'.repeat(24);
+    beginProgress(d,'me',k,'В браузере добавь private и проверь после перезагрузки',undefined,true,
+      {criteria:['private 1','private 2']},Date.now()-84000);
+    startBrowserCheck(d,'me',k,{action:'click'},scope)({url:'https://test.example/private',ok:true,verified:true},scope);
+    let count=1;
+    const activity=key=>key===k?{webPages:1,webChecks:count}:undefined;
+    const sent=[];
+    const tick=()=>progressCard(d,'me',async text=>{sent.push(text);return '72'},()=>true,channel,activity);
+    await tick();
+    const read=()=>sessionProgress(d,'me','chat',Date.now(),true,activity);
+    assert.match(read(),/Осталось проверить · №1, №2/);
+    assert.match(read(),/Осталось сверить страницу после перезагрузки/);
+    assert.match(read(),/За этот ход проверено условий · 1/);
+    assert.equal(read().match(/🌐/gu).length,1);
+    count=3; await tick();
+    assert.match(read(),/За этот ход проверено условий · 3/);
+    assert.doesNotMatch(read(),/private|test\.example|c{24}/);
+    assert.doesNotMatch(sessionProgress(d,'me','chat'),/проверено условий/);
+    assert.equal(sent.length,1);
+    assert.doesNotMatch(sent[0],/№1|проверено условий|private/);
+  }
+});
+
 test('live progress shows positions of unfinished steps, caps long lists and skips the final review',async t=>{
   const {sessionProgress}=await import('./notify.mjs');
   const {d}=fixture(t);

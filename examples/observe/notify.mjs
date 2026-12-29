@@ -151,7 +151,7 @@ function progressText(db,owner,a,now,live=false,activity) {
   if (agent) lines.push('Исполнитель задания · '+agent);
   if (!live && !final && pending.length && pending.length<total) lines.push('К проверке · '+pending.length);
   if (a.run_state==='held') lines.push('План сохранён. Управление · /atlas now');
-  if (live && !final && pending.length && pending.length<total) {
+  if (live && !final && pending.length) {
     const more=pending.length>5?' и ещё '+(pending.length-5):'';
     lines.push('Осталось проверить · '+pending.slice(0,5).map(n=>'№'+n).join(', ')+more);
   }
@@ -159,8 +159,12 @@ function progressText(db,owner,a,now,live=false,activity) {
   // new file, never once per page. Reading is not proof of completion.
   if (read?.files) lines.push('📄 Открыто файлов · '+read.files+(live && read.pages>read.files?' · фрагментов · '+read.pages:''));
   const web=browserHint(db,owner,a.id,final);
-  if (web) lines.push(web);
-  else if (read?.webPages) lines.push('🌐 Страниц · '+read.webPages+
+  if (web) {
+    lines.push(web);
+    // Keep the durable state separate from this turn's activity. Counts
+    // are available on request without generating extra edits.
+    if (live && read?.webChecks) lines.push('За этот ход проверено условий · '+read.webChecks);
+  } else if (read?.webPages) lines.push('🌐 Страниц · '+read.webPages+
     (read.webChecks?' · проверено условий · '+read.webChecks:''));
   // Launches and successful test cases are different quantities. Only show a
   // total when every successful run reported a count, including after upgrades.
