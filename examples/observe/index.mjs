@@ -168,7 +168,7 @@ function fastStatus(db,owner,channel,topic,controls) {
   const heading='🧭 Atlas Control '+version+(controller.revision?' · '+controller.revision.slice(0,7):'');
   if (topic==='version') return heading;
   localSchema(db);
-  const i=idleStatus(db,owner,ownerConfig(db,config,owner));
+  const i=idleStatus(db,owner,ownerConfig(db,config,owner),{sample:topic==='outcomes'});
   const s=localState(db,owner), enabled=s.state==='active';
   if (topic==='projects') return projectStatus(i,channel,s.state);
   const recent=i.history[0];
@@ -182,7 +182,10 @@ function fastStatus(db,owner,channel,topic,controls) {
   const workNow=i.current && [
     '🔎 Инициатива · '+showProject(i.current.project,channel),
     enabled ? stages[i.current.stage] : 'Локальная работа приостановлена',
-    enabled && topic==='initiative' && i.current.retryAt>Date.now() && 'Следующая проверка не раньше '+date(i.current.retryAt)+' МСК'
+    enabled && ['initiative','outcomes'].includes(topic) && i.current.stage==='deferred' &&
+      [i.current.reason,i.current.retryAt+1800000>=s.expires ? 'Для следующей проверки нужен новый допуск.' :
+        i.current.retryAt>Date.now() ? 'Следующая проверка не раньше '+date(i.current.retryAt)+' МСК' :
+        'Ожидаю свободного окна.'].filter(Boolean).join(' ')
   ].filter(Boolean).join('\n');
   const scan=i.emptyScan;
   const empty=scan && (!recent || scan.at>recent.at) && [
@@ -198,7 +201,7 @@ function fastStatus(db,owner,channel,topic,controls) {
   if (topic==='outcomes') {
     if (!w) return 'Локальная история инициатив сейчас недоступна.';
     return [
-      weekSummary(w,{telegram:channel==='telegram',controls}),
+      weekSummary(w,{telegram:channel==='telegram',controls,sample:i.sample}),
       workNow && '\n'+workNow
     ].filter(Boolean).join('\n');
   }

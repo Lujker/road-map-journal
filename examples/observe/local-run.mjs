@@ -16,7 +16,7 @@ export function localSchema(db) {
   db.exec(`CREATE TABLE IF NOT EXISTS local_work(
     id TEXT PRIMARY KEY, owner TEXT NOT NULL, scope TEXT NOT NULL, args TEXT NOT NULL,
     phase TEXT DEFAULT 'ready', job TEXT UNIQUE, next INTEGER DEFAULT 0, tries INTEGER DEFAULT 0,
-    reason TEXT DEFAULT '', delivery TEXT, UNIQUE(owner,scope,args));
+    reason TEXT DEFAULT '', delivery TEXT, receipt TEXT, analysis_id TEXT, UNIQUE(owner,scope,args));
     CREATE TABLE IF NOT EXISTS local_plans(id TEXT PRIMARY KEY,owner TEXT NOT NULL,goal TEXT NOT NULL,
       project TEXT NOT NULL,revision TEXT NOT NULL,initiative INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS local_steps(plan TEXT,position INTEGER,work TEXT UNIQUE,prerequisites TEXT,

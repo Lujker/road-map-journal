@@ -98,3 +98,28 @@ export function elapsed(db,owner,id) {
   return 'Запусков с передачами и перепроверками за 7 дней · '+r.n+' · '+
     (r.n===r.finished ? (r.ms/1000).toFixed(1)+' с до результата, включая тесты и паузы' : 'время неполное')+'\n';
 }
+
+// Count only measured, directly attributed calls. Pricing is an estimate
+// for the priced subset. A subscription or missing meter is never $0.
+export function recordedUsage(db,owner,jobs,now) {
+  const totals={calls:0,covered:0,priced:0,tokens:null,usdMin:null,usdMax:null};
+  if (!jobs.size) return totals;
+  const rows=db.prepare(`SELECT job,input,output,low,high FROM calls WHERE owner=? AND started<=?
+    AND job IN (SELECT value FROM json_each(?))`).iterate(owner,now,JSON.stringify([...jobs.keys()]));
+  const covered=new Set();
+  let tokens=0;
+  for (const {job,input,output,low,high} of rows) {
+    totals.calls++;
+    covered.add(jobs.get(job));
+    if (tokens!==null && count(input) && count(output)) tokens+=input+output;
+    else tokens=null;
+    if (Number.isFinite(low) && low>=0 && Number.isFinite(high) && high>=low) {
+      totals.priced++;
+      totals.usdMin=(totals.usdMin??0)+low;
+      totals.usdMax=(totals.usdMax??0)+high;
+    }
+  }
+  totals.covered=covered.size;
+  if (totals.calls) totals.tokens=tokens;
+  return totals;
+}

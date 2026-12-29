@@ -1,5 +1,6 @@
 import { confirmedReceipt, needsReview } from './events.mjs';
 import { createHash, randomUUID } from 'node:crypto';
+import { recordedUsage } from './accounting.mjs';
 import { gitFor, readBase, sensitive, validPath } from './checkout.mjs';
 import { keepLocal } from './worktree.mjs';
 import { checkIssue, testWarnings, validTest, unchangedText, confirmedNoChange } from './checks.mjs';
@@ -88,16 +89,17 @@ export const localScope=(config,project)=>JSON.stringify([config.workspace,confi
 // A status request may race the first analysis or a review. Report the
 // observable stage, never the hypothesis, task, paths or raw model output.
 function currentInitiative(db,owner,config,status) {
-  const rows=db.prepare(`SELECT w.scope,w.phase,w.tries,w.next,j.state,j.project AS bound,
+  const rows=db.prepare(`SELECT w.scope,w.phase,w.tries,w.next,w.reason,j.state,j.project AS bound,
       json_extract(w.args,'$.project') AS project,json_extract(w.args,'$.mode') AS mode,
       (SELECT role FROM calls WHERE owner=w.owner AND job=j.id AND duration IS NULL ORDER BY id DESC LIMIT 1) AS role
     FROM local_work w LEFT JOIN jobs j ON w.job=j.id AND j.owner=w.owner
     WHERE w.owner=? AND w.delivery='idle' AND w.phase IN ('ready','claim','bound') AND json_valid(w.args)
     ORDER BY CASE w.phase WHEN 'bound' THEN 0 WHEN 'claim' THEN 1 ELSE 2 END,w.next,w.rowid LIMIT 8`).all(owner);
-  for (const {project,mode,scope,phase,tries,next,state,bound,role} of rows) {
+  for (const {project,mode,scope,phase,tries,next,reason,state,bound,role} of rows) {
     if (!status.projects.sources.includes(project) || scope!==localScope(config,project) ||
         (mode!=='analysis' && (mode!=='develop' || status.task==='ideas'))) continue;
-    if (phase==='ready') return {project,stage:tries?'deferred':'queued',...(tries?{retryAt:next}:{})};
+    if (phase==='ready') return {project,stage:tries?'deferred':'queued',...(tries?{retryAt:next}:{}),
+      ...(tries && Object.values(refusalReasons).includes(reason)?{reason}:{})};
     if (phase==='claim') return {project,stage:'starting'};
     if (bound!==project) continue;
     if (state==='running') return {project,stage:mode==='analysis'?'analysis':role==='review'?'review':'checking'};
@@ -177,14 +179,18 @@ export function checkInitiativeResult(db,owner,config,ref) {
     if (!allowed) throw Error('Initiative scope changed');
 }
 
+const hasAnalysisLink=db=>db.prepare("SELECT 1 FROM pragma_table_info('local_work') WHERE name='analysis_id'").get();
+
 // Count terminal checks only. The analysis and its follow-up share one outcome.
 // Use the current project selection and scope, never job totals or delivery flags.
-function weeklyOutcomes(db,owner,config,selection,now) {
-  const since=now-7*86400000;
-  const week={ready:0,applied:0,declined:0,unchanged:0,stopped:0,findings:0};
+function* selectedOutcomes(db,owner,config,selection,now,since,sample=false,forward=false) {
+  const order=forward?'ASC':'DESC';
+  const linked=sample && hasAnalysisLink(db);
   const rows=db.prepare(`SELECT h.project,h.at,h.kind,h.announced,w.scope,w.delivery,j.ref,j.state AS jobState,
     CASE WHEN h.kind IN ('REVIEW','RESEARCH') THEN h.text END AS text,
-    j.updated AS decidedAt,
+    j.updated AS decidedAt, j.id AS job, ${linked?'w.analysis_id':'NULL'} AS analysisId,
+    CASE WHEN :sample AND json_valid(w.args) AND j.revision=json_extract(w.args,'$.snapshot')
+      AND j.files=json_extract(w.args,'$.files') THEN w.args END AS pinned,
     CASE WHEN json_valid(w.args) THEN json_extract(w.args,'$.mode') END AS mode,
     CASE WHEN h.kind='SKIP' AND j.state='completed' AND j.result IN ('SKIP: known','SKIP: no_signal') THEN j.result END AS skip,
     ${stopReason} AS reason,
@@ -200,32 +206,53 @@ function weeklyOutcomes(db,owner,config,selection,now) {
     LEFT JOIN local_refusals r ON r.job=j.id
     WHERE h.owner=:owner AND h.at<=:now AND w.phase='done'
       AND h.kind IN ('REVIEW','NO_CHANGE','SKIP','BLOCKED','RESEARCH')
-      AND (h.at>:since OR (h.kind='REVIEW' AND (j.state='review' OR
+      AND (h.at>:since OR (:sample=0 AND h.kind='REVIEW' AND (j.state='review' OR
         (j.state IN ('merged','discarded') AND j.updated>:since AND j.updated<=:now))))
-    ORDER BY h.at DESC,h.rowid DESC`).iterate({owner,now,since});
-  for (const {scope,delivery,mode,skip,reason,refused,issue,code,passedCountBefore,decidedAt,...row} of rows) {
+    ORDER BY h.at ${order},h.rowid ${order}`).iterate({owner,now,since,sample:Number(sample)});
+  for (const {scope,delivery,mode,skip,reason,refused,issue,code,passedCountBefore,decidedAt,job,pinned,analysisId,...row} of rows) {
     // Older digests move recorded work through the delivery lifecycle.
     // That transition cannot revoke or duplicate a verified finding.
     const recorded=['recorded','sending','sent','uncertain'].includes(delivery);
     if (!selection.focus && row.kind==='RESEARCH' && row.project==='' && scope==='environment' && mode==='diagnostic' && recorded) {
-      week.environment=(week.environment??0)+1;
+      if (!sample) yield {key:'environment'};
       continue;
     }
     if (!inSelection(config,selection.projects,row.project,scope)) continue;
+    let key,cause;
     if (row.kind==='REVIEW') {
       if (mode!=='develop' || !recorded || !/^[a-f0-9]{10}$/.test(row.ref)) continue;
+      key=row.jobState==='review'?'ready':row.jobState==='merged'?'applied':row.jobState==='discarded'?'declined':null;
+      if (!key) continue;
+    } else if (row.kind==='RESEARCH') {
+      if (mode!=='diagnostic' || !recorded) continue;
+      key='findings';
+    } else {
+      key=row.kind==='BLOCKED'?'stopped':'unchanged';
+      const noChange=mode==='develop' && confirmedNoChange({noChange:code,passedCount:passedCountBefore});
+      cause=outcomeCause({kind:row.kind,skip,reason,refused,issue,noChange});
+    }
+    yield {row,key,cause,decidedAt,job,pinned,scope,analysisId};
+  }
+}
+
+const totals=()=>({ready:0,applied:0,declined:0,unchanged:0,stopped:0,findings:0});
+function weeklyOutcomes(db,owner,config,selection,now) {
+  const since=now-7*86400000, week=totals();
+  for (const {row,key,cause,decidedAt} of selectedOutcomes(db,owner,config,selection,now,since)) {
+    if (key==='environment') {
+      week.environment=(week.environment??0)+1;
+    } else if (row.kind==='REVIEW') {
       const recent=row.at>since;
-      if (row.jobState==='review') {
+      if (key==='ready') {
         // A pending change remains actionable even after a quiet week.
         const open=week.open??={total:0,items:[]};
         open.total++;
         if (open.items.length<3) open.items.push(row);
         if (!recent) continue;
         week.ready++;
-      } else if (row.jobState==='merged' || row.jobState==='discarded') {
+      } else {
         // These terminal transitions set jobs.updated. Never date a decision
         // using the first check, a notification or the time of this read.
-        const key=row.jobState==='merged'?'applied':'declined';
         const decisions=week.decisions??={applied:0,declined:0,earlier:0,undated:0};
         if (Number.isSafeInteger(decidedAt) && decidedAt>=row.at && decidedAt>since && decidedAt<=now) {
           decisions[key]++;
@@ -234,23 +261,68 @@ function weeklyOutcomes(db,owner,config,selection,now) {
         if (!recent) continue;
         week[key]++;
         if (key==='declined') continue;
-      } else continue;
-      week.latest??=row;
-    } else if (row.kind==='RESEARCH') {
-      if (mode==='diagnostic' && recorded) {
-        week.findings++;
-        week.finding??=row;
       }
+      week.latest??=row;
     } else {
-      if (row.kind==='BLOCKED') week.stopped++;
-      else week.unchanged++;
-      const noChange=mode==='develop' && confirmedNoChange({noChange:code,passedCount:passedCountBefore});
-      const cause=outcomeCause({kind:row.kind,skip,reason,refused,issue,noChange});
-      const causes=week.causes??={};
-      causes[cause]=(causes[cause]??0)+1;
+      week[key]++;
+      if (key==='findings') week.finding??=row;
+      if (cause) {
+        const causes=week.causes??={};
+        causes[cause]=(causes[cause]??0)+1;
+      }
     }
   }
   return week;
+}
+
+// Only an explicit outcomes request needs this second window. Traverse
+// forward from a fixed audit boundary, or show the latest ten by default.
+// File names, hypotheses and job IDs never leave the local calculation.
+function sampleOutcomes(db,owner,config,selection,now,after) {
+  if (after!==undefined && (!Number.isSafeInteger(after) || after<0)) throw Error('Invalid sample start');
+  const sample={...totals(),total:0,measured:0,repeated:0,causes:{}};
+  const seen=new Set(), jobs=new Map();
+  const prior=db.prepare(`SELECT j.id FROM idle_history h JOIN local_work w ON h.id=w.id AND h.owner=w.owner
+    JOIN jobs j ON j.id=w.job AND j.owner=w.owner AND j.project=h.project
+    WHERE h.owner=? AND h.id=? AND h.project=? AND h.at<=? AND h.kind IN ('FIX','IDEA')
+      AND w.scope=? AND w.phase='done' AND j.state='completed' AND j.revision=?`);
+  for (const {row,key,cause,job,pinned,scope,analysisId} of selectedOutcomes(db,owner,config,selection,now,after??0,true,after!==undefined)) {
+    sample.total++; sample[key]++;
+    if (cause) sample.causes[cause]=(sample.causes[cause]??0)+1;
+    if (job) jobs.set(job,job);
+    if (pinned) {
+      const {files,tests=[],snapshot,mode}=JSON.parse(pinned);
+      if (Array.isArray(files) && files.length && Array.isArray(tests) &&
+          [...files,...tests].every(f=>typeof f==='string' && validPath(f)) && /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(snapshot)) {
+        const match=fingerprint([row.project,snapshot,[...new Set([...files,...tests])].sort()]);
+        sample.measured++;
+        if (seen.has(match)) sample.repeated++;
+        seen.add(match);
+      }
+      // Never infer an analysis from time, text or adjacent records.
+      if (mode==='develop' && typeof analysisId==='string') {
+        const lead=prior.get(owner,analysisId,row.project,row.at,scope,snapshot);
+        if (lead) jobs.set(lead.id,job);
+      }
+    }
+    if (sample.total===10) break;
+  }
+  sample.usage=recordedUsage(db,owner,jobs,now);
+  return sample;
+}
+
+function sampleSummary(s) {
+  const u=s.usage;
+  const price=u.priced?'Оценка для '+u.priced+' из '+u.calls+' вызовов · USD '+u.usdMin.toFixed(6)+'–'+u.usdMax.toFixed(6):
+    'Денежная оценка недоступна.';
+  return [
+    '🔍 Последние '+s.total+' · выбранные проекты',
+    ['Применено '+s.applied,s.ready && 'ждут решения '+s.ready,s.declined && 'отклонено '+s.declined,
+      s.findings && 'исследований '+s.findings,s.unchanged && 'без правки '+s.unchanged,s.stopped && 'остановлено '+s.stopped].filter(Boolean).join(' · '),
+    s.measured && 'Те же файлы и версия · повторов '+s.repeated+' из '+s.measured+' сопоставимых',
+    u.calls && 'Учтено вызовов · '+u.calls+' для '+u.covered+' из '+s.total+' проверок'+(u.tokens!==null?' · '+u.tokens.toLocaleString('ru-RU')+' токенов':' · токены учтены частично'),
+    u.calls ? price : 'Измерений вызовов нет. Цена неизвестна.'
+  ].filter(Boolean).join('\n');
 }
 
 export function initiativeResult(item,label,telegram) {
@@ -263,7 +335,7 @@ export function initiativeResult(item,label,telegram) {
 
 // Only an explicit decision belongs in the application rate. Waiting for
 // review, quiet checks and operational diagnostics have separate counts.
-export function weekSummary(w,{telegram=false,controls}={}) {
+export function weekSummary(w,{telegram=false,controls,sample}={}) {
   const {applied,declined,earlier,undated}=w.decisions??w;
   const decisions=applied+declined;
   const reviewed=w.applied+w.declined+w.ready;
@@ -296,12 +368,13 @@ export function weekSummary(w,{telegram=false,controls}={}) {
     w.unchanged && 'Без подтверждённой правки · '+w.unchanged,
     w.stopped && 'Остановлено · '+w.stopped,
     w.environment && 'Отдельно · диагностика окружения · '+w.environment,
+    sample?.total && '\n'+sampleSummary(sample),
     results.length && '\n'+results.join('\n\n'),
     reasons.length && '\nПочему проверка не дала правку\n'+reasons.join('\n')
   ].filter(Boolean).join('\n');
 }
 
-export function idleStatus(db, owner, config) {
+export function idleStatus(db, owner, config, {sample=false,after}={}) {
   idleSchema(db);
   const retry=db.prepare(`SELECT next AS retryAt,tries AS retries,reason FROM local_work
     WHERE owner=? AND phase='ready' AND delivery='idle' AND tries>0 ORDER BY next,rowid LIMIT 1`).get(owner);
@@ -336,6 +409,7 @@ export function idleStatus(db, owner, config) {
   }
   if (status.projects) {
     status.week=weeklyOutcomes(db,owner,config,status,now);
+    if (sample) status.sample=sampleOutcomes(db,owner,config,status,now,after);
     const current=currentInitiative(db,owner,config,status);
     if (current) status.current=current;
   }
@@ -799,7 +873,11 @@ export function collectIdle(db, config, owner, check, scope) {
         if (task.length<=1000) {
           const spec={project:args.project,...(args.card?{card:args.card,cardTitle:args.cardTitle}:{}),mode:'develop',agent:'auto',
             files:idea?args.files:[args.files[0]],tests:[args.files[1]],snapshot:args.snapshot,task};
-          db.prepare("INSERT OR IGNORE INTO local_work(id,owner,scope,args,phase,delivery) VALUES(?,?,?,?,'ready','idle')").run(randomUUID(),owner,row.scope,JSON.stringify(spec));
+          // Preserve UNIQUE(owner,scope,args) and the request sent to the
+          // runner. Older databases gain this optional link only on a write.
+          if (!hasAnalysisLink(db)) db.exec('ALTER TABLE local_work ADD COLUMN analysis_id TEXT');
+          db.prepare("INSERT OR IGNORE INTO local_work(id,owner,scope,args,phase,delivery,analysis_id) VALUES(?,?,?,?,'ready','idle',?)")
+            .run(randomUUID(),owner,row.scope,JSON.stringify(spec),row.id);
         } else {
           db.prepare('UPDATE local_work SET reason=? WHERE id=? AND owner=?').run('Гипотеза не помещается целиком. Правка не начата.',row.id,owner);
         }

@@ -1080,6 +1080,11 @@ test('new private installation defaults to TRUSTED, respects live identity and l
         const text=await mode('now');
         assert.match(text,/Инициатива · .*next[\\s\\S]*В очереди/);
         assert.doesNotMatch(text,/Hidden|hypothesis/);
+        leaseDb.prepare("UPDATE local_work SET next=?,tries=1,reason='Резерв подписки не подтверждён.' WHERE id='observed'").run(due);
+        const delay=(await hooks.before_dispatch({content:'Покажи итоги инициатив',isGroup:false},
+          {channelId:'telegram',conversationId:'7',senderId:'7',sessionKey:turn.sessionKey,messageId:'9101'})).text;
+        assert.match(delay,/Проверка отложена[\\s\\S]*Резерв подписки/);
+        assert.doesNotMatch(delay,/Hidden|hypothesis/);
         leaseDb.exec("DELETE FROM local_work WHERE id='observed'");
       }
       assert.doesNotMatch(await mode('now'),/Повторная проверка не раньше/);

@@ -1042,9 +1042,10 @@ test('short notifications end at a complete finding before a clipped sentence in
 
 const isolated={skip:process.platform!=='linux' || !existsSync('/usr/bin/bwrap')};
 // Real scheduler, checks, isolated Git worktree, ledger and worker. Only model and channel are doubles.
-async function exerciseIdea(t,{after,branch=false,split,changeSource=false,approve=true,channel='telegram',python=false,noop=false,missing=false,fix,found,reserve=async()=>true,proof=['n >= 2','n > 2'],citation,empty=false,oldFailure=false}={}) {
+async function exerciseIdea(t,{after,legacy=false,branch=false,split,changeSource=false,approve=true,channel='telegram',python=false,noop=false,missing=false,fix,found,reserve=async()=>true,proof=['n >= 2','n > 2'],citation,empty=false,oldFailure=false}={}) {
   const {work}=await import('./worker.mjs');
   const f=fixture(t), root=f.config.workspace;
+  if (legacy) f.db.exec('ALTER TABLE local_work DROP COLUMN analysis_id');
   const git=(...args)=>execFileSync('git',args,{cwd:root,encoding:'utf8'}).trim();
   const testFile=python?'src/test_api.py':'src/api.test.mjs',source=python?'src/api.py':'src/api.mjs';
   const original=fix ? "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport {value} from './api.mjs';\n"+
@@ -1403,7 +1404,11 @@ test('weekly results keep an older reviewed test visible without replaying, coun
 });
 
 test('idea becomes an independently reviewed local change with one receipt and no premature message',isolated,async t=>{
-  const {last,seen,messages}=await exerciseIdea(t);
+  const {last,seen,messages,f}=await exerciseIdea(t,{legacy:true});
+  const item=f.db.prepare('SELECT args,analysis_id FROM local_work WHERE job=?').get(last.id);
+  assert(!item.args.includes('analysisId'));
+  assert.equal(f.db.prepare('SELECT kind FROM idle_history WHERE id=?').get(item.analysis_id).kind,'IDEA');
+  assert.equal(idleStatus(f.db,'owner',f.config,{sample:true}).sample.total,1);
   assert.equal(last.state,'review',last.result);
   assert.deepEqual(seen,[JSON.parse(last.edit).reviewer]);
   assert.equal(messages.length,1);
@@ -2285,4 +2290,76 @@ test('equally useful checks prefer less input without changing the rotation or o
   assert.deepEqual((await scan(false)).files,pair('aaa'));
   const failed=['a','b'].map(n=>({id:n.repeat(32),inputs:JSON.stringify([pair('aaa')[1]]),revision,passed:0}));
   assert.deepEqual((await scan(true,failed)).files,pair('aaa'));
+});
+
+test('natural checks measure the newest ten or the next ten after a boundary, without inventing costs',async t=>{
+  const {weekSummary}=await import('./idle-initiative.mjs');
+  const {db,config}=fixture(t);
+  const scope=localScope(config,'atlas'), after=Date.now()-12*86400000;
+  const read=(options={})=>idleStatus(db,'owner',config,{sample:true,...options});
+  const sample=(options)=>read(options).sample;
+  const write=(n,kind='SKIP',other={})=>{
+    const ref=String(n).padStart(10,'0');
+    const mode=kind==='REVIEW'?'develop':'analysis', files=['src.mjs','src.test.mjs'];
+    const snapshot=(other.rev??ref).padStart(40,'0');
+    const at=other.at??after+n*86400000;
+    const args=JSON.stringify({mode,snapshot,files,project:'atlas',task:'NEVER_SHOW'+n});
+    db.prepare("INSERT INTO jobs(id,ref,owner,project,state,revision,files,updated) VALUES(?,?,'owner','atlas',?,?,?,?)")
+      .run(ref,ref,mode==='develop'?'review':'completed',snapshot,JSON.stringify(files),at);
+    db.prepare("INSERT INTO local_work(id,owner,scope,args,phase,delivery,job,analysis_id) VALUES(?,'owner',?,?,'done','recorded',?,?)")
+      .run(ref,other.scope??scope,args,ref,other.analysisId??null);
+    db.prepare("INSERT INTO idle_history(id,owner,project,kind,text,at) VALUES(?,'owner','atlas',?,'Предложение',?)")
+      .run(ref,kind,at);
+    return ref;
+  };
+  const measure=(ref,rate,who='owner')=>db.prepare("INSERT INTO calls(owner,job,started,duration,input,output,harness,low,high) VALUES(?,?,?,?,10,4,?,?,?)")
+    .run(who,ref,after,12,rate?'dsh':'codex',rate??null,rate?rate*2:null);
+  assert.equal(sample().total,0);
+  const start=write(0);
+  assert.equal(sample({after}).total,0);
+  const first=write(1,'BLOCKED');
+  assert.equal(sample({after}).total,1);
+  assert.equal(sample({after}).stopped,1);
+  assert.equal(sample({after}).usage.usdMin,null);
+  for(let n=2;n<=9;n++)write(n,'SKIP');
+  const parent=write(999,'IDEA',{at:after+9*86400000,rev:'0000000009'});
+  const result=write(10,'REVIEW',{analysisId:parent,rev:'0000000009'});
+  measure(result,.01);measure(parent);measure(result,1,'other');measure(start,10);
+  const ten=sample({after});
+  assert.equal(ten.total,10);assert.equal(ten.ready,1);assert.equal(ten.measured,10);
+  assert.equal(ten.repeated,1);assert.equal(ten.usage.calls,2);
+  assert.equal(ten.usage.tokens,28);assert.equal(ten.usage.usdMin,.01);assert.equal(ten.usage.usdMax,.02);
+  assert.equal(ten.usage.priced,1);assert.equal(ten.usage.covered,1);
+  const last=write(11);
+  const revoked=write(12,'BLOCKED',{scope:'revoked'});
+  measure(revoked,20);measure(last);
+  write(13,'REVIEW',{at:Date.now()+86400000});
+  const changes=()=>db.prepare('SELECT total_changes() n').get().n;
+  const before=changes();
+  assert.deepEqual(sample({after}),ten);
+  const {week,sample:latest}=read();
+  assert.equal(latest.total,10);
+  assert.equal(latest.stopped,0);
+  assert.equal(latest.unchanged,9);
+  assert.equal(latest.usage.calls,3);
+  assert.equal(latest.usage.covered,2);
+  const text=weekSummary(week,{sample:latest});
+  assert.match(text,/Последние 10/);
+  assert.match(text,/повтор.+1/iu);
+  assert.match(text,/0\.010000.*0\.020000/);
+  assert.doesNotMatch(text,/NEVER_SHOW|\.mjs|undefined|NaN|%/);
+  assert.doesNotMatch(JSON.stringify(ten),/NEVER_SHOW|0000000|\.mjs|workspace|snapshot/);
+  assert.equal(changes(),before);
+  db.prepare("UPDATE jobs SET state='merged' WHERE id=?").run(result);
+  assert.equal(sample().applied,1);
+  assert.equal(sample().ready,0);
+  config.reviewedProjects.clear();
+  assert.equal(sample().total,0);
+  assert.equal(sample().usage.calls,0);
+  config.reviewedProjects.add('atlas');
+  db.exec('ALTER TABLE local_work DROP COLUMN analysis_id');
+  const older=changes();
+  assert.equal(sample().usage.calls,2);
+  assert.equal(changes(),older);
+  assert(!db.prepare("SELECT 1 FROM pragma_table_info('local_work') WHERE name='analysis_id'").get());
 });
