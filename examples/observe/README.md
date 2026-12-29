@@ -1154,7 +1154,10 @@ It copies existing bundled modules and the plugin manifest from Git, keeps
 local settings and checks module hashes. New modules and updater changes
 require local packaging. Use /atlas update for status and /atlas rollback
 to restore the previous installation. A failed readiness probe restores the
-old files. Recovery and explicit rollback pause automatic deployment until
+old files. The updater waits up to 120 seconds per startup, looking for two
+successful probes from the same gateway invocation and its Telegram logs.
+It checks active launch and delivery windows even after a goal is detached.
+Recovery and explicit rollback pause automatic deployment until
 local reconciliation. Rollback does not revert Git, data or schema changes.
 
 FULL_ACCESS gives the verified direct owner a real user shell via `atlas_task hostExec`.
@@ -1537,7 +1540,10 @@ a private, paged list. `/atlas now` shows progress and offers a one-use
 pause or continue control at a safe checkpoint. With `resume=owner` wait
 for the owner to continue. The control preserves evidence, access deadlines
 and scheduled checks. It cannot interrupt running tests or other queues.
-`/atlas metrics` shows local counts, median and 95th percentile latency.
+A detached result in delivery still takes priority over a new initiative.
+`/atlas metrics` separates pending receipts from unconfirmed outcomes and
+shows local counts, median and 95th percentile latency. Checking a status
+does not retry the delivery or spend an initiative attempt.
 `/atlas metrics live` additionally checks Terra and GLM quotas. Telegram
 edits one progress card. With native VK progress enabled, Atlas suppresses
 the extra VK checkpoint. A mode never grants access.

@@ -172,23 +172,29 @@ export function turnStats(db, owner) {
 export function metricsText(db,owner,channels,limits) {
   const has=name=>!!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
   const {total=0,attention=0}=queueRows(db,owner)[0]??{};
+  const now=Date.now();
   const goals=has('assignment_progress') && has('assignment_runs') && has('assignment_checklist');
   const current=goals?db.prepare(`SELECT count(*) FILTER(WHERE a.state='open') AS open,
       count(*) FILTER(WHERE r.state='held' AND a.binding=r.binding) AS held,
       count(*) FILTER(WHERE r.state='waiting' AND a.binding=r.binding) AS waiting,
       count(*) FILTER(WHERE a.state='open' AND EXISTS(SELECT 1 FROM assignment_checklist c
         WHERE c.assignment=a.id AND c.outcome='blocked')) AS blocked,
-      count(*) FILTER(WHERE r.state='uncertain') AS uncertain
-    FROM assignment_progress a LEFT JOIN assignment_runs r ON r.assignment=a.id WHERE a.owner=?`).get(owner):{};
+      count(*) FILTER(WHERE r.receipt IS NULL AND r.state='sending' AND r.due>:now) AS sending,
+      count(*) FILTER(WHERE r.receipt IS NULL AND (r.state='uncertain' OR
+        (r.state='sending' AND coalesce(r.due,0)<=:now))) AS uncertain
+    FROM assignment_progress a LEFT JOIN assignment_runs r ON r.assignment=a.id WHERE a.owner=:owner`).get({owner,now}):{};
   const tests=goals && has('assignment_test_receipts') ? db.prepare(`SELECT
       count(*) FILTER (WHERE t.passed=1) AS passed,count(*) FILTER (WHERE t.passed=0) AS failed,
       count(*) FILTER (WHERE t.passed IS NULL) AS pending FROM assignment_test_receipts t
       JOIN assignment_progress a ON t.assignment=a.id WHERE a.owner=? AND a.state='open'`).get(owner):{};
-  const local=has('local_work')?db.prepare(`SELECT count(*) n FROM local_work w
-    WHERE w.owner=? AND (w.delivery='uncertain'
-      ${has('idle_history')?`OR (w.delivery='recorded' AND EXISTS (SELECT 1 FROM idle_history h
-        WHERE h.id=w.id AND h.owner=w.owner AND h.announced=-1))`:''})`).get(owner).n:0;
-  const uncertain=(current.uncertain??0)+local;
+  const local=has('local_work')?db.prepare(`SELECT
+      count(*) FILTER(WHERE w.delivery='sending' AND w.next>:now) AS sending,
+      count(*) FILTER(WHERE w.delivery='uncertain' OR (w.delivery='sending' AND coalesce(w.next,0)<=:now)
+        ${has('idle_history')?`OR (w.delivery='recorded' AND EXISTS (SELECT 1 FROM idle_history h
+          WHERE h.id=w.id AND h.owner=w.owner AND h.announced=-1))`:''}) AS uncertain
+    FROM local_work w WHERE w.owner=:owner`).get({owner,now}):{};
+  const sending=(current.sending??0)+(local.sending??0);
+  const uncertain=(current.uncertain??0)+(local.uncertain??0);
   const rows=turnStats(db,owner);
   const time=ms=>ms<1000?Math.round(ms)+' мс':(ms/1000).toFixed(1)+' с';
   const labels={terra:'Terra',glm:'GLM'};
@@ -205,6 +211,7 @@ export function metricsText(db,owner,channels,limits) {
     'Открыто · '+(current.open??0)+'   Ожидание · '+(current.waiting??0)+'   На паузе · '+(current.held??0),
     current.open && ((current.blocked?'С блокировкой · '+current.blocked:'Открытые поручения')+'   /atlas open'),
     'Тесты открытых поручений · успешных запусков '+(tests.passed??0)+' · ошибок '+(tests.failed??0)+' · без итога '+(tests.pending??0),
+    sending && '🕒 Жду подтверждения доставки · записей '+sending,
     uncertain && '⚠ Доставка без подтверждения · записей '+uncertain+' · без повторной отправки',
     rows.length?'\n⏱ Время внутри Atlas · без сети канала':'Измерений ходов пока нет.',
     ...rows.map(r=>r.mode+' · ходов '+r.turns+' · медиана '+time(r.p50Ms)+' · 95% до '+time(r.p95Ms)+' · '+

@@ -648,6 +648,39 @@ test('an attached goal waiting without a running worker blocks idle discovery wi
   assert.equal(f.rows().length,1);
 });
 
+for(const state of ['open','closed']) test('a detached '+state+' goal in delivery defers discovery and a queued probe only until expiry',async t=>{
+  const f=fixture(t);
+  await f.tick();
+  f.advance();
+  const id=beginProgress(f.db,'owner','bound','manual work',undefined,true);
+  f.db.prepare('UPDATE assignment_progress SET binding=NULL,state=? WHERE id=?').run(state,id);
+  const send=()=>f.db.prepare("UPDATE assignment_runs SET state='sending',due=? WHERE assignment=?").run(Date.now()+180000,id);
+  send();
+  await f.tick();
+  assert.equal(f.rows().length,0);
+  assert.equal(f.control({action:'localStatus'}).initiative.attempts24h,0);
+  f.advance();
+  await f.tick();
+  assert.equal(f.rows().length,1);
+  send();
+  await f.tick();
+  assert.equal(f.probes(),0);
+  f.db.prepare("UPDATE assignment_runs SET state='sent',receipt='telegram:7',due=0 WHERE assignment=?").run(id);
+  await f.tick();
+  assert.equal(f.probes(),1);
+  assert.equal(f.control({action:'localStatus'}).initiative.attempts24h,1);
+});
+
+test('another owner receiving a result does not consume the current idle window',async t=>{
+  const f=fixture(t);
+  await f.tick();
+  f.advance();
+  const id=beginProgress(f.db,'other','bound','manual work',undefined,true);
+  f.db.prepare("UPDATE assignment_runs SET state='sending',due=? WHERE assignment=?").run(Date.now()+180000,id);
+  await f.tick();
+  assert.equal(f.rows().length,1);
+});
+
 test('owner turn or Gateway stall defers discovery and a pending probe without spending retries',async t=>{
   const f=fixture(t), service=new AbortController(), turns=new Map();
   t.after(()=>service.abort());

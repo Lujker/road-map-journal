@@ -13,7 +13,7 @@ const unit='openclaw-gateway.service';
 const read=p=>JSON.parse(readFileSync(p,'utf8'));
 const pkg=dir=>read(join(dir,'package.json'));
 const sha=data=>createHash('sha256').update(data).digest('hex');
-const run=(bin,args,cwd='/')=>execFileSync(bin,args,{cwd,timeout:45000,stdio:['ignore','pipe','pipe'],maxBuffer:4<<20});
+const run=(bin,args,cwd='/',timeout=45000)=>execFileSync(bin,args,{cwd,timeout,stdio:['ignore','pipe','pipe'],maxBuffer:4<<20});
 const ctl=(...args)=>run('/usr/bin/systemctl',['--user',...args]).toString().trim();
 const git=(root,...args)=>run('/usr/bin/git',['--no-replace-objects','-c','core.hooksPath=/dev/null',...args],root);
 function save(record) {
@@ -68,6 +68,14 @@ export function idle(db) {
     UNION ALL SELECT 1 FROM atlas_batches WHERE state IN ('ready','starting','verify') LIMIT 1`).get(now-600000)) return false;
   const exists=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?");
   const cutoff=now-24*60*60*1000;
+  // A result can already be detached from a closed goal while the channel
+  // is still accepting it. Expired claims belong to the normal recovery path.
+  if(exists.get('assignment_runs') && db.prepare("SELECT 1 FROM pragma_table_info('assignment_runs') WHERE name='due'").get() &&
+     db.prepare("SELECT 1 FROM assignment_runs WHERE state='sending' AND due>? LIMIT 1").get(now)) return false;
+  if(exists.get('local_work') &&
+     db.prepare("SELECT 1 FROM local_work WHERE (phase='claim' OR delivery='sending') AND next>? LIMIT 1").get(now)) return false;
+  if(exists.get('idle_history') &&
+     db.prepare("SELECT 1 FROM idle_history WHERE announced=-1 AND at>? LIMIT 1").get(now-120000)) return false;
   // A day-old binding alone may be stale. A scheduled recovery is still live.
   if(exists.get('assignment_runs') && exists.get('assignment_progress') && db.prepare(`SELECT 1
     FROM assignment_runs r JOIN assignment_progress a ON a.id=r.assignment AND a.binding=r.binding
@@ -76,18 +84,57 @@ export function idle(db) {
   if(exists.get('assignments') && db.prepare("SELECT 1 FROM assignments WHERE state IN ('active','pending') AND created_at>=? LIMIT 1").get(cutoff)) return false;
   return true;
 }
-async function ready(revision) {
-  const port=read(join(home,'.openclaw/openclaw.json')).gateway?.port??18789;
-  for(let i=0;i<45;i++) {
-    await delay(2000);
+// A slow gateway can return many quick 503s, or spend time on each probe.
+// Bound both by monotonic elapsed time. Two 120s windows leave 120s of
+// the six-minute service timeout for preparation, swap and restarts.
+export async function ready(revision, {
+  now=()=>performance.now(), sleep=delay, request=fetch, exec=run,
+  port=read(join(home,'.openclaw/openclaw.json')).gateway?.port??18789,
+  installed=()=>pkg(live)
+}={}) {
+  const deadline=now()+120000;
+  function budget(limit) {
+    const ms=Math.floor(deadline-now());
+    if(ms<=0) throw Error('Readiness deadline');
+    return Math.min(limit,ms);
+  }
+  const boot=()=>{
+    const info=exec('/usr/bin/systemctl',['--user','show',unit,'-p','MainPID','-p','InvocationID','-p','ActiveState'],'/',budget(3000)).toString();
+    const pid=/^MainPID=([1-9]\d*)$/m.exec(info)?.[1], id=/^InvocationID=([a-f0-9]{32})$/m.exec(info)?.[1];
+    if(!pid || !id || !/^ActiveState=active$/m.test(info)) throw Error('Gateway not running');
+    return pid+':'+id;
+  };
+  let previous;
+  while(now()<deadline) {
+    let confirmed;
     try {
-      const response=await fetch('http://127.0.0.1:'+port+'/readyz',{signal:AbortSignal.timeout(1500)});
-      if(!(await response.json()).ready) continue;
-      const pid=ctl('show',unit,'-p','MainPID','--value');
-      const logs=run('/usr/bin/journalctl',['--user','-u',unit,'_PID='+pid,'-o','cat','--no-pager','-n','500']).toString();
-      if(logs.includes('telegram FULL_ACCESS') && (logs.includes('revision='+revision) || (pkg(live).version==='0.21.0' && logs.includes('Atlas 0.21.0 telegram FULL_ACCESS'))) &&
-          logs.includes('polling ingress started')) return true;
-    } catch { /* Startup is still in progress. */ }
+      const current=boot();
+      const response=await request('http://127.0.0.1:'+port+'/readyz',{redirect:'error',signal:AbortSignal.timeout(budget(1500))});
+      const health=await response.json();
+      if(response.ok && health?.ready===true) {
+        const [pid,id]=current.split(':');
+        // On systemd 249, -n restricts the input before -g. A busy gateway
+        // can push the startup proof out of that window within seconds.
+        const logs=exec('/usr/bin/journalctl',['--user','-u',unit,'_PID='+pid,'_SYSTEMD_INVOCATION_ID='+id,
+          '-o','cat','--no-pager','-g','telegram FULL_ACCESS|polling ingress started'],'/',budget(3000)).toString().split('\n');
+        const profile=logs.some(line=>{
+          if(!line.includes('telegram FULL_ACCESS')) return false;
+          if(line.split(/\s+/).includes('revision='+revision)) return true;
+          if(!line.includes('Atlas 0.21.0 telegram FULL_ACCESS') || line.includes('revision=')) return false;
+          const legacy=installed();
+          return legacy.version==='0.21.0' && legacy.atlasRevision===revision;
+        });
+        const polling=logs.some(line=>line.includes('[telegram]') && line.includes('polling ingress started') &&
+          (!line.includes('account=') || line.split(/\s+/).includes('account=default')));
+        if(profile && polling && boot()===current && now()<deadline) {
+          if(previous===current) return true;
+          confirmed=current;
+        }
+      }
+    } catch { /* Startup is still in progress. Never carry a sample across a failed probe. */ }
+    previous=confirmed;
+    const left=deadline-now();
+    if(left>0) await sleep(Math.min(confirmed?1000:2000,left));
   }
   return false;
 }

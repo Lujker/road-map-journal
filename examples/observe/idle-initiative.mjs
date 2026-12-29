@@ -829,12 +829,16 @@ export function digest(db,owner,withReport,allow=()=>true) {
 
 export function idleBusy(db,owner,id,analysis,now) {
   if (workerPolicy().defer) return true;
+  // A final answer or question may be in transit after the goal was detached.
+  // Wait for that owner's receipt window without spending a discovery attempt.
   if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='assignment_runs'").get() &&
-      db.prepare(`SELECT 1 FROM assignment_progress p JOIN assignment_runs r ON r.assignment=p.id AND r.binding=p.binding
-        WHERE p.owner=? AND p.state='open' AND (r.state IN ('waiting','checking') OR (r.state='active' AND p.created>?)) LIMIT 1`).get(owner,now-86400000)) return true;
+      db.prepare(`SELECT 1 FROM assignment_progress p JOIN assignment_runs r ON r.assignment=p.id
+        WHERE p.owner=? AND ((r.state='sending' AND r.receipt IS NULL AND r.due>?) OR
+          (p.state='open' AND r.binding=p.binding AND
+            (r.state IN ('waiting','checking') OR (r.state='active' AND p.created>?)))) LIMIT 1`).get(owner,now,now-86400000)) return true;
   const job=db.prepare('SELECT job FROM local_work WHERE id=?').get(id)?.job ?? null;
-  return !!db.prepare(`SELECT 1 FROM local_work WHERE owner=? AND phase!='done' AND id<>?
-    AND (delivery IS NOT 'idle' OR phase IN ('bound','claim'))`).get(owner,id) ||
+  return !!db.prepare(`SELECT 1 FROM local_work WHERE owner=? AND id<>? AND
+    ((delivery='sending' AND next>?) OR (phase!='done' AND (delivery IS NOT 'idle' OR phase IN ('bound','claim'))))`).get(owner,id,now) ||
     !!db.prepare(`SELECT 1 FROM jobs WHERE id IS NOT ? AND (state IN ('starting','running','queued','applying','revising')
       OR (? AND owner=? AND updated>? AND NOT EXISTS
         (SELECT 1 FROM local_refusals WHERE job=jobs.id AND reason='deferred')))`).get(job,Number(analysis),owner,now-1800000);

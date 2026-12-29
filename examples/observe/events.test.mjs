@@ -642,6 +642,39 @@ test('metrics keep failures, holds, slow turns and missing receipts visible with
   assert.equal(read('other'),before);
 });
 
+test('metrics distinguish active reports, lost replies and an exact late receipt after detachment',async t=>{
+  const {metricsText}=await import('./events.mjs');
+  const {localSchema}=await import('./local-run.mjs');
+  const {registerConsent,pendingDelivery}=await import('./assignment.mjs');
+  const {d,root}=fixture(t), hooks={};
+  localSchema(d);
+  const key=JSON.stringify(['me','private','run']);
+  const id=beginProgress(d,'me',key,'private goal',undefined,true);
+  d.prepare("UPDATE assignment_progress SET binding=NULL,state='closed' WHERE id=?").run(id);
+  d.prepare("UPDATE assignment_runs SET state='sending',due=? WHERE assignment=?").run(Date.now()+180000,id);
+  pendingDelivery(d,key,'private result');
+  const insert=d.prepare("INSERT INTO local_work(id,owner,scope,args,phase,delivery,next) VALUES(?,?,'private','{}','done','sending',?)");
+  insert.run('one','me',Date.now()+120000);
+  insert.run('two','other',0);
+  const count=()=>d.prepare('SELECT total_changes() n').get().n;
+  const before=count(), read=()=>metricsText(d,'me','Telegram');
+  assert.match(read(),/Жду подтверждения доставки · записей 2/);
+  assert.doesNotMatch(read(),/без подтверждения|private/);
+  assert.equal(count(),before);
+  d.exec("UPDATE local_work SET next=0;UPDATE assignment_runs SET due=0");
+  assert.doesNotMatch(read(),/Жду подтверждения/);
+  assert.match(read(),/Доставка без подтверждения · записей 2/);
+  registerConsent({on:(name,fn)=>{hooks[name]=fn}},()=>openJobs(root));
+  const delivered=content=>hooks.message_sent({success:true,content,messageId:8},{channelId:'telegram',sessionKey:'private',runId:'run'});
+  delivered('different');
+  assert.match(read(),/Доставка без подтверждения · записей 2/);
+  delivered('private result');
+  assert.match(read(),/Доставка без подтверждения · записей 1/);
+  d.exec("UPDATE local_work SET delivery='sent',receipt='telegram:9' WHERE owner='me'");
+  assert.doesNotMatch(read(),/Доставка без подтверждения|Жду подтверждения|private/);
+  assert.equal(d.prepare('SELECT receipt FROM assignment_runs').get().receipt,'telegram:8');
+});
+
 test('turn metrics deduplicate bindings, isolate owners and retain no binding', t => {
   const {d}=fixture(t);
   const turn={initial:'chat',mode:'persistent',started:100,finished:300,calls:2,waitMs:110};

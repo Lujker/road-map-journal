@@ -5,7 +5,7 @@ import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {activate,idle,prepareStop} from './atlas-update.mjs';
+import {activate,idle,prepareStop,ready} from './atlas-update.mjs';
 import {DatabaseSync} from 'node:sqlite';
 import {pushCommit,reviewedRange} from '../examples/observe/release.mjs';
 import {openJobs} from '../examples/observe/jobs.mjs';
@@ -126,4 +126,81 @@ test('scheduled recovery protects an old assignment but not a detached record',(
   db.exec("UPDATE assignment_progress SET binding=NULL");
   assert.equal(idle(db),true);
   db.close();
+});
+test('unexpired local launches and sends keep the updater idle even after a goal closes',t=>{
+  const db=new DatabaseSync(':memory:');
+  t.after(()=>db.close());
+  db.exec(`CREATE TABLE jobs(state,updated); CREATE TABLE host_operation(id); CREATE TABLE atlas_batches(state);
+    CREATE TABLE local_work(phase,delivery,next); CREATE TABLE idle_history(announced,at);
+    CREATE TABLE assignment_progress(id,binding,state,created); CREATE TABLE assignment_runs(assignment,binding,state,due);
+    INSERT INTO assignment_progress VALUES('goal',NULL,'closed',0);`);
+  const due=Date.now()+120000;
+  db.prepare("INSERT INTO assignment_runs VALUES('goal','detached','sending',?)").run(due);
+  assert.equal(idle(db),false);
+  db.exec('UPDATE assignment_runs SET due=0');
+  assert.equal(idle(db),true);
+  db.prepare("INSERT INTO local_work VALUES('claim','idle',?)").run(due);
+  assert.equal(idle(db),false);
+  db.exec("UPDATE local_work SET phase='done',delivery='sending'");
+  assert.equal(idle(db),false);
+  db.exec('UPDATE local_work SET next=0');
+  assert.equal(idle(db),true);
+  db.prepare("INSERT INTO idle_history VALUES(-1,?)").run(Date.now());
+  assert.equal(idle(db),false);
+  db.exec("UPDATE idle_history SET announced=1");
+  assert.equal(idle(db),true);
+  db.exec("UPDATE idle_history SET announced=-1,at=0");
+  assert.equal(idle(db),true);
+});
+
+const revision='d'.repeat(40);
+const startup='[plugins] Atlas 1 telegram FULL_ACCESS revision='+revision+'\n[telegram] isolated polling ingress started account=default';
+async function simulate({logs=startup,respond=()=>true,pid='17',restart=0,installed,until=0}={}) {
+  let ms=0,probes=0,checks=0,boot=0,badScope=false;
+  const result=await ready(revision,{
+    now:()=>ms,sleep:async n=>{ms+=n;},port:1234,installed:()=>installed,
+    exec:(cmd,args,dir,timeout)=>{
+      if(timeout<=0 || timeout>3000 || timeout>120000-ms) badScope=true;
+      if(cmd==='/usr/bin/systemctl'){
+        if(++checks===restart) boot++;
+        return 'MainPID='+pid+'\nActiveState=active\nInvocationID='+String(boot+1).repeat(32)+'\n';
+      }
+      if(cmd!=='/usr/bin/journalctl' || args.includes('-n') || !args.includes('-g') || !args.includes('_PID='+pid) ||
+        !args.includes('_SYSTEMD_INVOCATION_ID='+String(boot+1).repeat(32))) badScope=true;
+      return logs;
+    },
+    request:async(url,options)=>{
+      if(url!=='http://127.0.0.1:1234/readyz' || options.redirect!=='error' || !options.signal) badScope=true;
+      const n=++probes;
+      if(ms<until)return {ok:false,json:async()=>({ready:true})};
+      const value=respond(n);
+      if(value==='timeout')throw Error('offline');
+      if(value==='late')ms=120001;
+      return {ok:true,json:async()=>({ready:value==='late'?true:value})};
+    }
+  });
+  assert.equal(badScope,false);
+  return {result,ms,probes};
+}
+test('one invocation must be ready twice, with a bounded allowance for a slow startup',async()=>{
+  assert.deepEqual(await simulate(),{result:true,ms:1000,probes:2});
+  assert.deepEqual(await simulate({until:98000}),{result:true,ms:99000,probes:51});
+  assert.deepEqual(await simulate({until:120000}),{result:false,ms:120000,probes:60});
+  assert.deepEqual(await simulate({respond:n=>n===2?'timeout':true}),{result:true,ms:4000,probes:4});
+  assert.equal((await simulate({respond:n=>n%2===1})).result,false);
+  assert.equal((await simulate({respond:n=>n===2?'late':true})).result,false);
+  assert.equal((await simulate({respond:()=>1})).result,false);
+  assert.equal((await simulate({pid:'0'})).probes,0);
+  assert.equal((await simulate({restart:3})).probes,3,'same PID, new invocation between observations');
+  assert.equal((await simulate({restart:4})).probes,4,'same PID, new invocation during the second observation');
+});
+test('readiness binds the revision and Telegram profile to the same log line and current boot',async()=>{
+  for(const logs of [startup.split('\n')[0],startup.replace('telegram','vk'),startup.replace('default','other'),
+    startup.replace(revision,revision+'a'),startup.replace('revision=', '\n[vk] revision='),
+    startup.replace('[telegram]','[vk]')]) assert.equal((await simulate({logs})).result,false);
+  const logs=startup.replace('Atlas 1','Atlas 0.21.0').replace(' revision='+revision,'');
+  assert.equal((await simulate({logs,installed:{version:'0.21.0',atlasRevision:revision}})).result,true);
+  assert.equal((await simulate({logs,installed:{version:'0.21.0',atlasRevision:'0'.repeat(40)}})).result,false);
+  const mismatch=logs.replace('FULL_ACCESS','FULL_ACCESS revision=other');
+  assert.equal((await simulate({logs:mismatch,installed:{version:'0.21.0',atlasRevision:revision}})).result,false);
 });
