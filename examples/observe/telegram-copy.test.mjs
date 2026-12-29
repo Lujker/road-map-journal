@@ -9,6 +9,12 @@ test('Telegram command hints are copyable and preserve reply metadata', () => {
   assert.equal(copyHints(copyHints(reply, 'telegram'), 'telegram').text, copyHints(reply, 'telegram').text);
 });
 
+test('attention pagination stays on one copyable command and is plain in VK',()=>{
+  const text='Далее · /atlas attention 12';
+  assert.equal(copyHints({text},'telegram').text,'Далее · `/atlas attention 12`');
+  assert.equal(copyHints({text},'vk').text,text);
+});
+
 test('copy only the command and keep any explanation outside',()=>{
   const text='Сверьте /tasks и повторите. /atlas mode full или /atlas mode trusted.\n/atlas more 9a4edc39f87b7ca6';
   assert.equal(copyHints({text},'telegram').text,'Сверьте `/tasks` и повторите. `/atlas mode full` или `/atlas mode trusted`.\n`/atlas more 9a4edc39f87b7ca6`');

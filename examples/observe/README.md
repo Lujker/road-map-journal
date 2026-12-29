@@ -970,6 +970,11 @@ The rolling seven days cover currently selected projects in the same scope.
 Reviewed candidates, merged work, rejected changes, checks without a change,
 stops and diagnostics are separate. A draft idea never counts as a change.
 The last verified change remains visible after ten more recent quiet checks.
+Quiet and blocked checks include a reason when the evidence supports one.
+Older records may lack a reason. The developer's own assessment is labelled.
+A new failed test run following a pass on the same suite and revision can
+produce a diagnostic with two receipt references. It does not imply a cause,
+a code change or permission to apply a fix.
 Choose `ideas` to receive suggestions or to allow single-file analysis.
 Changing back to `all` cannot turn an ideas-only suggestion into a change.
 
@@ -1535,6 +1540,13 @@ reviews and uncertain results. A history read never probes services or changes
 a job. Use `/atlas status ID` to recheck one job. The same read is available
 via `atlas_task` with `action=list` and optional string `page` such as
 `"2"`, `"review"` or `"review 2"`. Jobs are separate from ongoing goals.
+
+In a FULL_ACCESS private message, ask «Что требует моего внимания?» or use
+`/atlas attention` for one prioritized view of this conversation and pending
+reviews. Confirmed links group related work once. Use `/atlas attention 2` for
+the next four entries. Follow the main button or its command to inspect the
+plan, check a review, or open a saved answer. Viewing never approves or
+repeats an operation. If delivery is uncertain, check the chat history.
 
 In FULL_ACCESS, ask «Что ждёт моего решения?» for outstanding reviews.
 Ask «Что осталось незавершённым?» or use `/atlas open` for

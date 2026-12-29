@@ -7,7 +7,7 @@ const localActions=['persistentPlan','localGoal','localResume','localPlan','loca
 import { changeCheckpoint, steeringNote, amendGoal, referencedGoal, beginProgress, ensureProgress, discoverProgress, trackLaunch, checklist, finishGoal, goalSchema, goalHelp } from './assignment.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { channelStatus, recordTurn, metricsText } from './events.mjs';
-import { commandControls, isButton, notify, sessionProgress, openGoalsText, resultText } from './notify.mjs';
+import { attentionCommand, attentionText, commandControls, isButton, notify, sessionProgress, openGoalsText, resultText } from './notify.mjs';
 import { runLabels, quickTopic, initialMode, advanceMode, modeForTurn, modePolicy, registerConsent, binding, approved, current, recordWait, recoveryStatus } from './assignment.mjs';
 import { previewLog, recordLog } from './journal.mjs';
 import { publish, requestRollback, updateStatus } from './release.mjs';
@@ -363,17 +363,19 @@ export default {
         const full=globalAccess(db,owner);
         const allowed=()=>ownerKey(api.runtime.config.current(),ctx.channelId,ctx.senderId)===owner &&
           full===globalAccess(db,owner) && !restricted(db,owner) && !stopped(db);
-        if (!allowed() || (!full && topic!=='progress')) return;
+        if (!allowed() || (!full && topic!=='progress')) return topic==='attention'?{handled:true,text:refusal}:undefined;
         // A queued reply also stalls the next inbound message in the same chat.
         // Keep exact read-only questions off a running turn's delivery queue.
         let adapter;
-        const localReply=topic==='progress' || topic==='result' || topic==='open' || topic==='reviews';
+        const localReply=topic==='attention' || topic==='progress' || topic==='result' || topic==='open' || topic==='reviews';
         if (full && (localReply || runningTurn(owner,ctx.sessionKey))) {
           try { adapter=await api.runtime.channel?.outbound?.loadAdapter?.(ctx.channelId); }
           catch { /* No send attempted. Normal delivery is still available. */ }
           if (!allowed()) return {handled:true};
         }
+        let actions;
         const at=Date.now(), read=()=>{
+          if (topic==='attention') return attentionText(db,owner,ctx.sessionKey,personalSession(ctx,ctx.channelId),1,value=>{actions=value});
           if (topic==='reviews') return jobList(db,owner,'list review');
           if (topic==='open') return openGoalsText(db,owner,ctx.sessionKey,personalSession(ctx,ctx.channelId));
           const running=runningTurn(owner,ctx.sessionKey);
@@ -386,21 +388,25 @@ export default {
         if (!text || !allowed()) return;
         const reply=copyHints({handled:true,text},ctx.channelId);
         try {
-          recordTurn(db,owner,JSON.stringify([owner,ctx.sessionKey,'message',ctx.messageId]),
+          const fresh=recordTurn(db,owner,JSON.stringify([owner,ctx.sessionKey,'message',ctx.messageId]),
             {initial:'quick',mode:'quick',...timings(since),calls:0});
+          if (topic==='attention' && !fresh) return {handled:true};
         } catch { /* Preserve the reply when diagnostics are unavailable. */ }
-        if (!adapter?.sendText) return allowed()?reply:{handled:true};
+        const buttons=actions?.length && typeof adapter?.sendPayload==='function';
+        if (!buttons && !adapter?.sendText) return allowed()?reply:{handled:true};
         const guard=()=>{
           if (!allowed() || (full && localReply && text!==read())) throw Error('Status expired');
         };
         try {
           guard();
-          await adapter.sendText({cfg:api.runtime.config.current(),to:String(ctx.senderId).replace(/^(?:telegram|vk):/,''),
+          const send={cfg:api.runtime.config.current(),to:String(ctx.senderId).replace(/^(?:telegram|vk):/,''),
             accountId:ctx.accountId??'default',sessionKey:ctx.sessionKey,text:reply.text,
-            signal:AbortSignal.timeout(10000),assertDirectAdapterHandoff:guard});
+            signal:AbortSignal.timeout(10000),assertDirectAdapterHandoff:guard};
+          if (buttons) await adapter.sendPayload({...send,payload:{text:reply.text,...commandControls(ctx.channelId,actions)}});
+          else await adapter.sendText(send);
         } catch { /* Never duplicate a reply after an uncertain channel handoff. */ }
         return {handled:true};
-      } catch { return; }
+      } catch { return topic==='attention'?{handled:true,text:refusal}:undefined; }
       finally { db?.close(); }
     });
     api.on?.('message_received',(event,ctx)=>{
@@ -481,8 +487,10 @@ export default {
         // Only the registered channel callback can take this path. The same
         // live owner, stop, project, revision and single-use checks still run.
         const reply=await handle({...ctx,config,isAuthorizedSender:true,args:callback.payload},true);
+        if (!reply.text || ownerKey(api.runtime.config.current(),'telegram',ctx.senderId)!==ownerKey(config,'telegram',ctx.senderId))
+          return {handled:true};
         try {
-          await respond.reply({text:reply.text,buttons:reply.channelData?.telegram?.buttons});
+          await respond.reply({text:copyHints(reply,'telegram').text,buttons:reply.channelData?.telegram?.buttons});
           await respond.clearButtons();
         } catch { /* Never replay a command after an uncertain channel response. */ }
         return {handled:true};
@@ -501,17 +509,36 @@ export default {
           guard();
           db = openJobs();
           const control = (ctx.args ?? '').trim();
+          const attention=attentionCommand.exec(control);
           const page=/^open(?: ([1-9]\d{0,3}))?$/.exec(control);
           const report=/^result\s+([0-9a-f]{16})$/.exec(control);
           const checkpoint=/^(hold|continue) ([0-9a-f]{16})-[0-9a-f]{12}$/.exec(control);
           const listing=!control || /^list(?:\s|$)/.test(control);
           if (listing && (stopped(db) || !directChat(ctx,channel) || ctx.threadId!=null || ctx.isForum)) throw Error();
           const reviewing=/^(?:diff|more|merge|apply|discard|status|refresh)(?:\s|$)/.test(control);
-          if ((report || page || checkpoint || control==='now' || reviewing) && !directChat(ctx,channel)) throw Error();
+          if ((attention || report || page || checkpoint || control==='now' || reviewing) && !directChat(ctx,channel)) throw Error();
           const sender=String(ctx.senderId).replace(new RegExp('^'+channel+':'),'');
           const personal='agent:main:'+channel+':direct:'+sender;
           const sessionKey=ctx.sessionKey || personal;
-          if ((report || page || checkpoint) && (ctx.threadId!=null || ctx.isForum)) throw Error();
+          if ((attention || report || page || checkpoint) && (ctx.threadId!=null || ctx.isForum)) throw Error();
+          // Use the existing bounded turn log. A repeated delivery after
+          // reconnect must not send a second reply. A refresh with changed
+          // content still works on a card that has not been cleared.
+          function view(reply,refresh=false) {
+            const id=button?ctx.callback.messageId:ctx.messageId;
+            if (!id) return reply;
+            const key=JSON.stringify([owner,sessionKey,button?'view':'command',id,control,refresh?reply:null]);
+            const now=Date.now();
+            return recordTurn(db,owner,key,{initial:'quick',mode:'quick',started:now,finished:now,calls:0})?reply:{};
+          }
+          if (attention) {
+            if (!globalAccess(db,owner) || restricted(db,owner) || stopped(db) || !button && !ctx.sessionKey) throw Error();
+            let actions;
+            const text=attentionText(db,owner,sessionKey,sessionKey===personal,Number(attention[1]??1),value=>{actions=value});
+            guard();
+            if (!globalAccess(db,owner) || restricted(db,owner) || stopped(db)) throw Error();
+            return view({text,...commandControls(channel,actions)});
+          }
           if (checkpoint) {
             if (!button && typeof ctx.assertOwnerCurrent!=='function') throw Error();
             const check=()=>{
@@ -528,11 +555,11 @@ export default {
               (stopped(db) || (!button && typeof ctx.assertOwnerCurrent!=='function'))) throw Error();
           if (report || page) {
             if (!globalAccess(db,owner) || restricted(db,owner) || stopped(db)) throw Error();
-            if (page && !ctx.sessionKey) throw Error();
-            const text=page ? openGoalsText(db,owner,ctx.sessionKey,personalSession(ctx,channel),Number(page[1]??1))
+            if (page && !ctx.sessionKey && !button) throw Error();
+            const text=page ? openGoalsText(db,owner,sessionKey,sessionKey===personal,Number(page[1]??1))
               : resultText(db,owner,{id:report[1],session:sessionKey,personal:sessionKey===personal});
             guard();
-            return {text};
+            return view({text});
           }
           if (control==='now' && !restricted(db,owner)) {
             if (stopped(db)) throw Error();
@@ -558,7 +585,7 @@ export default {
             guard();
             if (!globalAccess(db,owner) || restricted(db,owner) || stopped(db)) throw Error();
             if (actions.length===1) actions.push(['Задания','list']);
-            return {text,...commandControls(channel,actions)};
+            return view({text,...commandControls(channel,actions)},true);
           }
           if (control==='metrics' || control==='metrics live') {
             const check=()=>{
@@ -706,11 +733,12 @@ export default {
             return { text:'Статический HTML без JavaScript · 1280×800 и 390×844. Проверь вручную.', mediaUrls };
           }
           let actions=control || !directChat(ctx,channel)?undefined:[['Сейчас','now','primary'],['Режим','mode']];
-          const text = (control?'':'/atlas now — ход работы, пауза и продолжение между шагами\n/atlas open — незавершённые поручения\n/atlas mode — режим доступа в этом канале\n') + await command(db, ownerConfig(db,local(),owner), owner, ctx.args || '', guard,
+          const text = (control?'':'/atlas attention — что требует моего внимания\n/atlas now — ход работы, пауза и продолжение между шагами\n/atlas open — незавершённые поручения\n/atlas mode — режим доступа в этом канале\n') + await command(db, ownerConfig(db,local(),owner), owner, ctx.args || '', guard,
             undefined,undefined,false,buttons=>{ actions=buttons; });
           guard();
           if (listing && (stopped(db) || restricted(db,owner))) throw Error();
-          return { text, ...commandControls(channel,actions) };
+          const reply={text,...commandControls(channel,actions)};
+          return listCommand.exec(control)?.[1]?view(reply,true):reply;
         } catch {
           return {text:button?'Не удалось подтвердить действие. Открой актуальное состояние через /atlas list.':refusal};
         }

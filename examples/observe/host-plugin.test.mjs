@@ -328,9 +328,23 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.ok(!(await ask(open,{sessionKey:'other'})).text.includes(work));
       assert.equal((await cmd.handler({...command,channel:'vk',args:'open 1',sessionKey:'vk:private'})).text,visible);
       const channelAction=(args,extra={})=>cmd.handler({...command,args,sessionKey:vkChat.sessionKey,...extra});
+      const attention='Что требует моего внимания?';
+      const view=await channelAction('attention');
+      assert.ok(view.text.includes(work));
+      // The earlier detached goal needs a check before the active one.
+      assert.equal(view.channelData.vk.buttons[0][0].callback_data,'/atlas open 1');
+      assert.equal((await channelAction('open 1')).text,visible);
+      assert.match(view.text,/Работа продолжается/);
+      assert.equal((await ask(attention,{messageId:'attend'})).text,view.text);
+      assert.deepEqual(await ask(attention,{messageId:'attend'}),{handled:true});
+      assert.equal(await ask(attention+' Запусти ещё.'),undefined);
+      assert.equal(await ask('«Что требует моего внимания?»'),undefined);
+      for(const extra of [{isGroup:true},{accountId:'other'},{threadId:3},{senderId:'8'},{conversationId:'9'},{sessionKey:'other'}])
+        assert.ok(!(await channelAction('attention',extra)).text.includes(work));
       const pending='Что ждёт моего решения?';
       clock.prepare("INSERT INTO jobs(id,ref,project,owner,state,task,created) VALUES('vk-review','abcdef1111','demo',?,'review','secret',0)").run(vkOwner);
-      const review=await channelAction('list review');
+      const review=await channelAction('list review',{messageId:'read-r'});
+      assert.deepEqual(await channelAction('list review',{messageId:'read-r'}),{});
       assert.match(review.text,/status abcdef1111/);
       assert.equal(review.channelData.vk.buttons[0][0].callback_data,'/atlas list');
       for(const q of [pending,'Покажи правки на проверку','Какие задания ждут проверки?']) {
@@ -403,6 +417,38 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       {
         const db=(await import('./jobs.mjs')).openJobs();
         const owner=(await import('./rmj.mjs')).ownerKey(config,'telegram','7');
+        {
+          const attention='Что требует моего внимания?';
+          const once=async (more={})=>dispatch(attention,{messageId:'view-1',...more});
+          const held=[];
+          const inbox='agent:main:telegram:direct:7';
+          const {beginProgress:openView}=await import('./assignment.mjs');
+          const id=openView(db,owner,JSON.stringify([owner,inbox,'item']),'PRIVATE',undefined,true);
+          db.prepare("UPDATE assignment_progress SET binding=NULL WHERE id=?").run(id);
+          db.prepare("UPDATE assignment_runs SET state='question',answer='Какой проект выбрать?' WHERE assignment=?").run(id);
+          runtime.channel={outbound:{loadAdapter:async()=>({sendText:assert.fail,sendPayload:async args=>{
+            args.assertDirectAdapterHandoff();
+            held.push(args.payload);
+            throw Error('ack lost');
+          }})}};
+          for(let i=0;i<2;i++)assert.deepEqual(await once({sessionKey:inbox}),{handled:true});
+          assert.equal(held.length,1);
+          assert.match(held[0].text,/Нужен ваш ответ/);
+          assert.doesNotMatch(held[0].text,/PRIVATE|проект/);
+          const cb=held[0].channelData.telegram.buttons[0][0].callback_data;
+          assert.equal(cb,'atlas:result '+id);
+          const answers=[];
+          const press=()=>interactive.handler({channel:'telegram',accountId:'default',callbackId:'a',conversationId:'7',senderId:'7',
+            auth:{isAuthorizedSender:true},callback:{payload:cb.slice(6),namespace:'atlas',chatId:'7',messageId:101},
+            respond:{reply:async r=>answers.push(r.text),clearButtons:async()=>{}}});
+          await press();await press();
+          assert.equal(answers.length,1);
+          assert.match(answers[0],/Какой проект выбрать/);
+          assert.equal(db.prepare('SELECT state FROM assignment_runs WHERE assignment=?').get(id).state,'question');
+          delete runtime.channel;
+          db.prepare('DELETE FROM assignment_runs WHERE assignment=?').run(id);
+          db.prepare('DELETE FROM assignment_progress WHERE id=?').run(id);
+        }
         const pending='Что ждёт моего решения?';
         assert.match((await dispatch(pending)).text,/ничего не ждёт проверки/);
         assert.equal(await dispatch(pending+' Запусти всё.'),undefined);
@@ -912,6 +958,9 @@ test('new private installation defaults to TRUSTED, respects live identity and l
         };
         const toggle=async()=> (await press('now')).buttons[0][1].callback_data.slice(6);
         const hold=await toggle();
+        const views=replies.length;
+        await press('now');
+        assert.equal(replies.length,views);
         assert.ok(hold.startsWith('hold '+newId+'-'));
         assert.ok(replies.at(-1).text.includes('/atlas '+hold));
         await press(hold,{sessionKey:'different'});

@@ -270,6 +270,8 @@ function savedState(job) {
   return job.state==='draft' && Date.now()-job.created>=Math.min(ttl,uptime()*1000) ? 'expired' : job.state;
 }
 
+export const jobPageSize=10;
+export const reviewOrder="CASE state WHEN 'verify' THEN 0 ELSE 1 END,created DESC,rowid DESC";
 export const listCommand=/^list( review)?(?: ([1-9]\d{0,8}))?$/;
 const listDate=new Intl.DateTimeFormat('ru-RU',{timeZone:'Europe/Moscow'});
 
@@ -278,8 +280,8 @@ const listDate=new Intl.DateTimeFormat('ru-RU',{timeZone:'Europe/Moscow'});
 export function jobList(db,owner,request,controls) {
   const match=listCommand.exec(request);
   if (!match) return 'Укажите номер страницы, например /atlas list 2 или /atlas list review 2.';
-  const review=!!match[1], page=Number(match[2]??1), size=10;
-  const order=(review ? "CASE state WHEN 'verify' THEN 0 ELSE 1 END," : '')+'created DESC,rowid DESC';
+  const review=!!match[1], page=Number(match[2]??1), size=jobPageSize;
+  const order=review ? reviewOrder : 'created DESC,rowid DESC';
   const rows=db.prepare(`WITH totals AS (
       SELECT count(*) AS total,count(*) FILTER (WHERE ${needsReview}) AS attention FROM jobs WHERE owner=:owner
     ), slice AS (

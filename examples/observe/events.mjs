@@ -147,11 +147,12 @@ export function recordTurn(db, owner, key, {initial, mode, started, finished, ca
       typeof key !== 'string' || typeof owner !== 'string') throw Error('Invalid turn metrics');
   if (!Number.isSafeInteger(waitMs) || waitMs<0) throw Error('Invalid wait time');
   const hash = turnHash(key);
-  db.prepare('INSERT OR IGNORE INTO turn_metrics VALUES(?,?,?,?,?,?,?)').run(owner,hash,initial,mode,started,finished,calls);
+  const fresh=db.prepare('INSERT OR IGNORE INTO turn_metrics VALUES(?,?,?,?,?,?,?)').run(owner,hash,initial,mode,started,finished,calls).changes;
   if (waitMs) db.prepare(`INSERT INTO turn_wait VALUES(?,?,?)
     ON CONFLICT(owner,binding_hash) DO UPDATE SET ms=max(ms,excluded.ms)`).run(owner,hash,waitMs);
   db.prepare(`DELETE FROM turn_metrics WHERE owner=? AND rowid IN
     (SELECT rowid FROM turn_metrics WHERE owner=? ORDER BY finished DESC,rowid DESC LIMIT -1 OFFSET 1000)`).run(owner,owner);
+  return !!fresh;
 }
 
 export function turnStats(db, owner) {

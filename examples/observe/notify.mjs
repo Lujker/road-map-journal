@@ -5,13 +5,13 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { claimNotice, hasNotice, noticeText, turnFinished } from './events.mjs';
-import { openJobs, status, listCommand } from './jobs.mjs';
+import { needsReview, claimNotice, hasNotice, noticeText, turnFinished } from './events.mjs';
+import { openJobs, status, listCommand, jobPageSize, reviewOrder } from './jobs.mjs';
 import { restricted, globalAccess } from './host-access.mjs';
 
 // OpenClaw's Telegram command action only routes built-in commands reliably.
 // An Atlas callback has a narrow grammar and an authenticated plugin handler.
-export const isButton=value=>typeof value==='string' && (listCommand.test(value) || /^(?:now|mode|(?:diff|discard|status) [a-f0-9]{10}|(?:result|more|merge|apply) [a-f0-9]{16}|(?:hold|continue) [a-f0-9]{16}-[a-f0-9]{12})$/.test(value));
+export const isButton=value=>typeof value==='string' && (listCommand.test(value) || attentionCommand.test(value) || /^(?:open [1-9]\d{0,3}|now|mode|(?:diff|discard|status) [a-f0-9]{10}|(?:result|more|merge|apply) [a-f0-9]{16}|(?:hold|continue) [a-f0-9]{16}-[a-f0-9]{12})$/.test(value));
 
 export function commandControls(channel,actions) {
   if (!actions?.length || !['telegram','vk'].includes(channel)) return {};
@@ -236,22 +236,148 @@ function latestRun(db,owner,session) {
       AND json_extract(r.binding,'$[1]')=? ORDER BY a.rowid DESC LIMIT 1`).get(owner,session);
 }
 
+const goalPageSize=8;
+function dialogGoals(db,owner,session,personal,limit=-1,offset=0,pending=false) {
+  return db.prepare(`WITH visible AS (
+    SELECT a.rowid AS seq,a.id,a.created,a.state AS goal,a.binding,r.binding AS run,r.state,r.receipt,r.answer
+    FROM assignment_progress a LEFT JOIN assignment_runs r ON r.assignment=a.id
+    WHERE a.owner=? AND (a.state='open' OR (? AND a.state='closed' AND r.state IN ('complete','uncertain','sending') AND r.receipt IS NULL))
+      AND (a.binding IS NULL OR r.binding IS NULL OR a.binding=r.binding)
+  ) SELECT *,count(*) OVER () AS n FROM visible
+    WHERE CASE WHEN coalesce(binding,run) IS NULL THEN ?
+      WHEN json_valid(coalesce(binding,run)) THEN json_extract(coalesce(binding,run),'$[0]')=?
+        AND json_extract(coalesce(binding,run),'$[1]')=? ELSE 0 END
+    ORDER BY (binding IS NOT NULL) DESC,seq DESC LIMIT ? OFFSET ?`).all(owner,+pending,+personal,owner,session,limit,offset);
+}
+
+// Read the same owner-visible views as /open and /list review. A job id
+// alone is not a relationship. Never group requests by title or date.
+function attentionRows(db,owner,session,personal) {
+  const has=name=>db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
+  const goals=has('assignment_progress')?dialogGoals(db,owner,session,personal,-1,0,true):[];
+  const byGoal=new Map(goals.map(g=>[g.id,g]));
+  const links=new Map();
+  if (has('assignment_jobs')) {
+    const direct=`SELECT j.id AS job,l.assignment FROM jobs j JOIN assignment_jobs l ON l.job=j.id AND l.ref=j.ref AND l.project=j.project
+      JOIN assignment_progress a ON a.id=l.assignment AND a.owner=j.owner WHERE j.owner=:owner AND a.state='open' AND j.${needsReview}`;
+    const plans=has('assignment_local_plans') && has('local_steps') && has('local_work')
+      ? ` UNION SELECT j.id,p.assignment FROM jobs j JOIN local_work w ON w.job=j.id AND w.owner=j.owner
+        JOIN local_steps s ON s.work=w.id JOIN assignment_local_plans p ON p.plan=s.plan
+        JOIN assignment_progress a ON a.id=p.assignment AND a.owner=j.owner WHERE j.owner=:owner AND a.state='open' AND j.${needsReview}` : '';
+    for (const {job,assignment} of db.prepare(direct+plans).all({owner})) {
+      if (!links.has(job)) links.set(job,new Set());
+      links.get(job).add(assignment);
+    }
+  }
+  const rows=[];
+  const add=(rank,title,reason,label,args,ref)=>rows.push({rank,title,reason,label,args,ref});
+  const reviews=db.prepare(`SELECT id,ref,state FROM jobs WHERE owner=? AND ${needsReview}
+    ORDER BY ${reviewOrder}`).all(owner);
+  for (const [i,job] of reviews.entries()) {
+    job.position=i;
+    const group=links.get(job.id);
+    if (group) {
+      // A link to a goal in another conversation is never an unbound
+      // review. Group only confirmed links visible in this conversation.
+      for (const id of group) {
+        const g=byGoal.get(id);
+        if (g) (g.jobs??=[]).push(job);
+      }
+      continue;
+    }
+    if (personal) showReview(job);
+  }
+  function showReview(job) {
+    const verify=job.state==='verify';
+    const ref=typeof job.ref==='string' && /^[a-f0-9]{10}$/.test(job.ref)?job.ref:'';
+    const page=1+Math.floor(job.position/jobPageSize);
+    add(verify?0:3,verify?'⚠️ Сверьте результат записи':'📋 Нужен ваш просмотр',
+      verify?'Неизвестно, завершилась ли запись. Повторять её нельзя.':'Правка готова к проверке. Решение за вами.',
+      'К проверке','list review'+(page===1?'':' '+page),ref);
+  }
+  let index=0;
+  for (const g of goals) {
+    const {id,binding,run,state,answer,jobs}=g;
+    const page=g.goal==='open'?Math.floor(index++/goalPageSize)+1:1;
+    const active=binding && binding===run && ['active','waiting','checking','held'].includes(state);
+    const legacy=!binding && !answer && savedQuestions(db,owner,id);
+    const question=legacy || resultStatus(db,id,g.goal,state,answer)==='question';
+    const saved=/^[a-f0-9]{16}$/.test(id) && (legacy || answer?.trim() && ['sent','question','complete','sending','uncertain'].includes(state));
+    const view=saved?'result '+id:'open '+page, label=saved?'Открыть ответ':'Сверить план';
+    const ref=/^[a-f0-9]{16}$/.test(id)?id:'';
+    if (!active && g.goal==='open' && (uncertainActions(db,id) || browserProgress(db,owner,id)?.reason==='uncertain'))
+      add(0,'⚠️ Сверьте исход действия','Нет подтверждения операции. Повтор не запущен.',label,view,ref);
+    else if (jobs?.[0].state==='verify') showReview(jobs[0]);
+    else if (state==='uncertain')
+      add(1,'⚠️ Сверьте историю диалога',(g.goal==='closed'?'Итог проверен. ':'')+
+        'Доставка ответа не подтверждена. Повторно не отправляю.',label,view,ref);
+    else if (g.goal==='closed' && state==='complete' && saved)
+      add(6,'✅ Итог готов','Доставка ещё не подтверждена. Отвечать не нужно.','Открыть итог',view,ref);
+    else if (state==='sending')
+      add(6,'⏳ Ответа от вас не требуется','Жду подтверждения доставки от канала.','Обновить','attention',ref);
+    else if (question && saved)
+      add(2,'💬 Нужен ваш ответ','Откройте вопрос и ответьте в этом диалоге.','Открыть вопрос',view,ref);
+    else if (jobs) showReview(jobs[0]);
+    else if (state==='stopped') continue;
+    else if (state==='paused' || state==='held')
+      add(4,'⏸ Решение за вами','Работа на паузе. План сохранён.','Посмотреть план','open '+page,ref);
+    else if (active) {
+      const wait=waitHint(db,owner,id);
+      const {total,done}=planProgress(db,id);
+      const reason=state==='checking'?'Сверяю результат.':'Продолжу самостоятельно.';
+      add(6,wait?'⏳ Ожидание':state==='waiting'?'⏳ Жду исполнителя':'🔄 Работа продолжается',
+        (wait || reason+' Отвечать не нужно.')+(total?'\nГотово '+done+' из '+total+'.':''),'Ход работы','now',ref);
+    } else add(5,'🔎 Нужна сверка','Поручение осталось открытым. Итог не подтверждён.',label,view,ref);
+  }
+  if (!rows.length) {
+    const last=latestRun(db,owner,session);
+    if (last?.state==='closed' && (!last.binding || last.binding===last.run_binding) && last.run_state==='sent' && last.delivered && last.answer?.trim() && /^[a-f0-9]{16}$/.test(last.id))
+      add(7,'✅ Всё готово','Последний итог проверен. Канал подтвердил доставку.','Открыть итог','result '+last.id,last.id);
+  }
+  return rows.sort((a,b)=>a.rank-b.rank);
+}
+
+export const attentionCommand=/^attention(?: ([1-9]\d{0,8}))?$/;
+export function attentionText(db,owner,session,personal=false,page=1,controls) {
+  const empty='✅ Сейчас ваше участие не требуется.\nНет открытых поручений и правок на проверку.';
+  if (!owner || !session) return empty;
+  const snapshot=!db.isTransaction;
+  let rows;
+  if (snapshot) db.exec('BEGIN');
+  try { rows=attentionRows(db,owner,session,personal); }
+  finally { if (snapshot) db.exec('ROLLBACK'); }
+  if (!rows.length) return empty;
+  const size=4,last=Math.ceil(rows.length/size),shown=rows.slice((page-1)*size,page*size);
+  const actions=[],lines=[];
+  const link=(title,args,primary=false)=>{
+    lines.push(title+' · /atlas '+args);
+    actions.push([title,args,primary?'primary':undefined]);
+  };
+  if (!shown.length) {
+    lines.push('Список изменился.');
+    link('Последняя страница','attention '+last);
+  } else {
+    const [main,...rest]=shown;
+    lines.push(main.title,main.reason);
+    if (main.ref) lines.push('№ '+main.ref);
+    link(main.label,main.args,true);
+    if (rows.length>1) lines.push('','Всего · '+rows.length+(last>1?'   Страница '+page+' из '+last:''));
+    for (const item of rest) lines.push('',item.title+(item.ref?' · '+item.ref:''),'/atlas '+item.args);
+    if (page>1) link('Назад','attention '+(page-1));
+    if (page<last) link('Далее','attention '+(page+1));
+  }
+  controls?.(actions);
+  return lines.join('\n');
+}
+
 // A delivery receipt proves transport, not goal completion. Never infer permission
 // to restart from an old checklist. Legacy rows without a run have no session
 // binding and are visible only in the authenticated default personal chat.
 export function openGoalsText(db,owner,session,personal=false,page=1) {
   const empty='В этом диалоге нет незавершённых поручений.';
   if (!owner || !session || !db.prepare("SELECT 1 FROM sqlite_master WHERE name='assignment_progress'").get()) return empty;
-  const limit=8;
-  const rows=db.prepare(`WITH visible AS (
-    SELECT a.rowid AS seq,a.id,a.created,a.binding,r.binding AS run,r.state,r.receipt,r.answer
-    FROM assignment_progress a LEFT JOIN assignment_runs r ON r.assignment=a.id
-    WHERE a.owner=? AND a.state='open' AND (a.binding IS NULL OR r.binding IS NULL OR a.binding=r.binding)
-  ) SELECT *,count(*) OVER () AS n FROM visible
-    WHERE CASE WHEN coalesce(binding,run) IS NULL THEN ?
-      WHEN json_valid(coalesce(binding,run)) THEN json_extract(coalesce(binding,run),'$[0]')=?
-        AND json_extract(coalesce(binding,run),'$[1]')=? ELSE 0 END
-    ORDER BY (binding IS NOT NULL) DESC,seq DESC LIMIT ? OFFSET ?`).all(owner,+personal,owner,session,limit,(page-1)*limit);
+  const limit=goalPageSize;
+  const rows=dialogGoals(db,owner,session,personal,limit,(page-1)*limit);
   if (!rows.length) return page===1 ? empty : 'Страница недоступна. Начните с «Открытые поручения».';
   const lines=['📋 Незавершённые поручения · '+rows[0].n];
   for (const {id,created,binding,run,state,answer,receipt} of rows) {

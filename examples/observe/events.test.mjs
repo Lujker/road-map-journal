@@ -23,6 +23,67 @@ function fixture(t) {
   return { d, add, root, reopen() { d.close(); return d = openJobs(root); } };
 }
 
+test('attention groups only confirmed relationships and the last page survives reopening',async t=>{
+  const {attentionText,commandControls,isButton}=await import('./notify.mjs');
+  const f=fixture(t), {d,add}=f, session='agent:main:telegram:direct:7';
+  const ask=(db=d,page=1,controls)=>attentionText(db,'me',session,true,page,controls);
+  assert.match(ask(),/участие не требуется/);
+  const goal=(id,chat=session)=>beginProgress(d,'me',JSON.stringify(['me',chat,id]),'PRIVATE same',undefined,true);
+  const first=goal('one'),second=goal('two'),foreign=goal('other','elsewhere');
+  const ref=n=>n.toString(16).padStart(10,'0');
+  for(let n=1;n<=19;n++)add('me',ref(n),n===3?'verify':'review',n);
+  add('other',ref(20),'review',100);
+  const link=(id,n,key=ref(n))=>d.prepare('INSERT INTO assignment_jobs VALUES(?,?,?,?)').run(id,ref(n).repeat(3),key,'atlas');
+  link(first,3);link(first,4);link(foreign,5);link(second,6,ref(1));
+  // 19 reviews, two grouped under one goal, one elsewhere, second goal
+  // has an invalid link. The task titles are deliberately identical.
+  const before=d.prepare('SELECT total_changes() n').get().n;
+  const pages=Array.from({length:5},(_,i)=>ask(d,i+1,actions=>{
+    for(const channel of ['telegram','vk']){
+      const [buttons]=commandControls(channel,actions).channelData[channel].buttons;
+      assert.ok(buttons.length<=3);
+      for(const b of buttons) assert.ok(isButton(b.callback_data.replace(/^(atlas:|\/atlas )/,'')));
+    }
+  }));
+  assert.match(pages[0],/^⚠️ Сверьте результат записи/);
+  assert.match(pages[0],/Всего · 18.*1 из 5/);
+  assert.match(pages[4],/Назад · \/atlas attention 4/);
+  assert.match(ask(d,20),/Последняя страница · \/atlas attention 5/);
+  const all=pages.join('\n');
+  for(const key of [ref(3),ref(6),ref(19),second]) assert.equal(all.split(key).length,2,key);
+  for(const hidden of ['PRIVATE','secret',foreign,ref(4),ref(5),ref(20)]) assert.ok(!all.includes(hidden),hidden);
+  assert.equal(d.prepare('SELECT total_changes() n').get().n,before);
+  assert.equal(ask(f.reopen(),5),pages[4]);
+  for (const bad of ['attention 0','attention 00','attention 5 stop','attention -1','attention 1.5','open 0'])
+    assert.equal(isButton(bad),false,bad);
+});
+
+test('attention separates an owner question, a runner wait and a missing delivery receipt',async t=>{
+  const {attentionText,resultText}=await import('./notify.mjs');
+  const {d}=fixture(t);
+  const begin=chat=>beginProgress(d,'me',JSON.stringify(['me',chat,'r']),'PRIVATE',undefined,true,{criteria:['one','two']});
+  const read=chat=>attentionText(d,'me',chat);
+  const wait=begin('wait'), q=begin('question'), lost=begin('lost');
+  assert.match(read('wait'),/Работа продолжается.*\n.*Отвечать не нужно/);
+  d.prepare("UPDATE assignment_runs SET state='waiting',delay_reason='receipt',due=? WHERE assignment=?").run(Date.now()+60000,wait);
+  assert.match(read('wait'),/подтверждение запуска.*отвечать не нужно/);
+  assert.doesNotMatch(read('wait'),/продолжай|нужен ваш ответ/iu);
+  d.prepare("UPDATE assignment_progress SET binding=NULL WHERE id=?").run(q);
+  d.prepare("UPDATE assignment_runs SET state='sent',answer='Какой проект выбрать?',receipt='telegram:7' WHERE assignment=?").run(q);
+  assert.ok(read('question').includes('Открыть вопрос · /atlas result '+q));
+  assert.doesNotMatch(read('question'),/проект|PRIVATE/);
+  assert.match(resultText(d,'me',{session:'question',id:q}),/Какой проект/);
+  d.prepare("UPDATE assignment_progress SET binding=NULL,state='closed' WHERE id=?").run(lost);
+  const settle=(state,receipt=null)=>d.prepare("UPDATE assignment_runs SET state=?,receipt=?,answer='PRIVATE' WHERE assignment=?").run(state,receipt,lost);
+  settle('complete');assert.match(read('lost'),/Итог готов[\s\S]*ещё не подтверждена/);
+  settle('sending');assert.match(read('lost'),/Жду подтверждения доставки/);
+  settle('uncertain');assert.match(read('lost'),/историю диалога[\s\S]+Повторно не отправляю/);
+  settle('sent','telegram:8');assert.match(read('lost'),/Итог проверен|итог проверен/);
+  assert.ok(read('lost').includes('Открыть итог · /atlas result '+lost));
+  assert.doesNotMatch(read('lost'),/PRIVATE|Повторно/);
+  assert.match(read('unrelated'),/участие не требуется/);
+});
+
 test('history and reviews use the same private snapshot, with no probes, edits or acknowledgements', async t=>{
   const {add,reopen}=fixture(t);
   const {command,jobList}=await import('./jobs.mjs');
