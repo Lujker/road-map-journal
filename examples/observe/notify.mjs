@@ -222,7 +222,7 @@ function progressText(db,owner,a,now,live=false,activity) {
     const label=result==='verified'?'Открыть итог':result==='question'?'Открыть вопрос':'Подробности';
     lines.push(label+' · /atlas result '+a.id);
   }
-  return {text:lines.join('\n'),final,finishing:!!review && !!total && done===total && !busy && a.run_state==='active'};
+  return {text:lines.join('\n'),final,planned:total>1,finishing:!!review && !!total && done===total && !busy && a.run_state==='active'};
 }
 
 // Never return an older answer just because the latest request is unfinished.
@@ -397,9 +397,13 @@ export async function progressCard(db, owner, deliver, guard=() => true,channel=
     if (exists && (typeof a.message_id !== 'string' || !/^[1-9][0-9]*$/.test(a.message_id))) continue;
     if (a.busy && now-a.busy < 90000) continue;
     const hint=!exists && needsHint(db,owner,a);
-    if (!exists && !hint && (a.state!=='open' || now-a.created<(snapshot?60000:15000))) continue;
+    // Use the existing tick as soon as there is a multi-step plan to
+    // show. Keep single steps quiet and the non-editable VK update rare.
+    const first=!exists && !hint;
+    if (first && (a.state!=='open' || now-a.created<(snapshot?30000:5000))) continue;
     const card=progressText(db,owner,a,now,false,activity);
-    if (!card || (!exists && !hint && (card.final || card.finishing))) continue;
+    if (!card || (first && (card.final || card.finishing ||
+        (!card.planned && now-a.created<(snapshot?60000:15000))))) continue;
     const text=snapshot
       ? '📋 Ход поручения на '+new Date(now).toLocaleTimeString('ru-RU',{timeZone:'Europe/Moscow',hour:'2-digit',minute:'2-digit'})+' МСК\n'+
         card.text+'\nОбновить · /atlas now'

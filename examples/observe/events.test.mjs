@@ -1044,6 +1044,35 @@ test('a planned run shows one early private progress card and stays quiet withou
   assert.doesNotMatch(sent[1].text,/План готов|secret/);
 });
 
+test('only a substantial plan earns an earlier first update on the existing tick',async t=>{
+  const {progressCard}=await import('./notify.mjs');
+  const {d}=fixture(t);
+  for (const [channel,early,usual] of [['telegram',5000,15000],['vk',30000,60000]]) {
+    for (const size of [0,1,2]) {
+      const owner=channel+size, sent=[];
+      const id=beginProgress(d,owner,JSON.stringify([owner,'chat','run']),'private',undefined,true,
+        size?{criteria:['private','another'].slice(0,size)}:undefined);
+      const tick=async age=>{
+        d.prepare('UPDATE assignment_progress SET created=? WHERE id=?').run(Date.now()-age,id);
+        await progressCard(d,owner,async (text,msg,fresh)=>{
+          assert.equal(msg,undefined);assert(fresh());sent.push(text);return '9';
+        },()=>true,channel);
+      };
+      await tick(early-1000);
+      assert.equal(sent.length,0);
+      await tick(early+1000);
+      assert.equal(sent.length,Number(size===2));
+      if (size===2) {
+        assert.match(sent[0],/Готово 0\/2/);
+        assert.doesNotMatch(sent[0],/private|another/);
+      } else {
+        await tick(usual+1000);
+        assert.equal(sent.length,1);
+      }
+    }
+  }
+});
+
 test('VK sends one timestamped checkpoint for opted-in long tasks without repeated edits',async t=>{
   const {notify}=await import('./notify.mjs');
   const {ownerKey}=await import('./rmj.mjs');

@@ -587,6 +587,24 @@ test('discussion, scoped negation, status and simple controls stay distinct',()=
   assert.equal(initialMode('Посмотри статус сервиса'),'quick');
 });
 
+test('one artifact, worker or timed setting needs one verified action, never an implicit grant',()=>{
+  for (const action of ['Открой файл проекта','Сохрани последний отчёт','Запусти указанный сценарий',
+    'Проверь прикреплённый файл','Приостанови текущий запуск','Перезапусти шлюз и проверь его статус',
+    'Отключи автопроверку в этом чате на сегодня','Скачай готовый результат']) {
+    assert.equal(initialMode(action),'action',action);
+    assert.equal(quickTopic(action),undefined,action);
+    for (const discussion of ['Что означает «'+action+'»?', 'Не выполняй команду «'+action+'».',
+      'Объясни, как работает команда «'+action+'».']) {
+      assert.equal(initialMode(discussion),'chat',discussion);
+      assert.equal(quickTopic(discussion),undefined,discussion);
+    }
+  }
+  for (const chain of ['Открой файл проекта и проверь логи','Сохрани отчёт. Затем запусти указанный сценарий.',
+    'Перезапусти шлюз, проверь логи и опиши ошибки']) assert.equal(initialMode(chain),'persistent',chain);
+  assert.equal(quickTopic('На каком этапе моя задача?'),'progress');
+  assert.equal(quickTopic('На каком этапе задача? Отмени её.'),undefined);
+});
+
 test('routing keeps polite controls atomic and distinguishes follow-up work from advice',()=>{
   const cases={
     chat:['Можешь объяснить, как найти ошибку и исправить её?', 'Можешь подсказать, как собрать проект и запустить тесты?',
