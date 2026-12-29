@@ -710,6 +710,7 @@ test('restrictions are applied once, unrelated messages and polite questions pre
     ['Статус? Заодно убедись, что записана только одна строка.',true],
     ['Как идёт работа?',false],['Статус? Исправь другой проект.',false],
     ['Отлично, а можно ещё проверить версию без интернета?',false],
+    ['Статус? Стоп.',true],['Как идёт работа? И пока останови эту задачу.',true],
     ['Стоп. Отчёт не отправляй.',true],['Объясни «Стоп. Отчёт не отправляй».',false]
   ]) {
     const db=progressFixture(t),key='run',owner='owner',goal='Проверь отчёт.';
@@ -720,7 +721,7 @@ test('restrictions are applied once, unrelated messages and polite questions pre
     const [item]=discoverProgress(db,owner);
     assert.equal(item.id,id);
     assert.equal(item.goal.split(text).length-1,Number(change),text);
-    assert.equal(item.attached,!(change && (trusted || text.startsWith('Стоп'))),text);
+    assert.equal(item.attached,!(change && (trusted || /Стоп|останови эту задачу/u.test(text))),text);
     assert.equal(approved(db,key),trusted && !change,text);
   }
 });

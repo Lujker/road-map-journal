@@ -1194,3 +1194,62 @@ test('isolated Chromium carries search, dates, disagreement and verified links t
   assert.equal(finishGoal(db,owner,key,undefined,false,text+links[0]).closed,false);
   assert.equal(finishGoal(db,owner,key,undefined,false,text+links[1]).closed,true);
 });
+
+test('coordinated work reads its sources and writes only the named result',t=>{
+  for (const goal of [
+    'Сравни документы a.md и b.md по датам и запиши отчёт в Report.md.',
+    'Создай Report.md и сравни документы a.md и b.md по датам.',
+    'Compare documents a.md and b.md by date, save Report.md.',
+  ]) {
+    const x=outputRun(t,goal);
+    const {db,key,owner,config,dir}=x;
+    const answer='a.md 2025-03-10 и b.md 2026-01-19';
+    x.observe('Report.md',answer);
+    assert.equal(x.end(answer).reason,'documents',goal);
+    for (const [name,text] of [['a.md','2025-03-10'],['b.md','2026-01-19']]) {
+      writeFileSync(join(dir,name),text);
+      startFileCheck(db,owner,key,'fileRead',{target:'linux/'+name},{channel:'telegram',roots:config.hostControl.telegram.exchange})?.({ran:true,untrustedText:text});
+    }
+    const first=x.end(answer);
+    assert.equal(first.next,'continue',goal);
+    checklist(db,owner,key,{item:first.item.item,outcome:'done',evidence:'Оба источника сверены.'});
+    assert.equal(x.end(answer).closed,true,goal);
+  }
+});
+test('distinguish CSV field separators from decimal numbers and check that JSON opens',t=>{
+  for (const [name,bad,good] of [
+    ['result.csv','1,12000','1,1200'],
+    ['result.json','{"total":1200','{"id":1,"total":1200}'],
+    ['result.txt','Итог 1200,5','Итог 1200, проверено'],
+  ]) {
+    const x=outputRun(t,'Сохрани файл '+name+' с числом 1200 и проверь результат.');
+    x.observe(name,bad);
+    assert.equal(x.end().reason,'file',name);
+    x.observe(name,good);
+    x.reviewed();
+    assert.equal(x.end().closed,true,name);
+  }
+});
+
+test('network restrictions survive recovery without a remote reviewer or quota probe',async t=>{
+  for (const late of [false,true]) {
+    const limit='Работай только локально, в сеть не выходи.';
+    const {db,key,owner}=setup(t,'Сверь итог.'+(late?'':' '+limit));
+    checklist(db,owner,key,{criteria:['Проверка'],item:1,outcome:'done',evidence:'Проверены все записи.'});
+    if (late) assert(amendGoal(db,owner,key,limit));
+    db.exec("UPDATE assignment_runs SET gateway='previous'");
+    let attempts=0;
+    const remote=async()=>{attempts++;return {ready:false}};
+    const sent=[];
+    await resumeGoals(db,owner,()=>true,async text=>{sent.push(text);return 'telegram:7'},new AbortController().signal,
+      {ask:remote,budget:remote,subagent:{runForkedTurn:remote}});
+    assert.equal(attempts,0);
+    assert.equal(sent.length,1);
+    assert.match(sent[0],/локальн/u);
+    assert.notEqual(recoveryStatus(db,owner)[0].resultStatus,'verified');
+  }
+});
+test('a change can name the file before the verb',t=>{
+  const x=outputRun(t,'В файле report.txt исправь опечатку.');
+  assert.equal(x.end().reason,'file');
+});

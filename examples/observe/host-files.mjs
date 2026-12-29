@@ -5,8 +5,10 @@ import { open, opendir, realpath, statfs } from 'node:fs/promises';
 import { sensitive } from './checkout.mjs';
 
 export const fileActions=['storageStatus','fileList','fileRead','fileCreate','fileCopy'];
-const valid=name=>typeof name==='string' && /^[\p{L}\p{N}_-][\p{L}\p{N}_ .-]{0,100}\.(?:txt|md)$/iu.test(name) &&
+const verifiable=name=>typeof name==='string' && /^[\p{L}\p{N}_-][\p{L}\p{N}_ .-]{0,100}\.(?:txt|md|csv|json|zip)$/iu.test(name) &&
   !/^(?:con|nul|prn|aux|com\d|lpt\d)[ .]|credentials|secrets?|password|tokens?|private[-_]key/i.test(name);
+
+const valid=name=>verifiable(name) && /\.(?:txt|md)$/iu.test(name);
 
 // Pin the directory descriptor. Never traverse user-provided subdirectories or follow links.
 async function within(roots,target,list,fn) {
@@ -69,7 +71,7 @@ export async function exchange(action,{target,destination,content},roots,signal)
 // Verification has no path traversal or general read interface. Only observe
 // a named file inside the directory of an already authorized operation.
 export function fileSnapshot(root, name) {
-  if (!root || root==='/' || typeof name!=='string' || !valid(name.replace(/\.(?:csv|json|zip)$/iu,'.txt'))) return;
+  if (!root || root==='/' || typeof name!=='string' || !verifiable(name)) return;
   let dir,fd;
   try {
     dir=openSync(root,C.O_RDONLY|C.O_DIRECTORY|C.O_NOFOLLOW);
@@ -92,9 +94,18 @@ export function fileSnapshot(root, name) {
   finally { if (fd!==undefined) closeSync(fd); if (dir!==undefined) closeSync(dir); }
 }
 
+export function readableResult(name,file) {
+  if (file.bytes) return readableArchive(file.bytes);
+  if (!file.text?.trim()) return false;
+  if (/\.json$/iu.test(name)) {
+    try { JSON.parse(file.text); } catch { return false; }
+  }
+  return true;
+}
+
 // Read the directory and verify CRCs without extracting paths or executing
 // anything from the archive. Bound the total uncompressed work independently.
-export function readableArchive(bytes) {
+function readableArchive(bytes) {
   try {
     execFileSync('/usr/bin/python3',['-I','-S','-c',[
       'import io,sys,zipfile',

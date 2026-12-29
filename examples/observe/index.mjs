@@ -129,6 +129,13 @@ function personalSession(ctx,channel) {
   return ctx.sessionKey==='agent:main:'+channel+':direct:'+sender;
 }
 
+function applyLimits(turn,goal,amended=false) {
+  const limits=goalLimits(goal);
+  turn.restrictShell||=limits.privateWork && (amended || limits.amended);
+  turn.privateWork||=limits.privateWork;
+  turn.localOnly||=limits.local;
+  return limits;
+}
 function directChat(ctx,channel) {
   const numeric=value=>String(value).replace(new RegExp('^'+channel+':'),'');
   return !ctx.isGroup && !ctx.backgroundRun && ctx.senderIsOwner!==false &&
@@ -304,9 +311,7 @@ export default {
         const timer=setTimeout(()=>{ void turns.get(id)?.browser?.close();turns.delete(id); },86400000);
         timer.unref();
         const turn={key,owner,session:ctx.sessionKey,goal,initial,mode:'chat',since:performance.now(),ids:new Set(),timer};
-        const limits=goalLimits(goal);
-        turn.privateWork=limits.privateWork;
-        turn.localOnly=limits.local;
+        applyLimits(turn,goal);
         turn.expireGoal=setTimeout(()=>{turn.goal=undefined},1800000);
         turn.expireGoal.unref();
         turns.set(id,turn);
@@ -362,11 +367,8 @@ export default {
         if (turn && changed!==undefined) {
           turn.amended=true;
           turn.revision=(turn.revision??0)+1;
-          const limit=goalLimits(note);
+          const limit=applyLimits(turn,note,true);
           turn.stopped=trusted || !changed || limit.stop;
-          turn.restrictShell||=limit.privateWork;
-          turn.privateWork||=limit.privateWork;
-          turn.localOnly||=limit.local;
         }
         return changed;
       } finally {db.close();}
@@ -1015,11 +1017,7 @@ export default {
                     turn.registered=true;
                     if (!assignmentKey && ctx.messageChannel==='telegram' &&
                         (start?args.criteria:result.items)?.length>1) firstCard(turn,turnId(ctx));
-                    if (result.goal) {
-                      const limits=goalLimits(result.goal);
-                      turn.privateWork||=limits.privateWork;
-                      turn.localOnly||=limits.local;
-                    }
+                    if (result.goal) applyLimits(turn,result.goal);
                   }
                   if (inspection!==undefined || args.resumeAnalysis) result.resumeAnalysis=!!inspection;
                   if (args.resumeAnalysis && !inspection)

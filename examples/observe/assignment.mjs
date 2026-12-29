@@ -2,7 +2,7 @@ import { randomBytes, createHash } from 'node:crypto';
 
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { fileSnapshot, readableArchive } from './host-files.mjs';
+import { fileSnapshot, readableResult } from './host-files.mjs';
 import { gitFor, readBase, sensitive } from './checkout.mjs';
 import { checkIssue, validTest } from './checks.mjs';
 
@@ -473,13 +473,22 @@ export function missingReplyText(progress,answer) {
 
 // An authenticated follow-up can tighten a task, never grant new powers.
 // Do not interpret quotes, status-only reads or an unrelated project as edits.
+function steeringParts(text) {
+  const pair=text.match(/^([^!?.;]+)[!?.;]+\s*(.+)$/u);
+  const status=pair && (quickTopic(pair[1])==='progress' || progressRead.test(pair[1]) || briefQuestion.test(pair[1]) ||
+    /^(?:какие|каковы) (?:сейчас |текущие )?результаты$/u.test(pair[1]));
+  const tail=(status?pair[2]:text).replace(/^(?:и |а |но )?(?:пока |заодно |также |еще )?/u,'');
+  return {status,tail};
+}
 export function goalLimits(goal='') {
-  const text=requestText(normalizeRequest(goal.replaceAll(amendment,' ')));
-  const stop=/^(?:стоп|stop|отмени (?:это )?(?:задание|поручение)|останови(?: (?:это|эту|текущую))? (?:работу|задачу)|больше не продолжай)(?=$|[\s.,!?])/u.test(text);
+  // A stray opening quote in one message must not hide a later restriction.
+  const parts=goal.split(amendment).map(part=>requestText(normalizeRequest(part)));
+  const text=parts.join(' ');
+  const stop=/^(?:стоп|stop|отмени (?:это )?(?:задание|поручение)|останови(?: (?:это|эту|текущую))? (?:работу|задачу)|больше не продолжай)(?=$|[\s.,!?])/u.test(steeringParts(parts.at(-1)).tail);
   const local=/(?:^|[\s,])(?:только локально|без (?:сети|интернета)|(?:в сеть не выходи|не (?:выходи в сеть|используй (?:сеть|интернет)))|offline only|no network)(?!\p{L})/u.test(text);
   const silent=/(?:^|[\s,])(?:(?:не (?:нужно |надо )?)?(?:отчет|итог|результат|ответ|сообщение) не (?:присылай|отправляй)|не (?:присылай|отправляй) (?:мне )?(?:отчет|итог|результат|ответ|сообщение|ничего)|ничего не (?:присылай|отправляй)|без (?:уведомлени[яй]|отправки отчета)|do not send (?:the )?report)(?!\p{L})/u.test(text);
   const privateWork=local || silent || /(?:^|[\s,])(?:без (?:публикации|отправки|пуша)|не (?:публикуй|отправляй|пушь|выкладывай|загружай|публиковать|отправлять|делай push)|do not (?:publish|push|send)|no push)(?!\p{L})/u.test(text);
-  return {stop,local,silent,privateWork};
+  return {stop,local,silent,privateWork,amended:parts.length>1};
 }
 
 export function steeringNote(input) {
@@ -488,10 +497,7 @@ export function steeringNote(input) {
   if (exactTopic(input,text) || progressRead.test(text) || /^["«“\x60]/u.test(text)) return false;
   if (/(?:^|[\s,])(?:друг(?:ой|ому|ом|ого)|нов(?:ый|ому|ом|ого)) (?:проект|репозитори)|(?:новая|другая) задача/u.test(text)) return false;
   if (correction.test(input)) return true;
-  const pair=text.match(/^([^!?.;]+)[!?.;]+\s*(.+)$/u);
-  const status=pair && (quickTopic(pair[1])==='progress' || progressRead.test(pair[1]) || briefQuestion.test(pair[1]) ||
-    /^(?:какие|каковы) (?:сейчас |текущие )?результаты$/u.test(pair[1]));
-  const tail=(status?pair[2]:text).replace(/^(?:и |а |но )?(?:пока |заодно |также |еще )?/u,'');
+  const {status,tail}=steeringParts(text);
   if (/^(?:с?можешь )?не (?:забыть|забывай|забудь) (?!не )/u.test(tail)) return true;
   if (discussion(tail) || /^(?:(?:отлично|хорошо),? )?(?:а )?можно (?:ли |еще )/u.test(tail)) return false;
   const limit=goalLimits(tail);
@@ -1898,22 +1904,25 @@ function fileRequest(goal) {
   for (const part of activeClauses(requestText(normalizeRequest(bare)))) {
     if (discussion(part) || /^(?:как|how|если бы|for example|пример)(?!\p{L})/u.test(part)) continue;
     project??=part.match(/(?:^|[\s,])(?:проект[ае]?|project) ([\p{L}\d_-]+)/u)?.[1];
-    const files=Array.from(part.matchAll(names),m=>actual.get(m[1])).filter(Boolean);
-    const write=/(?:^|[\s,])(?:созда[тй]ь?|запиши|записать|сохрани(?:ть)?|подготов(?:ь|ить)|собери|собрать|исправ(?:ь|ить)|измени(?:ть)?|обнови(?:ть)?|замени(?:ть)?|скопируй|сделай|упакуй|create|write|save|build|fix|edit|update|copy)(?!\p{L})/u.exec(part);
-    if (write) {
-      // Only count output names, not source files in "copy A to B".
-      const copy=/скопируй|copy/u.test(write[0]);
-      const targets=copy?files.slice(-1):files;
-      const number=part.match(/(?:с (?:числом|суммой|итогом|значением)|with (?:value|number)) (-?\d+(?:[.,]\d+)?)/u)?.[1];
-      const edit=/исправ|измени|обнови|замени|fix|edit|update/u.test(write[0]);
+    const verbs=Array.from(part.matchAll(/(?:^|[\s,])(?:(?<compare>сравни(?:ть)?|сопоставь|compare)|созда[тй]ь?|запиши|записать|сохрани(?:ть)?|подготов(?:ь|ить)|собери|собрать|исправ(?:ь|ить)|измени(?:ть)?|обнови(?:ть)?|замени(?:ть)?|скопируй|сделай|упакуй|create|write|save|build|fix|edit|update|copy)(?!\p{L})/gu));
+    // Keep an object list together, but never turn inputs of one operation
+    // into requested changes just because the next operation writes a file.
+    for (const [i,verb] of verbs.entries()) {
+      const edit=/исправ|измени|обнови|замени|fix|edit|update/u.test(verb[0]);
+      const phrase=part.slice(!i && edit?0:verb.index,verbs[i+1]?.index);
+      const files=Array.from(phrase.matchAll(names),m=>actual.get(m[1])).filter(Boolean);
+      if (verb.groups.compare) {
+        if (/(?:документ|версии файлов|documents?)/u.test(phrase) &&
+            (files.length>=2 || /(?:дв[еа]|2|two|об[ае]) /u.test(phrase))) {
+          compare=true;
+          for (const file of files) sources.add(file);
+          dates||=/(?:дат[аеуым]|dates?)/u.test(phrase);
+        }
+        continue;
+      }
+      const targets=/скопируй|copy/u.test(verb[0])?files.slice(-1):files;
+      const number=phrase.match(/(?:с (?:числом|суммой|итогом|значением)|with (?:value|number)) (-?\d+(?:[.,]\d+)?)/u)?.[1];
       for (const file of targets) output.set(file,{number,edit});
-    }
-    if (/(?:сравни(?:ть)?|сопоставь|compare)(?!\p{L})/u.test(part) &&
-        /(?:документ|версии файлов|documents?)/u.test(part) &&
-        (files.length>=2 || /(?:дв[еа]|2|two|об[ае]) /u.test(part))) {
-      compare=true;
-      for (const file of files) sources.add(file);
-      dates||=/(?:дат[аеуым]|dates?)/u.test(part);
     }
   }
   if (output.size || compare) return {output,sources,compare,dates,project};
@@ -1964,7 +1973,7 @@ export function startFileCheck(db,owner,key,action,request,policy) {
     for (const {name,before} of captured) {
       const after=fileSnapshot(root,name);
       if (!after || (reading ? !after.text || after.text!==(result.untrustedText??result.text) || before?.hash!==after.hash
-                          : after.hash===before?.hash || !(after.bytes?readableArchive(after.bytes):after.text?.trim()))) continue;
+                          : after.hash===before?.hash || !readableResult(name,after))) continue;
       db.prepare('INSERT OR REPLACE INTO assignment_files VALUES(?,?,?,?,?,?)')
         .run(run.id,JSON.stringify(scope),name,reading?'read':before?'edit':'write',digest(root),after.hash);
     }
@@ -1996,7 +2005,10 @@ function fileAssurance(db,id,goal,config,answer,outputs) {
       const requirement=output.get(match);
       if (!requirement || (requirement.edit && row.kind!=='edit')) continue;
       const {number}=requirement;
-      if (number && !file.text?.match(/-?\d+(?:[.,]\d+)?/gu)?.includes(number)) continue;
+      if (number) {
+        const numeric=/\.(?:csv|json)$/iu.test(row.name)?/-?\d+(?:\.\d+)?(?:e[+-]?\d+)?/giu:/-?\d+(?:[.,]\d+)?(?:e[+-]?\d+)?/giu;
+        if (!file.text?.match(numeric)?.includes(number)) continue;
+      }
       if (pending.delete(match) && outputs) {
         const size=file.bytes?.length??Buffer.byteLength(file.text);
         outputs.push({sourceId:'output:'+(outputs.length+1),state:'completed',version:row.version,

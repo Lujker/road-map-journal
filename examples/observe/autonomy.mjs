@@ -439,6 +439,7 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subs
       : facts?.browser?.state==='pending' ? facts.browser.detail+'. Сеанс браузера завершён. Действие не повторялось'
       : !facts ? 'повреждена запись плана' : input.length>40000 ? 'объём записей превышает 40 000 символов'
       : sensitive.test(input) ? 'в записях возможны секретные данные' : null;
+    const limits=goalLimits(row.goal);
     const pendingItems=facts?.items.filter(i=>i.outcome==='pending' && i.item!==facts.review);
     const remainingWork=pendingItems?.filter(i=>!requestedLiteral(i));
     if (!problem && row.pending_tests && remainingWork?.some(i=>i.testRequired) &&
@@ -452,6 +453,7 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subs
     }
     // Reading a source file cannot replace a required test or repair its failure.
     const unread=remainingWork?.filter(i=>!i.testRequired);
+    if (!problem && limits.local) problem='по условию владельца допустима только локальная работа. Сверьте сохранённые результаты в этом чате';
     if (!problem && row.inspection && unread?.length && !facts.uncertain && !facts.steps.length &&
         !facts.items.some(i=>i.outcome==='blocked') && !facts.jobs.length) {
       try {
@@ -597,7 +599,7 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subs
         if (item && reason.trim().endsWith('?')) checklist(db,owner,key,{item:item.item,outcome:'blocked',evidence:'Пробовал: сверить результаты; Нужен владелец: '+reason});
         db.prepare("UPDATE assignment_progress SET binding=NULL WHERE id=? AND binding=?").run(id,key);
       }
-      if (goalLimits(row.goal).silent) {
+      if (limits.silent) {
         db.prepare("UPDATE assignment_runs SET state=?,answer=?,direct_ready=0,due=0 WHERE assignment=? AND binding=?")
           .run(done?'complete':'question',reason,id,key);
         db.exec('COMMIT');
