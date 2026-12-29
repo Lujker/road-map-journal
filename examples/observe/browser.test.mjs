@@ -127,7 +127,8 @@ test('real DOM search, scoped references, controls, asynchronous proof, tabs and
   assert.ok(!JSON.stringify(first).includes(primary));
   const old=ref(first,'Город');
   const second=await run({action:'fill',ref:old,text:'Тула'});
-  assert.match(second.content,/Тула/);
+  assert.equal(second.filled,true);
+  assert.doesNotMatch(second.content,/Тула/);
   assert.equal((await run({action:'click',ref:old})).reason,'stale_or_unsafe_ref');
   const read=()=>run({action:'read'});
   const selected=await run({action:'select',ref:ref(await read(),'Время'),text:'Вечер'});
@@ -194,6 +195,98 @@ test('only one exact POST with a deliberate action, form values and visible rece
   const sent=calls.filter(([m])=>m==='POST');
   assert.equal(sent.length,1);
   assert.deepEqual([...new URLSearchParams(sent[0][2])],[['city','Тула'],['time','Вечер']]);
+});
+
+test('page text, lookup and screenshots omit field values but retain safe labels and ordinary controls',live,async t=>{
+  let sample='A';
+  const page=()=>'<h1>Schedule</h1><p>token=the-secret-on-the-page'+sample+'</p>'+
+    '<form method="post" action="/save"><input aria-label="Pass" type=password value="passSynthetic'+sample+'">'+
+    '<input name="payment" aria-label="Payment" autocomplete="cc-number" value="paymentSynthetic'+sample+'">'+
+    '<input type="hidden" name="trace" value="hiddenSynthetic'+sample+'">'+
+    '<input aria-label="Verify" autocomplete="one-time-code" value="otpSynthetic'+sample+'">'+
+    '<input aria-label="City" value="citySynthetic'+sample+'"><textarea disabled>noteSynthetic'+sample+'</textarea>'+
+    '<div contenteditable>contentSynthetic'+sample+'</div><button>Submit</button></form>';
+  let writes=0;
+  const {run}=fixture(t,{post,transport:async({method})=>{if(method==='POST') writes++;return html(page());}});
+  const first=await run({action:'open',url:home});
+  assert.match(first.content,/Schedule[\s\S]*Pass[\s\S]*Payment[\s\S]*Verify[\s\S]*City/);
+  assert.doesNotMatch(JSON.stringify(first),/Synthetic|the-secret-on-the-page/);
+  assert.equal((await run({action:'click',ref:ref(first,'Submit'),send:true})).reason,'sensitive_control');
+  assert.equal((await run({action:'read',text:'otpSyntheticA'})).found,false);
+  const a=await run({action:'screenshot',expect:'Schedule'});
+  sample='Z';
+  await run({action:'open',url:home});
+  const b=await run({action:'screenshot'});
+  assert.ok(a.image?.data?.length>600);
+  assert.ok(a.image.data===b.image.data,'only private field values changed');
+  assert.equal(writes,0);
+});
+
+for (const lost of [false,true]) test('one submission, independent GET proof with no resubmission after '+(lost?'response loss':'a normal receipt'),live,async t=>{
+  const writes=[],reads=[];
+  const {run}=fixture(t,{post,transport:async({method,url,body})=>{
+    if (method==='POST') {
+      writes.push(new URLSearchParams(body.toString()).get('city'));
+      if (lost) throw Error('after commit');
+      return html('<h1>Received</h1>',201);
+    }
+    if (url.pathname==='/status') {
+      reads.push(method);
+      return html(writes.map(city=>'<p>Stored '+city+'</p>').join(''));
+    }
+    return html(demo);
+  }});
+  const first=await run({action:'open',url:home});
+  const filled=await run({action:'fill',ref:ref(first,'Город'),text:'Tula'});
+  const send={action:'click',ref:ref(filled,'Сохранить'),send:true};
+  const receipt=await run(send);
+  assert.equal(receipt.delivery,lost?'unknown':201);
+  assert.match(receipt.next,/Do not submit again/);
+  if (lost) { assert.equal(receipt.retry,false); assert.equal(receipt.verified,false); }
+  else assert.equal((await run({action:'reload'})).reason,'reload_disabled_for_submission');
+  assert.equal((await run(send)).reason,'submission_disabled_or_consumed');
+  await run({action:'open',url:home+'status',newTab:true});
+  const proof=await run({action:'reload',expect:'Stored Tula',exact:true,count:1});
+  assert.equal(proof.verified,true,JSON.stringify(proof));
+  assert.equal(proof.matchCount,1);
+  assert.equal(proof.url,home+'status');
+  assert.deepEqual(reads,['GET','GET']);
+  assert.deepEqual(writes,['Tula']);
+  assert.equal(receipt.delivery,lost?'unknown':201);
+  assert.equal((await run(send)).reason,'submission_disabled_or_consumed');
+});
+
+test('separate sources keep conflicting claims and failures distinct without reusing a lost tab',live,async t=>{
+  const {run}=fixture(t,{transport:async({url})=>url.pathname==='/missing'?html('Unavailable',503)
+    :html(url.hostname==='demo.test'?'<h1>Price 23</h1>':'<h1>Price 51</h1>')});
+  const one=await run({action:'open',url:home,expect:'Price 23'});
+  const two=await run({action:'open',url:'https://other.test/',newTab:true,expect:'Price 51'});
+  assert.ok(one.verified && two.verified);
+  assert.notEqual(one.url,two.url);
+  const tab=two.tabs.find(t=>t.active).tab;
+  await run({action:'closeTab'});
+  const gone=await run({action:'switch',tab});
+  assert.equal(gone.reason,'unknown_tab');
+  assert.match(gone.next,/Do not repeat/);
+  const missing=await run({action:'open',url:home+'missing',newTab:true,expect:'Unavailable'});
+  assert.equal(missing.status,503);
+  assert.equal(missing.verified,false);
+  assert.match(missing.next,/unavailable/);
+  assert.equal((await run({action:'switch',tab:one.tabs[0].tab,expect:'Price 23'})).verified,true);
+});
+
+test('the broker rejects nested private fields before the one-shot handoff',live,async t=>{
+  let writes=0;
+  const {run}=fixture(t,{post,transport:async({method})=>{
+    if (method==='POST') writes++;
+    return html('<button onclick=\'fetch("/save",{method:"POST",headers:{"Content-Type":"application/json"},'+
+      'body:JSON.stringify({order:{otp:"dummy"}})})\'>Save</button>');
+  }});
+  const first=await run({action:'open',url:home});
+  const denied=await run({action:'click',ref:ref(first,'Save'),send:true});
+  assert.equal(denied.delivery,'not_sent');
+  assert.equal(denied.retry,false);
+  assert.equal(writes,0);
 });
 
 test('uncertain submission stays consumed after closing the page',live,async t=>{

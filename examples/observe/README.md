@@ -1435,6 +1435,18 @@ consumes the permission too. Restarting creates a new permission. Never put
 this option into an auto-restarting client or use it for irreversible work.
 The standard connection commands and Atlas Control do not grant it.
 
+Text extracts omit editable values. After `fill`, `filled` confirms the local
+field only. Screenshots mask form fields. Avoid private pages and sensitive
+values even with these protections. A missing tab or HTTP error is a gap
+in the evidence. Report it and any disagreement between sources.
+
+After a permitted submission, open a separate, known status page on the
+same site and use `reload` with `expect` and `count:1`. Here reload uses
+an explicit GET and refuses the submission path. Keep transport and state
+separate. `delivery: "unknown"` means the request may have been received.
+Report the observed state and its link without re-sending the form.
+`delivery: "not_sent"` means the broker never handed off a POST.
+
 Run `node --test examples/observe/browser.test.mjs` after installation. These
 tests exercise the actual browser against in-memory fixtures, with no external
 forms, user credentials or search traffic.

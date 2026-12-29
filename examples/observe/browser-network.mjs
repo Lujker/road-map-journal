@@ -4,14 +4,16 @@ import { isIP } from 'node:net';
 import https, { Agent } from 'node:https';
 import { Resolver } from 'node:dns/promises';
 
-const credentials=/(?:password|passwd|secret|bearer|session[_-]?id|api[_-]?key|token|signature|^auth$|^code$|^sid$|^key$)/i;
-export const secret=value=>/-----BEGIN .*PRIVATE KEY|\b(?:sk-|ghp_|github_pat_|Bearer\s+)[a-z0-9._-]{12,}|(?:password|passwd|api[_-]?key|token|secret)["']?\s*[:=]\s*\S+/i.test(value);
+const credentials=/(?:password|passwd|secret|bearer|session[_-]?id|api[_-]?key|token|signature|^otp$|^cv[cv]$|^cc[-_]|^auth$|^code$|^sid$|^key$)/i;
+export const secretPattern=/-----BEGIN .*PRIVATE KEY|\b(?:sk-|ghp_|github_pat_|Bearer\s+)[a-z0-9._-]{12,}|(?:password|passwd|api[_-]?key|token|secret)["']?\s*[:=]\s*\S+/i;
+export const secret=value=>secretPattern.test(value);
+const privateParameter=([key,value])=>credentials.test(key) || typeof value==='string' && secret(value);
 export function publicUrl(value) {
   const url=URL.parse(value);
   if (!url || url.protocol!=='https:' || url.port || url.username || url.password || url.href.length>3000 ||
       !/^(?:[a-z0-9][a-z0-9-]{0,62}\.)+[a-z][a-z0-9-]{1,62}$/.test(url.hostname) ||
       /\.(?:local|lan|home|internal|localdomain|localhost|arpa|onion)$/.test(url.hostname) ||
-      secret(url.href) || [...url.searchParams.keys()].some(key=>credentials.test(key))) return;
+      secret(url.href) || [...url.searchParams].some(privateParameter)) return;
   return url;
 }
 
@@ -145,7 +147,7 @@ export async function searchPublic({query,engine='web'},signal,transport=fetchPu
     const sources=[];
     for (const {title,url:raw} of rows.slice(0,12)) {
       const url=publicUrl(raw)?.href;
-      if (url && typeof title==='string' && !sources.some(r=>r.url===url))
+      if (url && typeof title==='string' && !secret(title) && !sources.some(r=>r.url===url))
         sources.push({title:title.replace(/\s+/g,' ').slice(0,180),url});
       if (sources.length===8) break;
     }
@@ -187,8 +189,12 @@ export function network({post,transport=fetchPublic}={}) {
         const body=req.postDataBuffer();
         if (!['application/x-www-form-urlencoded','application/json'].includes(type) ||
             !body || body.length>8192 || secret(body.toString())) throw Error();
-        if (type==='application/x-www-form-urlencoded' && [...new URLSearchParams(body.toString()).keys()].some(k=>credentials.test(k)))
-          throw Error();
+        if (type==='application/json') {
+          JSON.parse(body.toString(),(key,value)=>{
+            if (privateParameter([key,value])) throw Error();
+            return value;
+          });
+        } else if ([...new URLSearchParams(body.toString())].some(privateParameter)) throw Error();
         Object.assign(input,{type,body});
         consumed=postSent=true;
         step.delivery='unknown';
