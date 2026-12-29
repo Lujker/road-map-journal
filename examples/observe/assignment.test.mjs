@@ -170,6 +170,22 @@ test('short fact requests keep nouns distinct from a sequence of instructions',(
     assert.equal(initialMode(q),'persistent',q);
 });
 
+test('routing retains scope, treats verification as a receipt and keeps independent work',()=>{
+  const examples={
+    chat:['Давай пока просто обсудим, как быстрее проверить исправление.', 'Можно ли отключить уведомления до завтра?'],
+    action:['Останови очередь и напиши, получилось ли.', 'Поставь на паузу только этот проект.', 'Приостанови текущий проект.',
+      'Включи оповещения в этом чате.', 'Отключи уведомления до завтра.',
+      'Отключи оповещения до утра в текущем канале и сообщи, получилось ли.'],
+    persistent:['Приостанови очередь и включи оповещения в этом чате.',
+      'Останови очередь до завтра. Затем проверь логи и пришли отчёт.',
+      'Давай пока обсудим варианты. Потом проверь оба проекта.']
+  };
+  for (const [mode,phrases] of Object.entries(examples)) for (const q of phrases) {
+    assert.equal(initialMode(q),mode,q);
+    assert.equal(quickTopic(q),undefined,q);
+  }
+});
+
 test('one control keeps its target, timing and exclusions without swallowing extra work',()=>{
   for (const q of ['В настройках инициатив верни режим с локальными правками вместо одних идей. Сохрани текущий фокус и исключения. Сейчас никаких заданий не запускай.',
     'Сними фокус с одного проекта в инициативах, сохрани исключения.',
