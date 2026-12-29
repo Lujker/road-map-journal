@@ -487,3 +487,31 @@ test('owner browser thread drops interruptions, forbids grants and closes cleanl
   assert.equal((await session.run({action:'read'})).reason,'open_first');
   assert.deepEqual(await session.run({action:'close'}),{ok:true,closed:true});
 });
+
+test('a lost submission response can be reconciled by separate reads without resending the form',live,async t=>{
+  let writes=0,reads=0,stored;
+  const {run}=fixture(t,{post,transport:async({url,method,body})=>{
+    if(method==='POST'){
+      writes++;
+      stored=new URLSearchParams(body.toString()).get('time');
+      throw Error('reply lost');
+    }
+    if(url.pathname==='/status'){
+      reads++;
+      return html('<meta charset="utf-8"><h1>Заявка 42 · '+stored+'</h1>');
+    }
+    return html(demo);
+  }});
+  const first=await run({action:'open',url:home});
+  const selected=await run({action:'select',ref:ref(first,'Время'),text:'Вечер'});
+  const send={action:'click',ref:ref(selected,'Сохранить'),send:true};
+  const lost=await run(send);
+  assert.equal(lost.delivery,'unknown');
+  assert.equal(lost.retry,false);
+  assert.equal((await run({action:'open',url:home+'status'})).ok,true);
+  const proof=await run({action:'reload',expect:'Заявка 42 · Вечер',count:1});
+  assert.equal(proof.verified,true);
+  assert.equal((await run(send)).reason,'submission_disabled_or_consumed');
+  assert.equal(writes,1);
+  assert.equal(reads,2);
+});

@@ -1360,6 +1360,7 @@ function browserRequest(goal) {
   // A request for citations belongs to the reply. Keep "add a link to
   // the form" and other page edits visible to the interaction check.
   const cited=clauses.join('; ')
+    .replace(/(^|[\s,])отметь (?:в (?:ответе|отчете|итоге) )?(?=(?:противоречи[ея]|расхождени[ея]|различи[ея]|разницу)(?:$|[,;.!?]| и | в (?:ответе|отчете|итоге)))/gu,'$1укажи ')
     .replace(/(^|[\s,])добавь (?:в (?:итоговый |финальный )?(?:ответ|отчет|итог) )?((?:(?:обе|все|две|три|четыре|пять|прямые|проверенные) ){0,2}ссылк[уи])(?: в (?:итоговый |финальный )?(?:ответ|отчет|итог))?(?=$|[,;.!?]| (?:и|на источники|на страницы)(?!\p{L}))/gu,'$1укажи $2')
     .replace(/(^|[\s,])add ((?:the |a |both |source )*links?)(?: (?:to|in) (?:the )?(?:answer|report|reply))?(?=$|[,;.!?]| and )/gu,'$1include $2');
   const operation=/(?:^|[\s,])(?:введи|кликни|нажми|заполни|отметь|выбери|примени|добавь|запиши|click|fill|select|type|add|check off|mark)(?!\p{L})/u.test(cited);
@@ -1383,7 +1384,8 @@ function browserRequest(goal) {
   const cite=/(?:^|[\s,])(?:(?:дай|приведи|пришли|укажи|покажи|верни|приложи|включи|со|с) (?:[\p{L}-]+ ){0,2}ссылк(?:у|и|ами|ой)|(?:give|provide|include|return|cite|with) (?:the |a |both |source )*links?)(?!\p{L})/u.test(cited);
   const sources=[...new Set(urls.map(url=>url.split('#')[0]))];
   // A page count, a verified action and a refresh are independent obligations.
-  const pages=Math.max(requestedPages(proofText),sources.length);
+  const {count,sites}=requestedPages(proofText);
+  const pages=Math.max(count,sources.length);
   const target=sources.length===1 && (pages===1 || operation) ? urls[0] : undefined;
   const refresh=reload && pages>1 && proofText.match(/(?:^|[\s,])(?:перезагрузи|обнови|reload|refresh) (?:the )?([^\s,]+)/u)?.[1];
   const refreshAll=!!refresh && /^(?:об[ае]|все|кажд(?:ую|ый)|both|all|each)(?!\p{L})/u.test(refresh);
@@ -1391,18 +1393,18 @@ function browserRequest(goal) {
   const refreshOne=!refresh ? undefined : /^(?:первую|первый|first)$/u.test(refresh)?sources[0]:
     /^(?:вторую|второй|second)$/u.test(refresh)?sources[1]:
     link && sources.find(url=>normalizeRequest(url)===link);
-  return {operation,reload,target,follow,cite,pages,refreshAll,refreshOne,sources:pages>1?sources:[]};
+  return {operation,reload,target,follow,cite,pages,sites,refreshAll,refreshOne,sources:pages>1?sources:[]};
 }
 
 // Count documents only when a quantity qualifies a source noun. "Compare
 // two versions on one site" remains a one-page request.
 function requestedPages(text) {
-  const count=text.match(/(?:^|\s)([2-9]|[1-3]\d|40|дв[ае]|двух|три|трех|четыре|четырех|пять|пяти|two|three|four|five|несколько|нескольких|обе|оба|обоих|обеих|both|разн(?:ые|ых)|several) (?:[\p{L}-]+ ){0,2}(?:(?:перво)?источник(?:а|ов|ах|и)|стать(?:и|ях)|статей|страниц(?:ы|ах)?|сайт(?:а|ов|ах|ы)|ссылки|ссылок|sources|articles|pages|sites|links)(?!\p{L})/u)?.[1];
-  if (!count) return 1;
-  if (/^(?:тр|three)/u.test(count)) return 3;
-  if (/^(?:четыр|four)/u.test(count)) return 4;
-  if (/^(?:пят|five)/u.test(count)) return 5;
-  return Number(count) || 2;
+  const match=text.match(/(?:^|\s)([2-9]|[1-3]\d|40|дв[ае]|двух|три|трех|четыре|четырех|пять|пяти|two|three|four|five|несколько|нескольких|обе|оба|обоих|обеих|both|разн(?:ые|ых)|several) (?:[\p{L}-]+ ){0,2}(?:(?:перво)?источник(?:а|ов|ах|и)|стать(?:и|ях)|статей|страниц(?:ы|ах)?|сайт(?:а|ов|ах|ы)|ссылки|ссылок|sources|articles|pages|sites|links)(?!\p{L})/u);
+  if (!match) return {count:1};
+  const n=match[1];
+  const count=/^(?:тр|three)/u.test(n)?3:/^(?:четыр|four)/u.test(n)?4:/^(?:пят|five)/u.test(n)?5:Number(n)||2;
+  const sites=/(?:сайт(?:а|ов|ах|ы)|sites)$|(?:независим[а-я]+|independent) /u.test(match[0]);
+  return {count,sites};
 }
 
 function linksIn(text) {
@@ -1431,13 +1433,21 @@ function destination(id,data,url) {
 function pageProofs(required,data) {
   return new Set(required.refreshAll ? data.pages?.filter(k=>data.refresh?.[k]) : data.pages);
 }
-function checkedPages(id,required,data,seen=pageProofs(required,data)) {
+function matchingPages(id,required,data,seen) {
   const named=new Set();
   for (const url of required.sources) {
     const dest=destination(id,data,url);
     if (seen.has(dest)) named.add(dest);
   }
   return named.size+Math.min(seen.size-named.size,required.pages-required.sources.length);
+}
+
+function checkedPages(id,required,data,seen=pageProofs(required,data)) {
+  const count=matchingPages(id,required,data,seen);
+  if (!required.sites) return count;
+  // Host diversity is necessary for this request, not proof of editorial independence.
+  const hosts=new Set([...seen].map(key=>data.sites?.[key]).filter(Boolean));
+  return Math.min(count,hosts.size);
 }
 
 export function missingBrowserLinks(db,id,goal,text) {
@@ -1466,14 +1476,14 @@ function browserStatus(id,goal,raw) {
   const refreshed=data.reloaded && (!required?.refreshOne ||
     data.refresh?.[destination(id,data,required.refreshOne)]===data.last);
   const totals=required?.pages>1 ? {checked:checkedPages(id,required,data),required:required.pages,
-    ...(required.refreshAll?{refreshAll:true}:{})} : undefined;
+    ...(required.refreshAll?{refreshAll:true}:{}),...(required.sites?{sites:true}:{})} : undefined;
   const reason=data.blocked?'write_blocked':pending.includes('uncertain')?'uncertain':
     required?.target && (!data.source || data.last && data.last!==data.source)?'source':
     required?.operation && !data.acted?'operation':required?.reload && !refreshed?'reload':
     totals && totals.checked<totals.required?'pages':
     pending.length || !data.verified?'condition':null;
   const detail=reason==='pages'?(required.refreshAll?'после перезагрузки ':'')+
-    'проверено страниц '+totals.checked+' из '+totals.required:browserReasons[reason];
+    (required.sites?'проверено сайтов ':'проверено страниц ')+totals.checked+' из '+totals.required:browserReasons[reason];
   return {browser:reason?{state:'pending',reason,detail,...totals}:
     {state:'verified',acted:!!data.acted,reloaded:!!data.reloaded,...totals}};
 }
@@ -1492,7 +1502,7 @@ export function browserHint(db,owner,id,final) {
   const browser=browserProgress(db,owner,id);
   if (!browser) return;
   if (browser.required && (browser.state==='verified' || browser.reason==='pages'))
-    return (browser.refreshAll?'🌐 После перезагрузки · ':'🌐 Проверено страниц · ')+browser.checked+' из '+browser.required;
+    return (browser.refreshAll?'🌐 После перезагрузки · ':browser.sites?'🌐 Проверено сайтов · ':'🌐 Проверено страниц · ')+browser.checked+' из '+browser.required;
   if (browser.state==='verified') {
     if (browser.reloaded) return '🌐 Временная вкладка · проверено после перезагрузки';
     if (final) return '🌐 Проверено во временной вкладке';
@@ -1581,7 +1591,7 @@ export function startBrowserCheck(db,owner,key,{action,url},scope) {
     }
     if (required?.target && action==='open' && [url,result.url].some(u=>u && URL.parse(u)?.href===required.target))
       data.source=tab;
-    const wanted=!multiple || document && checkedPages(row.id,required,data,new Set([document]))>0;
+    const wanted=!multiple || document && matchingPages(row.id,required,data,new Set([document]))>0;
     if (effect && (!result.link || required?.follow)) {
       data.verified=false;
       if (!result.unchanged || data.last!==tab) {
@@ -1619,8 +1629,15 @@ export function startBrowserCheck(db,owner,key,{action,url},scope) {
       // Evidence on an additional tab can fill a document slot, never stand
       // in for the check after a change on the original tab.
       if (primary && wanted) data.verified=true;
-      if (document && wanted && (primary || multiple) && (!required.refreshAll || data.refresh?.[document]===tab))
+      if (document && wanted && (primary || multiple) && (!required.refreshAll || data.refresh?.[document]===tab)) {
         data.pages=[...new Set([...(data.pages??[]),document])].slice(-40);
+        if (required.sites) {
+          const host=new URL(result.url).hostname.replace(/^www\.|\.$/g,'');
+          const sites=data.sites??={};
+          sites[document]=digest(row.id+'\n'+host);
+          for (const key of Object.keys(sites)) if (!data.pages.includes(key)) delete sites[key];
+        }
+      }
     }
     if (original || effect || required && (data.source || data.redirects || data.verified || data.reloaded || data.pages?.length)) save(data);
   };
