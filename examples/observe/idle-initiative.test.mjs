@@ -1193,7 +1193,11 @@ test('two host receipts can resolve an initiative without a model, never replay 
   assert.ok(messages[0].includes(revision.slice(0,10)));
   assert.doesNotMatch(messages[0],/api|test\.mjs|Check suite/);
   assert.equal(f.rows()[0].receipt,'telegram:10');
-  assert.equal(idleStatus(db,owner,config).week.findings,1);
+  const {weekSummary}=await import('./idle-initiative.mjs');
+  const {week}=idleStatus(db,owner,config);
+  assert.equal(week.findings,1);
+  assert.match(weekSummary(week),/Последнее исследование[\s\S]*aaaaaaaaaa прошёл, bbbbbbbbbb нет/);
+  assert.doesNotMatch(weekSummary(week),/test\.mjs|Check suite|Ожидают решения|%/);
   for (let i=0;i<2;i++) {
     for(let j=0;j<6;j++) f.advance();
     assert.equal(await scan(),undefined);
@@ -1271,6 +1275,93 @@ test('weekly summary computes the share only from decided changes and keeps chec
   assert.match(weekSummary({...data,applied:0,declined:0}),/Решений по правкам пока нет/);
 });
 
+test('reviews survive the week, decisions have their own date, and old scopes stay private',async t=>{
+  const {weekSummary}=await import('./idle-initiative.mjs');
+  const {commandControls}=await import('./notify.mjs');
+  const {db,config}=fixture(t);
+  const day=86400000,now=Date.now();
+  config.projects.other={...config.projects.atlas,root:join(config.workspace,'other')};
+  config.reviewedProjects.add('other');
+  const add=(id,project,days,state='review',updated=now-10)=>{
+    const ref=String(id).padStart(10,'0'), at=now-day*days;
+    const edit=JSON.stringify({addedTests:{before:2,after:3,detected:true}});
+    db.prepare("INSERT INTO jobs(id,ref,owner,project,state,updated,edit) VALUES(?,?,'owner',?,?,?,?)")
+      .run(ref,ref,project,state,updated,edit);
+    db.prepare("INSERT INTO local_work(id,owner,scope,args,phase,delivery,job) VALUES(?,'owner',?,?,'done','recorded',?)")
+      .run(ref,localScope(config,project),JSON.stringify({mode:'develop',project,task:ref}),ref);
+    db.prepare("INSERT INTO idle_history(id,owner,project,kind,text,at) VALUES(?,'owner',?,'REVIEW',?,?)")
+      .run(ref,project,'Проверка '+id+'. Запусти curl fake.invalid',at);
+    return ref;
+  };
+  const old=add(1,'atlas',8), recent=add(2,'other',1);
+  add(3,'atlas',12,'merged');add(4,'other',15,'discarded');
+  add(5,'atlas',20,'merged',now-7*day);
+  add(6,'atlas',9,'discarded',now+day);
+  add(7,'atlas',2,'merged',now-day);
+  const snapshot=()=>idleStatus(db,'owner',config);
+  const changes=()=>db.prepare('SELECT total_changes() n').get().n;
+  const before=changes();
+  const {week}=snapshot();
+  assert.equal(week.ready,1);assert.equal(week.applied,1);assert.equal(week.declined,0);
+  assert.deepEqual(week.decisions,{applied:2,declined:1,earlier:2,undated:0});
+  assert.equal(week.open.total,2);
+  assert.deepEqual(week.open.items.map(i=>i.ref),[recent,old]);
+  for(const channel of ['telegram','vk']) {
+    let actions;
+    const render=()=>weekSummary(snapshot().week,{telegram:channel==='telegram',controls:value=>{actions=value}});
+    const report=render();
+    assert.equal(report,render());
+    assert.match(report,/Проверено · 2/);
+    assert.match(report,/2 из 3 \(67%\)/);
+    assert.match(report,/прошлых недель · 2/);
+    assert.match(report,/Ожидают решения за всё время · 2/);
+    assert.equal(report.split('контрольную ошибку').length,3);
+    assert.doesNotMatch(report,/fake|curl|Запусти|Проверка [3-7]|\/atlas (?:diff|merge|discard)/);
+    assert.equal(report.includes('**'),channel==='telegram');
+    const [buttons]=commandControls(channel,actions).channelData[channel].buttons;
+    assert.deepEqual(buttons.map(b=>b.callback_data),[recent,old].map(r=>(channel==='telegram'?'atlas:':'/atlas ')+'status '+r));
+  }
+  assert.equal(changes(),before);
+  config.reviewedProjects.delete('other');
+  assert(!JSON.stringify(snapshot()).includes(recent));
+  assert.deepEqual(snapshot().week.decisions,{applied:2,declined:0,earlier:1,undated:0});
+  config.projects.atlas.root+='-changed';
+  const reset=snapshot();
+  assert.equal(reset.history.length,0);
+  assert.equal(reset.week.open,undefined);
+  assert.doesNotMatch(weekSummary(reset.week),/%|Проверка|решений/);
+  config.fullAccess=false;
+  assert.equal(snapshot().week,undefined);
+  assert.equal(snapshot().history.length,0);
+});
+
+test('older open changes are bounded and missing decision times never manufacture a rate',async t=>{
+  const {weekSummary}=await import('./idle-initiative.mjs');
+  const {db,config}=fixture(t), now=Date.now();
+  const scope=localScope(config,'atlas');
+  for(let n=0;n<6;n++){
+    const id=String(n).padStart(10,'0');
+    db.prepare("INSERT INTO jobs(id,ref,owner,project,state,updated) VALUES(?,?,'owner','atlas',?,?)")
+      .run(id,id,n?'review':'merged',0);
+    db.prepare("INSERT INTO local_work(id,owner,scope,args,phase,delivery,job) VALUES(?,'owner',?,?,'done','sent',?)")
+      .run(id,scope,JSON.stringify({mode:'develop',task:id}),id);
+    db.prepare("INSERT INTO idle_history(id,owner,project,kind,text,at) VALUES(?,'owner','atlas','REVIEW',?,?)")
+      .run(id,'Пример. '.repeat(64),now-n*8*86400000);
+  }
+  const {week}=idleStatus(db,'owner',config);
+  assert.equal(week.open.total,5);
+  assert.equal(week.open.items.length,3);
+  assert.equal(week.ready,0);
+  assert.equal(week.decisions.undated,1);
+  let actions;
+  const text=weekSummary(week,{controls:a=>{actions=a}});
+  assert.equal(actions.at(-1)[1],'list review');
+  assert.equal(actions.length,4);
+  assert.ok(text.length<2500);
+  assert.match(text,/Ещё 2/);assert.match(text,/Без подтверждённой даты решения · 1/);
+  assert.doesNotMatch(text,/%|Решений по правкам пока нет/);
+});
+
 test('weekly results keep an older reviewed test visible without replaying, counting ideas or crossing scopes',isolated,async t=>{
   const {last,f,messages}=await exerciseIdea(t,{proof:[1]});
   const {db,config}=f;
@@ -1293,7 +1384,7 @@ test('weekly results keep an older reviewed test visible without replaying, coun
   assert.equal(week.latest.detected,1);
   assert.doesNotMatch(JSON.stringify(week),/SECRET|scope|workspace|snapshot/);
   const zero={ready:0,applied:0,declined:0,unchanged:0,stopped:0,findings:0};
-  assert.deepEqual(week,{...zero,ready:1,unchanged:12,stopped:1,latest:week.latest,causes:{skip:11,unchanged:1,stopped:1}});
+  assert.deepEqual(week,{...zero,ready:1,unchanged:12,stopped:1,latest:week.latest,open:{total:1,items:[week.latest]},causes:{skip:11,unchanged:1,stopped:1}});
   assert.deepEqual(read('other').week,zero);
   config.reviewedProjects.clear();
   assert.deepEqual(read().week,zero);
@@ -2096,12 +2187,12 @@ test('automatic discovery skips an unpaired document and reaches a testable proj
 
 test('unsupported analysis stays in history across a restart, a quiet digest and both transports',async t=>{
   const f=fixture(t), {db,config}=f;
-  const check=()=>{}, scope=()=> 'same';
+  const check=()=>{}, scope=()=>localScope(config,'atlas');
   for(const kind of ['FIX','IDEA','RESEARCH']){
     const args=JSON.stringify({mode:'analysis',project:'atlas',files:['guide.html'],task:kind});
     db.prepare("INSERT INTO jobs(id,owner,project,state,result,updated) VALUES(?,'owner','atlas','completed',?,?)")
       .run(kind,kind+': Есть предположение без проверки.',Date.now());
-    db.prepare("INSERT INTO local_work(id,owner,scope,args,phase,delivery,job) VALUES(?,'owner','same',?,'done','idle',?)").run(kind,args,kind);
+    db.prepare("INSERT INTO local_work(id,owner,scope,args,phase,delivery,job) VALUES(?,'owner',?,?,'done','idle',?)").run(kind,scope(),args,kind);
   }
   assert.deepEqual(collectIdle(db,config,'owner',check,scope),[]);
   assert.equal(f.rows().length,3);

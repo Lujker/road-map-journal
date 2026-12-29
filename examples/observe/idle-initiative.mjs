@@ -134,12 +134,30 @@ function outcomeCause(row) {
   return checkIssue(row.issue)?'check':'stopped';
 }
 
+function inSelection(config,projects,project,scope) {
+  return (projects.sources.includes(project) || projects.managed.includes(project)) && scope===localScope(config,project);
+}
+
+// A status button can outlive the project or the owner's access. Other
+// job types keep their own authorization rules, including standalone hosts.
+export function checkInitiativeResult(db,owner,config,ref) {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='idle_history'").get()) return;
+  const item=db.prepare(`SELECT h.project,w.scope,j.project AS bound FROM jobs j
+    JOIN local_work w ON w.job=j.id AND w.owner=j.owner
+    JOIN idle_history h ON h.id=w.id AND h.owner=w.owner
+    WHERE j.owner=? AND j.ref=?`).get(owner,ref);
+  if (item && (!config.fullAccess || !config.directLaunch || item.project!==item.bound ||
+      !inSelection(config,initiativeProjects(config,{}),item.project,item.scope))) throw Error('Initiative scope changed');
+}
+
 // Count terminal checks only. The analysis and its follow-up share one outcome.
 // Use the current project selection and scope, never job totals or delivery flags.
-function weeklyOutcomes(db,owner,config,{projects,focus},now) {
+function weeklyOutcomes(db,owner,config,selection,now) {
+  const since=now-7*86400000;
   const week={ready:0,applied:0,declined:0,unchanged:0,stopped:0,findings:0};
   const rows=db.prepare(`SELECT h.project,h.at,h.kind,h.announced,w.scope,w.delivery,j.ref,j.state AS jobState,
-    CASE WHEN h.kind='REVIEW' THEN h.text END AS text,
+    CASE WHEN h.kind IN ('REVIEW','RESEARCH') THEN h.text END AS text,
+    j.updated AS decidedAt,
     CASE WHEN json_valid(w.args) THEN json_extract(w.args,'$.mode') END AS mode,
     CASE WHEN h.kind='SKIP' AND j.state='completed' AND j.result IN ('SKIP: known','SKIP: no_signal') THEN j.result END AS skip,
     CASE WHEN h.kind='BLOCKED' THEN w.reason END AS reason,
@@ -153,28 +171,49 @@ function weeklyOutcomes(db,owner,config,{projects,focus},now) {
     FROM idle_history h JOIN local_work w ON w.id=h.id AND w.owner=h.owner
     LEFT JOIN jobs j ON j.id=w.job AND j.owner=w.owner AND j.project=h.project
     LEFT JOIN local_refusals r ON r.job=j.id
-    WHERE h.owner=? AND h.at>? AND h.at<=? AND w.phase='done'
+    WHERE h.owner=:owner AND h.at<=:now AND w.phase='done'
       AND h.kind IN ('REVIEW','NO_CHANGE','SKIP','BLOCKED','RESEARCH')
-    ORDER BY h.at DESC,h.rowid DESC`).iterate(owner,now-7*86400000,now);
-  for (const {scope,delivery,mode,skip,reason,refused,issue,code,passedCountBefore,...row} of rows) {
+      AND (h.at>:since OR (h.kind='REVIEW' AND (j.state='review' OR
+        (j.state IN ('merged','discarded') AND j.updated>:since AND j.updated<=:now))))
+    ORDER BY h.at DESC,h.rowid DESC`).iterate({owner,now,since});
+  for (const {scope,delivery,mode,skip,reason,refused,issue,code,passedCountBefore,decidedAt,...row} of rows) {
     // Older digests move recorded work through the delivery lifecycle.
     // That transition cannot revoke or duplicate a verified finding.
     const recorded=['recorded','sending','sent','uncertain'].includes(delivery);
-    if (!focus && row.kind==='RESEARCH' && row.project==='' && scope==='environment' && mode==='diagnostic' && recorded) {
+    if (!selection.focus && row.kind==='RESEARCH' && row.project==='' && scope==='environment' && mode==='diagnostic' && recorded) {
       week.environment=(week.environment??0)+1;
       continue;
     }
-    if ((!projects.sources.includes(row.project) && !projects.managed.includes(row.project)) ||
-        scope!==localScope(config,row.project)) continue;
+    if (!inSelection(config,selection.projects,row.project,scope)) continue;
     if (row.kind==='REVIEW') {
-      if (mode!=='develop' || !recorded) continue;
-      if (row.jobState==='discarded') { week.declined++; continue; }
-      if (row.jobState==='review') week.ready++;
-      else if (row.jobState==='merged') week.applied++;
-      else continue;
+      if (mode!=='develop' || !recorded || !/^[a-f0-9]{10}$/.test(row.ref)) continue;
+      const recent=row.at>since;
+      if (row.jobState==='review') {
+        // A pending change remains actionable even after a quiet week.
+        const open=week.open??={total:0,items:[]};
+        open.total++;
+        if (open.items.length<3) open.items.push(row);
+        if (!recent) continue;
+        week.ready++;
+      } else if (row.jobState==='merged' || row.jobState==='discarded') {
+        // These terminal transitions set jobs.updated. Never date a decision
+        // using the first check, a notification or the time of this read.
+        const key=row.jobState==='merged'?'applied':'declined';
+        const decisions=week.decisions??={applied:0,declined:0,earlier:0,undated:0};
+        if (Number.isSafeInteger(decidedAt) && decidedAt>=row.at && decidedAt>since && decidedAt<=now) {
+          decisions[key]++;
+          if (!recent) decisions.earlier++;
+        } else if (recent) decisions.undated++;
+        if (!recent) continue;
+        week[key]++;
+        if (key==='declined') continue;
+      } else continue;
       week.latest??=row;
     } else if (row.kind==='RESEARCH') {
-      if (mode==='diagnostic' && recorded) week.findings++;
+      if (mode==='diagnostic' && recorded) {
+        week.findings++;
+        week.finding??=row;
+      }
     } else {
       if (row.kind==='BLOCKED') week.stopped++;
       else week.unchanged++;
@@ -187,24 +226,51 @@ function weeklyOutcomes(db,owner,config,{projects,focus},now) {
   return week;
 }
 
+export function initiativeResult(item,label,telegram) {
+  return [
+    label+' · '+new Date(item.at).toLocaleString('ru-RU',{timeZone:'Europe/Moscow',day:'numeric',month:'long',hour:'2-digit',minute:'2-digit'})+' МСК',
+    formatLocal([item],{summary:false,telegram}),
+    item.announced===-1 && 'Доставка результата не подтверждена. Повторно не отправляю.'
+  ].filter(Boolean).join('\n');
+}
+
 // Only an explicit decision belongs in the application rate. Waiting for
 // review, quiet checks and operational diagnostics have separate counts.
-export function weekSummary(w) {
-  const decisions=w.applied+w.declined;
-  const reviewed=decisions+w.ready;
+export function weekSummary(w,{telegram=false,controls}={}) {
+  const {applied,declined,earlier,undated}=w.decisions??w;
+  const decisions=applied+declined;
+  const reviewed=w.applied+w.declined+w.ready;
   const count=reviewed+w.unchanged+w.stopped+w.findings;
+  const items=w.open?.items??[];
+  const more=(w.open?.total??0)-items.length;
+  const actions=items.map((item,i)=>['Открыть '+(i+1),'status '+item.ref]);
+  if (more>0) actions.push(['Все задания','list review']);
+  if (actions.length) controls?.(actions);
+  const show=(item,label)=>initiativeResult(item,label,telegram);
+  const results=[
+    w.open && '📌 Ожидают решения за всё время · '+w.open.total,
+    ...items.map((item,i)=>show(item,'№ '+(i+1))),
+    more>0 && 'Ещё '+more+' · все задания на проверке в /atlas list review',
+    !items.length && w.latest && show(w.latest,'Последняя проверенная правка'),
+    w.finding && show(w.finding,'Последнее исследование')
+  ].filter(Boolean);
+  const reasons=Object.entries(why).filter(([key])=>w.causes?.[key]).map(([key,title])=>'  • '+title+' · '+w.causes[key]);
   return [
     '📊 Инициативы за 7 дней · выбранные проекты',
     count ? 'Проверено · '+count+'   Правок после ревью · '+reviewed : 'Завершённых проверок пока нет.',
-    reviewed && 'Готово к рассмотрению · '+w.ready+'   Применено · '+w.applied,
+    w.ready && 'Готово к рассмотрению · '+w.ready,
+    w.applied && 'Применено из новых · '+w.applied,
     w.declined && 'Отклонено · '+w.declined,
-    decisions ? 'Применено по решениям · '+w.applied+' из '+decisions+' ('+Math.round(100*w.applied/decisions)+'%)'
-      : w.ready && 'Решений по правкам пока нет.',
+    decisions ? 'Применено по решениям · '+applied+' из '+decisions+' ('+Math.round(100*applied/decisions)+'%)'
+      : !undated && (w.ready || w.open) && 'Решений по правкам пока нет.',
+    earlier && 'Из них по правкам прошлых недель · '+earlier,
+    undated && 'Без подтверждённой даты решения · '+undated+' (в долю не входят)',
     w.findings && 'Исследований и проверок профилей · '+w.findings,
     w.unchanged && 'Без подтверждённой правки · '+w.unchanged,
     w.stopped && 'Остановлено · '+w.stopped,
-    ...Object.entries(why).filter(([key])=>w.causes?.[key]).map(([key,title])=>'  • '+title+' · '+w.causes[key]),
-    w.environment && 'Отдельно · диагностика окружения · '+w.environment
+    w.environment && 'Отдельно · диагностика окружения · '+w.environment,
+    results.length && '\n'+results.join('\n\n'),
+    reasons.length && '\nПочему проверка не дала правку\n'+reasons.join('\n')
   ].filter(Boolean).join('\n');
 }
 
@@ -213,24 +279,35 @@ export function idleStatus(db, owner, config) {
   const retry=db.prepare(`SELECT next AS retryAt,tries AS retries,reason FROM local_work
     WHERE owner=? AND phase='ready' AND delivery='idle' AND tries>0 ORDER BY next,rowid LIMIT 1`).get(owner);
   if (retry) retry.reason=localSafe(retry.reason,180);
-  // Older recorded refusals can still be explained without changing or replaying them.
-  const history=db.prepare(`SELECT h.id,h.project,h.kind,h.text,h.at,h.announced,w.delivery,j.ref,j.state AS jobState,
+  const now=Date.now();
+  const history=[];
+  const status={...settings(db,owner),...idleWindow(db,owner,now),retry,history};
+  if (config?.fullAccess && config.directLaunch) status.projects=initiativeProjects(config,status);
+  // A preference narrows the weekly view, not access to an earlier stop notice.
+  const readable=status.projects && (status.focus || status.ignore ? initiativeProjects(config,{}) : status.projects);
+  // Apply current permissions before taking ten results. A renamed or removed
+  // checkout must not resurface through "last initiative" or the overview.
+  const rows=db.prepare(`SELECT h.id,h.project,h.kind,h.text,h.at,h.announced,w.delivery,w.scope,j.ref,j.state AS jobState,
     ${reviewFields},
     coalesce(nullif(w.reason,''),CASE r.reason WHEN 'quota' THEN ? WHEN 'conflict' THEN ? ELSE w.reason END) AS reason
     FROM idle_history h JOIN local_work w ON w.id=h.id AND w.owner=h.owner
-    LEFT JOIN jobs j ON j.id=w.job AND j.owner=w.owner
+    LEFT JOIN jobs j ON j.id=w.job AND j.owner=w.owner AND j.project=h.project
     LEFT JOIN local_refusals r ON r.job=j.id AND j.state='blocked' AND h.kind='BLOCKED'
-    WHERE h.owner=? ORDER BY h.at DESC,h.rowid DESC LIMIT 10`).all(refusalReasons.quota,refusalReasons.conflict,owner);
+    WHERE h.owner=? AND h.at<=? ORDER BY h.at DESC,h.rowid DESC`).iterate(refusalReasons.quota,refusalReasons.conflict,owner,now);
+  for (const {scope,...item} of rows) {
+    if (config && (!readable || !(item.project
+      ? inSelection(config,readable,item.project,scope)
+      : scope==='environment' && item.kind==='RESEARCH'))) continue;
+    history.push(item);
+    if (history.length===10) break;
+  }
   // Older history asserted that no change was necessary without recording proof.
   // Correct it only on display. Leave delivery and historical records alone.
   for (const item of history) {
     if (item.kind==='NO_CHANGE' && item.text==='Изменений не потребовалось.') item.text=unchangedText();
     if (item.kind==='SKIP' && ![...skips.values()].includes(item.text)) item.text='Причина не установлена.';
   }
-  const now=Date.now();
-  const status={...settings(db,owner),...idleWindow(db,owner,now),retry,history};
-  if (config?.fullAccess && config.directLaunch) {
-    status.projects=initiativeProjects(config,status);
+  if (status.projects) {
     status.week=weeklyOutcomes(db,owner,config,status,now);
     const current=currentInitiative(db,owner,config,status);
     if (current) status.current=current;
@@ -810,7 +887,8 @@ export function formatLocal(items,{title,telegram=true,summary=true,planSize=0}=
   const blocker=safe.find(item=>item.kind==='BLOCKED');
   const focus=blocker ?? safe.find(item=>item.kind==='REVIEW') ?? safe.find(item=>item.kind==='FIX') ?? safe[0];
   const bold=text=>telegram?'**'+text+'**':text;
-  const name=item=>item.project==='atlas-control'?'Atlas Control':item.project==='atlas'?'Atlas':item.project || 'Окружение';
+  const name=item=>item.project==='atlas-control'?'Atlas Control':item.project==='atlas'?'Atlas':
+    item.project==='rmj-source'?'RMJ · исходный код':item.project || 'Окружение';
   const label=item=>item.kind==='BLOCKED' && item.ref ? 'Проверка остановлена' : item.review?.title ?? localLabels[item.kind];
   const detail=item=>{
     if (item.kind==='BLOCKED') return item.reason || 'Нет проверенного результата. Нужно сверить состояние задания.';

@@ -969,7 +969,17 @@ Ask `Итоги инициатив` or `Что ты сделал сам за н�
 The rolling seven days cover currently selected projects in the same scope.
 Reviewed candidates, merged work, rejected changes, checks without a change,
 stops and diagnostics are separate. A draft idea never counts as a change.
-The last verified change remains visible after ten more recent quiet checks.
+A check belongs to the week it finished. A decision belongs to the week of
+the recorded merge or rejection, including decisions on older work. Missing
+or inconsistent decision dates stay out of the acceptance rate. With no
+dated decisions, the report omits the percentage.
+The three newest pending reviews stay visible even after a quiet week.
+Open a specific result with its numbered button or `/atlas status REF`.
+The link to all reviews opens the broader task list. Opening one result
+keeps the other links available. The project, workspace and current access
+are checked again on opening. Viewing a report never applies the change
+or replays an earlier notification. A project diagnostic, when present,
+appears separately from reviewed changes.
 Quiet and blocked checks include a reason when the evidence supports one.
 Older records may lack a reason. The developer's own assessment is labelled.
 A new failed test run following a pass on the same suite and revision can

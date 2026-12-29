@@ -459,15 +459,60 @@ test('new private installation defaults to TRUSTED, respects live identity and l
         const ask='Что с последней инициативой?';
         assert.match((await dispatch(ask)).text,/инициатив пока нет/);
         const week='Что ты сделала сама за неделю?';
-        const summary=(await dispatch(week)).text;
+        const summary=(await dispatch(week,{messageId:'week-empty'})).text;
         assert.match(summary,/Инициативы за 7 дней.*выбранные проекты/);
         assert.match(summary,/Завершённых проверок пока нет/);
-        assert.equal((await dispatch('Покажи итоги инициатив')).text,summary);
+        assert.equal((await dispatch('Покажи итоги инициатив',{messageId:'week-alias'})).text,summary);
         assert.equal(await dispatch('Итоги инициатив за неделю. Продолжи работу.'),undefined);
         assert.equal(await hooks.before_dispatch({content:week,conversationId:'9'},incoming),undefined);
         assert.equal(await dispatch('Что осталось по задаче? Исправь сейчас.'),undefined);
+        const {localScope}=await import('./idle-initiative.mjs');
+        const {ownerConfig}=await import('./autonomy.mjs');
+        const {discoverProjects}=await import('./projects.mjs');
+        const scope=localScope(ownerConfig(db,discoverProjects(JSON.parse(readFileSync('local.json'))),owner),'demo');
+        {
+          const ref='decaf60000', at=Date.now()-86400000;
+          db.prepare("INSERT INTO jobs(id,ref,project,owner,state,agent,result,edit,created,updated) VALUES(?,?,'demo',?,'review','terra',?,?,?,?)")
+            .run(ref,ref,owner,'Локальная проверка',JSON.stringify({passedCount:6}),at,at);
+          db.prepare("INSERT INTO local_work(id,owner,scope,args,phase,delivery,job) VALUES(?,?,?,?,'done','recorded',?)")
+            .run(ref,owner,scope,JSON.stringify({project:'demo',mode:'develop'}),ref);
+          db.prepare("INSERT INTO idle_history(id,owner,project,kind,text,at) VALUES(?,?,'demo','REVIEW','Проверенное изменение',?)")
+            .run(ref,owner,at);
+          const replies=[];
+          const press=()=>interactive.handler({channel:'telegram',accountId:'default',callbackId:'review',conversationId:'7',senderId:'7',
+            auth:{isAuthorizedSender:true},callback:{payload:'status '+ref,namespace:'atlas',chatId:'7',messageId:102},
+            respond:{reply:async r=>replies.push(r.text),clearButtons:async()=>replies.push('cleared')}});
+          await press();
+          assert.equal(replies.length,1);
+          assert.match(replies[0],/Локальная проверка/);
+          const receipts=[];
+          let stale='';
+          runtime.channel={outbound:{loadAdapter:async()=>({sendText:assert.fail,sendPayload:async args=>{
+            args.assertDirectAdapterHandoff();
+            receipts.push(args.payload);
+            db.prepare("UPDATE local_work SET scope='previous' WHERE id=?").run(ref);
+            try { args.assertDirectAdapterHandoff(); } catch(error) { stale=error.message; }
+            throw Error('uncertain');
+          }})}};
+          for(let i=0;i<2;i++)assert.deepEqual(await dispatch(week,{messageId:'week-with-review'}),{handled:true});
+          assert.equal(receipts.length,1);
+          assert.match(receipts[0].text,/Проверенное изменение/);
+          assert.equal(receipts[0].channelData.telegram.buttons[0][0].callback_data,'atlas:status '+ref);
+          assert.equal(db.prepare('SELECT announced FROM idle_history WHERE id=?').get(ref).announced,0);
+          assert.match(stale,/expired/);
+          await press();
+          assert.equal(replies.length,2);
+          assert.doesNotMatch(replies[1],/Локальная проверка/);
+          assert.match(replies[1],/Не удалось/);
+          delete runtime.channel;
+          assert.doesNotMatch((await dispatch(week,{messageId:'week-lost-scope'})).text,/Проверенное изменение/);
+          assert.doesNotMatch((await dispatch(ask)).text,/Проверенное изменение/);
+          db.prepare('DELETE FROM idle_history WHERE id=?').run(ref);
+          db.prepare('DELETE FROM local_work WHERE id=?').run(ref);
+          db.prepare('DELETE FROM jobs WHERE id=?').run(ref);
+        }
         const insert=(id,kind,delivery,text,announced,at)=>{
-          db.prepare("INSERT INTO local_work(id,owner,scope,args,phase,delivery) VALUES(?,?,'scope',?,'done',?)").run(id,owner,JSON.stringify({task:id}),delivery);
+          db.prepare("INSERT INTO local_work(id,owner,scope,args,phase,delivery) VALUES(?,?,?,?,'done',?)").run(id,owner,scope,JSON.stringify({task:id}),delivery);
           db.prepare("INSERT INTO idle_history(id,owner,project,kind,text,announced,at) VALUES(?,?,'demo',?,?,?,?)").run(id,owner,kind,text,announced,at);
         };
         insert('old','RESEARCH','recorded','Предыдущее наблюдение.',-1,1000);

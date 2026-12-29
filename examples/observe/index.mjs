@@ -1,5 +1,5 @@
 import { gatewayIsolation, watchGateway, workerPolicy } from './host-adapters.mjs';
-import { idleStatus, weekSummary, formatLocal } from './idle-initiative.mjs';
+import { idleStatus, weekSummary, initiativeResult, checkInitiativeResult } from './idle-initiative.mjs';
 import { replyToReport, localState } from './local-lease.mjs';
 import { validTest } from './checks.mjs';
 import { checkpointTest, inspectionCheckpoint, localControl, localSchema, plans } from './local-run.mjs';
@@ -151,7 +151,9 @@ function projectStatus({task,projects,focus},channel,state) {
   ].filter(Boolean).join('\n');
 }
 
-async function fastStatus(db,owner,channel,topic) {
+// Receipt-only views must remain synchronous so the adapter can verify
+// the same text and access immediately before handing it to the channel.
+function fastStatus(db,owner,channel,topic,controls) {
   const config=local();
   if (!config.directLaunch) return;
   const heading='🧭 Atlas Control '+version+(controller.revision?' · '+controller.revision.slice(0,7):'');
@@ -164,11 +166,7 @@ async function fastStatus(db,owner,channel,topic) {
   const quiet=['NO_CHANGE','SKIP'].includes(recent?.kind);
   const latest=i.history.find(h=>!['NO_CHANGE','SKIP'].includes(h.kind) && h.delivery!=='internal');
   const date=ms=>new Date(ms).toLocaleString('ru-RU',{timeZone:'Europe/Moscow',day:'numeric',month:'long',hour:'2-digit',minute:'2-digit'});
-  const result=(item,label)=>[
-    label+' · '+date(item.at)+' МСК',
-    formatLocal([item],{summary:false,telegram:channel==='telegram'}),
-    item.announced===-1 && 'Доставка результата не подтверждена. Повторно не отправляю.'
-  ].filter(Boolean).join('\n');
+  const result=(item,label)=>initiativeResult(item,label,channel==='telegram');
   // Keep internal hypotheses out of owner reports, even while a check is running.
   const stages={queued:'В очереди',starting:'Подготовка запуска',analysis:'Исследую проект',checking:'Проверяю изменение',
     review:'Идёт независимое ревью',deferred:'Проверка отложена'};
@@ -191,33 +189,36 @@ async function fastStatus(db,owner,channel,topic) {
   if (topic==='outcomes') {
     if (!w) return 'Локальная история инициатив сейчас недоступна.';
     return [
-      weekSummary(w),
-      w.latest && '\n'+result(w.latest,'Последняя проверенная правка'),
+      weekSummary(w,{telegram:channel==='telegram',controls}),
       workNow && '\n'+workNow
     ].filter(Boolean).join('\n');
   }
-  const {work,notice,plan}=await workPolicy(config);
-  const schedule=scheduleText(i,s,work);
-  if (topic==='schedule') return schedule;
-  const routines=await routineStatus(config);
-  return [
-    heading,
-    'Автономность '+(enabled?'активна до '+date(s.expires)+' МСК':s.state==='paused'?'приостановлена':'выключена'),
-    enabled && work && i.retry && [
-      i.retry.retryAt+1800000>=s.expires ? 'Для следующей проверки нужен новый допуск.'
-        : i.retry.retryAt>Date.now() ? '⏳ Повторная проверка не раньше '+date(i.retry.retryAt)+' МСК.' : '⏳ Повторная проверка ожидает свободного окна.',
-      i.retry.reason
-    ].filter(Boolean).join(' '),
-    '\n'+schedule,
-    w && 'За 7 дней · проверенных правок '+changes+' · «Итоги инициатив»',
-    attempt && '\n'+attempt,
-    latest && '\n'+result(latest,attempt?'Предыдущий результат':'Последний результат'),
-    '\n'+resourceText(resources()),
-    i.focus && 'Фокус · '+i.focus,
-    'Прямые планы '+(enabled && plan?'разрешены':'сейчас недоступны'),
-    routines && ('Расписания RMJ · '+routines.total+(routines.routinesEnabled?' · /tasks расписание':' · запуски на доске выключены')),
-    notice?'🔔 Инициатива · сообщу об итоге. Сводка через 6 ч, если есть новые результаты.':'🔕 Инициатива · уведомления отложены.'
-  ].filter(Boolean).join('\n');
+  return overview();
+
+  async function overview() {
+    const {work,notice,plan}=await workPolicy(config);
+    const schedule=scheduleText(i,s,work);
+    if (topic==='schedule') return schedule;
+    const routines=await routineStatus(config);
+    return [
+      heading,
+      'Автономность '+(enabled?'активна до '+date(s.expires)+' МСК':s.state==='paused'?'приостановлена':'выключена'),
+      enabled && work && i.retry && [
+        i.retry.retryAt+1800000>=s.expires ? 'Для следующей проверки нужен новый допуск.'
+          : i.retry.retryAt>Date.now() ? '⏳ Повторная проверка не раньше '+date(i.retry.retryAt)+' МСК.' : '⏳ Повторная проверка ожидает свободного окна.',
+        i.retry.reason
+      ].filter(Boolean).join(' '),
+      '\n'+schedule,
+      w && 'За 7 дней · проверенных правок '+changes+(w.open?' · ждут решения за всё время '+w.open.total:'')+' · «Итоги инициатив»',
+      attempt && '\n'+attempt,
+      latest && '\n'+result(latest,attempt?'Предыдущий результат':'Последний результат'),
+      '\n'+resourceText(resources()),
+      i.focus && 'Фокус · '+i.focus,
+      'Прямые планы '+(enabled && plan?'разрешены':'сейчас недоступны'),
+      routines && ('Расписания RMJ · '+routines.total+(routines.routinesEnabled?' · /tasks расписание':' · запуски на доске выключены')),
+      notice?'🔔 Инициатива · сообщу об итоге. Сводка через 6 ч, если есть новые результаты.':'🔕 Инициатива · уведомления отложены.'
+    ].filter(Boolean).join('\n');
+  }
 }
 
 export { ownerKey };
@@ -367,7 +368,7 @@ export default {
         // A queued reply also stalls the next inbound message in the same chat.
         // Keep exact read-only questions off a running turn's delivery queue.
         let adapter;
-        const localReply=topic==='attention' || topic==='progress' || topic==='result' || topic==='open' || topic==='reviews';
+        const localReply=['attention','progress','result','open','reviews','outcomes'].includes(topic);
         if (full && (localReply || runningTurn(owner,ctx.sessionKey))) {
           try { adapter=await api.runtime.channel?.outbound?.loadAdapter?.(ctx.channelId); }
           catch { /* No send attempted. Normal delivery is still available. */ }
@@ -376,6 +377,7 @@ export default {
         let actions;
         const at=Date.now(), read=()=>{
           if (topic==='attention') return attentionText(db,owner,ctx.sessionKey,personalSession(ctx,ctx.channelId),1,value=>{actions=value});
+          if (topic==='outcomes') return fastStatus(db,owner,ctx.channelId,topic,value=>{actions=value});
           if (topic==='reviews') return jobList(db,owner,'list review');
           if (topic==='open') return openGoalsText(db,owner,ctx.sessionKey,personalSession(ctx,ctx.channelId));
           const running=runningTurn(owner,ctx.sessionKey);
@@ -390,7 +392,7 @@ export default {
         try {
           const fresh=recordTurn(db,owner,JSON.stringify([owner,ctx.sessionKey,'message',ctx.messageId]),
             {initial:'quick',mode:'quick',...timings(since),calls:0});
-          if (topic==='attention' && !fresh) return {handled:true};
+          if (!fresh && (topic==='attention' || (topic==='outcomes' && ctx.messageId))) return {handled:true};
         } catch { /* Preserve the reply when diagnostics are unavailable. */ }
         const buttons=actions?.length && typeof adapter?.sendPayload==='function';
         if (!buttons && !adapter?.sendText) return allowed()?reply:{handled:true};
@@ -491,7 +493,8 @@ export default {
           return {handled:true};
         try {
           await respond.reply({text:copyHints(reply,'telegram').text,buttons:reply.channelData?.telegram?.buttons});
-          await respond.clearButtons();
+          // Opening one result should leave the other read-only links usable.
+          if (!callback.payload.startsWith('status ')) await respond.clearButtons();
         } catch { /* Never replay a command after an uncertain channel response. */ }
         return {handled:true};
       }
@@ -500,14 +503,17 @@ export default {
         const channel = ctx.channelId || ctx.channel;
         const owner = ownerKey(ctx.config, channel, ctx.senderId);
         if (!ctx.isAuthorizedSender || !owner) return { text: refusal };
+        const inspect=/^(?:status|diff|discard|brief|show|screen)\s+([a-f0-9]{10})(?:\s|$)/.exec(String(ctx.args??'').trim());
         const guard = () => {
           ctx.assertOwnerCurrent?.();
           if (ownerKey(api.runtime.config.current(), channel, ctx.senderId) !== owner) throw Error();
+          if (inspect && db) checkInitiativeResult(db,owner,ownerConfig(db,local(),owner),inspect[1]);
         };
         let db;
         try {
           guard();
           db = openJobs();
+          if (inspect) guard();
           const control = (ctx.args ?? '').trim();
           const attention=attentionCommand.exec(control);
           const page=/^open(?: ([1-9]\d{0,3}))?$/.exec(control);
@@ -1104,7 +1110,12 @@ export default {
                     JSON.stringify(live.projects[args.project])!==JSON.stringify(config.projects[args.project])) throw Error();
               });
             }
-            else if (args.action === 'status') result = await status(db, getJob(db, owner, args.ref),undefined,access().fullAccess);
+            else if (args.action === 'status') {
+              const config=access();
+              checkInitiativeResult(db,owner,config,args.ref);
+              result=await status(db,getJob(db,owner,args.ref),undefined,config.fullAccess);
+              checkInitiativeResult(db,owner,access(),args.ref);
+            }
             else if (args.action==='list') {
               const request=args.page===undefined?'list':'list '+args.page;
               if (args.ref!==undefined || (args.page!==undefined && typeof args.page!=='string') || !listCommand.test(request) ||
