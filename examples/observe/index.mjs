@@ -1,5 +1,5 @@
 import { gatewayIsolation, watchGateway, workerPolicy } from './host-adapters.mjs';
-import { idleStatus, formatLocal } from './idle-initiative.mjs';
+import { idleStatus, weekSummary, formatLocal } from './idle-initiative.mjs';
 import { replyToReport, localState } from './local-lease.mjs';
 import { validTest } from './checks.mjs';
 import { checkpointTest, inspectionCheckpoint, localControl, localSchema, plans } from './local-run.mjs';
@@ -177,18 +177,11 @@ async function fastStatus(db,owner,channel,topic) {
     : recent && recent!==latest ? 'По последней инициативе пока нет подтверждённого итога.' : '');
   if (topic==='initiative') return attempt || (latest ? result(latest,'Последний результат') : 'Локальных инициатив пока нет.');
   const w=i.week;
-  const changes=w && w.ready+w.applied;
+  const changes=w && w.ready+w.applied+w.declined;
   if (topic==='outcomes') {
     if (!w) return 'Локальная история инициатив сейчас недоступна.';
-    const count=changes+w.declined+w.unchanged+w.stopped+w.findings;
     return [
-      '📊 Инициативы за 7 дней · выбранные проекты',
-      !count && 'Завершённых проверок пока нет.',
-      count && 'Готово к рассмотрению · '+w.ready+'   Применено · '+w.applied,
-      w.declined && 'Отклонено · '+w.declined,
-      w.findings && 'Наблюдений по окружению · '+w.findings,
-      w.unchanged && 'Без подтверждённой правки · '+w.unchanged,
-      w.stopped && 'Остановлено · '+w.stopped,
+      weekSummary(w),
       w.latest && '\n'+result(w.latest,'Последняя проверенная правка'),
       workNow && '\n'+workNow
     ].filter(Boolean).join('\n');

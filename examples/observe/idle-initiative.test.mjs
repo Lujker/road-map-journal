@@ -564,6 +564,11 @@ test('environment alone offers one private diagnostic, without launch or repeate
   assert.equal(f.rows()[0].phase,'done');
   assert.equal(f.db.prepare('SELECT count(*) n FROM jobs').get().n,0);
   assert.equal(digest(f.db,'owner',true),null);
+  const {week}=idleStatus(f.db,'owner',f.config);
+  assert.equal(week.environment,1);
+  assert.equal(week.findings,0);
+  assert.ok(!idleStatus(f.db,'other',f.config).week.environment);
+  assert.doesNotMatch(JSON.stringify(week),/hidden|binary/);
 });
 
 test('RMJ selection precedes rotation, rechecks permission before dispatch and does not override focus',async t=>{
@@ -844,11 +849,12 @@ test('initiative receives only the previous result for the same owner, project a
   const f=fixture(t), card={project:'atlas',id:'C11',title:'API checks'};
   const add=(id,owner,project,card,text,at)=>{
     f.db.prepare("INSERT INTO local_work(id,owner,scope,args,phase,delivery) VALUES(?,?,?,?,'done','recorded')")
-      .run(id,owner,'scope',JSON.stringify({project,card,mode:'analysis'}));
+      .run(id,owner,id==='old'?'old checkout':localScope(f.config,project),JSON.stringify({project,card,mode:'analysis'}));
     f.db.prepare("INSERT INTO idle_history(id,owner,project,kind,text,at) VALUES(?,?,?,'IDEA',?,?)")
       .run(id,owner,project,text,at);
   };
   add('own','owner','atlas','C11','Prior API evidence',Date.now()-1);
+  add('old','owner','atlas','C11','OTHER WORKSPACE',Date.now());
   add('other-card','owner','atlas','C12','OTHER CARD',Date.now());
   add('other-owner','stranger','atlas','C11','OTHER OWNER',Date.now()+1);
   const tick=()=>localTick(f.db,f.config,'owner',()=>{},null,{allowWork:true,memory:2**31,selectCard:async()=>card});
@@ -856,7 +862,7 @@ test('initiative receives only the previous result for the same owner, project a
   const item=f.rows().find(r=>r.phase==='ready');
   const task=JSON.parse(item.args).task;
   assert.match(task,/Prior API evidence/);
-  assert.doesNotMatch(task,/OTHER CARD|OTHER OWNER/);
+  assert.doesNotMatch(task,/OTHER CARD|OTHER OWNER|OTHER WORKSPACE/);
   assert.match(task,/недоверенные данные/);
   assert.ok(task.length<=1000);
 });
@@ -1107,6 +1113,19 @@ for (const python of [false,true]) test('reviewer can point to a controller opti
   assert.equal(seen.length,1);assert.equal(messages.length,1);
   assert.equal(git('diff','--name-only',revision,edit.localCommit),testFile);
   assert.equal(git('rev-parse','HEAD'),revision);
+});
+
+test('weekly summary computes the share only from decided changes and keeps checks separate',async()=>{
+  const {weekSummary}=await import('./idle-initiative.mjs');
+  const data={ready:4,applied:2,declined:1,unchanged:5,stopped:2,findings:1};
+  const text=weekSummary(data);
+  assert.match(text,/Проверено · 15/);
+  assert.match(text,/Правок после ревью · 7/);
+  assert.match(text,/Применено по решениям · 2 из 3 \(67%\)/);
+  assert.match(text,/Готово к рассмотрению · 4/);
+  assert.match(text,/Отклонено · 1/);
+  assert.doesNotMatch(weekSummary({...data,applied:0,declined:0}),/%|NaN|Infinity/);
+  assert.match(weekSummary({...data,applied:0,declined:0}),/Решений по правкам пока нет/);
 });
 
 test('weekly results keep an older reviewed test visible without replaying, counting ideas or crossing scopes',isolated,async t=>{
@@ -1593,6 +1612,18 @@ test('initiative ranks bounded evidence, preserves RMJ precedence and eventually
   assert.deepEqual((await scan({decisions:[decision('merged',api)]})).files,api);
   const checks=passed=>({inputs:JSON.stringify([api[1]]),revision,passed});
   assert.deepEqual((await scan({checks:[checks(0),checks(0),checks(1)]})).files,api);
+  // A past success is not a stronger signal than a new reproducible failure.
+  const repeated=await scan({decisions:[decision('merged',zzz)],checks:[checks(0),checks(0)]});
+  assert.deepEqual(repeated.files,api);
+  assert.equal(repeated.repeated,true);
+  for (const rank of [false,true]) for (const state of ['discarded','merged']) {
+    const decided=decision(state,zzz,{revision});
+    const card={id:'alias',title:'zzz',paths:[zzz[0]]};
+    assert.equal(await scan({decisions:[decided],rank},card),undefined);
+    assert.deepEqual((await scan({decisions:[{...decided,revision:'a'.repeat(40)}],rank},card)).files,zzz);
+    const single=decision(state,[zzz[0]],{revision,test:zzz[1]});
+    assert.equal(await scan({decisions:[single],rank},card),undefined);
+  }
   assert.deepEqual((await scan({checks:[checks(1),checks(0),checks(0)]})).files,zzz);
   assert.deepEqual((await scan({checks:[{...checks(0),revision:'a'.repeat(40)},checks(0)]})).files,zzz);
 });
@@ -1663,7 +1694,10 @@ test('test failure ranking reads only matching owner, project and revision',asyn
   receipt.run('3','foreign','atlas',input,revision,1); receipt.run('4','own','other-project',input,revision,1);
   receipt.run('5','own','atlas',input,'a'.repeat(40),1);
   await f.tick();
-  assert.deepEqual(JSON.parse(f.rows().find(r=>r.phase==='ready').args).files,['src/api.mjs','src/api.test.mjs']);
+  const args=JSON.parse(f.rows().find(r=>r.phase==='ready').args);
+  assert.deepEqual(args.files,['src/api.mjs','src/api.test.mjs']);
+  assert.match(args.task,/дважды завершилась ошибкой/);
+  assert.doesNotMatch(args.task,/foreign|other-project|src\/api/);
 });
 
 test('legacy test evidence schema falls back to normal discovery',async t=>{
