@@ -684,6 +684,17 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       const changed=(await call({action:'discoverAssignments'}))[0];
       assert.equal(changed.id,progress.id);
       assert.equal(changed.goal,original+'\\nДополнение владельца · '+note);
+      const requirement='Статус? Заодно убедись, что записана только одна строка.';
+      for (const ctx of [{sessionKey:'other'},{threadId:1},{isForum:true},{replyToId:'5'}])
+        await dispatch(requirement,ctx);
+      await hooks.before_dispatch({content:requirement,conversationId:'9'},incoming);
+      await dispatch('Статус? Исправь другой проект.');
+      await dispatch('Статус? Объясни «не забудь проверить результат».');
+      assert.equal((await call({action:'discoverAssignments'}))[0].goal,changed.goal);
+      for (const messageId of ['109','110']) await dispatch(requirement,{messageId});
+      const [updated]=await call({action:'discoverAssignments'});
+      assert.equal(updated.id,changed.id);
+      assert.equal(updated.goal,changed.goal+'\\nДополнение владельца · '+requirement);
       assert.equal(hooks.before_agent_finalize({},turn).action,'revise');
       await call({action:'checklist',item:1,outcome:'done',evidence:'записана одна строка'});
       const review=await call({action:'end'});

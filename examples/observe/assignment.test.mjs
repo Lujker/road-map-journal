@@ -6,6 +6,23 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { request, decide, current, finishGoal, revokeAll, initialMode, advanceMode, modeForTurn, modePolicy, quickTopic } from './assignment.mjs';
 
+test('status, scope and reminders cannot swallow a coordinated operation',()=>{
+  const examples={
+    chat:['Не надо менять режим. Как включить уведомления здесь?', 'Объясни «испрвь и запусти проверки»',
+      'Скажи, что значит «не забудь про проверку в браузере»', 'Почему ты не провёл ревью?'],
+    quick:['Скажи, что нового по задаче?', 'Как сейчас продвигается моя задача?', 'Есть ли у нас незавершённые поручения?'],
+    action:['Покажи статус и останови очередь.', 'Включи оповещения и подтверди.', 'Останови очередь на этом компьютере.', 'Выключи оповещения здесь.', 'Поставь на паузу задания в очереди.'],
+    persistent:['Какие сейчас результаты? Не забудь про проверку в браузере.', 'Испрвь проблему и запусти проверки.',
+      'Статус? Заодно убедись, что изменения переживают перезапуск.',
+      'Какой статус? И ещё проведи ревью перед релизом.', 'Проведи сравнение с прошлым выпуском и дай вывод.']
+  };
+  for (const [mode,rows] of Object.entries(examples)) for (const text of rows) {
+    assert.equal(initialMode(text),mode,text);
+    if (mode!=='quick') assert.equal(quickTopic(text),undefined,text);
+  }
+  assert.equal(quickTopic('Есть ли у нас незавершённые поручения?'),'open');
+});
+
 test('ordered requests and positive reminders preserve the work after a short question',()=>{
   for (const text of [
     'После текущей задачи я бы ещё хотел проверить, улучшить и протестировать наш модуль.',

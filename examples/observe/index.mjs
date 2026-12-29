@@ -4,7 +4,7 @@ import { replyToReport, localState } from './local-lease.mjs';
 import { validTest } from './checks.mjs';
 import { checkpointTest, inspectionCheckpoint, localControl, localSchema, plans } from './local-run.mjs';
 const localActions=['persistentPlan','localGoal','localResume','localPlan','localPreference','localPause','localAck','localStatus'];
-import { correction, amendGoal, referencedGoal, beginProgress, ensureProgress, discoverProgress, trackLaunch, checklist, finishGoal, goalSchema, goalHelp } from './assignment.mjs';
+import { steeringNote, amendGoal, referencedGoal, beginProgress, ensureProgress, discoverProgress, trackLaunch, checklist, finishGoal, goalSchema, goalHelp } from './assignment.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { channelStatus, recordTurn, turnStats } from './events.mjs';
 import { commandControls, isButton, notify, sessionProgress, openGoalsText, resultText } from './notify.mjs';
@@ -314,7 +314,7 @@ export default {
     // A steering message can enter a running native turn without a second
     // prompt hook. Only bind explicit corrections in one matching owner chat.
     function recordAmendment(owner,session,text) {
-      if (!correction.test(text) || /[\x00-\x08\x0b\x0c\x0e-\x1f]/u.test(text)) return;
+      if (!steeringNote(text) || /[\x00-\x08\x0b\x0c\x0e-\x1f]/u.test(text)) return;
       const active=[...turns.values()].filter(t=>t.owner===owner && t.session===session && t.mode==='persistent' && t.registered);
       if (active.length!==1) return;
       const [turn]=active;
@@ -333,8 +333,8 @@ export default {
       const owner=ownerKey(api.runtime.config.current(),ctx.channelId,ctx.senderId);
       if (!owner) return;
       const topic=quickTopic(event.content);
-      if ((topic==='result' || topic==='open' || topic==='outcomes') && !directChat({...event,senderId:ctx.senderId},ctx.channelId)) return;
-      if (topic && (ctx.isForum || ctx.threadId!=null || event.isForum || event.threadId!=null)) return;
+      if (!directChat({...event,senderId:ctx.senderId},ctx.channelId) ||
+          ctx.isForum || ctx.threadId!=null || event.isForum || event.threadId!=null) return;
       if (!topic) {
         clearIncoming(owner);
         if (typeof event.content==='string' && event.content.length<=8192 &&
