@@ -4,7 +4,7 @@ import { replyToReport, localState } from './local-lease.mjs';
 import { validTest } from './checks.mjs';
 import { checkpointTest, inspectionCheckpoint, localControl, localSchema, plans } from './local-run.mjs';
 const localActions=['persistentPlan','localGoal','localResume','localPlan','localPreference','localPause','localAck','localStatus'];
-import { changeCheckpoint, steeringNote, goalLimits, gateway, amendGoal, referencedGoal, beginProgress, ensureProgress, startFileCheck, discoverProgress, trackLaunch, checklist, finishGoal, goalSchema, goalHelp } from './assignment.mjs';
+import { changeCheckpoint, ownerMessage, steeringNote, goalLimits, gateway, amendGoal, referencedGoal, beginProgress, ensureProgress, startFileCheck, discoverProgress, trackLaunch, checklist, finishGoal, goalSchema, goalHelp } from './assignment.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { channelStatus, recordTurn, metricsText } from './events.mjs';
 import { attentionCommand, attentionText, commandControls, isButton, notify, telegramPlanMs, sessionProgress, openGoalsText, resultText } from './notify.mjs';
@@ -304,8 +304,7 @@ export default {
       }
       if (typeof currentUserMessage!=='string' || !currentUserMessage.trim()) return;
       const id=turnId(ctx);
-      const goal=currentUserMessage.length<=8192 && !sensitive.test(currentUserMessage) && !/[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(currentUserMessage)
-        ? currentUserMessage.trim().replace(/\s+/g,' ') : undefined;
+      const goal=ownerMessage(currentUserMessage);
       if (!turns.has(id)) {
         const initial=initialMode(goal??currentUserMessage.slice(0,4000).trim());
         const timer=setTimeout(()=>{ void turns.get(id)?.browser?.close();turns.delete(id); },86400000);
@@ -344,7 +343,7 @@ export default {
     // Resolve the same single owner binding for both hooks, including a wait
     // left by a previous process. Never choose between two possible goals.
     function recordAmendment(owner,session,text,expected) {
-      if (!steeringNote(text) || /[\x00-\x08\x0b\x0c\x0e-\x1f]/u.test(text)) return;
+      if (!steeringNote(text)) return;
       const active=[...turns.values()].filter(t=>t.owner===owner && t.session===session && t.mode==='persistent' && t.registered);
       if (active.length>1 || (expected && active[0]!==expected)) return;
       const [turn]=active;
@@ -362,12 +361,11 @@ export default {
         if (!key) return;
         const trusted=!globalAccess(db,owner);
         if (trusted && !approved(db,key)) return;
-        const note=text.trim().replace(/\s+/gu,' ');
-        const changed=amendGoal(db,owner,key,note);
+        const changed=amendGoal(db,owner,key,text);
         if (turn && changed!==undefined) {
           turn.amended=true;
           turn.revision=(turn.revision??0)+1;
-          const limit=applyLimits(turn,note,true);
+          const limit=applyLimits(turn,text,true);
           turn.stopped=trusted || !changed || limit.stop;
         }
         return changed;
@@ -386,9 +384,9 @@ export default {
           ctx.isForum || ctx.threadId!=null || event.isForum || event.threadId!=null) return;
       if (!topic) {
         clearIncoming(owner);
-        if (typeof event.content==='string' && event.content.length<=8192 &&
-            event.content.trim() && !sensitive.test(event.content) && !event.content.trimStart().startsWith('/')) {
-          recordAmendment(owner,ctx.sessionKey,event.content.trim());
+        const text=ownerMessage(event.content);
+        if (text && !text.startsWith('/')) {
+          recordAmendment(owner,ctx.sessionKey,text);
           const timer=setTimeout(()=>incoming.delete(owner),120000);
           timer.unref();
           incoming.set(owner,{session:ctx.sessionKey,text:event.content.trim(),timer});

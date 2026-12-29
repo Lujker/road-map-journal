@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { beginProgress, discoverProgress, trackLaunch, linkLaunch, linkLocalPlan, endProgress, detachRuns, checklist } from './assignment.mjs';
-import { request, decide, approved, revokeAll, revokeOwner, finishGoal, registerConsent, amendGoal, initialMode, quickTopic } from './assignment.mjs';
+import { request, decide, approved, revokeAll, revokeOwner, finishGoal, registerConsent, amendGoal, initialMode, quickTopic, ownerMessage } from './assignment.mjs';
 
 test('local plans survive restart, remain owner scoped and gate finish', () => {
   const dir=mkdtempSync('/tmp/atlas-local-progress-'), path=join(dir,'db');
@@ -1000,4 +1000,16 @@ test('counts and sequencing belong to the requested work, not the contents',()=>
     'Создай две заметки','Открой три вкладки','Перемести данные и запусти сервер'])
     assert.equal(initialMode(s),'persistent',s);
   assert.equal(initialMode('Я пока только спрашиваю: разработай план'),'chat');
+});
+
+test('retain owner data across hooks without admitting another amendment or sensitive text',()=>{
+  const text='Сверь две ведомости.\n\nid, type\n  A1, order\n\tB2,  test';
+  assert.equal(ownerMessage(text.replaceAll('\n','\r\n')),text);
+  assert.equal(ownerMessage(text.replaceAll('\n','\r')),text);
+  const marker='\nДополнение владельца · ';
+  assert.equal(ownerMessage(text+marker+'фрагмент'),text+'\n Дополнение владельца · фрагмент');
+  assert.equal(ownerMessage('x'.repeat(8192)).length,8192);
+  for (const invalid of [null,12,' \r\n','x'.repeat(8193),'a\u0000b','a\u0007b','token=\n'+'a'.repeat(16)])
+    assert.equal(ownerMessage(invalid),undefined);
+  assert.equal(initialMode(ownerMessage('Какой\n  прогресс?')),'quick');
 });

@@ -705,7 +705,7 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.equal(hooks.before_agent_finalize({},native).retry.idempotencyKey,'atlas-start');
       assert.equal(hooks.before_agent_finalize({},native),undefined);
       hooks.agent_end({},native);
-      const original='Проверь журнал без публикации';
+      const original='Проверь журнал без публикации\\n\\nID, значение\\nA1, 200\\nA2, 100';
       assert.match(hooks.before_prompt_build({currentUserMessage:original},prompt).prependContext,/Quick/);
       await call({action:'localStatus'},'snapshot');
       const start={action:'begin',task:'Проверь журнал',criteria:['журнал']};
@@ -869,13 +869,15 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.deepEqual((await call({action:'discoverAssignments'}))[0],progress);
       assert.deepEqual(progress.commands,[{id:first.operation,exitCode:0}]);
       assert.ok(!JSON.stringify(progress).includes('ran-once'));
-      const note='Уточнение. В отчёте сравни оба журнала.';
+      const note='Уточнение. В отчёте сравни оба журнала.\\n\\nB1, 400\\n  B2,\\t500';
       for (const ctx of [{senderId:'8'},{sessionKey:'other'},{replyToId:'5'},{isGroup:true},{senderIsOwner:false}])
         assert.equal(await dispatch(note,ctx),undefined);
       for (const message of ['Уточнение к другому. Используй другой журнал.', 'Как идёт работа?', 'Новый вопрос про журнал', '«Уточнение. Смена задачи»'])
         await dispatch(message);
       assert.equal((await call({action:'discoverAssignments'}))[0].goal,original);
-      for (const messageId of ['107','108']) assert.equal(await dispatch(note,{messageId}),undefined);
+      assert.equal(await dispatch(note.replaceAll('\\n','\\r\\n'),{messageId:'107'}),undefined);
+      assert.equal(await dispatch(note,{messageId:'108'}),undefined);
+      hooks.before_prompt_build({currentUserMessage:note},prompt);
       const changed=(await call({action:'discoverAssignments'}))[0];
       assert.equal(changed.id,progress.id);
       assert.equal(changed.goal,original+'\\nДополнение владельца · '+note);

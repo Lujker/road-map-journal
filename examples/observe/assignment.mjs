@@ -364,7 +364,7 @@ export function advanceMode(mode,action) {
 }
 
 export const goalHelp = [
-  'For multi-step work or hostExec use begin once with task (owner language, <=400 chars, project, result, limits) and criteria for all requirements. TRUSTED requires approval per run. Stop on denial.',
+  'For multi-step work or hostExec call begin once. Give task (one line, <=400 chars in owner language, project, result, limits) and all criteria. TRUSTED needs approval per run. Stop on denial.',
   'On interruption check discoverAssignments first. If resume=owner wait for /atlas now. Otherwise begin with ref alone. Respect amendments. With a FULL_ACCESS lease, pin 1-4 committed files via begin(project,files,resumeAnalysis=true), refresh via checklist. No separate plan needed.',
   'Update checklist item, outcome, evidence. Keep unfinished items pending. Before required tests set testRequired=true with project and tests:[file]. Pin even when paired with reads. resumeTest permits isolated recovery. Link successful testReceipt (operation) or checked testJob (ref). See discoverAssignments.testReceipts. Never infer a pass.',
   'ALWAYS compare observed results to the amended request. Follow plan, continue, inspect or wait. Use current ref or omit it. Submit end.content with literal includeInReply as text only. On closed:true reply once verbatim unless withheld. Never ask to continue. Only when stuck use blocked with evidence "Пробовал: <попытка>; Нужен владелец: <вопрос>?".'
@@ -454,6 +454,15 @@ export function referencedGoal(db,owner,ref) {
 // Never treat a free-form deliverable, an action or a test as its own proof.
 export const correction=/^(?:уточнение|дополнение|поправка|ограничение)(?: к ([\p{L}\d_-]+))?[.:,]\s+(?=\S)/iu;
 const amendment='\nДополнение владельца · ';
+
+// Keep rows and indentation for recovery. Only routing needs flattened text.
+// A quoted copy of the saved separator is content, never a new instruction.
+export function ownerMessage(input) {
+  if (typeof input!=='string' || input.length>8192 || /[\x00-\x08\x0b\x0c\x0e-\x1f]/u.test(input) || sensitive.test(input)) return;
+  const text=input.trim().replace(/\r\n?/gu,'\n').replaceAll(amendment,'\n '+amendment.slice(1));
+  if (text && text.length<=8192 && !sensitive.test(text.replace(/\s+/gu,' '))) return text;
+}
+
 export function replyLiteral(text) {
   if (typeof text!=='string' || text.length>400) return;
   const request=text.trim().replace(correction,'')
@@ -642,9 +651,10 @@ export function registerConsent(api,openJobs,identify,isFull,blocked,onEnd,onSto
       const input=turnFor?.(ctx);
       const original=ref===undefined && input?.key===key && input.goal;
       const item=request(db,key,goal);
+      const quote=text=>text.replaceAll('\n','\n│ ');
       return {requireApproval:{
         title:'Atlas · Разрешить поручение?',
-        description:(original && original!==goal ? original+'\nПлан исполнителя · ':'')+goal+'\nНа этот запуск — команды от вашего имени, файлы, сеть и Git, включая push. Без sudo.',
+        description:(original && original!==goal ? quote(original)+'\nПлан исполнителя · ':'')+quote(goal)+'\nНа этот запуск — команды от вашего имени, файлы, сеть и Git, включая push. Без sudo.',
         allowedDecisions:['allow-once','deny'], timeoutMs:120000,
         onResolution(decision) {
           withDb(db=>decide(db,key,item.id,decision==='allow-once' && Date.now()<until && !ctx.abortSignal?.aborted && !blocked(db,owner)));
