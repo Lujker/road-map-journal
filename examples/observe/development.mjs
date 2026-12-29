@@ -90,7 +90,11 @@ export function controlOptions(original,file) {
     if (options.length>=12 || room<=0 || !remaining) break;
     const before=line.trim();
     if (!before || before.length>120 || /^(?:#|\/\/|\/\*|\*)/.test(before)) continue;
-    const choices=[...substitutions(before)];
+    // Menu hints should refer to executable conditions. Mask quoted text
+    // and trailing comments without shifting offsets in the original line.
+    const code=before.replace(/"(?:\\.|[^"\\])*"?|'(?:\\.|[^'\\])*'?|\x60(?:\\.|[^\x60\\])*\x60?|#.*|\/\/.*|\/\*.*|->/g,
+      part=>' '.repeat(part.length));
+    const choices=[...substitutions(code)];
     if (!choices.length) continue;
     remaining--;
     if (original.indexOf(before)!==original.lastIndexOf(before)) continue;

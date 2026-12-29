@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { advancePlans, localControl, localTick } from './local-run.mjs';
 import { openJobs } from './jobs.mjs';
+import { localScope } from './idle-initiative.mjs';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -49,7 +50,9 @@ function tickFixture(t,ideas=false) {
       .run(id,'owner',id,JSON.stringify({project:'atlas',task:'Проверить задачу '+id,files:['src/a.mjs'],tests:['src/a.test.mjs'],mode:'develop',agent:'auto'}),'job-'+id,reason);
   };
   const run=(channel,deliver)=>localTick(db,config,'owner',()=>{},deliver,{allowWork:true,memory:0,channel});
-  return {db,add,run};
+  const addIdea=()=>db.prepare("INSERT INTO local_work(id,owner,scope,args,phase,delivery) VALUES('idle','owner',?,?,'done','recorded')")
+    .run(localScope(config,'atlas'),JSON.stringify({project:'atlas',mode:'analysis'}));
+  return {db,add,run,addIdea};
 }
 
 test('localTick reports no changes without treating an untrusted summary as a patch',async t=>{
@@ -82,7 +85,7 @@ for (const ideas of [true,false]) test('localTick combines plan steps with eligi
   f.db.prepare('INSERT INTO local_plans VALUES(?,?,?,?,?,?)').run('plan','owner','Улучшить обработку запросов','atlas','rev',0);
   f.db.prepare('INSERT INTO local_steps VALUES(?,?,?,?)').run('plan',1,'a','[]');
   f.db.prepare('INSERT INTO local_steps VALUES(?,?,?,?)').run('plan',2,'b','[]');
-  f.db.prepare("INSERT INTO local_work(id,owner,scope,args,phase,delivery) VALUES('idle','owner','idle','{}','done','recorded')").run();
+  f.addIdea();
   f.db.prepare("INSERT INTO idle_history(id,owner,project,kind,text,at) VALUES('idle','owner','atlas','IDEA','Дополнительная идея',?)").run(Date.now()-86400000);
   await f.run('telegram',async text=>{messages.push(text);return 'receipt';});
   assert.equal(messages.length,1);
@@ -111,7 +114,7 @@ test('localTick sends plain VK and does not repeat after a lost receipt',async t
 
 test('an announced idea is not repeated even when a fresh digest item arrives',async t=>{
   const f=tickFixture(t), messages=[];
-  f.db.prepare("INSERT INTO local_work(id,owner,scope,args,phase,delivery) VALUES('idle','owner','idle','{}','done','recorded')").run();
+  f.addIdea();
   f.db.prepare("INSERT INTO idle_history(id,owner,project,kind,text,announced,at) VALUES('idle','owner','atlas','IDEA','Объявленная идея',1,?)").run(Date.now()-86400000);
   await f.run('telegram',async text=>{messages.push(text);return 'receipt';});
   assert.equal(messages.length,0);

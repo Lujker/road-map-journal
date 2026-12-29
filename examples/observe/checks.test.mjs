@@ -322,6 +322,16 @@ test('numbered review options are bounded, deterministic and reconstructible usi
   assert.deepEqual(controlOptions('x = 0\n# note 2\nreturn k <= 10','a.py'),
     [['x = 0','x = 1'],['return k <= 10','return k < 10']]);
   assert.deepEqual(controlOptions('x => x','a.mjs'),[]);
+  const python=[
+    'def prepare(path: Path) -> None:', "root = 'before-and-after'",
+    'raise ValueError("file or directory")', 'name = value  # size <= 9',
+    "if key == 'a and b':", "if 'and' in key or missing:"
+  ].join('\n');
+  assert.deepEqual(controlOptions(python,'a.py'),[
+    ["if key == 'a and b':","if key != 'a and b':"],
+    ["if 'and' in key or missing:","if 'and' in key and missing:"]
+  ]);
+  assert.deepEqual(controlOptions('const x = "say \\"true\\""; // n > 0\nconst y = \x60x > 0\x60;', 'a.mjs'),[]);
   assert.deepEqual(controlOptions('a < 0','a.txt'),[]);
   assert.deepEqual(controlOptions(null,'a.py'),[]);
 });

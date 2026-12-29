@@ -1954,6 +1954,7 @@ test('analysis gives priority to evidence available in the isolated test runner'
   assert.match(task,/Linux.*без сети/);
   assert.match(task,/FIX.*вход.*ожидаем/);
   assert.match(task,/IDEA.*границ/);
+  assert.match(task,/условие в исходнике.*границы/);
   assert.match(task,/старые тесты.*новый.*ошибк/);
   assert.match(task,/уже проверено.*SKIP/);
   assert.doesNotMatch(task,/RESEARCH/);
