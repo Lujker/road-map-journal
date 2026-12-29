@@ -1544,6 +1544,13 @@ Preview a request from the RMJ checkout with `./atlas try "Проверь сбо
 The CLI and Control share the [mode policy](persistent.md). Previewing never dispatches work.
 One operation and its confirmation stay together. A second operation or a deferred report
 calls for a goal. Status reads preserve completed checks. New constraints reopen the final review.
+Use a concrete output name when possible. For example, ask to create `summary.csv`
+with the total and read it back. Control can compare the current file to an observed
+write, check JSON syntax and verify ZIP entries. This covers simple names in the
+authorized root, up to 1 MiB per file. Check the actual meaning separately. A verbal
+claim cannot replace a required document read, browser check or test receipt.
+A lost receipt calls for inspection. Keep the existing goal and avoid another write.
+
 In a private chat, `/atlas list` shows saved jobs, ten per page. Use
 `/atlas list 2` for older entries or `/atlas list review` for outstanding
 reviews and uncertain results. A history read never probes services or changes
