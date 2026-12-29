@@ -24,8 +24,9 @@ test('ordered requests and positive reminders preserve the work after a short qu
     assert.equal(initialMode(text),'persistent',text);
     assert.equal(quickTopic(text),undefined,text);
   }
+  assert.equal(initialMode('Я бы хотел понять, как проверить сборку и обновить документацию.'),'chat');
+  assert.equal(initialMode('Я бы хотел узнать, сколько осталось времени?'),'quick');
   for(const text of [
-    'Я бы хотел понять, как проверить сборку и обновить документацию.',
     'Я бы хотел сам сравнить показатели и исправить формулу.',
     'Я хотел бы узнать, как открыть сайт и проверить форму.',
     'Не забудь, что я просил не публиковать отчёт.',
