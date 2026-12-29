@@ -1547,7 +1547,9 @@ A detached result in delivery still takes priority over a new initiative.
 shows local counts, median and 95th percentile latency. Checking a status
 does not retry the delivery or spend an initiative attempt.
 `/atlas metrics live` additionally checks Terra and GLM quotas. Telegram
-edits one progress card. With native VK progress enabled, Atlas suppresses
+edits one progress card. If the first card becomes stale before Telegram
+receives permission to send it, the next poll can show the current state.
+An unknown send outcome still prevents another send. With native VK progress enabled, Atlas suppresses
 the extra VK checkpoint. A mode never grants access.
 
 For Persistent work, call atlas_task begin with a short task

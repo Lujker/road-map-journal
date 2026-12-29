@@ -76,6 +76,7 @@ export function deliveryId(channel,target,{stdout},editId) {
   return channel+':'+id;
 }
 
+const notSent=Symbol('cancelled before delivery');
 const uncertainDelivery='Доставка не подтверждена · ответ сохранён';
 
 function planProgress(db,id) {
@@ -424,6 +425,11 @@ export async function progressCard(db, owner, deliver, guard=() => true,channel=
     if (!claimed) continue;
     try {
       const id = await deliver(text,exists ? a.message_id : undefined,fresh,a.binding);
+      if (!exists && id===notSent) {
+        db.prepare("DELETE FROM progress_cards WHERE owner=? AND assignment=? AND busy=? AND attempted=? AND message_id IS NULL AND rendered=''")
+          .run(owner,a.id,claim,text);
+        continue;
+      }
       if (typeof id !== 'string' || !/^[1-9][0-9]*$/.test(id) || (exists && id !== a.message_id)) throw Error('Delivery unconfirmed');
       db.prepare('UPDATE progress_cards SET message_id=?, rendered=?, busy=0 WHERE owner=? AND assignment=? AND busy=? AND attempted=?').run(id,text,owner,a.id,claim,text);
     } catch {
@@ -458,11 +464,21 @@ export async function notify(current, ownerKey, signal, deliver=send, dir=join(h
             // Prefer the already connected transport. Once invoked, a missing
             // or mismatched receipt is uncertain and must not trigger a retry.
             if (!id && adapter?.sendText) {
+              // A stale first card may be vetoed during adapter preparation.
+              // Once any request was authorized its outcome can be ambiguous.
+              const expired=Error('Progress expired');
+              let authorized=false,receipt;
               const assertDirectAdapterHandoff=()=>{
-                if (!active() || access(db,owner,binding)!==true || !fresh()) throw Error('Progress expired');
+                if (!active() || access(db,owner,binding)!==true || !fresh()) throw expired;
+                authorized=true;
               };
-              const receipt=await adapter.sendText({cfg:current(),to:target,text,silent:true,
-                signal:AbortSignal.any([signal,AbortSignal.timeout(10000)]),assertDirectAdapterHandoff});
+              try {
+                receipt=await adapter.sendText({cfg:current(),to:target,text,silent:true,
+                  signal:AbortSignal.any([signal,AbortSignal.timeout(10000)]),assertDirectAdapterHandoff});
+              } catch (error) {
+                if (!authorized && error===expired) return notSent;
+                throw error;
+              }
               if (receipt?.channel!==channel || receipt.outcome || receipt.target?.kind!=='chat' ||
                   String(receipt.target.id)!==target) throw Error('Delivery unconfirmed');
               return receipt.messageId;

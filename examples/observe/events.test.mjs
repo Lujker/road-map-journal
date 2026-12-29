@@ -370,6 +370,46 @@ test('notify sends and edits Telegram progress without a watch and respects revo
   assert.equal(calls.length,2);
 });
 
+test('only a locally cancelled first handoff may release an unsent card',async t=>{
+  const {notify}=await import('./notify.mjs');
+  const {ownerKey}=await import('./index.mjs');
+  const cfg={commands:{ownerAllowFrom:['telegram:7']},channels:{telegram:{allowFrom:['7'],dmPolicy:'allowlist',groupPolicy:'disabled'}}};
+  const owner=ownerKey(cfg,'telegram','7'),binding=JSON.stringify([owner,'chat','run']);
+  for (const mode of ['progress','wrapped','before','after','cancelled','revoked']) {
+    const {d,root}=fixture(t);
+    const id=beginProgress(d,owner,binding,'secret',undefined,true,{criteria:['one','two']},Date.now()-84000);
+    let allowed=true,calls=0,sends=0,cli=0;
+    const run=()=>notify(()=>cfg,ownerKey,new AbortController().signal,undefined,root,()=>true,{
+      exec:async()=>{cli++;throw Error('no fallback')},access:()=>allowed,
+      outbound:{loadAdapter:async()=>({sendText:async ctx=>{
+        if (++calls===1) {
+          if (mode==='before') throw Error('Progress expired');
+          if (mode==='after') {ctx.assertDirectAdapterHandoff();sends++;}
+          if (mode==='revoked') allowed=false;
+          if (mode==='cancelled') d.prepare("UPDATE assignment_progress SET state='archived',binding=NULL WHERE id=?").run(id);
+          d.prepare("UPDATE assignment_checklist SET outcome='done' WHERE assignment=? AND item=1").run(id);
+          try {ctx.assertDirectAdapterHandoff();}
+          catch(error) {if(mode==='wrapped') throw Error(error.message);throw error;}
+          throw Error('stale status allowed');
+        }
+        ctx.assertDirectAdapterHandoff();
+        sends++;
+        assert.match(ctx.text,/Готово 1\/2/);
+        return {messageId:'41',channel:'telegram',target:{kind:'chat',id:'7'}};
+      }})}
+    });
+    await run();
+    await Promise.all([run(),run()]);
+    const card=d.prepare('SELECT message_id,rendered FROM progress_cards').get();
+    assert.equal(calls,mode==='progress'?2:1,mode);
+    assert.equal(sends,['after','progress'].includes(mode)?1:0,mode);
+    assert.equal(cli,0);
+    if(mode==='progress') {assert.equal(card.message_id,'41');assert.match(card.rendered,/Готово 1\/2/);}
+    else if(mode==='revoked'||mode==='cancelled') assert(!card,mode);
+    else assert.equal(card.message_id,null,mode);
+  }
+});
+
 for (const state of ['ok','stale','denied','ambiguous','foreign']) test('direct progress handoff · '+state, async t => {
   const {notify}=await import('./notify.mjs');
   const {ownerKey}=await import('./index.mjs');
