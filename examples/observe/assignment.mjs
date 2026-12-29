@@ -208,6 +208,8 @@ const deliver=/^(?:пришли|сообщи|приведи|перечисли|�
 
 // Split coordinated requests only at an independent verb. Lists of objects,
 // explanations and infinitives within a prohibition keep their original scope.
+const comparison=/(?:^|[\s,])(?:сравни|сопоставь|сверь|compare|cross-check)(?:те)?\s+.*(?:\p{L}{2}|_)/u;
+const stepSeparator=/, (?:и |and )?| (?:и|and) /u;
 function startsStep(part) {
   part=part.replace(/^(?:(?:сразу|затем|потом|также|отдельно) )+/u,'');
   return /^(?:убедись|удостоверься|извлеки|распакуй)(?!\p{L})/u.test(part) || inspection.test(part) || deliver.test(part) || instruction.test(part.split(' ',1)[0]) || controlOnly(part);
@@ -261,7 +263,7 @@ export function initialMode(input) {
     if (reading && receiptDetail.test(line) && recordObject.test(intent)) continue;
     // Evaluate the condition before treating "как" as a question.
     const event=line.match(/^(?:как закончишь,|(?:когда|как только|после того как) [^,?!.;]+,) (.+)$/u);
-    if (event && startsStep(event[1])) return 'persistent';
+    if (event && !exampleOnly(event[1]) && (comparison.test(event[1]) || event[1].split(stepSeparator).some(startsStep))) return 'persistent';
     if (/^после (?:выхода|установки|перезапуска|запуска|завершения|обновления|окончания)(?: [^?!.;]+)? (?:проверь|пришли|сообщи|зафиксируй|напомни|вернись|запусти)(?!\p{L})/u.test(line)) return 'persistent';
     if ((controlled || reading) && deliver.test(line)) return 'persistent';
     if (webCapability(line) || progressRead.test(line) || discussion(line) || /^(?:как|what|how|is it possible to)(?!\p{L})/u.test(line)) continue;
@@ -277,7 +279,7 @@ export function initialMode(input) {
       continue;
     }
     // A receipt for one operation has already been handled by controlOnly.
-    const [head,...rest]=line.split(/, (?:и |and )?| (?:и|and) /u);
+    const [head,...rest]=line.split(stepSeparator);
     // A misspelt first imperative need not erase a clear second step.
     // Infer only the need for a plan. Never correct a target or grant access.
     const chained=/^[а-я]{4,}(?:ь|й|и) /u.test(head) && rest.some(part=>inspection.test(part) || controlOnly(part));
@@ -296,7 +298,7 @@ export function initialMode(input) {
       if (lookup || pageControl(line)) webRead=true;
     }
     if (line.startsWith('обязательно ') && infinitive.test(line.slice('обязательно '.length))) return 'persistent';
-    if (instruction.test(line) || /(?:^|[\s,])(?:сравни|сопоставь|сверь|compare|cross-check)(?:те)?\s+.*(?:\p{L}{2}|_)/u.test(line)) return 'persistent';
+    if (instruction.test(line) || comparison.test(line)) return 'persistent';
     if (/^(?:(?:надо|нужно|хочу),? чтобы? |к (?:утру|вечеру|завтра) )(?:(?:к|до|после) [^,]+ )?(?:был[аи]? |будет )?(?:готов[аы]? )?(?:отчет|сводка|обновление|исправление)(?!\p{L})/u.test(line)) return 'persistent';
     if (/^(?:(?:нам|мне) )?(?:нужен|требуется|(?:хочу|желаю)(?: получить)?) (?:[\p{L}-]+ ){0,2}(?:отчет (?:по|с|об?) |(?:анализ|аудит|разбор|исследование)(?!\p{L}))|^помоги (?:мне )?(?:разобраться|понять .+причин[уы])(?!\p{L})/u.test(line)) return 'persistent';
     if (/^(?:давай )?(?:сразу )?(?:(?:начни|начинай|начнем|продолжим|выполним|веди|проведи|проведем|составь|напиши|нуж(?:ен|на|но)) (?:[\p{L}-]+ ){0,3}(?:наблюдени|улучшени|развити|доработк|замер|измерени|обзор|план(?!\p{L})|тест|скрипт|модул|программ|работ[уы]|исследовани|расследовани|аудит|ревью|ревизи|сравнени|диагностик|проверк|разработк)|(?:найди|определи|выясни)(?: (?:[\p{L}-]+ ){0,2}(?:ошибк|причин|различи|отличи|расхождени)|,? (?:что|почему|где) ))/u.test(line)) return 'persistent';
