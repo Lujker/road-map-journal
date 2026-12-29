@@ -642,7 +642,7 @@ export default {
             const {parallel,queueMinutes,files,characters,extraReads} = info.analysis;
             const states={...runLabels,inspect:'требуется проверка',
               uncertain:'доставка не подтверждена',sending:'отправка'};
-            const delays={quota_reserve:'резерв подписки',unverified:'лимит не подтверждён',retry:'повтор сверки'};
+            const delays={quota_reserve:'резерв подписки',unverified:'лимит не подтверждён',retry:'повтор сверки',receipt:'ожидание подтверждения запуска'};
             return {text:['Atlas Control '+version+' · '+(controller.revision?.slice(0,10) ?? 'ревизия неизвестна'),info.host.profile==='RESTRICTED' ? 'Прямой запуск остановлен' : 'Прямой запуск по поручению владельца',
               'Профиль · '+info.host.profile,resourceText(info.resources),
               ...info.recovery.filter(r=>states[r.state] || ['unverified','question'].includes(r.resultStatus)).map(r=>[r.assignment,

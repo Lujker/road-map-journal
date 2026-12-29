@@ -3,7 +3,7 @@ import { unit } from './units.mjs';
 import { checkpointTest, localTick, resumeInspection } from './local-run.mjs';
 import { send, deliveryId } from './notify.mjs';
 import { initiativeCard, workPolicy } from './rmj.mjs';
-import { goalSchema, reportLimit, pairedPlan, replyLiteral, requiredReplyText, missingReplyText, missingBrowserLinks, ownsRun, claimUnsent, linkedSteps, stepStatus, completionAssurance, successfulTestJob, jobFacts, revokeAll, gateway, discoverProgress, checklist, finishGoal, ownerQuestion, substantive, pendingDelivery } from './assignment.mjs';
+import { goalSchema, reportLimit, pairedPlan, replyLiteral, requiredReplyText, missingReplyText, missingBrowserLinks, ownsRun, claimUnsent, linkedSteps, stepStatus, completionAssurance, successfulTestJob, jobFacts, revokeAll, gateway, discoverProgress, checklist, finishGoal, ownerQuestion, questionText, missingTestReceipt, substantive, pendingDelivery } from './assignment.mjs';
 import { sourceProject } from './projects.mjs';
 import { active, globalAccess, grantClockWait, pilotAction, restricted, useTrusted } from './host-access.mjs';
 import { eligibleIds, queueControl } from './queue-control.mjs';
@@ -433,7 +433,7 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subs
     const checkGit=facts?.jobs.find(j=>j.state==='verify');
     let problem=checkGit ? 'необходимо сверить Git для '+checkGit.ref+'. Запись не повторялась'
       : unknown ? 'неизвестен исход команды '+unknown.id+'. Повторный запуск исключён'
-      : facts?.uncertain && db.prepare("SELECT 1 FROM assignment_test_receipts WHERE assignment=? AND kind='hostTests' AND passed IS NULL").get(id)
+      : facts?.uncertain && (missingTestReceipt(db,id) || db.prepare("SELECT 1 FROM assignment_test_receipts WHERE assignment=? AND kind='hostTests' AND passed IS NULL").get(id))
         ? 'неизвестен исход теста. Повторный запуск исключён'
       : facts?.browser?.state==='pending' ? facts.browser.detail+'. Сеанс браузера завершён. Действие не повторялось'
       : !facts ? 'повреждена запись плана' : input.length>40000 ? 'объём записей превышает 40 000 символов'
@@ -471,6 +471,14 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subs
         && JSON.stringify(snapshot())===input;
     const retry=()=>db.prepare(`UPDATE assignment_runs SET state='waiting',due=?,delay_reason='retry' WHERE assignment=? AND binding=?
       AND state='checking' AND attempts=?`).run(Date.now()+60000,id,key,row.attempts+1);
+    // A receipt can arrive on the next tick. Never spend a model attempt on
+    // an absent launch record or let one missing record starve other goals.
+    const defer=reason=>db.prepare("UPDATE assignment_runs SET state='waiting',attempts=attempts-1,due=?,delay_reason=? WHERE assignment=? AND binding=? AND state='checking' AND attempts=?")
+      .run(Date.now()+(reason==='quota_reserve'?3600000:60000),reason,id,key,row.attempts+1);
+    if (!problem && facts.uncertain) {
+      if (row.delay_reason!=='receipt') { defer('receipt'); continue; }
+      problem='нет подтверждения запуска задания. Повторный запуск исключён';
+    }
     let decision;
     const exhausted=row.attempts>=3;
     if (problem) {
@@ -482,8 +490,7 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subs
       if (!availability.ready) {
         // A failed probe is not a measured shortage. Keep the reserve, recheck sooner.
         const reserve=availability.reason==='quota_reserve';
-        db.prepare("UPDATE assignment_runs SET state='waiting',attempts=attempts-1,due=?,delay_reason=? WHERE assignment=? AND binding=? AND state='checking' AND attempts=?")
-          .run(Date.now()+(reserve?3600000:60000),reserve?'quota_reserve':'unverified',id,key,row.attempts+1);
+        defer(reserve?'quota_reserve':'unverified');
         continue;
       }
       // OpenClaw requires the plugin synchronously. The worker CLI uses top-level await.
@@ -551,7 +558,7 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subs
         if (result.state!=='completed') throw Error();
         decision=recoveryDecision(result.text,verdict,facts);
       }
-      if (!substantive(decision.reason) || (decision.reason.includes('?') && (decision.approve || !ownerQuestion(decision.reason)))) throw Error();
+      if (!substantive(decision.reason) || (questionText(decision.reason).includes('?') && (decision.approve || !ownerQuestion(decision.reason)))) throw Error();
       if (!decision.approve && /продолж(ать|ить|аем)|continue\s*\?|(?:где|предоставьте|можете).*?(?:подтверждени|доказательств)/i.test(decision.reason)) throw Error();
     } catch { retry(); return; }
     const verified=!problem && !completionAssurance(db,owner,id,{...facts,plans:[]},facts.review,decision?.evidence,config) && !facts.uncertain &&
@@ -562,7 +569,7 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subs
     // Retry just the reply before changing the checklist or delivery state.
     if (decision.approve && (!done || missingBrowserLinks(db,id,facts.goal,decision.reason))) { retry(); return; }
     // Recheck a rejection against successful records once, without repeating the work.
-    if (!decision.approve && verified && !row.attempts && !decision.reason.includes('?') &&
+    if (!decision.approve && verified && !row.attempts && !questionText(decision.reason).includes('?') &&
         !facts.items.some(i=>i.outcome==='blocked')) { retry(); return; }
     const reason=decision.reason;
     db.exec('BEGIN IMMEDIATE');

@@ -731,6 +731,26 @@ test('session review falls back to isolated verification only for a missing auth
   assert.equal(db.prepare('SELECT state FROM assignment_runs').get().state,'sent');
 });
 
+test('recovery keeps query parameters in a verified source and still rejects a follow-up question',async t=>{
+  const {db,id,advance,settle,ack,recover,messages,starts}=dialog(t);
+  await advance();await advance();await advance();settle();
+  const link='https://example.org/report?first=1&last=2',calls=starts.length;
+  const reply=tail=>()=>{
+    const result=ack(),parsed=JSON.parse(result.text);
+    parsed.reason+=' Источник: '+link+tail;
+    return {...result,text:JSON.stringify(parsed)};
+  };
+  await recover(reply(' Продолжить?'));
+  assert.equal(messages.length,0);
+  db.exec('UPDATE assignment_runs SET due=0');
+  await recover(reply(''));
+  await recover(assert.fail);
+  assert.equal(messages.length,1);
+  assert.ok(messages[0].includes(link));
+  assert.equal(recoveryStatus(db,'owner').find(a=>a.assignment===id).resultStatus,'verified');
+  assert.equal(starts.length,calls);
+});
+
 test('recovery cannot ask for continue or certify an uncertain launch',async t=>{
   const {db,advance,settle,recover,ack,messages,id}=dialog(t);
   await advance();await advance();await advance();settle();
@@ -740,10 +760,35 @@ test('recovery cannot ask for continue or certify an uncertain launch',async t=>
   await recover(()=>({state:'completed',text:JSON.stringify({approve:false,reason:'Продолжить?'})}));
   db.exec('UPDATE assignment_runs SET due=0');
   db.prepare("INSERT INTO assignment_launches VALUES(?,'unknown',NULL,NULL)").run(id);
-  await recover(ack);
+  const before=db.prepare('SELECT attempts FROM assignment_runs').get().attempts;
+  let calls=0;
+  const tick=()=>recover(()=>{calls++;return ack()});
+  await tick();await tick();
   assert.equal(messages.length,0);
   assert.equal(discoverProgress(db,'owner')[0].uncertain,1);
+  assert.equal(recoveryStatus(db,'owner')[0].delayReason,'receipt');
+  assert.equal(db.prepare('SELECT attempts FROM assignment_runs').get().attempts,before);
+  db.exec('UPDATE assignment_runs SET due=0');
+  await tick();await tick();
+  assert.equal(calls,0);
+  assert.equal(messages.length,1);
+  assert.match(messages[0],/нет подтверждения запуска задания/);
+  assert.equal(recoveryStatus(db,'owner')[0].resultStatus,'unverified');
 });
+test('a late launch reference permits verification without a second launch',async t=>{
+  const {db,id,advance,settle,ack,recover,messages,starts}=dialog(t);
+  await advance();await advance();await advance();settle();
+  const before=starts.length;
+  db.prepare("INSERT INTO assignment_launches VALUES(?,'late',NULL,NULL)").run(id);
+  await recover(assert.fail);
+  assert.equal(recoveryStatus(db,'owner')[0].delayReason,'receipt');
+  db.exec("UPDATE assignment_launches SET ref=(SELECT ref FROM jobs LIMIT 1) WHERE fingerprint='late';UPDATE assignment_runs SET due=0");
+  await recover(ack);await recover(assert.fail);
+  assert.equal(messages.length,1);
+  assert.equal(recoveryStatus(db,'owner')[0].resultStatus,'verified');
+  assert.equal(starts.length,before);
+});
+
 test('one broken plan and a deferred quota do not starve other recoveries',async t=>{
   const {db,advance,settle,id,messages}=dialog(t);
   await advance();await advance();await advance();settle();
@@ -1126,6 +1171,30 @@ test('a claimed test without a receipt cannot be dispatched again',pinnedTest,as
   assert.equal(receipts().length,0);
   assert.equal(discoverProgress(db,'owner')[0].items[0].outcome,'pending');
   assert.equal(db.prepare("SELECT count(*) n FROM host_audit WHERE action='hostTests' AND outcome='started'").get().n,0);
+});
+
+test('a saved claim with no test receipt needs reconciliation, not a verifier or a dispatch',pinnedTest,async t=>{
+  const {db,wake,receipts,messages}=interruptedTest(t);
+  db.exec(`UPDATE assignment_runs SET state='checking',pending_tests=json_set(pending_tests,'$."1".claimed',json('true'))`);
+  let probes=0;
+  const deliver=async text=>{messages.push(text);return 'telegram:test'};
+  const tick=()=>wake({budget:async()=>{probes++;return {ready:false}}},deliver);
+  await tick();await tick();
+  assert.equal(probes,0);
+  assert.equal(receipts().length,0);
+  assert.equal(messages.length,1);
+  assert.match(messages[0],/неизвестен исход теста/);
+  assert.equal(recoveryStatus(db,'owner')[0].resultStatus,'unverified');
+  const [goal]=discoverProgress(db,'owner');
+  assert.equal(goal.attached,false);
+  assert.equal(goal.uncertain,1);
+  assert.throws(()=>beginProgress(db,'owner',JSON.stringify(['owner','s','again']),goal.goal,goal.id,true),/Unconfirmed test/);
+  assert.equal(discoverProgress(db,'owner')[0].uncertain,1);
+  db.prepare("INSERT INTO assignment_test_receipts(id,assignment,kind,project,inputs,revision,passed) VALUES('older',?,'hostTests','demo',?,'old',1)")
+    .run(goal.id,JSON.stringify(['one.test.mjs']));
+  assert.equal(discoverProgress(db,'owner')[0].uncertain,1,'a previous revision cannot settle the missing attempt');
+  db.exec("UPDATE assignment_runs SET pending_tests='{'");
+  assert.equal(discoverProgress(db,'owner')[0].uncertain,1,'a damaged record cannot disappear on recovery');
 });
 
 test('lost foreground turn links its exact passing test before verification with no second launch',pinnedTest, async t=>{

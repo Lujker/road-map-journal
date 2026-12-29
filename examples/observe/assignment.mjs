@@ -940,7 +940,7 @@ export function waitHint(db,owner,id,live=true) {
   const row=db.prepare(`SELECT r.due,r.delay_reason AS reason FROM assignment_progress a JOIN assignment_runs r
     ON a.id=r.assignment AND a.binding=r.binding WHERE a.id=? AND a.owner=? AND a.state='open' AND r.state IN ('active','waiting')`).get(id,owner);
   if (!row) return;
-  const labels={quota_reserve:'Бережём резерв подписки',unverified:'Не удалось получить лимиты',retry:'Повторная сверка'};
+  const labels={quota_reserve:'Бережём резерв подписки',unverified:'Не удалось получить лимиты',retry:'Повторная сверка',receipt:'Проверяю подтверждение запуска'};
   let reason=Object.hasOwn(labels,row.reason) && labels[row.reason], due=row.due;
   if (!reason && has('local_work',['phase','tries','next','reason','owner']) && has('local_steps',['plan','work']) &&
       has('assignment_local_plans',['assignment','plan'])) {
@@ -987,6 +987,7 @@ function attach(db, owner, key, goal, id, startedAt) {
   }
   // A repeated instruction may request fresh work. Only an explicit ref resumes a detached goal.
   if (id) {
+    if (missingTestReceipt(db,id)) throw Error('Unconfirmed test operation');
     const prior=db.prepare(`SELECT r.gateway,r.state FROM assignment_runs r JOIN assignment_progress a
       ON a.id=r.assignment AND a.binding=r.binding WHERE a.id=? AND a.owner=?
       AND (r.state='active' OR (r.state='checking' AND r.due>?))`).get(id,owner,Date.now());
@@ -1508,10 +1509,24 @@ export function startBrowserCheck(db,owner,key,{action,url},scope) {
   };
 }
 
+// Between the scheduler claim and the host receipt there may be a crash.
+// Never lose that claim by rebinding the goal. A receipt, even a failed
+// one, resolves this gap only for the exact saved inputs and revision.
+export function missingTestReceipt(db,id) {
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('assignment_runs') WHERE name='pending_tests'").get()) return false;
+  const raw=db.prepare('SELECT pending_tests FROM assignment_runs WHERE assignment=?').get(id)?.pending_tests;
+  if (raw==null) return false;
+  let pins;
+  try { pins=JSON.parse(raw); } catch { return true; }
+  return !pins || typeof pins!=='object' || Array.isArray(pins) || Object.values(pins).some(pin=>
+    !pin || typeof pin!=='object' || Array.isArray(pin) || (pin.claimed && (!pin.revision ||
+      !pin.project || !Array.isArray(pin.files) || scopedRun(db,id,pin.project,JSON.stringify(pin.files))?.revision!==pin.revision)));
+}
+
 export function uncertainActions(db,id) {
   return db.prepare(`SELECT (SELECT count(*) FROM assignment_launches WHERE assignment=? AND ref IS NULL)
       + (SELECT count(*) FROM assignment_commands WHERE assignment=? AND exit_code IS NULL)
-      + (SELECT count(*) FROM assignment_test_receipts WHERE assignment=? AND kind='hostTests' AND passed IS NULL) AS n`).get(id,id,id).n;
+      + (SELECT count(*) FROM assignment_test_receipts WHERE assignment=? AND kind='hostTests' AND passed IS NULL) AS n`).get(id,id,id).n+Number(missingTestReceipt(db,id));
 }
 
 export function discoverProgress(db, owner, id=null) {
@@ -1576,7 +1591,17 @@ export function recordWait(db,owner,key,ref) {
     .run(ref,owner,key,ref,ref,ref);
 }
 
+// Query parameters are evidence, not a request for another turn. Use
+// exactly the citation parser, retaining punctuation following a URL.
+export function questionText(text) {
+  for (const link of linksIn(text)) {
+    if (link.includes('?') && URL.parse(link)?.search) text=text.replace(link,'URL');
+  }
+  return text;
+}
+
 export function ownerQuestion(text) {
+  text=questionText(text);
   if (/(?:^|[.!:\n]\s*)(?:хотите,? чтобы я продолжил[аи]?|делаем дальше|продолжаем работу|(?:should|shall|may|can) (?:i|we) (?:proceed|go on|keep going))\s*\?$/iu.test(text.trim())) return false;
   return /^[^?]+\?$/.test(text.trim()) &&
     !/(?:^|[.!:\n]\s*)(?:(?:можно|мне|нужно|стоит|ли|давайте|вы хотите,? чтобы я|могу|я)\s+)*продолж(?:ить|ать|аем|им|ал|ил)(?:\s|[?])/i.test(text.trim()) &&
