@@ -1037,7 +1037,9 @@ async function exerciseIdea(t,{after,branch=false,split,changeSource=false,appro
         seen.push(agent);
         const coverage=!fix && !found && !changeSource && approve;
         if (coverage) assert.match(prompt,/proof.*comparison/);
-        if (branch) assert.ok(prompt.includes(JSON.stringify([proof])));
+        if (branch) assert.ok(prompt.includes(JSON.stringify(proof)));
+        if (proof?.every(Number.isSafeInteger) && proof.length)
+          assert.match(prompt,/numbers starting at 1.*n >= 2.*n > 2/);
         return {state:'completed',text:JSON.stringify({approve,reason:'Проверил граничный случай.',...(coverage && proof!==null?{proof}:{})})};
       }
       developers.push(agent);
@@ -1094,6 +1096,52 @@ async function exerciseIdea(t,{after,branch=false,split,changeSource=false,appro
   const last=f.db.prepare("select * from jobs where edit is not null").get();
   return {last,seen,messages,git,f,revision,testFile,developers};
 }
+for (const python of [false,true]) test('reviewer can point to a controller option without writing code · '+(python?'Python':'Node'),isolated,async t=>{
+  const {last,messages,seen,git,revision,testFile}=await exerciseIdea(t,{python,proof:[1]});
+  const edit=JSON.parse(last.edit);
+  assert.equal(last.state,'review',last.result);
+  assert.equal(edit.addedTests.detected,true);
+  assert.equal(seen.length,1);assert.equal(messages.length,1);
+  assert.equal(git('diff','--name-only',revision,edit.localCommit),testFile);
+  assert.equal(git('rev-parse','HEAD'),revision);
+});
+
+test('weekly results keep an older reviewed test visible without replaying, counting ideas or crossing scopes',isolated,async t=>{
+  const {last,f,messages}=await exerciseIdea(t,{proof:[1]});
+  const {db,config}=f;
+  const read=(who='owner')=>idleStatus(db,who,config);
+  const scope=localScope(config,'atlas');
+  db.prepare("UPDATE idle_history SET at=? WHERE kind='REVIEW'").run(Date.now()-86400000);
+  const insert=(id,kind,at=Date.now()-1,where=scope)=>{
+    db.prepare("INSERT INTO local_work(id,owner,scope,args,phase,delivery) VALUES(?,'owner',?,?,'done','internal')")
+      .run(id,where,JSON.stringify({project:'atlas',mode:'analysis',task:id}));
+    db.prepare("INSERT INTO idle_history(id,owner,project,kind,text,at) VALUES(?,'owner','atlas',?,'SECRET IDEAS',?)").run(id,kind,at);
+  };
+  for (let i=0;i<11;i++) insert('quiet'+i,'SKIP');
+  insert('yesterday','NO_CHANGE');insert('blocked','BLOCKED');insert('idea','IDEA');insert('draft','REVIEW');
+  insert('expired','BLOCKED',Date.now()-7*86400000);
+  insert('next','BLOCKED',Date.now()+86400000);
+  insert('other','BLOCKED',undefined,'old checkout');
+  const {history,week}=read();
+  assert.ok(history.every(row=>row.ref!==last.ref));
+  assert.equal(week.latest.ref,last.ref);
+  assert.equal(week.latest.detected,1);
+  assert.doesNotMatch(JSON.stringify(week),/SECRET|scope|workspace|snapshot/);
+  const zero={ready:0,applied:0,declined:0,unchanged:0,stopped:0,findings:0};
+  assert.deepEqual(week,{...zero,ready:1,unchanged:12,stopped:1,latest:week.latest});
+  assert.deepEqual(read('other').week,zero);
+  config.reviewedProjects.clear();
+  assert.deepEqual(read().week,zero);
+  config.reviewedProjects.add('atlas');
+  for(const [state,key] of [['merged','applied'],['discarded','declined']]){
+    db.prepare("UPDATE jobs SET state=? WHERE id=?").run(state,last.id);
+    const w=read().week;
+    assert.equal(w.ready,0);assert.equal(w[key],1);
+    assert.equal(w.latest?.jobState,state==='merged'?'merged':undefined);
+  }
+  assert.equal(messages.length,1);
+});
+
 test('idea becomes an independently reviewed local change with one receipt and no premature message',isolated,async t=>{
   const {last,seen,messages}=await exerciseIdea(t);
   assert.equal(last.state,'review',last.result);
@@ -1154,6 +1202,7 @@ for (const [label,variants] of [
 
 for (const [name,proof] of [
   ['too many',[['n >= 2','n > 2'],['n >= 2','n > 2'],['n >= 2','n > 2']]],
+  ['option zero',[0]], ['option out of range',[1,99]], ['mixed formats',[['n >= 2','n > 2'],1]],
   ['unsupported',[['n >= 2','n > 2'],['n >= 2','n + 4']]]
 ]) test('an invalid control list cannot authorize a test · '+name,isolated,async t=>{
   const {last,messages,git}=await exerciseIdea(t,{proof});
@@ -1523,6 +1572,27 @@ test('initiative ranks bounded evidence, preserves RMJ precedence and eventually
   assert.deepEqual((await scan({checks:[checks(0),checks(0),checks(1)]})).files,api);
   assert.deepEqual((await scan({checks:[checks(1),checks(0),checks(0)]})).files,zzz);
   assert.deepEqual((await scan({checks:[{...checks(0),revision:'a'.repeat(40)},checks(0)]})).files,zzz);
+});
+
+test('a change with no matching recent test gets priority only on the evidence pass',async t=>{
+  const f=fixture(t), root=f.config.workspace;
+  const git=(...args)=>execFileSync('git',['-c','user.name=Test','-c','user.email=test@example.org',...args],{cwd:root,encoding:'utf8'}).trim();
+  const pair=name=>['src/'+name+'.mjs','src/'+name+'.test.mjs'];
+  for (const name of ['aaa','gap','tests']) for (const path of pair(name)) writeFileSync(join(root,path),'// before');
+  git('add','src');
+  execFileSync('git',['-c','user.name=Test','-c','user.email=test@example.org','commit','-qm','base'],
+    {cwd:root,env:{...process.env,GIT_AUTHOR_DATE:'2024-01-01T00:00:00Z',GIT_COMMITTER_DATE:'2024-01-01T00:00:00Z'}});
+  for (const path of [...pair('aaa'),pair('gap')[0],pair('tests')[1]]) writeFileSync(join(root,path),'// changed '+path);
+  git('add','src');git('commit','-qm','changed source or tests');
+  const revision=git('rev-parse','HEAD');
+  const scan=(opts={},goal=null)=>readSnapshot('initiative',[root,'main','atlas',goal,new Set(),
+    {rank:true,...opts}],new URL('./idle-initiative.mjs',import.meta.url));
+  assert.deepEqual((await scan()).files,pair('gap'));
+  assert.deepEqual((await scan({rank:false})).files,pair('aaa'));
+  assert.deepEqual((await scan({},{id:'A1',title:'aaa',paths:[pair('aaa')[0]]})).files,pair('aaa'));
+  const failed={inputs:JSON.stringify([pair('tests')[1]]),revision,passed:0};
+  assert.deepEqual((await scan({checks:[failed,failed]})).files,pair('tests'));
+  assert.deepEqual((await scan({checks:[{...failed,passed:1},failed,failed]})).files,pair('gap'));
 });
 
 test('initiative feedback is confined to the same owner, project and scope',async t=>{

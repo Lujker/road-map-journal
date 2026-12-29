@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { controlSource, guardControls } from './development.mjs';
+import { controlOptions, controlSource, guardControls } from './development.mjs';
 import { countChecks, dependencyWarnings, runChecks, validTest } from './checks.mjs';
 
 const fail = /^Error: Checks failed$/u;
@@ -300,4 +300,28 @@ test('the reviewer may select one unambiguous token, never supply executable sou
     assert.equal(controlSource('n >= 2 && j < 2',proof),undefined);
   assert.equal(controlSource('x=>x',['>','>=']),undefined);
   assert.equal(controlSource('k >= 10',['1','2']),undefined);
+});
+
+test('numbered review options are bounded, deterministic and reconstructible using the same rules',()=>{
+  const text=[
+    '// if (f()) return 2;', 'if (ok(n)) return value;',
+    'const enabled=n=>n >= 2;', 'return x < 42;', 'return x < 42;',
+    ...Array.from({length:250},(_,i)=>'const state'+i+' = false;')
+  ].join('\n');
+  const menu=controlOptions(text,'a.mjs');
+  assert.deepEqual(menu.slice(0,2),[
+    ['if (ok(n))','if (false)'],
+    ['const enabled=n=>n >= 2;','const enabled=n=>n > 2;']
+  ]);
+  assert.equal(menu.length,12);
+  assert.deepEqual(controlOptions(text,'a.mjs'),menu);
+  for (const pair of menu) {
+    assert(!pair[0].includes('return x') && !pair[0].startsWith('//'));
+    assert.equal(controlSource(text,pair,'a.mjs'),text.replace(...pair));
+  }
+  assert.deepEqual(controlOptions('x = 0\n# note 2\nreturn k <= 10','a.py'),
+    [['x = 0','x = 1'],['return k <= 10','return k < 10']]);
+  assert.deepEqual(controlOptions('x => x','a.mjs'),[]);
+  assert.deepEqual(controlOptions('a < 0','a.txt'),[]);
+  assert.deepEqual(controlOptions(null,'a.py'),[]);
 });

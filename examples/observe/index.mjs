@@ -171,6 +171,23 @@ async function fastStatus(db,owner,channel,topic) {
   const attempt=workNow || empty || (quiet ? result(recent,'Последняя попытка')
     : recent && recent!==latest ? 'По последней инициативе пока нет подтверждённого итога.' : '');
   if (topic==='initiative') return attempt || (latest ? result(latest,'Последний результат') : 'Локальных инициатив пока нет.');
+  const w=i.week;
+  const changes=w && w.ready+w.applied;
+  if (topic==='outcomes') {
+    if (!w) return 'Локальная история инициатив сейчас недоступна.';
+    const count=changes+w.declined+w.unchanged+w.stopped+w.findings;
+    return [
+      '📊 Инициативы за 7 дней · выбранные проекты',
+      !count && 'Завершённых проверок пока нет.',
+      count && 'Готово к рассмотрению · '+w.ready+'   Применено · '+w.applied,
+      w.declined && 'Отклонено · '+w.declined,
+      w.findings && 'Наблюдений по окружению · '+w.findings,
+      w.unchanged && 'Без подтверждённой правки · '+w.unchanged,
+      w.stopped && 'Остановлено · '+w.stopped,
+      w.latest && '\n'+result(w.latest,'Последняя проверенная правка'),
+      workNow && '\n'+workNow
+    ].filter(Boolean).join('\n');
+  }
   const {work,notice,plan}=await workPolicy(config);
   const schedule=scheduleText(i,s,work);
   if (topic==='schedule') return schedule;
@@ -184,6 +201,7 @@ async function fastStatus(db,owner,channel,topic) {
       i.retry.reason
     ].filter(Boolean).join(' '),
     '\n'+schedule,
+    w && 'За 7 дней · проверенных правок '+changes+' · «Итоги инициатив»',
     attempt && '\n'+attempt,
     latest && '\n'+result(latest,attempt?'Предыдущий результат':'Последний результат'),
     '\n'+resourceText(resources()),
@@ -317,7 +335,7 @@ export default {
       const owner=ownerKey(api.runtime.config.current(),ctx.channelId,ctx.senderId);
       if (!owner) return;
       const topic=quickTopic(event.content);
-      if (topic==='result' && !directChat({...event,senderId:ctx.senderId},ctx.channelId)) return;
+      if ((topic==='result' || topic==='outcomes') && !directChat({...event,senderId:ctx.senderId},ctx.channelId)) return;
       if (topic && (ctx.isForum || ctx.threadId!=null || event.isForum || event.threadId!=null)) return;
       if (!topic) {
         clearIncoming(owner);

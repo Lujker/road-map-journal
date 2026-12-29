@@ -297,11 +297,20 @@ async function sendClaim(db,guard,deliver,signal,{id,key,text}) {
 async function resumeTest(db,owner,row,items,facts,config,guard,signal,allowPlan) {
   const {assignment:id,binding:key}=row;
   const checks=JSON.parse(row.pending_tests);
-  const item=items.find(i=>i.testRequired && checks?.[i.item] && !i.testJob && !i.testReceipt && !db.prepare(`SELECT 1
-    FROM assignment_test_receipts t,json_each(t.inputs) f WHERE t.assignment=? AND t.project=? AND f.value=?`)
-    .get(id,i.project,i.tests?.[0]));
+  // The host can finish just before the foreground turn disappears.
+  // Reuse only its exact receipt. A failed, overlapping or ambiguous attempt
+  // is never a reason to run the same input again.
+  const prior=db.prepare(`SELECT t.* FROM assignment_test_receipts t,json_each(t.inputs) f
+    WHERE t.assignment=? AND t.project=? AND f.value=? ORDER BY t.rowid DESC LIMIT 1`);
+  let receipt;
+  const item=items.find(i=>{
+    if (!i.testRequired || !checks?.[i.item] || i.testJob || i.testReceipt) return false;
+    receipt=prior.get(id,i.project,i.tests?.[0]);
+    return !receipt || (receipt.kind==='hostTests' && receipt.passed===1 &&
+      receipt.inputs===JSON.stringify(i.tests) && receipt.revision===checks[i.item].revision);
+  });
   if (!item) return false;
-  const {project,tests}=item, {paired,...saved}=checks[item.item];
+  const {project,tests}=item, {paired,claimed:reserved,...saved}=checks[item.item];
   if (items.some(i=>!i.testRequired) && (!paired || pairedPlan(row.inspection,facts.items,saved)!==paired)) return false;
   if (!allowPlan || !config || active(db)) return true;
   if (!Array.isArray(tests) || tests.length!==1 || !validTest(tests[0]) || saved.project!==project ||
@@ -311,16 +320,22 @@ async function resumeTest(db,owner,row,items,facts,config,guard,signal,allowPlan
   const fresh=checkpointTest(db,config,owner,{project,tests});
   if (signal.aborted || guard(project)===false || JSON.stringify(saved)!==fresh) throw Error('Changed test snapshot');
   const due=Date.now()+180000;
+  // Keep the pin across a second crash, including the instant between a
+  // committed host receipt and the checklist update. A claim without a
+  // receipt is ambiguous and can never authorise another dispatch.
+  if (reserved && !receipt) return false;
+  checks[item.item].claimed=true;
+  const locked=JSON.stringify(checks);
   delete checks[item.item];
   const remaining=JSON.stringify(checks);
   const claimed=db.prepare(`UPDATE assignment_runs SET pending_tests=?,state='checking',gateway=?,due=?,delay_reason=NULL
     WHERE assignment=? AND binding=? AND state=? AND gateway=? AND due=? AND attempts=? AND pending_tests=?
     AND EXISTS(SELECT 1 FROM assignment_progress WHERE id=? AND owner=? AND binding=? AND state='open')
     AND inspection IS ? AND NOT EXISTS(SELECT 1 FROM atlas_stop)`)
-    .run(remaining,gateway,due,id,key,row.state,row.gateway,row.due,row.attempts,row.pending_tests,id,owner,key,row.inspection);
+    .run(locked,gateway,due,id,key,row.state,row.gateway,row.due,row.attempts,row.pending_tests,id,owner,key,row.inspection);
   if (!claimed.changes) return true;
   const current=`assignment=? AND binding=? AND state='checking' AND gateway=? AND due=? AND pending_tests=?`;
-  const match=[id,key,gateway,due,remaining];
+  const match=[id,key,gateway,due,locked];
   const check=()=>{
     const live=lease();
     if (signal.aborted || stopped(db) || guard(project)===false || live?.state!=='active' ||
@@ -328,15 +343,18 @@ async function resumeTest(db,owner,row,items,facts,config,guard,signal,allowPlan
         !db.prepare('SELECT 1 FROM assignment_runs WHERE '+current).get(...match)) throw Error('Test revoked');
   };
   try {
-    const settings=config.projects[project];
-    const result=await pilotAction(db,owner,'hostTests',check,signal,{settings,project,tests,progressKey:key,
-      expected:{branch:settings.trustedBranch,revision:saved.revision}});
     check();
-    if (result.ran && result.passed && result.operation && result.revision===saved.revision)
-      checklist(db,owner,key,{item:item.item,outcome:'done',testReceipt:result.operation,
-        evidence:'Проверка '+tests[0]+' пройдена в изолированной копии '+saved.revision.slice(0,12)+'.'});
+    let operation=receipt?.id;
+    if (!operation) {
+      const result=await pilotAction(db,owner,'hostTests',check,signal,{settings:config.projects[project],project,tests,progressKey:key,
+        expected:{branch:config.projects[project].trustedBranch,revision:saved.revision}});
+      check();
+      if (result.ran && result.passed && result.revision===saved.revision) operation=result.operation;
+    }
+    if (operation) checklist(db,owner,key,{item:item.item,outcome:'done',testReceipt:operation,
+      evidence:'Проверка '+tests[0]+' пройдена в изолированной копии '+saved.revision.slice(0,12)+'.'});
   } finally {
-    db.prepare("UPDATE assignment_runs SET state='waiting',due=0 WHERE "+current).run(...match);
+    db.prepare("UPDATE assignment_runs SET state='waiting',due=0,pending_tests=? WHERE "+current).run(remaining,...match);
   }
   return true;
 }
@@ -344,19 +362,31 @@ async function resumeTest(db,owner,row,items,facts,config,guard,signal,allowPlan
 export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subscriptionStatus,subagent,config,allowPlan=false}={}) {
   if ((!deliver && !allowPlan) || !db.prepare("SELECT 1 FROM sqlite_master WHERE name='assignment_runs'").get()) return;
   if (signal.aborted || stopped(db)) return;
-  db.prepare("UPDATE assignment_runs SET state='uncertain' WHERE state='sending' AND (gateway<>? OR (due>0 AND due<=?))").run(gateway,Date.now());
+  const now=Date.now();
+  // A second gateway can observe a live send. Only its sender may settle it.
+  // A lost send is always uncertain, even when a verifier can be resumed.
+  const sending=db.prepare(`SELECT r.assignment,r.binding,r.gateway,r.due FROM assignment_runs r
+    JOIN assignment_progress a ON r.assignment=a.id WHERE a.owner=? AND r.state='sending'
+    AND (r.gateway<>? OR (r.due>0 AND r.due<=?))`).all(owner,gateway,now);
+  for (const r of sending) if ((r.due>0 && r.due<=now) || !ownsRun(r.gateway))
+    db.prepare(`UPDATE assignment_runs SET state='uncertain' WHERE assignment=? AND binding=?
+      AND state='sending' AND gateway=? AND due=?`).run(r.assignment,r.binding,r.gateway,r.due);
   // No dispatch receipt after settlement in a still-live process is ambiguous.
   if (db.prepare("SELECT 1 FROM pragma_table_info('assignment_runs') WHERE name='direct_ready'").get())
     db.prepare(`UPDATE assignment_runs SET state='uncertain',direct_ready=NULL,due=0
-      WHERE direct_ready=1 AND due>0 AND due<=? AND gateway=? AND receipt IS NULL`).run(Date.now(),gateway);
+      WHERE direct_ready=1 AND due>0 AND due<=? AND gateway=? AND receipt IS NULL AND
+      EXISTS (SELECT 1 FROM assignment_progress a WHERE a.id=assignment_runs.assignment AND a.owner=?)`).run(now,gateway,owner);
   const pending=deliver && guard()!==false && claimUnsent(db,owner);
   if (pending) return sendClaim(db,guard,deliver,signal,pending);
   const rows=db.prepare(`SELECT r.* FROM assignment_runs r JOIN assignment_progress a
     ON a.id=r.assignment AND a.binding=r.binding WHERE a.owner=? AND a.state='open'
-    AND ((r.state='active' AND r.gateway<>?) OR (r.state IN ('waiting','checking') AND r.due<=?))
+    AND ((r.state IN ('active','checking') AND r.gateway<>?) OR (r.state IN ('waiting','checking') AND r.due<=?))
     ORDER BY r.due,a.created`).all(owner,gateway,Date.now());
   for (const row of rows) {
     if ((!deliver && !row.inspection && !row.pending_tests) || (row.state==='active' && ownsRun(row.gateway))) continue;
+    // Recover a dead verifier on the first tick. Keep the deadline for
+    // unknown identities and never shorten a scheduled wait or quota delay.
+    if (row.state==='checking' && row.due>Date.now() && ownsRun(row.gateway,true)) continue;
     // A clock correction must not consume a saved check before its grant is usable.
     // Wait before reading the plan. The claim below still compares the original row.
     if (allowPlan && config && row.pending_tests && row.pending_tests!=='{}') {
@@ -433,9 +463,9 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subs
     }
     if (!deliver) continue;
     const claim=db.prepare(`UPDATE assignment_runs SET state='checking',gateway=?,due=?,attempts=attempts+1,delay_reason=NULL
-      WHERE assignment=? AND binding=? AND state=? AND due=? AND attempts=?
+      WHERE assignment=? AND binding=? AND state=? AND gateway=? AND due=? AND attempts=?
       AND EXISTS(SELECT 1 FROM assignment_progress WHERE id=? AND binding=? AND state='open')`);
-    if (!claim.run(gateway,Date.now()+180000,id,key,row.state,row.due,row.attempts,id,key).changes) continue;
+    if (!claim.run(gateway,Date.now()+180000,id,key,row.state,row.gateway,row.due,row.attempts,id,key).changes) continue;
     const current=()=>db.prepare(`SELECT 1 FROM assignment_runs r JOIN assignment_progress a ON r.assignment=a.id AND r.binding=a.binding
       WHERE a.state='open' AND a.id=? AND r.binding=? AND r.attempts=? AND r.state='checking'`).get(id,key,row.attempts+1)
         && JSON.stringify(snapshot())===input;

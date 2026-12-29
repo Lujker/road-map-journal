@@ -63,14 +63,46 @@ export function controlSource(original,proof,file) {
     return;
   }
   const end=from+before.length;
-  for (const {0:token,index} of original.matchAll(/=>|[!=]==?|[<>]=?|&&|\|\||\b(?:true|false|True|False|and|or|0|[1-9]\d{0,4})\b/g)) {
-    if (index<from || index+token.length>end) continue;
-    const replacements=alternatives.get(token) ?? (/^\d+$/.test(token)?[Number(token)+1,Number(token)-1].filter(n=>n>=0).map(String):[]);
-    for (const value of replacements) {
+  for (const {index,token,values} of substitutions(original,from,end))
+    for (const value of values) {
       if (original.slice(from,index)+value+original.slice(index+token.length,end)===after)
         return original.slice(0,index)+value+original.slice(index+token.length);
     }
+}
+
+// One allowlist for suggestions and validation. A suggested number is only a
+// reference into the immutable original, never a new kind of executable edit.
+function* substitutions(original,from=0,end=original.length) {
+  for (const {0:token,index} of original.matchAll(/=>|[!=]==?|[<>]=?|&&|\|\||\b(?:true|false|True|False|and|or|0|[1-9]\d{0,4})\b/g)) {
+    if (index<from || index+token.length>end) continue;
+    const replacements=alternatives.get(token) ?? (/^\d+$/.test(token)?[Number(token)+1,Number(token)-1].filter(n=>n>=0).map(String):[]);
+    if (replacements.length) yield {index,token,values:replacements};
   }
+}
+
+// Prefer one small change per line to keep the menu bounded and varied.
+// Ambiguous fragments stay out. The execution path validates the pair again.
+export function controlOptions(original,file) {
+  const options=guardControls(original,file);
+  if (typeof original!=='string' || !/\.(?:[cm]?js|py)$/u.test(file)) return options;
+  let room=2000-JSON.stringify(options).length, remaining=64;
+  for (const line of original.split('\n')) {
+    if (options.length>=12 || room<=0 || !remaining) break;
+    const before=line.trim();
+    if (!before || before.length>120 || /^(?:#|\/\/|\/\*|\*)/.test(before)) continue;
+    const choices=[...substitutions(before)];
+    if (!choices.length) continue;
+    remaining--;
+    if (original.indexOf(before)!==original.lastIndexOf(before)) continue;
+    // In "n >= 2" prefer changing the comparison over changing the literal.
+    const {index,token,values}=choices.find(c=>alternatives.has(c.token)) ?? choices[0];
+    const pair=[before,before.slice(0,index)+values[0]+before.slice(index+token.length)];
+    const size=JSON.stringify(pair).length+1;
+    if (size>room || !controlSource(original,pair,file)) continue;
+    options.push(pair);
+    room-=size;
+  }
+  return options;
 }
 
 // A passing test that merely changes an existing case's setup is not
@@ -94,9 +126,14 @@ export async function regressionProof(job,edit,base,changes,proof,profile,curren
   if (sources.length!==1 || !changes[test] || counts.after!==counts.before+1) return 'controlUncertain';
   if (proof==null || Array.isArray(proof) && !proof.length) return 'controlMissing';
   if (!Array.isArray(proof)) return 'controlInvalid';
-  const choices=Array.isArray(proof[0]) ? proof : [proof];
-  if (choices.length>2) return 'controlInvalid';
+  if (proof.length>2) return 'controlInvalid';
   const [file]=sources;
+  let choices=Array.isArray(proof[0]) ? proof : [proof];
+  if (proof.every(Number.isSafeInteger)) {
+    const menu=controlOptions(base.originals[file],file);
+    if (proof.some(n=>n<1 || n>menu.length)) return 'controlInvalid';
+    choices=proof.map(n=>menu[n-1]);
+  }
   const controls=new Set(choices.map(pair=>controlSource(base.originals[file],pair,file)));
   if (controls.has(undefined)) return 'controlInvalid';
   const added=requireInsertion(base.originals[test],changes[test]);

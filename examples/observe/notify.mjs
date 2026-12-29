@@ -113,12 +113,22 @@ function progressText(db,owner,a,now,live=false,activity) {
   // not another deliverable. Do not change the denominator at the end.
   const review=db.prepare("SELECT 1 FROM sqlite_master WHERE name='assignment_goal_reviews'").get() &&
     db.prepare('SELECT item FROM assignment_goal_reviews WHERE assignment=?').get(a.id);
-  const counts = db.prepare(`SELECT count(*) AS total,
-    count(*) FILTER (WHERE outcome='done') AS done,
-    count(*) FILTER (WHERE outcome='pending' AND length(trim(evidence))>0) AS partial,
-    count(*) FILTER (WHERE outcome='blocked') AS blocked
-    FROM assignment_checklist WHERE assignment=? AND item IS NOT ?`).get(a.id,review?.item??null);
-  const {done,total,partial,blocked}=counts;
+  // Keep the marks in plan order even when independent steps finish out of
+  // sequence. Only positions leave the controller, never titles or evidence.
+  const plan=db.prepare(`SELECT outcome,length(trim(evidence))>0 AS evidence
+    FROM assignment_checklist WHERE assignment=? AND item IS NOT ? ORDER BY item`).all(a.id,review?.item??null);
+  const pending=[], marks=[];
+  let done=0,partial=0,blocked=0;
+  const total=plan.length;
+  for (const {outcome,evidence} of plan) {
+    if (outcome==='done') { done++; marks.push('●'); }
+    else if (outcome==='blocked') { blocked++; marks.push('×'); }
+    else {
+      pending.push(marks.length+1);
+      if (evidence) partial++;
+      marks.push(evidence?'◐':'○');
+    }
+  }
   const read=!final && activity?.(a.binding);
   if (!final && !busy && a.run_state==='active') {
     if (total && total===done) stage=review?'Сверяю итог с исходной целью':'План выполнен · впереди итоговая сверка';
@@ -128,11 +138,13 @@ function progressText(db,owner,a,now,live=false,activity) {
     stage='Ожидание · итоговая сверка ещё не завершена';
   if (review && result==='verified') stage='Итог готов · цель проверена';
   const details=[total && `Готово ${done}/${total} по плану`,partial && 'Частично '+partial,blocked && 'Заблокировано '+blocked];
-  // Each mark stands for a criterion; partial and blocked never look complete.
-  const meter=total>0 && total<=10
-    ? '●'.repeat(done)+'◐'.repeat(partial)+'×'.repeat(blocked)+'○'.repeat(total-done-partial-blocked)+'  ' : '';
+  const meter=total>0 && total<=10 ? marks.join('')+'  ' : '';
   const lines=[stage+(busy>1?' · активных заданий '+busy:'')];
   if (total) lines.push(meter+details.filter(Boolean).join(' · '));
+  if (live && !final && pending.length && pending.length<total) {
+    const more=pending.length>5?' и ещё '+(pending.length-5):'';
+    lines.push('Осталось проверить · '+pending.slice(0,5).map(n=>'№'+n).join(', ')+more);
+  }
   // Count accepted pages from this turn only. The quiet card changes once per
   // new file, never once per page. Reading is not proof of completion.
   if (read?.files) lines.push('📄 Открыто файлов · '+read.files+(live && read.pages>read.files?' · фрагментов · '+read.pages:''));

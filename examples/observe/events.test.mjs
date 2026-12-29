@@ -105,6 +105,18 @@ test('sent open assignments distinguish questions from failures and update cards
   assert.match(log[3][0],/Требует внимания/);
 });
 
+test('live progress shows positions of unfinished steps, caps long lists and skips the final review',async t=>{
+  const {sessionProgress}=await import('./notify.mjs');
+  const {d}=fixture(t);
+  const id=beginProgress(d,'me',JSON.stringify(['me','s','r']),'untrusted',undefined,true);
+  for(let i=1;i<=13;i++) d.prepare('INSERT INTO assignment_checklist VALUES(?,?,?,?,NULL)').run(id,i,'secret'+i,i===2?'done':'pending');
+  d.prepare('INSERT INTO assignment_goal_reviews(assignment,item) VALUES(?,?)').run(id,4);
+  const text=sessionProgress(d,'me','s');
+  assert.match(text,/Готово 1\/12/);
+  assert.match(text,/Осталось проверить · №1, №3, №4, №5, №6 и ещё 6/);
+  assert.doesNotMatch(text,/untrusted|secret|№2|№7|●/);
+});
+
 test('progress card separates partial evidence from completed items and updates the count', async t => {
   const {progressCard}=await import('./notify.mjs');
   const {d}=fixture(t);
@@ -118,8 +130,12 @@ test('progress card separates partial evidence from completed items and updates 
   const log=[];
   const deliver=async (text,messageId) => { log.push([text,messageId]); return '123'; };
   await progressCard(d,'me',deliver);
-  assert.match(log[0][0],/●◐×○  Готово 1\/4 по плану · Частично 1 · Заблокировано 1/);
-  assert.doesNotMatch(log[0][0],/secret/);
+  assert.match(log[0][0],/●◐○×  Готово 1\/4 по плану · Частично 1 · Заблокировано 1/);
+  assert.doesNotMatch(log[0][0],/secret|Осталось проверить/);
+  const {sessionProgress}=await import('./notify.mjs');
+  const current=()=>sessionProgress(d,'me','s');
+  assert.match(current(),/Осталось проверить · №2, №3/);
+  assert.doesNotMatch(current(),/secret|№4|three/);
   d.prepare("UPDATE assignment_checklist SET evidence='more secret' WHERE assignment=? AND item=3").run(id);
   await progressCard(d,'me',deliver);
   assert.match(log[1][0],/Готово 1\/4 по плану · Частично 2 · Заблокировано 1/);

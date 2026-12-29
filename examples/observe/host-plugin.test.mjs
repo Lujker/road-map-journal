@@ -312,6 +312,14 @@ test('new private installation defaults to TRUSTED, respects live identity and l
         const owner=(await import('./rmj.mjs')).ownerKey(config,'telegram','7');
         const ask='Что с последней инициативой?';
         assert.match((await dispatch(ask)).text,/инициатив пока нет/);
+        const week='Что ты сделала сама за неделю?';
+        const summary=(await dispatch(week)).text;
+        assert.match(summary,/Инициативы за 7 дней.*выбранные проекты/);
+        assert.match(summary,/Завершённых проверок пока нет/);
+        assert.equal((await dispatch('Покажи итоги инициатив')).text,summary);
+        assert.equal(await dispatch('Итоги инициатив за неделю. Продолжи работу.'),undefined);
+        assert.equal(await hooks.before_dispatch({content:week,conversationId:'9'},incoming),undefined);
+        assert.equal(await dispatch('Что осталось по задаче? Исправь сейчас.'),undefined);
         const insert=(id,kind,delivery,text,announced,at)=>{
           db.prepare("INSERT INTO local_work(id,owner,scope,args,phase,delivery) VALUES(?,?,'scope',?,'done',?)").run(id,owner,JSON.stringify({task:id}),delivery);
           db.prepare("INSERT INTO idle_history(id,owner,project,kind,text,announced,at) VALUES(?,?,'demo',?,?,?,?)").run(id,owner,kind,text,announced,at);
@@ -360,6 +368,8 @@ test('new private installation defaults to TRUSTED, respects live identity and l
         assert.equal(await dispatch('Покажи проекты для инициатив.',extra),undefined);
         assert.equal(await dispatch('Версия бота?',extra),undefined);
         assert.equal(await dispatch('Что с последней инициативой?',extra),undefined);
+        assert.equal(await dispatch('Итоги инициатив за неделю',extra),undefined);
+        assert.equal(await dispatch('Что осталось по задаче?',extra),undefined);
       }
       assert.match(await mode('now'),/Atlas Control/);
       const chat={...prompt,runId:'chat'};

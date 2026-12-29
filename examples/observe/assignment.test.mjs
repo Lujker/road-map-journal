@@ -6,6 +6,22 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { request, decide, current, finishGoal, revokeAll, initialMode, advanceMode, modeForTurn, modePolicy, quickTopic } from './assignment.mjs';
 
+test('continue the requested activity, preserving conversations and health checks',()=>{
+  const examples={
+    chat:['Продолжай рассказ.', 'Давай продолжим обсуждать план развития.', 'Продолжай объяснять, как исправить очередь.',
+      'Какие идеи стоит проверить?', 'Что можно улучшить?', 'Не улучшай проект. Продолжим разговор.',
+      'Объясни, как работает приложение.', 'Только обсудим, как улучшить работу.'],
+    quick:['Проверь, работает ли бот.', 'Итоги инициатив за неделю', 'Что осталось по задаче?',
+      'Сколько пунктов плана осталось?', 'Что ты сделала самостоятельно?'],
+    persistent:['Продолжай работу над проектом.', 'Улучши самостоятельно то, что считаешь важным. Проверь результат и доложи.',
+      'Сам улучши интерфейс и проверь.', 'Вернись к последнему незавершённому поручению и закончи его.',
+      'Проверь, как работает приложение.', 'Продолжай разговор. Затем исправь ошибку и проверь.']
+  };
+  for (const [mode,queries] of Object.entries(examples)) for (const q of queries) assert.equal(initialMode(q),mode,q);
+  for(const q of ['Итоги инициатив за 30 дней','«Итоги инициатив»','Что ты сделал сам за неделю? Продолжай.',
+      'Что ещё осталось по задаче? Скинь в чат','Что осталось купить по задаче?']) assert.equal(quickTopic(q),undefined,q);
+});
+
 test('browser capability, lookup, direct action and a verified workflow are different requests',()=>{
   const examples={
     chat:['Как в браузере открыть ссылку и прочитать статью?', 'Как агент работает в браузере?','Ты можешь открывать страницы и искать в интернете?',

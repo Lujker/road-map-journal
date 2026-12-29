@@ -1089,6 +1089,105 @@ test('after process loss the pending test runs once in isolation even without a 
   assert.equal(receipts().length,1);
   assert.equal(git('status','--porcelain','--untracked-files=no'),'');
 });
+test('a second process loss between host success and checklist commit recovers once',pinnedTest, async t=>{
+  const {db,wake,config,receipts}=interruptedTest(t);
+  const child=`
+    import {openJobs} from './jobs.mjs';
+    import {resumeGoals} from './autonomy.mjs';
+    const config=JSON.parse(process.argv[1]);
+    config.reviewedProjects=new Set(['demo']);
+    const db=openJobs(config.workspace+'/state');
+    const guard=()=>{
+      if(db.prepare("SELECT 1 FROM assignment_test_receipts WHERE passed=1").get()) process.exit(79);
+      return true;
+    };
+    await resumeGoals(db,'owner',guard,null,new AbortController().signal,{config,allowPlan:true});
+  `;
+  assert.throws(()=>execFileSync(process.execPath,['--input-type=module','-e',child,JSON.stringify(config)],
+    {cwd:new URL('.',import.meta.url),timeout:30000}),{status:79});
+  const read=()=>db.prepare("SELECT state,due,pending_tests FROM assignment_runs").get();
+  assert.equal(read().state,'checking');
+  assert.ok(read().due>Date.now());
+  assert.equal(JSON.parse(read().pending_tests)[1].claimed,true);
+  assert.equal(discoverProgress(db,'owner')[0].items[0].outcome,'pending');
+  await Promise.all([wake(),wake()]);
+  const item=discoverProgress(db,'owner')[0].items[0];
+  assert.equal(item.outcome,'done');
+  assert.equal(item.testReceipt,receipts()[0].id);
+  assert.equal(read().pending_tests,'{}');
+  assert.equal(receipts().length,1);
+  assert.equal(db.prepare("SELECT count(*) n FROM host_audit WHERE action='hostTests' AND outcome='started'").get().n,1);
+});
+
+test('a claimed test without a receipt cannot be dispatched again',pinnedTest,async t=>{
+  const {db,wake,receipts}=interruptedTest(t);
+  db.exec(`UPDATE assignment_runs SET state='checking',pending_tests=json_set(pending_tests,'$."1".claimed',json('true'))`);
+  await wake();await wake();
+  assert.equal(receipts().length,0);
+  assert.equal(discoverProgress(db,'owner')[0].items[0].outcome,'pending');
+  assert.equal(db.prepare("SELECT count(*) n FROM host_audit WHERE action='hostTests' AND outcome='started'").get().n,0);
+});
+
+test('lost foreground turn links its exact passing test before verification with no second launch',pinnedTest, async t=>{
+  const {wake,config,key,db,receipts}=interruptedTest(t);
+  const {pilotAction}=await import('./host-access.mjs');
+  const result=await pilotAction(db,'owner','hostTests',()=>{},new AbortController().signal,
+    {project:'demo',settings:config.projects.demo,tests:['one.test.mjs'],progressKey:key});
+  assert.equal(result.passed,true);
+  assert.equal(discoverProgress(db,'owner')[0].items[0].outcome,'pending');
+  await wake({allowPlan:false});
+  assert.equal(discoverProgress(db,'owner')[0].items[0].outcome,'pending');
+  await Promise.all([wake(),wake()]);
+  const item=discoverProgress(db,'owner')[0].items[0];
+  assert.equal(item.testReceipt,result.operation);
+  assert.equal(item.outcome,'done');
+  assert.equal(receipts().length,1);
+  assert.equal(db.prepare("SELECT count(*) n FROM host_audit WHERE action='hostTests' AND outcome='started'").get().n,1);
+  const sent=[];
+  const ask=async()=>({state:'completed',text:JSON.stringify({approve:true,proof:[],reason:'Тест one.test.mjs прошёл в изолированной копии.'})});
+  const deliver=async text=>{ sent.push(text);return 'telegram:7'; };
+  await Promise.all([wake({ask},deliver),wake({ask},deliver)]);
+  await wake({},deliver);
+  assert.equal(sent.length,1);assert.equal(receipts().length,1);
+  assert.deepEqual(discoverProgress(db,'owner'),[]);
+});
+
+test('wrong revision, changed access, failed or wider test receipts never complete a pinned test',pinnedTest,async t=>{
+  for (const change of ['revision','failed','wide','generation','revoked']) {
+    const {db,key,git,wake,receipts,action}=interruptedTest(t);
+    const id=discoverProgress(db,'owner')[0].id;
+    const inputs=change==='wide'?['one.test.mjs','more.test.mjs']:['one.test.mjs'];
+    db.prepare("INSERT INTO assignment_test_receipts(id,assignment,kind,project,inputs,revision,passed) VALUES('prior',?,'hostTests','demo',?,?,?)")
+      .run(id,JSON.stringify(inputs),change==='revision'?'0'.repeat(40):git('rev-parse','HEAD'),Number(change!=='failed'));
+    if (change==='generation') { action('localPause');action('localResume'); }
+    await wake({},null,p=>!p || change!=='revoked');
+    const item=discoverProgress(db,'owner')[0].items[0];
+    assert.equal(item.outcome,'pending',change);assert.equal(item.testReceipt,undefined,change);
+    assert.equal(receipts().length,1);
+    assert.equal(db.prepare("SELECT count(*) n FROM host_audit WHERE action='hostTests' AND outcome='started'").get().n,0);
+  }
+});
+
+test('only a dead verifier can release a future check, never a quota wait or send',pinnedTest,async t=>{
+  const {gateway}=await import('./assignment.mjs');
+  for(const kind of ['dead','active','legacy','quota','send','foreign send']) {
+    const {wake,db,receipts}=interruptedTest(t);
+    const prior=db.prepare('SELECT gateway FROM assignment_runs').get().gateway;
+    assert.match(prior,/^linux:/);
+    const state=kind==='quota'?'waiting':kind.includes('send')?'sending':'checking';
+    const due=Date.now()+180000;
+    db.prepare('UPDATE assignment_runs SET state=?,gateway=?,due=?,delay_reason=?')
+      .run(state,kind==='legacy'?'gateway-legacy':kind==='active'?gateway:prior,due,kind==='quota'?'quota_reserve':null);
+    if(kind==='foreign send') db.exec("UPDATE assignment_progress SET owner='other'");
+    await Promise.all([wake(),wake()]);
+    const r=db.prepare('SELECT state,receipt FROM assignment_runs').get();
+    assert.equal(r.state,kind==='dead'?'waiting':kind==='send'?'uncertain':state,kind);
+    assert.equal(r.receipt,null);
+    assert.equal(receipts().length,kind==='dead'?1:0,kind);
+    if(kind==='dead')assert.equal(receipts()[0].passed,1);
+  }
+});
+
 test('an unfinished reply instruction survives a restart without holding or repeating an authorized test',pinnedTest,async t=>{
   const {wake,key,db,receipts}=interruptedTest(t);
   checklist(db,'owner',key,{criteria:['Уточнение. В том же итоге обязательно назови вторую метку Берёза-914. Уже пройденные тесты не запускай повторно.']});

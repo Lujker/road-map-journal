@@ -104,6 +104,37 @@ function currentInitiative(db,owner,config,status) {
   }
 }
 
+// Count terminal checks only. The analysis and its follow-up share one outcome.
+// Use the current project selection and scope, never job totals or delivery flags.
+function weeklyOutcomes(db,owner,config,{projects},now) {
+  const week={ready:0,applied:0,declined:0,unchanged:0,stopped:0,findings:0};
+  const rows=db.prepare(`SELECT h.project,h.at,h.kind,h.announced,w.scope,w.delivery,j.ref,j.state AS jobState,
+    CASE WHEN h.kind='REVIEW' THEN h.text END AS text,
+    CASE WHEN json_valid(w.args) THEN json_extract(w.args,'$.mode') END AS mode,
+    ${reviewFields}
+    FROM idle_history h JOIN local_work w ON w.id=h.id AND w.owner=h.owner
+    LEFT JOIN jobs j ON j.id=w.job AND j.owner=w.owner AND j.project=h.project
+    WHERE h.owner=? AND h.at>? AND h.at<=? AND w.phase='done'
+      AND h.kind IN ('REVIEW','NO_CHANGE','SKIP','BLOCKED','RESEARCH')
+    ORDER BY h.at DESC,h.rowid DESC`).iterate(owner,now-7*86400000,now);
+  for (const {scope,delivery,mode,...row} of rows) {
+    if ((!projects.sources.includes(row.project) && !projects.managed.includes(row.project)) ||
+        scope!==localScope(config,row.project)) continue;
+    if (row.kind==='REVIEW') {
+      if (mode!=='develop' || delivery!=='recorded') continue;
+      if (row.jobState==='discarded') { week.declined++; continue; }
+      if (row.jobState==='review') week.ready++;
+      else if (row.jobState==='merged') week.applied++;
+      else continue;
+      week.latest??=row;
+    } else if (row.kind==='RESEARCH') {
+      if (mode==='diagnostic' && delivery==='recorded') week.findings++;
+    } else if (row.kind==='BLOCKED') week.stopped++;
+    else week.unchanged++;
+  }
+  return week;
+}
+
 export function idleStatus(db, owner, config) {
   idleSchema(db);
   const retry=db.prepare(`SELECT next AS retryAt,tries AS retries,reason FROM local_work
@@ -121,9 +152,11 @@ export function idleStatus(db, owner, config) {
   // Correct it only on display. Leave delivery and historical records alone.
   for (const item of history) if (item.kind==='NO_CHANGE' && item.text==='Изменений не потребовалось.')
     item.text=unchangedText();
-  const status={...settings(db,owner),...idleWindow(db,owner,Date.now()),retry,history};
+  const now=Date.now();
+  const status={...settings(db,owner),...idleWindow(db,owner,now),retry,history};
   if (config?.fullAccess && config.directLaunch) {
     status.projects=initiativeProjects(config,status);
+    status.week=weeklyOutcomes(db,owner,config,status,now);
     const current=currentInitiative(db,owner,config,status);
     if (current) status.current=current;
   }
@@ -214,7 +247,14 @@ function* candidates(blobs,card,signals) {
     if (!score.size) return;
     paths.sort((a,b)=>(score.get(b)??0)-(score.get(a)??0));
   }
-  const weight=files=>files.reduce((sum,path)=>sum+(signals.score[path]??0),0);
+  // A recent source without a matching test change is a lead, not proof.
+  // Never count a paired commit twice. Repeated failures still outrank recency.
+  const weight=files=>{
+    const [source,test]=files;
+    const touched=signals.changed.has(source), covered=signals.changed.has(test);
+    const recency=touched ? (test && !covered ? 3 : 2) : covered ? 1 : 0;
+    return files.reduce((sum,path)=>sum+(signals.score[path]??0),recency);
+  };
   const relevant=files=>Math.max(...files.map(path=>score.get(path)??0));
   const pairs=[...sourcePairs(paths,blobs.keys())].filter(files=>!card || relevant(files));
   // Bytes are only a tie-breaker. A multibyte file can still fit the text limit.
@@ -391,7 +431,7 @@ function scan(root,branch,project,goal,seen,{decisions=[],checks=[],rank=false,i
     if (match && validPath(match[3]) && !privatePath.test(match[3]))
       blobs.set(match[3],{hash:match[1],size:Number(match[2]??0)});
   }
-  const score=Object.create(null), decided=new Set();
+  const score=Object.create(null), decided=new Set(), changed=new Set();
   const files=value=>{ try { const list=typeof value==='string' && value.length<=2048 ? JSON.parse(value) : null; return Array.isArray(list) && list.length<=4 ? list.filter(p=>validPath(p) && blobs.has(p)) : []; } catch { return []; } };
   for (const row of decisions) for (const path of files(row.files)) {
     if (rank && !decided.has(path) && ['merged','discarded'].includes(row.state)) {
@@ -402,9 +442,9 @@ function scan(root,branch,project,goal,seen,{decisions=[],checks=[],rank=false,i
   if (rank) {
     // Limit both history and Git work; the alternating unranked pass prevents starvation.
     try {
-      const changed=git('log','-8','--since=14.days.ago','--format=','--name-only','--no-renames','-z',base.revision)
+      const recent=git('log','-8','--since=14.days.ago','--format=','--name-only','--no-renames','-z',base.revision)
         .toString().split('\0').filter(Boolean).slice(0,200);
-      for (const path of new Set(changed)) if (blobs.has(path)) score[path]=(score[path]??0)+2;
+      for (const path of recent) if (blobs.has(path)) changed.add(path);
     } catch { /* Missing history does not block ordinary discovery. */ }
     const failures=new Map();
     for (const row of checks) if (row.revision===base.revision) {
@@ -421,7 +461,7 @@ function scan(root,branch,project,goal,seen,{decisions=[],checks=[],rank=false,i
     for (const [path,result] of failures) if (result.count>=2) score[path]=(score[path]??0)+4;
   }
   let inspected=0;
-  for (const files of candidates(blobs,goal,{score,offset,ideasOnly})) {
+  for (const files of candidates(blobs,goal,{score,changed,offset,ideasOnly})) {
     const hash=fingerprint([project,...files.map(f=>blobs.get(f).hash),...(goal?[goal.id]:[])]);
     if (seen.has(hash)) continue;
     if (++inspected>4) break;

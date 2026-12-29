@@ -965,6 +965,11 @@ the last outcome, remaining attempts and upcoming windows. An empty search
 records only a count on the attempt. It sends no notification. The default
 `all` mode keeps unverified suggestions in history, including during delayed delivery.
 Reviewed work, completed diagnostics and blockers can reach Telegram or VK.
+Ask `Итоги инициатив` or `Что ты сделал сам за неделю?` in a private owner chat.
+The rolling seven days cover currently selected projects in the same scope.
+Reviewed candidates, merged work, rejected changes, checks without a change,
+stops and diagnostics are separate. A draft idea never counts as a change.
+The last verified change remains visible after ten more recent quiet checks.
 Choose `ideas` to receive suggestions or to allow single-file analysis.
 Changing back to `all` cannot turn an ideas-only suggestion into a change.
 
@@ -1334,7 +1339,13 @@ on each of them. A later `read` with `expect` on the same tab can complete
 that check. Keep the requested links in the final answer. Never repeat an
 uncertain action just to obtain evidence.
 
-During a long direct assignment, ask `Прогресс?` for the current checks.
+During a long direct assignment, ask `Прогресс?` or `Что осталось по задаче?`.
+Marks follow plan order. ● is done, ◐ has partial evidence, ○ is pending and ×
+is blocked. A direct reply lists up to five unfinished positions. The final goal
+review stays separate. If the verifier process is known to have exited, another
+worker can pick up the check on its next tick. A saved success can fulfil the
+exact pinned test under unchanged access, even after a second interruption.
+A claim with no receipt never triggers a replay. Scheduled waits still apply.
 Send `Уточнение. В итоговом ответе добавь метку «Сверено».` to require
 that exact phrase in the reply. When `includeInReply` is present in
 the final checklist or review, keep those phrases verbatim in `end.content`. Atlas keeps the observations collected so far,
