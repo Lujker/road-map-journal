@@ -79,7 +79,24 @@ test('plugin discovers and reauthorizes progress after a lost run', () => {
       const resumed={...begin,ref:started.assignment};
       assert.equal((await call(runId,resumed)).isError,true);
       const nextRunId='after-blocker';
-      ask(nextRunId,resumed).requireApproval.onResolution('allow-once');
+      const note='Уточнение. Второй источник уже доступен.\\n\\nB1, 500\\n  B2,\\t250';
+      const prompt=id=>({...turn(id),trigger:'user',senderId:'7',channel:'telegram'});
+      // With two open goals Atlas must not guess. The explicit ref still
+      // needs fresh approval for the entire amended text.
+      const denied='declined';
+      for(const id of [denied,nextRunId]){
+        const hint=hooks.before_prompt_build({currentUserMessage:note},prompt(id));
+        assert(!hint.prependContext.includes(started.assignment));
+        const approval=ask(id,resumed).requireApproval;
+        assert(approval.description.includes(note.replaceAll('\\n','\\n│ ')));
+        approval.onResolution(id===denied?'deny':'allow-once');
+        if(id===denied) {
+          assert.equal((await call(id,resumed)).isError,true);
+          const prior=(await call(id,{action:'discoverAssignments'})).find(row=>row.id===started.assignment);
+          assert.equal(prior.goal,begin.task);
+          assert.equal(prior.attached,false);
+        }
+      }
       // The new run has consent but time can briefly move back before the
       // local grant. It may attach only after the actual grant time.
       const clock=openJobs(),issued=clock.prepare('SELECT issued FROM host_pilot').get().issued;
@@ -89,7 +106,10 @@ test('plugin discovers and reauthorizes progress after a lost run', () => {
       const resumeAttempt=call(nextRunId,resumed);
       assert.equal(clock.prepare('SELECT binding FROM assignment_progress WHERE id=?').get(started.assignment).binding,null);
       now=issued;
-      assert.equal((await resumeAttempt).assignment,started.assignment);
+      const back=await resumeAttempt;
+      assert.equal(back.assignment,started.assignment);
+      assert.equal(back.goal,begin.task+'\\nДополнение владельца · '+note);
+      assert.equal((await call(nextRunId,{action:'begin',ref:started.assignment})).goal,back.goal);
       Date.now=actual;
       clock.close();
       await call(nextRunId,{action:'checklist',item:2,outcome:'done',evidence:'LTSC проверен'});

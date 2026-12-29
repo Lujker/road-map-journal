@@ -4,7 +4,7 @@ import { replyToReport, localState } from './local-lease.mjs';
 import { validTest } from './checks.mjs';
 import { checkpointTest, inspectionCheckpoint, localControl, localSchema, plans } from './local-run.mjs';
 const localActions=['persistentPlan','localGoal','localResume','localPlan','localPreference','localPause','localAck','localStatus'];
-import { changeCheckpoint, ownerMessage, steeringNote, goalLimits, gateway, amendGoal, referencedGoal, beginProgress, ensureProgress, startFileCheck, discoverProgress, trackLaunch, checklist, finishGoal, goalSchema, goalHelp } from './assignment.mjs';
+import { changeCheckpoint, ownerMessage, steeringNote, replyCandidate, replyGoal, goalLimits, gateway, amendGoal, amendedText, referencedGoal, beginProgress, ensureProgress, startFileCheck, discoverProgress, trackLaunch, checklist, finishGoal, goalSchema, goalHelp } from './assignment.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { channelStatus, recordTurn, metricsText } from './events.mjs';
 import { attentionCommand, attentionText, commandControls, isButton, notify, telegramPlanMs, sessionProgress, openGoalsText, resultText } from './notify.mjs';
@@ -134,6 +134,8 @@ function applyLimits(turn,goal,amended=false) {
   turn.restrictShell||=limits.privateWork && (amended || limits.amended);
   turn.privateWork||=limits.privateWork;
   turn.localOnly||=limits.local;
+  turn.chatOnly||=limits.chatOnly;
+  turn.waiting=limits.waiting || (amended && turn.waiting && !replyCandidate(goal));
   return limits;
 }
 function directChat(ctx,channel) {
@@ -305,27 +307,42 @@ export default {
       if (typeof currentUserMessage!=='string' || !currentUserMessage.trim()) return;
       const id=turnId(ctx);
       const goal=ownerMessage(currentUserMessage);
+      const personal=directChat(ctx,channel) && !ctx.replyToId && !ctx.replyToIdFull && !ctx.isForum && ctx.threadId==null;
       if (!turns.has(id)) {
         const initial=initialMode(goal??currentUserMessage.slice(0,4000).trim());
         const timer=setTimeout(()=>{ void turns.get(id)?.browser?.close();turns.delete(id); },86400000);
         timer.unref();
         const turn={key,owner,session:ctx.sessionKey,goal,initial,mode:'chat',since:performance.now(),ids:new Set(),timer};
         applyLimits(turn,goal);
+        if (personal && replyCandidate(goal)) {
+          let db;
+          try {
+            db=openJobs();
+            const match=!stopped(db) && !restricted(db,owner) && replyGoal(db,owner,ctx.sessionKey,goal);
+            if (match) {
+              turn.resume=match.id;
+              turn.initial='persistent';
+              applyLimits(turn,match.goal);
+            }
+          } catch { /* Without an unambiguous match the user can still specify a ref. */ }
+          finally { db?.close(); }
+        }
         turn.expireGoal=setTimeout(()=>{turn.goal=undefined},1800000);
         turn.expireGoal.unref();
         turns.set(id,turn);
       }
       const turn=turns.get(id);
       if (turn.key!==key) return;
-      if (goal && goal!==turn.goal && turn.mode==='persistent' && directChat(ctx,channel) &&
-          !ctx.replyToId && !ctx.replyToIdFull && !ctx.isForum && ctx.threadId==null) {
+      if (goal && goal!==turn.goal && turn.mode==='persistent' && personal) {
         const changed=recordAmendment(owner,ctx.sessionKey,goal,turn);
         if (changed===false) return {prependContext:'Task paused. The updated request exceeded its saved limit. Do not act on the earlier version.'};
       }
       if (turn.stopped) return {prependContext:'Assignment stopped. Do not execute or send the previous result. Resume only by explicit owner request with current approval.'};
       const hint=modeForTurn(turn.initial,turn.mode);
       const route=/(?:\b(?:desktop|rmj|atlas host)\b|десктоп|доск[аеу]|поручени|карточк)/iu.test(goal??'') ? ' '+taskGuide : '';
-      return {prependContext:modePolicy[hint].guide+route+(turn.amended?' Review the new owner constraints in discoverAssignments before continuing. Update affected criteria.':'')+' Questions grant no permission. Escalate multi-step or deferred work to Persistent.'};
+      const follow=turn.resume && !turn.registered?' Reply to a pending question. Use begin with ref '+turn.resume+' only, then read the updated goal.':
+        turn.waiting?' Ask for missing owner input via blocked and end. Do not invent it.':'';
+      return {prependContext:modePolicy[hint].guide+follow+(turn.chatOnly?' Use only the messages in this chat. No other sources or actions.':'')+route+(turn.amended?' Review the new owner constraints in discoverAssignments before continuing. Update affected criteria.':'')+' Questions grant no permission. Escalate multi-step or deferred work to Persistent.'};
     });
     api.on?.('after_tool_call',(event,ctx)=>{
       const turn=turns.get(turnId(ctx));
@@ -871,6 +888,9 @@ export default {
             const observed=turns.get(turnId(ctx));
             turn=observed?.key===key ? observed : null;
             if (turn && _id) turn.ids.add(_id);
+            if (turn?.resume && args?.action==='begin' && args.ref!==turn.resume) throw Error('Use original assignment');
+            if (turn?.chatOnly && (!['begin','end','checklist','discoverAssignments','halt','localPause'].includes(args?.action) ||
+                args.resumeAnalysis || args.testRequired || args.archive)) throw Error('Chat only');
             // Nested calls in one Code Mode script can bypass the host
             // repeat guard. Keep only a digest of the last refused input.
             if (turn && args?.action!=='halt') {
@@ -990,13 +1010,16 @@ export default {
                   }
                   const original=turn?.goal;
                   if (start) {
+                    if (turn?.resume && !turn.registered && replyGoal(db,owner,ctx.sessionKey,original)?.id!==args.ref)
+                      throw Error('Review current assignments');
                     const requested=args.task?.trim();
                     const task=args.ref===undefined?requested:referencedGoal(db,owner,args.ref);
-                    if (!task || (requested && requested!==task) || sensitive.test(task) ||
-                        (assignmentKey && current(db,key)?.goal!==task)) throw Error();
+                    const proposed=args.ref===undefined?task:amendedText(task,original);
+                    if (!proposed || proposed.length>12000 || (requested && requested!==task) || sensitive.test(proposed) ||
+                        (assignmentKey && current(db,key)?.goal!==proposed)) throw Error();
                     const initial=args.criteria===undefined?undefined:{criteria:args.criteria,inspection};
-                    const id=beginProgress(db,owner,key,(!args.ref && original)||task,args.ref,!assignmentKey,initial,turn && timings(turn.since).started);
-                    if (args.ref && !assignmentKey && original && original!==task && amendGoal(db,owner,key,original)) turn.amended=true;
+                    const id=beginProgress(db,owner,key,(!args.ref && original)||task,args.ref,!assignmentKey,initial,turn && timings(turn.since).started,args.ref && original);
+                    if (turn && proposed!==task) turn.amended=true;
                     result={authorized:true,mode:assignmentKey?'TRUSTED':'FULL_ACCESS',scope:assignmentKey?'current_run':'owner',assignment:id,
                       next:initial?'continue':'checklist',...(args.ref?{goal:referencedGoal(db,owner,id)}:{})};
                   } else {

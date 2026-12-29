@@ -1253,3 +1253,78 @@ test('a change can name the file before the verb',t=>{
   const x=outputRun(t,'В файле report.txt исправь опечатку.');
   assert.equal(x.end().reason,'file');
 });
+
+test('an explicit wait for owner data cannot be certified by the model itself',t=>{
+  for (const [goal,expected] of [
+    ['Проверь первую ведомость, затем дождись второй и сопоставь результаты. Используй только текст этого диалога.',true],
+    ['Сначала сверь суммы. Дождись моего следующего сообщения с данными.',true],
+    ['Проанализируй заметку и дождись, пока я пришлю уточнение.',true],
+    ['Сверь суммы. Не жди моего сообщения.',false],
+    ['Дождись второй сборки и проверь состояние.',false],
+    ['Разбери фразу «дождись моего следующего сообщения».',false],
+    ['Используй только текст диалога. Сложи первое и второе число.',false],
+  ]) {
+    const {db,key,owner}=setup(t,goal);
+    checklist(db,owner,key,{criteria:['Проверить данные'],item:1,outcome:'done',evidence:'По версии исполнителя все строки уже получены'});
+    const answer=finishGoal(db,owner,key,undefined,false,'Итог якобы готов');
+    if (!expected) { assert.equal(answer.next,'continue',goal); continue; }
+    assert.equal(answer.reason,'input',goal);
+    assert.equal(answer.closed,false);
+    assert.equal(amendGoal(db,owner,key,'Уточнение. Не публикуй ответ.'),true);
+    assert.equal(finishGoal(db,owner,key).reason,'input');
+    assert.equal(amendGoal(db,owner,key,'В ответе укажи метку «ID-72».'),true);
+    assert.equal(finishGoal(db,owner,key).reason,'input');
+    assert.equal(amendGoal(db,owner,key,'Уточнение. Вот недостающая таблица.\nID, Sum\nABC, 170'),true);
+    review(db,owner,key);
+    assert.equal(finishGoal(db,owner,key,undefined,false,'ID-72. Сверена строка ABC на 170.').closed,true);
+  }
+});
+
+test('only a delivered question with one open goal can guide a reply after restart',async t=>{
+  const {registerConsent,replyGoal}=await import('./assignment.mjs');
+  const goal='Сопоставь данные, дождись второй части и проверь. Используй только текст диалога.';
+  const {db,key,owner,id,dir}=setup(t,goal);
+  const note='Вот вторая часть.\nID, Count\nC1, 17';
+  const find=(text=note,session='session')=>replyGoal(db,owner,session,text)?.id;
+  checklist(db,owner,key,{criteria:['Сверка'],item:1,outcome:'blocked',
+    evidence:'Пробовал: получена только первая часть; Нужен владелец: Пришлите вторую часть?'});
+  assert.equal(finishGoal(db,owner,key).next,'blocked');
+  const hooks={},ctx={sessionKey:'session',runId:'run',trigger:'user',senderId:'7',conversationId:'7',channelId:'vk'};
+  registerConsent({on:(n,f)=>{hooks[n]=f},runtime:{config:{current:()=>({})}}},()=>openJobs(dir),
+    (_,channel,sender)=>channel==='vk' && sender==='7'?owner:null,()=>true,()=>false);
+  const event={kind:'final',payload:{text:'Придуманный итог'}};
+  const text=hooks.reply_payload_sending(event,ctx)?.payload?.text;
+  assert.equal(text,'Пришлите вторую часть?');
+  const final={kind:'final',payload:{text}};
+  assert.equal(hooks.reply_payload_sending(final,ctx)?.cancel,true);
+  assert.equal(find(),undefined);
+  hooks.message_sent({success:true,messageId:8,content:text,to:'7'},ctx);
+  assert.equal(hooks.reply_payload_sending(final,ctx)?.cancel,true);
+  assert.equal(hooks.reply_payload_sending(final,{...ctx,runId:'new'}),undefined);
+  assert.equal(find(),id);
+  assert.equal(find('Уточнение. Вот только не забудь про сумму.'),undefined);
+  assert.equal(find('Уточнение. Не публикуй результат.'),undefined);
+  assert.equal(find('Новая задача. Вот данные.\nA2, 20'),undefined);
+  assert.equal(find(note,'elsewhere'),undefined);
+  assert.equal(replyGoal(db,'someone','session',note),undefined);
+  const second=JSON.stringify([owner,'session','other']);
+  beginProgress(db,owner,second,'Другая проверка',undefined,true);
+  assert.equal(find(),undefined);
+  assert.equal(db.prepare('SELECT goal FROM assignment_progress WHERE id=?').get(id).goal,goal);
+});
+
+test('restart before a requested message asks for data once without consulting a model',async t=>{
+  const {replyGoal}=await import('./assignment.mjs');
+  const goal='Проверь таблицу, дождись моего сообщения. Используй только текст диалога.';
+  const {db,key,owner,id}=setup(t,goal);
+  checklist(db,owner,key,{criteria:['Проверка строк']});
+  db.exec("UPDATE assignment_runs SET gateway='previous'");
+  let calls=0;
+  const receipts=[];
+  for(let i=0;i<2;++i) await resumeGoals(db,owner,()=>{},async text=>{receipts.push(text);return 'telegram:7'},new AbortController().signal,
+    {ask:async()=>{calls++;throw Error()},budget:async()=>{calls++;throw Error()}});
+  assert.equal(calls,0);
+  assert.equal(receipts.length,1);
+  assert.match(receipts[0],/данные.+\?$/);
+  assert.equal(replyGoal(db,owner,'session','Уточнение. Данные: два заказа')?.id,id);
+});

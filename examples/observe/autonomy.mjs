@@ -440,6 +440,8 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subs
       : !facts ? 'повреждена запись плана' : input.length>40000 ? 'объём записей превышает 40 000 символов'
       : sensitive.test(input) ? 'в записях возможны секретные данные' : null;
     const limits=goalLimits(row.goal);
+    const awaitingInput=!problem && limits.waiting;
+    if (awaitingInput || (!problem && limits.chatOnly)) problem='нужны данные из этого диалога';
     const pendingItems=facts?.items.filter(i=>i.outcome==='pending' && i.item!==facts.review);
     const remainingWork=pendingItems?.filter(i=>!requestedLiteral(i));
     if (!problem && row.pending_tests && remainingWork?.some(i=>i.testRequired) &&
@@ -484,7 +486,9 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subs
     }
     let decision;
     const exhausted=row.attempts>=3;
-    if (problem) {
+    if (awaitingInput) {
+      decision={approve:false,reason:'Поручение сохранено. Пришлите недостающие данные в этот чат?'};
+    } else if (problem) {
       decision={approve:false,reason:'Автоматическая сверка остановлена, '+problem+'. Поручение осталось открытым. Данные не передавались на сверку.'};
     } else if (exhausted) {
       decision={approve:false,reason:'За три попытки не удалось подтвердить все требования. Результаты сохранены, поручение открыто. Для сверки используй номер поручения. Работа повторно не запускалась.'};

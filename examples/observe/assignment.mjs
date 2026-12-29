@@ -529,15 +529,49 @@ function steeringParts(text) {
   const tail=(status?pair[2]:text).replace(/^(?:и |а |но )?(?:пока |заодно |также |еще )?/u,'');
   return {status,tail};
 }
+// A request to wait for the owner differs from monitoring a build or a date.
+// Keep this tied to the saved owner turns. Tool output and quoted examples
+// cannot supply the missing part or lift "only this chat".
+function inputScope(messages,parts) {
+  let chatOnly=false, waiting=false;
+  for (const [i,text] of parts.entries()) {
+    if (!waiting && !/(?:чат|диалог|this chat|wait for|(?:до|подо)?жди)/u.test(text)) continue;
+    if (replyLiteral(messages[i]) || exampleOnly(text)) continue;
+    const clauses=activeClauses(text);
+    chatOnly ||= clauses.some(line=>/(?:^|[\s,])(?:используй только (?:текст|данные|сообщения) (?:из )?(?:этого )?(?:чата|диалога)|работай только с (?:текстом|данными) (?:этого )?(?:чата|диалога)|use only (?:the text (?:of|in) )?this chat)(?!\p{L})/u.test(line));
+    const requested=clauses.some(line=>/(?:^|[\s,])(?:(?:дождись|жди|подожди),? (?:моего (?:следующего )?(?:сообщения|ответа)|пока я (?:пришлю|отправлю|дам|передам))|wait for my (?:next )?(?:message|reply|input))(?!\p{L})/u.test(line) ||
+      (chatOnly && /(?:^|[\s,])(?:дождись|жди) (?:второй|второго|следующей|следующего)(?: (?:части|сообщения|набора|фрагмента|блока|списка|таблицы|порции|письма))?(?= и |[,.!?]|$)/u.test(line)));
+    if (requested) waiting=true;
+    else if (waiting && suppliedInput(messages[i])) waiting=false;
+  }
+  return {chatOnly,waiting};
+}
+
+// An amendment about formatting, limits or a status is not the missing
+// input. Require a handoff, an explicit cancellation of the wait or rows.
+function suppliedInput(note) {
+  const body=note.trim().replace(correction,'');
+  return /(?:^|[.!?]\s+)(?:(?:вот |присылаю |передаю |here (?:is|are) )[^.!?\n]{1,90}[:\n]\s*\S|(?:ответ|данные|значение|результат) *[:=] *\S|(?:больше )?не (?:жди|дожидайся)|my answer is )/iu.test(body) ||
+    /\n\s*[\p{L}\d_-]+[,;\t]\s*\S/u.test(body);
+}
+
+// Only check the saved question for an explicit correction or data handoff.
+export function replyCandidate(note) {
+  return typeof note==='string' && (correction.test(note) || /^(?:(?:вот|присылаю|передаю|here) |(?:ответ|данные|значение|результат) *[:=])/iu.test(note)) &&
+    suppliedInput(note);
+}
+
 export function goalLimits(goal='') {
   // A stray opening quote in one message must not hide a later restriction.
-  const parts=goal.split(amendment).map(part=>requestText(normalizeRequest(part)));
+  const messages=goal.split(amendment);
+  const parts=messages.map(part=>requestText(normalizeRequest(part)));
+  const {chatOnly,waiting}=inputScope(messages,parts);
   const text=parts.join(' ');
   const stop=/^(?:стоп|stop|отмени (?:это )?(?:задание|поручение)|останови(?: (?:это|эту|текущую))? (?:работу|задачу)|больше не продолжай)(?=$|[\s.,!?])/u.test(steeringParts(parts.at(-1)).tail);
-  const local=/(?:^|[\s,])(?:только локально|без (?:сети|интернета)|(?:в сеть не выходи|не (?:выходи в сеть|используй (?:сеть|интернет)))|offline only|no network)(?!\p{L})/u.test(text);
+  const local=chatOnly || /(?:^|[\s,])(?:только локально|без (?:сети|интернета)|(?:в сеть не выходи|не (?:выходи в сеть|используй (?:сеть|интернет)))|offline only|no network)(?!\p{L})/u.test(text);
   const silent=/(?:^|[\s,])(?:(?:не (?:нужно |надо )?)?(?:отчет|итог|результат|ответ|сообщение) не (?:присылай|отправляй)|не (?:присылай|отправляй) (?:мне )?(?:отчет|итог|результат|ответ|сообщение|ничего)|ничего не (?:присылай|отправляй)|без (?:уведомлени[яй]|отправки отчета)|do not send (?:the )?report)(?!\p{L})/u.test(text);
   const privateWork=local || silent || /(?:^|[\s,])(?:без (?:публикации|отправки|пуша)|не (?:публикуй|отправляй|пушь|выкладывай|загружай|публиковать|отправлять|делай push)|do not (?:publish|push|send)|no push)(?!\p{L})/u.test(text);
-  return {stop,local,silent,privateWork,amended:parts.length>1};
+  return {stop,local,silent,privateWork,chatOnly,waiting,amended:parts.length>1};
 }
 
 export function steeringNote(input) {
@@ -558,6 +592,50 @@ export function steeringNote(input) {
     /(?:^|[, ])(?:не учитывай|исключи|оставь только|учитывай только)(?!\p{L})/u.test(tail);
 }
 
+// Show exactly the goal that would be stored. A turn gets no grant
+// from this preview. A repeated amendment consumes no more space.
+export function amendedText(goal,note) {
+  if (!goal || !(steeringNote(note) || (replyCandidate(note) && goalLimits(goal).waiting))) return goal;
+  const target=note.match(correction)?.[1];
+  const parts=goal.split(amendment);
+  if (target && !parts[0].split(/[^\p{L}\d_-]+/u).includes(target)) return;
+  return parts.includes(note)?goal:goal+amendment+note;
+}
+
+// A confirmed question may suggest a ref, never a permission. In particular
+// never infer a destination from a quoted reply, two goals or a missing receipt.
+export function replyGoal(db,owner,session,note) {
+  if (!replyCandidate(note) ||
+      !db.prepare("SELECT 1 FROM sqlite_master WHERE name='assignment_runs'").get()) return;
+  const rows=db.prepare(`SELECT a.id,a.goal,a.binding,r.binding AS last,r.state,r.receipt,r.answer
+    FROM assignment_progress a LEFT JOIN assignment_runs r ON r.assignment=a.id
+    WHERE a.owner=? AND a.state='open' LIMIT 2`).all(owner);
+  if (rows.length!==1) return;
+  const [row]=rows;
+  if (row.binding || row.state!=='sent' || !row.receipt || !row.answer || !ownerQuestion(row.answer) ||
+      JSON.parse(row.last)?.[1]!==session || !goalLimits(row.goal).waiting) return;
+  const updated=amendedText(row.goal,note);
+  if (updated && updated!==row.goal && updated.length<=12000 && !sensitive.test(updated))
+    return {id:row.id,goal:updated};
+}
+
+function storeAmendment(db,item,updated,note) {
+  db.prepare('UPDATE assignment_progress SET goal=? WHERE id=?').run(updated,item.id);
+  if (!replyLiteral(note)) {
+    db.prepare('UPDATE assignment_runs SET inspection=NULL,pending_tests=NULL WHERE assignment=?').run(item.id);
+    if (item.web) {
+      const requested=browserRequest(note);
+      const data=JSON.parse(item.web);
+      if (!data.blocked && !Object.keys(data.pending).length && (requested || browserRequest(item.goal)))
+        db.prepare('UPDATE assignment_runs SET web=? WHERE assignment=?').run(
+          requested?null:JSON.stringify({...data,verified:false,pages:undefined,redirects:undefined,refresh:undefined}),item.id);
+    }
+  }
+  // Previous final review cannot cover an amendment made after the review.
+  db.prepare(`UPDATE assignment_checklist SET outcome='pending',evidence=NULL WHERE assignment=?
+    AND item=(SELECT item FROM assignment_goal_reviews WHERE assignment=?)`).run(item.id,item.id);
+}
+
 export function amendGoal(db,owner,key,note) {
   if (!steeringNote(note)) return;
   const limits=goalLimits(note);
@@ -572,12 +650,10 @@ export function amendGoal(db,owner,key,note) {
       return db.prepare(`UPDATE assignment_runs SET direct_ready=0,due=0 WHERE binding=? AND state IN ('complete','question')
         AND receipt IS NULL AND direct_ready=1 AND assignment IN (SELECT id FROM assignment_progress WHERE owner=?)`).run(key,owner).changes ? true : undefined;
     }
-    if (!item || item.goal===note) return;
-    const target=note.match(correction)?.[1];
-    if (target && !item.goal.split(amendment)[0].split(/[^\p{L}\d_-]+/u).includes(target)) return;
-    const addition=amendment+note;
-    if (item.goal.split(amendment).includes(note)) return;
-    const overflow=item.goal.length+addition.length>12000;
+    if (!item) return;
+    const updated=amendedText(item.goal,note);
+    if (!updated || updated===item.goal) return;
+    const overflow=updated.length>12000;
     if (overflow || limits.stop || trusted) {
       // A new condition in TRUSTED must never silently broaden the consent.
       // Keep the amended task readable, disarm background work and require
@@ -591,20 +667,7 @@ export function amendGoal(db,owner,key,note) {
       db.prepare(`UPDATE assignment_runs SET control_epoch=control_epoch+1,
         state=CASE WHEN state='checking' THEN 'waiting' ELSE state END WHERE assignment=?`).run(item.id);
     }
-    db.prepare('UPDATE assignment_progress SET goal=goal||? WHERE id=?').run(addition,item.id);
-    if (!replyLiteral(note)) {
-      db.prepare('UPDATE assignment_runs SET inspection=NULL,pending_tests=NULL WHERE assignment=?').run(item.id);
-      if (item.web) {
-        const requested=browserRequest(note);
-        const data=JSON.parse(item.web);
-        if (!data.blocked && !Object.keys(data.pending).length && (requested || browserRequest(item.goal)))
-          db.prepare('UPDATE assignment_runs SET web=? WHERE assignment=?').run(
-            requested?null:JSON.stringify({...data,verified:false,pages:undefined,redirects:undefined,refresh:undefined}),item.id);
-      }
-    }
-    // Previous final review cannot cover an amendment made after the review.
-    db.prepare(`UPDATE assignment_checklist SET outcome='pending',evidence=NULL WHERE assignment=?
-      AND item=(SELECT item FROM assignment_goal_reviews WHERE assignment=?)`).run(item.id,item.id);
+    storeAmendment(db,item,updated,note);
     return true;
   });
 }
@@ -644,19 +707,21 @@ export function registerConsent(api,openJobs,identify,isFull,blocked,onEnd,onSto
           }
         }};
       }
-      const goal=ref===undefined?task:referencedGoal(db,owner,ref);
+      const input=turnFor?.(ctx);
+      const original=input?.key===key && input.goal;
+      if (input?.resume && input.resume!==ref) return deny;
+      const saved=ref===undefined?task:referencedGoal(db,owner,ref);
+      const goal=ref===undefined?saved:amendedText(saved,original);
       if (!goal || goal.length>12000 || sensitive.test(goal)) return deny;
       if (isFull(db,owner) || approved(db,key)) return;
-      if (ref!==undefined && task && task!==goal) return deny;
+      if (ref!==undefined && task && task!==saved) return deny;
       prepare(db);
       if (db.prepare('SELECT 1 FROM assignments WHERE owner=?').get(key)) return deny;
-      const input=turnFor?.(ctx);
-      const original=ref===undefined && input?.key===key && input.goal;
       const item=request(db,key,goal);
       const quote=text=>text.replaceAll('\n','\n│ ');
       return {requireApproval:{
         title:'Atlas · Разрешить поручение?',
-        description:(original && original!==goal ? quote(original)+'\nПлан исполнителя · ':'')+quote(goal)+'\nНа этот запуск — команды от вашего имени, файлы, сеть и Git, включая push. Без sudo.',
+        description:(ref===undefined && original && original!==goal ? quote(original)+'\nПлан исполнителя · ':'')+quote(goal)+'\nНа этот запуск — команды от вашего имени, файлы, сеть и Git, включая push. Без sudo.',
         allowedDecisions:['allow-once','deny'], timeoutMs:120000,
         onResolution(decision) {
           withDb(db=>decide(db,key,item.id,decision==='allow-once' && Date.now()<until && !ctx.abortSignal?.aborted && !blocked(db,owner)));
@@ -708,12 +773,18 @@ export function registerConsent(api,openJobs,identify,isFull,blocked,onEnd,onSto
         if (turn.initial==='persistent' && !turn.registered && !turn.askedToBegin && turn.goal) {
           turn.askedToBegin=true;
           // Keep the result gate even when the first response skipped begin.
-          const web=browserRequest(turn.goal);
-          if (direct && !ctx.isGroup && ctx.senderIsOwner!==false && (web || fileRequest(turn.goal)) &&
+          if (turn.resume)
+            return {action:'revise',reason:'Ответ относится к сохранённому поручению.',retry:{idempotencyKey:'atlas-start',maxAttempts:1,
+              instruction:'Use begin with ref '+turn.resume+' only. Review the saved and new requirements. Never duplicate previous work.'}};
+          const waiting=goalLimits(turn.goal).waiting;
+          const web=!turn.chatOnly && browserRequest(turn.goal);
+          if (direct && !ctx.isGroup && ctx.senderIsOwner!==false && (waiting || web || (!turn.chatOnly && fileRequest(turn.goal))) &&
               (!event.runId || event.runId===ctx.runId) && (!event.sessionKey || event.sessionKey===ctx.sessionKey)) {
             ensureProgress(db,owner,turn.key,turn.goal);
             turn.registered=true;
             turn.mode='persistent';
+            if (waiting) return {action:'revise',reason:'Нужны данные владельца.',retry:{idempotencyKey:'atlas-start',maxAttempts:1,
+              instruction:'Use begin with criteria, record what is known, then mark the missing input blocked with one concrete question and call end. Never invent missing input.'}};
             return {action:'revise',reason:web?'Нет проверки в браузере.':'Результат не подтверждён операцией.',retry:{idempotencyKey:'atlas-start',maxAttempts:1,
               instruction:'Use begin with criteria, then '+(web?'hostBrowser':'the authorized file tool')+' and verify the outcome before end. Never replay a completed or uncertain action. If verification is impossible, record the blocker.'}};
           }
@@ -724,7 +795,7 @@ export function registerConsent(api,openJobs,identify,isFull,blocked,onEnd,onSto
       if (matches.length!==1) return;
       const owner=matches[0], key=binding(owner,ctx);
       if (blocked(db,owner) || !(isFull(db,owner) || approved(db,key))) return;
-      const noStart=turn?.askedToBegin && turn.registered && !turn.ids?.size && (browserRequest(turn.goal??'') || fileRequest(turn.goal??''));
+      const noStart=turn?.askedToBegin && turn.registered && !turn.ids?.size && (goalLimits(turn.goal).waiting || browserRequest(turn.goal??'') || fileRequest(turn.goal??''));
       return {action:'revise',reason:'Поручение ещё открыто.',retry:{instruction:'Продолжи поручение через checklist и end после промежуточного отчёта, сбоя или пустого патча до достижения цели или вопроса владельцу, не запуская дублирующие задачи.',idempotencyKey:noStart?'atlas-start':'atlas-goal',maxAttempts:noStart?1:3}};
     });
   });
@@ -748,7 +819,7 @@ export function registerConsent(api,openJobs,identify,isFull,blocked,onEnd,onSto
     const owner=account(ctx.senderId);
     if (!owner || row.binding!==binding(owner,ctx) || account(ctx.conversationId)!==owner ||
         (event.to && account(event.to)!==owner) || !isFull(db,owner) || blocked(db,owner)) return;
-    if (state==='question') return payload.text;
+    if (state==='question') return ownerQuestion(payload.text) ? payload.text : answer;
     const goal=db.prepare("SELECT goal FROM assignment_progress WHERE id=? AND owner=? AND state='closed'").get(assignment,owner);
     if (!goal) return;
     const progress={...goal,items:checklistItems(db,assignment)};
@@ -788,9 +859,13 @@ export function registerConsent(api,openJobs,identify,isFull,blocked,onEnd,onSto
     return withDb(db=>{
       prepareProgress(db);
       if (turnFor?.({sessionKey:session,runId:run})?.stopped) return {cancel:true,reason:'Assignment interrupted by owner'};
-      const active=db.prepare(`SELECT a.owner,a.id,a.goal,a.binding,r.web FROM assignment_progress a JOIN assignment_runs r ON r.assignment=a.id AND r.binding=a.binding
-          WHERE a.state='open' AND r.state IN ('active','waiting','checking','held')
-          AND json_extract(r.binding,'$[1]')=? AND json_extract(r.binding,'$[2]')=? LIMIT 2`).all(session,run);
+      // A TRUSTED run has no background row until end. Its still-open
+      // checklist must suppress premature answers just like FULL_ACCESS.
+      const active=db.prepare(`SELECT a.owner,a.id,a.goal,a.binding,r.web,r.state FROM assignment_progress a
+          LEFT JOIN assignment_runs r ON r.assignment=a.id AND r.binding=a.binding
+          WHERE a.state='open' AND (r.state IN ('active','waiting','checking','held') OR r.binding IS NULL)
+          AND json_valid(a.binding) AND json_extract(a.binding,'$[1]')=? AND json_extract(a.binding,'$[2]')=? LIMIT 2`)
+        .all(session,run).filter(row=>row.state || approved(db,row.binding));
       if (active.length) {
         if (empty && active.length===1 && !ctx.isGroup) {
           const [{owner,id,goal,binding:key,web}]=active;
@@ -808,10 +883,19 @@ export function registerConsent(api,openJobs,identify,isFull,blocked,onEnd,onSto
       // A receipt needs an exact saved answer or an exact final candidate.
       const block=event.kind==='block';
       if (event.kind==='final' || block) return atomic(db,()=>{
+        // The channel may deliver a final block twice, before or after
+        // message_sent. Only suppress the identical text on the same run.
+        const payload=event.payload;
+        if (typeof payload?.text==='string' && !payload.mediaUrl && !payload.mediaUrls?.length &&
+            !payload.delivery && !payload.presentation && !payload.isStatusNotice &&
+            db.prepare(`SELECT 1 FROM assignment_delivery WHERE digest=? AND at>=?
+              AND json_extract(binding,'$[1]')=? AND json_extract(binding,'$[2]')=?`)
+              .get(digest(payload.text),Date.now()-deliveryWindow,session,run))
+          return {cancel:true,reason:'Atlas already handed off this reply'};
         const rows=db.prepare(`SELECT assignment,binding,answer,state,direct_ready FROM assignment_runs WHERE state IN ('complete','question')
           AND json_extract(binding,'$[1]')=? AND json_extract(binding,'$[2]')=? LIMIT 2`).all(session,run);
         if (rows.length!==1) return;
-        const [row]=rows, key=row.binding, {payload}=event;
+        const [row]=rows, key=row.binding;
         if (row.direct_ready===0) return {cancel:true,reason:'Report withheld at owner request'};
         let checked;
         try { checked=checkedReply(db,row,event,ctx); }
@@ -1023,9 +1107,19 @@ export function ownsRun(value,unknown=false) {
   catch (error) { return !['ENOENT','ESRCH'].includes(error.code); }
 }
 
-export function beginProgress(db, owner, key, goal, id, persistent=false, initial, startedAt) {
+export function beginProgress(db, owner, key, goal, id, persistent=false, initial, startedAt, note) {
   return atomic(db,()=>{
     const assignment=attach(db,owner,key,goal,id,startedAt);
+    if (id && note) {
+      const updated=amendedText(goal,note);
+      if (!updated || updated.length>12000 || goalLimits(note).stop ||
+          (!persistent && (!approved(db,key) || current(db,key)?.goal!==updated))) throw Error('Unapproved amendment');
+      if (updated!==goal) {
+        const run=db.prepare('SELECT web FROM assignment_runs WHERE assignment=?').get(id);
+        storeAmendment(db,{id,goal,web:run?.web},updated,note);
+        db.prepare('UPDATE assignment_runs SET control_epoch=control_epoch+1 WHERE assignment=?').run(id);
+      }
+    }
     if (persistent) db.prepare(`INSERT INTO assignment_runs(assignment,binding,gateway,state) VALUES(?,?,?,'active')
       ON CONFLICT(assignment) DO UPDATE SET binding=excluded.binding,gateway=excluded.gateway,state='active',attempts=0,due=0,previous_receipt=coalesce(receipt,previous_receipt),receipt=NULL,anchor=NULL,answer=NULL,delay_reason=NULL,direct_ready=NULL,inspection=NULL,pending_tests=NULL
       WHERE binding<>excluded.binding`).run(assignment,key,gateway);
@@ -2076,6 +2170,8 @@ function fileAssurance(db,id,goal,config,answer,outputs) {
 }
 
 export function completionAssurance(db,owner,id,progress,review,proof=new Map(),config,answer) {
+  if (goalLimits(progress.goal).waiting) return {next:'inspect',reason:'input',
+    instruction:'Не хватает данных от владельца. Отметь соответствующий пункт blocked с одним вопросом о недостающих данных. Не подставляй значения и не проси разрешения продолжить.'};
   if (progress.browser?.reason==='pages') return {next:'inspect',reason:'pages',
     instruction:progress.browser.detail+(progress.browser.refreshAll
       ? '. Для каждой оставшейся страницы выполни hostBrowser reload с expect. Не повторяй ввод.'
