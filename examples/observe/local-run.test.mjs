@@ -1,9 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { readFileSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { execFileSync } from 'node:child_process';
+import { spawnSync, execFileSync } from 'node:child_process';
 import { readAnalysisFile } from './analysis-context.mjs';
 import { openJobs } from './jobs.mjs';
 import { checkpointTest, inspectionCheckpoint, localControl, localTick } from './local-run.mjs';
@@ -2042,5 +2042,166 @@ test('confirmed analysis inputs reach only the originating model under current p
     await resumeGoals(db,owner,guard,async()=> 'receipt',new AbortController().signal,
       {config,allowPlan:mode!=='disabled',budget:async()=>({ready:true}),subagent,ask});
     assert.deepEqual(requests,mode==='revoked'?[]:[mode==='same'?'\n--- one.md ---\none':undefined],mode);
+  }
+});
+
+// Separate Node processes, real WAL. Only the worker and the receiving end
+// are doubles. Kill the sender after the receiver has durably accepted.
+function interrupt(t,point) {
+  const f=fixture(t), root=f.config.workspace;
+  const run=(phase)=>{
+    const child=spawnSync(process.execPath,['--input-type=module','-e',String.raw`
+      import {appendFileSync} from 'node:fs';
+      import {openJobs,launch} from './jobs.mjs';
+      import {beginProgress,discoverProgress,checklist,trackLaunch,startBrowserCheck} from './assignment.mjs';
+      import {resumeGoals} from './autonomy.mjs';
+      import assert from 'node:assert/strict';
+      const [root,point,phase]=process.argv.slice(1);
+      const db=openJobs(root+'/state'), owner='owner', key=JSON.stringify([owner,'s','r']);
+      const accept=(op,value)=>{
+        appendFileSync(root+'/accepted',JSON.stringify({op,value})+'\n',{flush:true});
+        if (point===op) process.kill(process.pid,'SIGKILL');
+      };
+      if (phase==='start') {
+        beginProgress(db,owner,key,'Check one.md',undefined,true);
+        checklist(db,owner,key,{criteria:['Check one.md']});
+        if (point==='write') {
+          startBrowserCheck(db,owner,key,{action:'click'},'page');
+          accept('write','saved');
+        } else {
+          const args={agent:'terra',mode:'analysis',project:'demo',task:'Check one.md',files:['one.md']};
+          await launch(db,{workspace:root,directLaunch:true,fullAccess:true,projects:{demo:{root}}},owner,args,()=>{},
+            async (op,id)=>{assert.equal(op,'start');accept('launch',id);return {state:'running'};},
+            async()=>true,trackLaunch(db,owner,key,args));
+        }
+      } else {
+        const [progress]=discoverProgress(db,owner);
+        if (progress?.jobs.length) {
+          const [{ref}]=progress.jobs;
+          assert.equal(progress.jobs.length,1);
+          assert.equal(progress.uncertain,0);
+          assert.equal(db.prepare('SELECT ref FROM assignment_launches').get().ref,ref);
+        }
+        await resumeGoals(db,owner,()=>{},async answer=>{accept('send',answer);return 'telegram:7'},
+          new AbortController().signal,{budget:async()=>({ready:true}),ask:async(_,prompt)=>{
+            const {jobs}=JSON.parse(prompt.split('\n').at(-1));
+            const reason='one.md contains one';
+            if (point==='write') {
+              accept('verify',point);
+              return {state:'completed',text:JSON.stringify({approve:true,reason})};
+            }
+            assert.equal(jobs[0].result,reason);
+            accept('verify',jobs[0].ref);
+            return {state:'completed',text:JSON.stringify({approve:true,proof:[[1,'job:'+jobs[0].ref,reason]],reason})};
+          }});
+      }
+      db.close();
+    `,root,point,phase],{cwd:import.meta.dirname,encoding:'utf8',timeout:15000});
+    const killed=phase==='start'?['launch','write'].includes(point):phase==='finish' && point==='send';
+    assert.equal(child.signal,killed?'SIGKILL':null,child.stderr);
+    if (!killed) assert.equal(child.status,0,child.stderr);
+  };
+  run('start');
+  const log=()=>readFileSync(join(root,'accepted'),'utf8').trim().split('\n').map(line=>JSON.parse(line));
+  return {...f,run,log};
+}
+
+test('two restarts find the same accepted job across a lost launch or delivery reply',{skip:process.platform!=='linux'},t=>{
+  for (const point of ['control','launch','send']) {
+    const {db,run,log,config}=interrupt(t,point);
+    const started=performance.now();
+    run('restart');
+    const [job]=db.prepare('SELECT id,ref FROM jobs').all();
+    assert.deepEqual(log(),[{op:'launch',value:job.id}]);
+    assert.equal(discoverProgress(db,'owner')[0].jobs[0].next,'wait');
+    t.diagnostic(point+' · restart to recovered wait '+Math.round(performance.now()-started)+' ms');
+    db.prepare("UPDATE jobs SET state='completed',result='one.md contains one' WHERE id=?").run(job.id);
+    run('finish');
+    run('restart');
+    assert.equal(db.prepare('SELECT count(*) n FROM jobs').get().n,1);
+    assert.deepEqual(log().map(e=>e.op),['launch','verify','send']);
+    const [status]=recoveryStatus(db,'owner');
+    assert.equal(status.resultStatus,'verified');
+    assert.equal(status.deliveryStatus,point==='send'?'uncertain':'confirmed');
+    if (point==='send') {
+      const hooks={};
+      registerConsent({on:(n,fn)=>hooks[n]=fn,runtime:{config:{current:()=>({})}}},
+        ()=>openJobs(join(config.workspace,'state')),(_,channel,id)=>channel==='telegram' && id==='7'?'owner':null);
+      const ack=(to,messageId)=>hooks.message_sent({to,content:log().at(-1).value,success:true,messageId},
+        {sessionKey:'s',channelId:'telegram'});
+      ack('8',8);
+      assert.equal(recoveryStatus(db,'owner')[0].deliveryStatus,'uncertain');
+      ack('7',9); ack('7',10);
+      run('restart');
+      assert.equal(recoveryStatus(db,'owner')[0].receipt,'telegram:9');
+      assert.equal(log().length,3);
+    }
+  }
+});
+
+test('an amendment survives a lost write and only a read of the same tab can confirm it',{skip:process.platform!=='linux'},async t=>{
+  const {startBrowserCheck}=await import('./assignment.mjs');
+  for (const known of [false,true]) {
+    const {db,run,log}=interrupt(t,'write');
+    const key=JSON.stringify(['owner','s','r']), note='Проверь также размер файла';
+    assert.equal(amendGoal(db,'owner',key,note),true);
+    checklist(db,'owner',key,{criteria:['Проверь также размер файла']});
+    const read=tab=>startBrowserCheck(db,'owner',key,{action:'read'},tab)(
+      {ok:true,verified:log()[0].value==='saved',url:'https://example.test/'},tab);
+    read('other');
+    assert.throws(()=>startBrowserCheck(db,'owner',key,{action:'click'},'page'));
+    const current=()=>discoverProgress(db,'owner')[0];
+    assert.equal(current().browser.reason,'uncertain');
+    checklist(db,'owner',key,{item:2,outcome:'done',evidence:'one.md: 3 bytes'});
+    if (known) {
+      read('page');
+      assert.equal(current().browser.state,'verified');
+      checklist(db,'owner',key,{item:1,outcome:'done',evidence:'Saved on page'});
+    }
+    run('restart');run('restart');
+    assert.equal(log().filter(v=>v.op==='write').length,1);
+    assert.equal(log().filter(v=>v.op==='send').length,1);
+    assert.equal(log().filter(v=>v.op==='verify').length,Number(known));
+    if (known) assert.equal(recoveryStatus(db,'owner')[0].resultStatus,'verified');
+    else {
+      assert.match(log().at(-1).value,/неизвестен исход действия/);
+      assert.ok(current().goal.includes(note));
+      assert.deepEqual(current().items.slice(0,2).map(i=>i.outcome),['pending','done']);
+      assert.notEqual(recoveryStatus(db,'owner')[0].resultStatus,'verified');
+    }
+  }
+});
+
+test('restart respects the remaining authority and the original verification limit',async t=>{
+  const {checkpointControl,changeCheckpoint}=await import('./assignment.mjs');
+  for (const reason of ['held','expired','revoked','exhausted']) {
+    const {db,config,action}=fixture(t), owner='owner', key=JSON.stringify([owner,'s','r']);
+    if (reason==='expired') {
+      action('localResume');action('localPlan');
+      db.exec('UPDATE local_leases SET expires=0');
+    } else {
+      const id=beginProgress(db,owner,key,'Check one.md',undefined,true);
+      checklist(db,owner,key,{criteria:['Check one.md'],item:1,outcome:'done',evidence:'one.md contains one'});
+      db.prepare("UPDATE assignment_runs SET state='waiting',due=0,attempts=?").run(reason==='exhausted'?3:1);
+      if (reason==='held')
+        assert.equal(changeCheckpoint(db,owner,'s',id,checkpointControl(db,owner,'s',id).args,()=>true),true);
+      if (reason==='revoked') revoke(db);
+    }
+    const sent=[];
+    for (let i=0;i<2;i++) {
+      const fresh=openJobs(join(config.workspace,'state'));
+      try {
+        const unexpected=()=>{sent.push('unexpected work');throw Error('unexpected work')};
+        const send=async text=>{sent.push(text);return 'telegram:7'};
+        if (reason==='expired')
+          await localTick(fresh,config,owner,()=>{},send,{manage:unexpected,probe:unexpected,budget:unexpected,memory:2**31});
+        else await resumeGoals(fresh,owner,()=>{},send,new AbortController().signal,{ask:unexpected,budget:unexpected});
+      } finally { fresh.close(); }
+    }
+    assert.equal(db.prepare('SELECT count(*) n FROM jobs').get().n,0);
+    if (reason==='expired' || reason==='exhausted') {
+      assert.equal(sent.length,1);
+      assert.match(sent[0],reason==='expired'?/7 суток/:/три попытки/);
+    } else assert.deepEqual(sent,[]);
   }
 });
