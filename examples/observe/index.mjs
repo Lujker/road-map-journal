@@ -4,7 +4,7 @@ import { replyToReport, localState } from './local-lease.mjs';
 import { validTest } from './checks.mjs';
 import { checkpointTest, inspectionCheckpoint, localControl, localSchema, plans } from './local-run.mjs';
 const localActions=['persistentPlan','localGoal','localResume','localPlan','localPreference','localPause','localAck','localStatus'];
-import { steeringNote, amendGoal, referencedGoal, beginProgress, ensureProgress, discoverProgress, trackLaunch, checklist, finishGoal, goalSchema, goalHelp } from './assignment.mjs';
+import { changeCheckpoint, steeringNote, amendGoal, referencedGoal, beginProgress, ensureProgress, discoverProgress, trackLaunch, checklist, finishGoal, goalSchema, goalHelp } from './assignment.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { channelStatus, recordTurn, turnStats } from './events.mjs';
 import { commandControls, isButton, notify, sessionProgress, openGoalsText, resultText } from './notify.mjs';
@@ -223,9 +223,9 @@ export default {
         return Object.fromEntries(Object.entries(turn.reads).map(([name,set])=>[name,set.size]));
     };
     const runningTurn=(owner,session)=>[...turns.values()].find(t=>t.owner===owner && t.session===session);
-    function progressReply(db,owner,session,at) {
+    function progressReply(db,owner,session,at,controls) {
       const running=runningTurn(owner,session);
-      const current=sessionProgress(db,owner,session,at,!running,activity);
+      const current=sessionProgress(db,owner,session,at,!running,activity,controls);
       if (current) return '📋 Ход поручения\n'+current;
       if (running?.initial==='persistent' && !running.registered && running.goal)
         return '📋 Ход поручения\nЗапрос получен · план ещё не составлен';
@@ -492,15 +492,32 @@ export default {
           const control = (ctx.args ?? '').trim();
           const page=/^open(?: ([1-9]\d{0,3}))?$/.exec(control);
           const report=/^result\s+([0-9a-f]{16})$/.exec(control);
+          const checkpoint=/^(hold|continue) ([0-9a-f]{16})-[0-9a-f]{12}$/.exec(control);
           const reviewing=/^(?:diff|more|merge|apply|discard|status|refresh)(?:\s|$)/.test(control);
-          if ((report || page || control==='now' || reviewing) && !directChat(ctx,channel)) throw Error();
+          if ((report || page || checkpoint || control==='now' || reviewing) && !directChat(ctx,channel)) throw Error();
+          const sender=String(ctx.senderId).replace(new RegExp('^'+channel+':'),'');
+          const personal='agent:main:'+channel+':direct:'+sender;
+          const sessionKey=ctx.sessionKey || personal;
+          if ((report || page || checkpoint) && (ctx.threadId!=null || ctx.isForum)) throw Error();
+          if (checkpoint) {
+            if (!button && typeof ctx.assertOwnerCurrent!=='function') throw Error();
+            const check=()=>{
+              guard();
+              if (!globalAccess(db,owner) || restricted(db,owner) || stopped(db)) throw Error();
+            };
+            check();
+            const changed=changeCheckpoint(db,owner,sessionKey,checkpoint[2],control,check);
+            const status=changed ? (checkpoint[1]==='hold'?'⏸ Пауза · план сохранён':'▶ Продолжаю с сохранённого шага')+' · '+checkpoint[2]
+              : 'Действие устарело или недоступно. Запросите актуальное состояние.';
+            return {text:status+'\nПроверить · /atlas now',...commandControls(channel,[['Обновить','now','primary']])};
+          }
           if (reviewing && !/^status\s/.test(control) &&
               (stopped(db) || (!button && typeof ctx.assertOwnerCurrent!=='function'))) throw Error();
           if (report || page) {
             if (!globalAccess(db,owner) || restricted(db,owner) || stopped(db)) throw Error();
-            if (page && (!ctx.sessionKey || ctx.threadId!=null || ctx.isForum)) throw Error();
+            if (page && !ctx.sessionKey) throw Error();
             const text=page ? openGoalsText(db,owner,ctx.sessionKey,personalSession(ctx,channel),Number(page[1]??1))
-              : resultText(db,owner,{id:report[1]});
+              : resultText(db,owner,{id:report[1],session:sessionKey,personal:sessionKey===personal});
             guard();
             return {text};
           }
@@ -519,13 +536,16 @@ export default {
               if (sessions.length===1) session=sessions[0].key;
               multiple=sessions.length>1;
             }
-            const progress=session && progressReply(db,owner,session);
+            const actions=[['Обновить','now','primary']];
+            const allowed=session===sessionKey && ctx.threadId==null && !ctx.isForum && (button || typeof ctx.assertOwnerCurrent==='function');
+            const progress=session && progressReply(db,owner,session,undefined,allowed?actions:undefined);
             const hint=multiple?'Есть поручения в нескольких диалогах. Спросите «Как идёт работа?» в нужном чате.'
               : session?'Сейчас в диалоге нет активного поручения.':'';
             const text=progress || [hint,await fastStatus(db,owner,channel) || refusal].filter(Boolean).join('\n\n');
             guard();
             if (!globalAccess(db,owner) || restricted(db,owner) || stopped(db)) throw Error();
-            return {text,...commandControls(channel,[['Обновить','now','primary'],['Задания','list']])};
+            if (actions.length===1) actions.push(['Задания','list']);
+            return {text,...commandControls(channel,actions)};
           }
           if (control==='metrics' && globalAccess(db,owner) && !restricted(db,owner)) {
             const rows=turnStats(db,owner);
@@ -663,7 +683,7 @@ export default {
             return { text:'Статический HTML без JavaScript · 1280×800 и 390×844. Проверь вручную.', mediaUrls };
           }
           let actions=control || !directChat(ctx,channel)?undefined:[['Сейчас','now','primary'],['Режим','mode']];
-          const text = (control?'':'/atlas now — что происходит сейчас\n/atlas mode — режим доступа в этом канале\n') + await command(db, ownerConfig(db,local(),owner), owner, ctx.args || '', guard,
+          const text = (control?'':'/atlas now — ход работы, пауза и продолжение между шагами\n/atlas open — незавершённые поручения\n/atlas mode — режим доступа в этом канале\n') + await command(db, ownerConfig(db,local(),owner), owner, ctx.args || '', guard,
             undefined,undefined,false,buttons=>{ actions=buttons; });
           guard();
           return { text, ...commandControls(channel,actions) };

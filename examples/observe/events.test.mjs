@@ -162,6 +162,7 @@ test('progress card uses only linked owner jobs and edits when the role changes'
   const deliver=async (text,messageId) => { log.push([text,messageId]); return '123'; };
   await progressCard(d,'me',deliver);
   assert.match(log[0][0],/Анализ/);
+  assert.match(log[0][0],/Исполнитель задания · GLM/);
   assert.match(log[0][0],/Начало .* МСК/);
   const {sessionProgress}=await import('./notify.mjs');
   const current=sessionProgress(d,'me','s');
@@ -853,6 +854,13 @@ test('VK sends one timestamped checkpoint for opted-in long tasks without repeat
   await tick();
   assert.equal(sent.length,0);
   d.prepare('UPDATE assignment_progress SET created=?').run(Date.now()-61000);
+  cfg.channels.vk.streaming={mode:'progress'};
+  await tick();
+  assert.equal(sent.length,0);
+  delete cfg.channels.vk.streaming;
+  await tick(async()=>{cfg.channels.vk.streaming={mode:'progress'};return true;});
+  assert.equal(sent.length,0);
+  delete cfg.channels.vk.streaming;
   await tick();
   d.exec("UPDATE assignment_checklist SET outcome='done',evidence='private'");
   await tick(); await tick();

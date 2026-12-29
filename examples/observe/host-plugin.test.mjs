@@ -311,17 +311,41 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.equal(await ask('«Открытые поручения»'),undefined);
       assert.ok(!(await ask(open,{sessionKey:'other'})).text.includes(work));
       assert.equal((await cmd.handler({...command,channel:'vk',args:'open 1',sessionKey:'vk:private'})).text,visible);
+      const channelAction=(args,extra={})=>cmd.handler({...command,args,sessionKey:vkChat.sessionKey,...extra});
+      clock.prepare("UPDATE assignment_runs SET state='waiting' WHERE assignment=?").run(work);
+      const now=await channelAction('now');
+      const payload=now.channelData.vk.buttons[0][1].callback_data;
+      assert.ok(payload.startsWith('/atlas hold '+work+'-'));
+      assert.ok(now.text.includes(payload));
+      const hold=payload.slice(7);
+      const state=()=>clock.prepare("SELECT state FROM assignment_runs WHERE assignment=?").get(work).state;
+      for(const context of [{sessionKey:'other'},{threadId:1},{isForum:true},{senderId:'8'},{isGroup:true},{assertOwnerCurrent:null},{backgroundRun:true}]){
+        await channelAction(hold,context);
+        assert.equal(state(),'waiting');
+      }
+      assert.match((await channelAction(hold)).text,/Пауза/);
+      assert.equal(state(),'held');
+      const next=(await channelAction('now')).channelData.vk.buttons[0][1].callback_data.slice(7);
+      assert.ok(next.startsWith('continue '+work+'-'));
+      assert.match((await channelAction(hold)).text,/устарело/);
+      assert.equal(state(),'held');
       clock.prepare("INSERT INTO restricted_owners VALUES(?)").run(vkOwner);
+      await channelAction(next);
+      assert.equal(state(),'held');
       assert.equal(await ask(open),undefined);
       assert.ok(!(await cmd.handler({...command,channel:'vk',args:'open',sessionKey:'vk:private'})).text.includes(work));
       clock.prepare("DELETE FROM restricted_owners WHERE owner=?").run(vkOwner);
+      assert.match((await channelAction(next)).text,/Продолжаю/);
+      assert.equal(state(),'waiting');
+      assert.match((await channelAction(hold)).text,/устарело/);
+      assert.equal(state(),'waiting');
       endProgress(clock,vkOwner,key);
       clock.close();
       assert.match(await mode('host off'),/TRUSTED/);
     `);
     assert.equal(JSON.parse(cli('prepare-full')).profile,'TRUSTED');
     const captured=(dir,code)=>node('--input-type=module','-e',session.replace('./index.mjs',dir+'/index.mjs')+`
-      const mode=async args=>(await cmd.handler({channel:'telegram',config,senderId:'7',isAuthorizedSender:true,assertOwnerCurrent(){},args})).text;
+      const mode=async (args,sessionKey='t')=>(await cmd.handler({channel:'telegram',config,senderId:'7',sessionKey,isAuthorizedSender:true,assertOwnerCurrent(){},args})).text;
     `+code);
     captured(first,`
       assert.match(await mode('mode full-access'),/FULL_ACCESS/);
@@ -737,6 +761,7 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.match(await mode('result '+reportId),/Итог проверен[\\s\\S]*Доставка не подтверждена/);
       const latest=(more={})=>dispatch('Покажи последний итог',{sessionKey:'t',...more});
       const explicit=await mode('result '+reportId);
+      assert.doesNotMatch(await mode('result '+reportId,'foreign'),/Итог проверен|Доставка не подтверждена/);
       assert.equal((await latest())?.text,explicit);
       assert.ok(!(await latest({sessionKey:'foreign'}))?.text?.includes(reportId));
       for(const more of [{conversationId:'8'},{senderId:'8'},{isGroup:true},{threadId:1},{replyToId:'5'}])
@@ -829,6 +854,34 @@ test('new private installation defaults to TRUSTED, respects live identity and l
         for (const hidden of [firstGoal,second,foreign,'private selection']) assert.ok(!ambiguous.includes(hidden));
         revokeOwner(leaseDb,owner);
         revokeOwner(leaseDb,'other');
+        const chat='agent:main:telegram:direct:7';
+        const newId=open(owner,chat);
+        leaseDb.prepare("UPDATE assignment_runs SET state='waiting' WHERE assignment=?").run(newId);
+        const getState=()=>leaseDb.prepare("SELECT state FROM assignment_runs WHERE assignment=?").get(newId).state;
+        const press=async (payload,extra={})=>{
+          await interactive.handler({channel:'telegram',accountId:'default',callbackId:'t',conversationId:'7',senderId:'7',
+            auth:{isAuthorizedSender:true},callback:{payload,namespace:'atlas',chatId:'7',messageId:12},
+            respond:{reply:async r=>replies.push(r),clearButtons:async()=>{}},...extra});
+          return replies.at(-1);
+        };
+        const toggle=async()=> (await press('now')).buttons[0][1].callback_data.slice(6);
+        const hold=await toggle();
+        assert.ok(hold.startsWith('hold '+newId+'-'));
+        assert.ok(replies.at(-1).text.includes('/atlas '+hold));
+        await press(hold,{sessionKey:'different'});
+        assert.equal(getState(),'waiting');
+        await press(hold);
+        assert.equal(getState(),'held');
+        const resume=await toggle();
+        assert.match((await press(hold)).text,/устарело/);
+        assert.match((await press(resume)).text,/Продолжаю/);
+        assert.match((await press(hold)).text,/устарело/);
+        await press(await toggle());
+        const more=await toggle();
+        hooks.run_stopped({sessions:[{sessionKey:chat}]});
+        await press(more);
+        assert.equal(getState(),'stopped');
+        revokeOwner(leaseDb,owner);
       }
       const due=Date.now()+3600000;
       leaseDb.prepare("INSERT INTO local_work(id,owner,scope,args,phase,delivery,next,tries,reason) VALUES('pending',?,'scope','{}','ready','idle',?,1,'Резерв подписки не подтверждён.')").run(owner,due);

@@ -682,7 +682,7 @@ export function registerConsent(api,openJobs,identify,isFull,blocked,onEnd,onSto
     return withDb(db=>{
       prepareProgress(db);
       const active=db.prepare(`SELECT a.owner,a.id,a.goal,a.binding,r.web FROM assignment_progress a JOIN assignment_runs r ON r.assignment=a.id AND r.binding=a.binding
-          WHERE a.state='open' AND r.state IN ('active','waiting','checking')
+          WHERE a.state='open' AND r.state IN ('active','waiting','checking','held')
           AND json_extract(r.binding,'$[1]')=? AND json_extract(r.binding,'$[2]')=? LIMIT 2`).all(session,run);
       if (active.length) {
         if (empty && active.length===1 && !ctx.isGroup) {
@@ -779,7 +779,7 @@ export function registerConsent(api,openJobs,identify,isFull,blocked,onEnd,onSto
     prepareProgress(db);
     const ids=JSON.stringify(runIds);
     stopSuspended(db,null,ids);
-    db.prepare(`UPDATE assignment_runs SET state='stopped' WHERE state IN ('active','waiting','checking')
+    db.prepare(`UPDATE assignment_runs SET state='stopped' WHERE state IN ('active','waiting','checking','held')
       AND json_extract(binding,'$[2]') IN (SELECT value FROM json_each(?))`).run(ids);
     if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='local_steps'").get()) {
       db.prepare(`UPDATE local_work SET phase='done',reason='Остановлено владельцем.'
@@ -799,7 +799,7 @@ export function registerConsent(api,openJobs,identify,isFull,blocked,onEnd,onSto
     withDb(db=>atomic(db,()=>{
       prepareProgress(db);
       const waiting=db.prepare(`SELECT json_extract(binding,'$[2]') run FROM assignment_runs
-        WHERE (direct_ready=1 OR state IN ('waiting','checking','paused','local_resumed') OR (state='active' AND gateway<>?)) AND json_extract(binding,'$[1]')=?`);
+        WHERE (direct_ready=1 OR state IN ('waiting','checking','held','paused','local_resumed') OR (state='active' AND gateway<>?)) AND json_extract(binding,'$[1]')=?`);
       stopRuns(db,[...runIds,...sessions.flatMap(s=>waiting.all(gateway,s.sessionKey).map(r=>r.run))]);
     }));
   });
@@ -864,7 +864,7 @@ function prepareProgress(db) {
   if (!db.prepare("SELECT 1 FROM pragma_table_info('assignment_test_receipts') WHERE name='passed_count'").get())
     db.exec('ALTER TABLE assignment_test_receipts ADD COLUMN passed_count INTEGER');
   const columns=new Set(db.prepare("SELECT name FROM pragma_table_info('assignment_runs')").all().map(row=>row.name));
-  for (const [name,type] of Object.entries({inspection:'TEXT',pending_tests:'TEXT',direct_ready:'INTEGER',previous_receipt:'TEXT',delay_reason:'TEXT',web:'TEXT'}))
+  for (const [name,type] of Object.entries({inspection:'TEXT',pending_tests:'TEXT',direct_ready:'INTEGER',previous_receipt:'TEXT',delay_reason:'TEXT',web:'TEXT',control_epoch:'INTEGER NOT NULL DEFAULT 0'}))
     if (!columns.has(name)) db.exec('ALTER TABLE assignment_runs ADD COLUMN '+name+' '+type);
   if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='events'").get())
     db.exec(`CREATE TRIGGER IF NOT EXISTS assignment_suppress AFTER INSERT ON events
@@ -939,7 +939,41 @@ export function ensureProgress(db,owner,key,goal,startedAt) {
   });
 }
 
-export const runLabels={active:'В работе',waiting:'Ожидание',checking:'Проверка',paused:'Локальный план приостановлен',local_resumed:'Отчёт через локальный план'};
+export const runLabels={active:'В работе',waiting:'Ожидание',checking:'Проверка',held:'⏸ На паузе по вашей команде',paused:'Локальный план приостановлен',local_resumed:'Отчёт через локальный план'};
+
+// Keep the original checkpoint, delay and approval. A pause can only win
+// before the scheduler claims this row. It never interrupts a live operation.
+export function checkpointControl(db,owner,session,id) {
+  if (!owner || !session || !/^[0-9a-f]{16}$/.test(id)) return;
+  const r=db.prepare(`SELECT r.* FROM assignment_progress a JOIN assignment_runs r
+    ON r.assignment=a.id AND r.binding=a.binding WHERE a.id=? AND a.state='open' AND a.owner=?
+    AND r.state IN ('waiting','held') AND json_valid(a.binding) AND json_extract(a.binding,'$[0]')=a.owner
+    AND json_extract(a.binding,'$[1]')=?`).get(id,owner,session);
+  if (!r || r.answer || r.receipt || r.direct_ready || r.delay_reason==='receipt') return;
+  // Do not offer a pause while a job or independent local queue can still advance.
+  if (db.prepare(`SELECT 1 FROM assignment_jobs j LEFT JOIN jobs p ON j.job=p.id AND p.owner=?
+      WHERE j.assignment=? AND (p.state IS NULL OR p.state IN ('draft','starting','running','applying','queued','revising','verify','review'))
+      UNION ALL SELECT 1 FROM assignment_local_plans WHERE assignment=? LIMIT 1`).get(owner,id,id) ||
+      uncertainActions(db,id) || browserProgress(db,owner,id)?.reason==='uncertain') return;
+  const epoch=r.control_epoch??0;
+  const code=digest(JSON.stringify([r.binding,epoch,r.state,r.due,r.attempts,r.delay_reason,r.pending_tests,r.inspection])).slice(0,12);
+  const held=r.state==='held';
+  return {label:held?'Продолжить':'Пауза',args:(held?'continue ':'hold ')+id+'-'+code,epoch,state:r.state};
+}
+
+export function changeCheckpoint(db,owner,session,id,command,guard) {
+  return atomic(db,()=>{
+    prepareProgress(db);
+    const action=checkpointControl(db,owner,session,id);
+    if (!action || action.args!==command) return false;
+    if (guard()===false) return false;
+    const next=action.state==='held'?'waiting':'held';
+    return !!db.prepare(`UPDATE assignment_runs SET state=?,control_epoch=control_epoch+1
+      WHERE assignment=? AND state=? AND control_epoch=? AND EXISTS(
+        SELECT 1 FROM assignment_progress a WHERE a.id=? AND a.binding=assignment_runs.binding AND a.owner=? AND a.state='open')`)
+      .run(next,id,action.state,action.epoch,id,owner).changes;
+  });
+}
 
 export function resultStatus(db,id,goal,state,answer) {
   if (goal==='closed') return 'verified';
@@ -989,7 +1023,7 @@ export function recoveryStatus(db,owner) {
       CASE WHEN r.state='waiting' AND r.due>0 THEN r.due END AS nextCheck
     FROM assignment_runs r JOIN assignment_progress a ON r.assignment=a.id
     WHERE a.owner=? AND a.state<>'archived' AND (r.state IN ('paused','local_resumed','uncertain','inspect','sending','sent','complete','question')
-      OR (a.state='open' AND a.binding=r.binding AND r.state IN ('active','waiting','checking')))
+      OR (a.state='open' AND a.binding=r.binding AND r.state IN ('active','waiting','checking','held')))
     ORDER BY (a.binding IS NOT NULL AND a.binding=r.binding) DESC,(a.state='open') DESC,a.created DESC LIMIT 10`).all(owner);
   for (const row of rows)
     row.resultStatus=resultStatus(db,row.assignment,row.goalState,row.state,row.answer);
@@ -1001,7 +1035,8 @@ function attach(db, owner, key, goal, id, startedAt) {
   prepareProgress(db);
   const existing=db.prepare("SELECT id,goal FROM assignment_progress WHERE binding=? AND owner=? AND state='open'").get(key,owner);
   if (existing) {
-    if ((id && id!==existing.id) || goal!==existing.goal) throw Error();
+    if ((id && id!==existing.id) || goal!==existing.goal ||
+        db.prepare("SELECT 1 FROM assignment_runs WHERE assignment=? AND state='held'").get(existing.id)) throw Error();
     return existing.id;
   }
   // A repeated instruction may request fresh work. Only an explicit ref resumes a detached goal.
@@ -1009,8 +1044,8 @@ function attach(db, owner, key, goal, id, startedAt) {
     if (missingTestReceipt(db,id)) throw Error('Unconfirmed test operation');
     const prior=db.prepare(`SELECT r.gateway,r.state FROM assignment_runs r JOIN assignment_progress a
       ON a.id=r.assignment AND a.binding=r.binding WHERE a.id=? AND a.owner=?
-      AND (r.state='active' OR (r.state='checking' AND r.due>?))`).get(id,owner,Date.now());
-    if (prior && ownsRun(prior.gateway,prior.state==='checking')) throw Error('Run still active');
+      AND (r.state IN ('active','held') OR (r.state='checking' AND r.due>?))`).get(id,owner,Date.now());
+    if (prior && (prior.state==='held' || ownsRun(prior.gateway,prior.state==='checking'))) throw Error('Run still active');
     const result=db.prepare(`UPDATE assignment_progress SET binding=? WHERE id=? AND owner=? AND state='open' AND goal=?
       AND NOT EXISTS (SELECT 1 FROM assignment_runs r WHERE r.assignment=assignment_progress.id
         AND r.binding=assignment_progress.binding AND r.gateway=? AND (r.state='active' OR (r.state='checking' AND r.due>?)))
@@ -1983,6 +2018,8 @@ export function endProgress(db, owner, key) {
 }
 
 function detach(db,where,...params) {
+  db.prepare(`UPDATE assignment_runs SET state='stopped' WHERE state='held' AND assignment IN
+    (SELECT id FROM assignment_progress WHERE state='open' AND binding IS NOT NULL AND ${where})`).run(...params);
   const detached=db.prepare(`UPDATE assignment_progress SET binding=NULL WHERE state='open' AND binding IS NOT NULL AND ${where}
     RETURNING id`).all(...params);
   if (!detached.length || !db.prepare("SELECT 1 FROM sqlite_master WHERE name='direct_jobs'").get()) return;

@@ -1237,6 +1237,46 @@ test('wrong revision, changed access, failed or wider test receipts never comple
   }
 });
 
+test('a pause holds only the boundary between checks, survives reopening and never resets the saved test or quota',pinnedTest,async t=>{
+  const {checkpointControl,changeCheckpoint}=await import('./assignment.mjs');
+  const {openJobs}=await import('./jobs.mjs');
+  const {wake,key,db,receipts,config}=interruptedTest(t);
+  const due=Date.now()+180000;
+  db.prepare("UPDATE assignment_runs SET state='waiting',delay_reason='quota_reserve',due=?").run(due);
+  const row=()=>db.prepare('SELECT * FROM assignment_runs').get();
+  const {assignment:id,pending_tests}=row();
+  const hold=checkpointControl(db,'owner','s',id).args;
+  const set=(handle,args,guard=()=>true)=>changeCheckpoint(handle,'owner','s',id,args,guard);
+  assert.equal(set(db,hold,()=>false),false);
+  assert.equal(set(db,hold),true);
+  assert.equal(set(db,hold),false);
+  const other=openJobs(config.workspace+'/state');
+  try {
+    assert.equal(recoveryStatus(other,'owner')[0].state,'held');
+    const play=checkpointControl(other,'owner','s',id).args;
+    for (const binding of [key,JSON.stringify(['owner','s','new'])])
+      assert.throws(()=>beginProgress(other,'owner',binding,discoverProgress(other,'owner',id)[0].goal,id,true));
+    assert.equal(set(other,play),true);
+    assert.equal(set(other,hold),false);
+    assert.equal(row().pending_tests,pending_tests);
+    assert.equal(row().due,due);
+    await wake();
+    assert.equal(receipts().length,0);
+    const stale=checkpointControl(other,'owner','s',id).args;
+    db.exec("UPDATE assignment_runs SET due=0,delay_reason=NULL");
+    assert.equal(set(other,stale),false);
+    assert.equal(set(other,checkpointControl(other,'owner','s',id).args),true);
+    await Promise.all([wake(),wake()]);
+    assert.equal(receipts().length,0);
+    assert.equal(row().attempts,0);
+    assert.equal(set(other,checkpointControl(other,'owner','s',id).args),true);
+    await Promise.all([wake(),wake()]);
+    assert.equal(receipts().length,1);
+    assert.equal(receipts()[0].passed,1);
+    assert.equal(set(other,play),false);
+  } finally { other.close(); }
+});
+
 test('only a dead verifier can release a future check, never a quota wait or send',pinnedTest,async t=>{
   const {gateway}=await import('./assignment.mjs');
   for(const kind of ['dead','active','legacy','quota','send','foreign send']) {

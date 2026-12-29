@@ -1,5 +1,5 @@
 import { copyHints } from './rmj.mjs';
-import { resultStatus, uncertainActions, runLabels, savedAnswer, savedQuestions, recentDelivery, waitHint, browserHint, browserProgress } from './assignment.mjs';
+import { checkpointControl, resultStatus, uncertainActions, runLabels, savedAnswer, savedQuestions, recentDelivery, waitHint, browserHint, browserProgress } from './assignment.mjs';
 import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -11,7 +11,7 @@ import { restricted, globalAccess } from './host-access.mjs';
 
 // OpenClaw's Telegram command action only routes built-in commands reliably.
 // An Atlas callback has a narrow grammar and an authenticated plugin handler.
-export const isButton=value=>typeof value==='string' && /^(?:now|list|mode|(?:diff|discard|status) [a-f0-9]{10}|(?:result|more|merge|apply) [a-f0-9]{16})$/.test(value);
+export const isButton=value=>typeof value==='string' && /^(?:now|list|mode|(?:diff|discard|status) [a-f0-9]{10}|(?:result|more|merge|apply) [a-f0-9]{16}|(?:hold|continue) [a-f0-9]{16}-[a-f0-9]{12})$/.test(value);
 
 export function commandControls(channel,actions) {
   if (!actions?.length || !['telegram','vk'].includes(channel)) return {};
@@ -105,7 +105,7 @@ function planProgress(db,id) {
 // Direct answers and background edits must agree. Keep the two terminal
 // prefixes stable so an upgrade never reopens a card from an older release.
 function progressText(db,owner,a,now,live=false,activity) {
-  let stage, busy=0, final=true;
+  let stage, agent, busy=0, final=true;
   const result=resultStatus(db,a.id,a.state,a.run_state,a.answer);
   if (result==='verified') stage = 'Итог готов';
   else if (a.state === 'archived' || a.run_state === 'stopped') stage = 'Остановлено';
@@ -115,13 +115,15 @@ function progressText(db,owner,a,now,live=false,activity) {
   else if (a.state === 'open' && a.binding != null && a.binding !== '' && a.binding === a.run_binding) {
     stage = runLabels[a.run_state];
     if (a.run_state === 'active' || a.run_state === 'waiting') {
-      const jobs = db.prepare(`SELECT j.id, j.state FROM assignment_jobs aj
+      const jobs = db.prepare(`SELECT j.id, j.state, j.agent FROM assignment_jobs aj
         JOIN jobs j ON j.id=aj.job
         WHERE aj.assignment=? AND j.owner=? AND j.state IN ('starting','queued','running','applying','revising')
         ORDER BY j.updated DESC, j.id DESC`).all(a.id,owner);
       const [job]=jobs;
       busy=jobs.length;
       if (job) {
+        const labels={terra:'Terra',glm:'GLM',astra:'Astra',deepseek:'DeepSeek'};
+        if (busy===1 && Object.hasOwn(labels,job.agent)) agent=labels[job.agent];
         const jobStage = {starting:'Запуск', revising:'Исправляю замечания', queued:'В очереди', applying:'Применяю правки'}[job.state];
         if (jobStage) stage = jobStage;
         else if (job.state === 'running' && db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='calls'").get()) {
@@ -146,6 +148,9 @@ function progressText(db,owner,a,now,live=false,activity) {
   const meter=total>0 && total<=10 ? marks.join('')+'  ' : '';
   const lines=[stage+(busy>1?' · активных заданий '+busy:'')];
   if (total) lines.push(meter+details.filter(Boolean).join(' · '));
+  if (agent) lines.push('Исполнитель задания · '+agent);
+  if (!live && !final && pending.length && pending.length<total) lines.push('К проверке · '+pending.length);
+  if (a.run_state==='held') lines.push('План сохранён. Управление · /atlas now');
   if (live && !final && pending.length && pending.length<total) {
     const more=pending.length>5?' и ещё '+(pending.length-5):'';
     lines.push('Осталось проверить · '+pending.slice(0,5).map(n=>'№'+n).join(', ')+more);
@@ -249,7 +254,7 @@ export function openGoalsText(db,owner,session,personal=false,page=1) {
     const result=resultStatus(db,id,'open',state,answer);
     const time=new Date(created).toLocaleString('ru-RU',{timeZone:'Europe/Moscow',day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'});
     const progress=total?done+'/'+total:'без плана';
-    const current=binding && binding===run && ['active','waiting','checking'].includes(state);
+    const current=binding && binding===run && ['active','waiting','checking','held'].includes(state);
     const question=!answer && blocked && !binding && savedQuestions(db,owner,id);
     const available=question || answer?.trim() && ['sent','question','complete','sending','uncertain'].includes(state);
     let status;
@@ -264,7 +269,8 @@ export function openGoalsText(db,owner,session,personal=false,page=1) {
     else status=run?'Работа прервана · нужна сверка':'Нет записи запуска · сверить план';
     lines.push('',time+' · '+progress+' · '+status);
     if (blocked) lines.push('Заблокировано · '+blocked);
-    lines.push(available?'/atlas result '+id:'№ '+id);
+    const play=current && state==='held' && checkpointControl(db,owner,session,id);
+    lines.push(available?'/atlas result '+id:play?'Продолжить · /atlas '+play.args:'№ '+id);
   }
   const left=rows[0].n-page*limit;
   if (left>0) lines.push('','Ещё '+left+' · /atlas open '+(page+1));
@@ -272,7 +278,21 @@ export function openGoalsText(db,owner,session,personal=false,page=1) {
   return lines.join('\n');
 }
 
-export function resultText(db,owner,{id,session}) {
+function inSession(binding,owner,session) {
+  try {
+    const key=JSON.parse(binding);
+    return Array.isArray(key) && key[0]===owner && key[1]===session;
+  } catch { return false; }
+}
+
+export function resultText(db,owner,{id,session,personal=false}) {
+  if (id && session) {
+    const row=db.prepare(`SELECT coalesce(a.binding,r.binding) AS binding FROM assignment_progress a
+      LEFT JOIN assignment_runs r ON r.assignment=a.id WHERE a.owner=? AND a.id=?
+      AND (a.binding IS NULL OR r.binding IS NULL OR a.binding=r.binding)`).get(owner,id);
+    if (!row || (row.binding==null ? !personal : !inSession(row.binding,owner,session)))
+      return 'Сохранённого ответа для этого поручения нет.';
+  }
   if (!id) {
     const last=latestRun(db,owner,session);
     if (!last || last.state==='archived') return 'В этом диалоге нет сохранённого итога.';
@@ -290,13 +310,20 @@ export function resultText(db,owner,{id,session}) {
   return title+' · '+id+'\n'+delivery+'\n\n'+saved.answer;
 }
 
-export function sessionProgress(db,owner,session,now=Date.now(),recent=false,activity) {
+export function sessionProgress(db,owner,session,now=Date.now(),recent=false,activity,controls) {
   if (!session || !db.prepare("SELECT 1 FROM sqlite_master WHERE name='assignment_progress'").get()) return;
   const rows=db.prepare(`SELECT a.id,a.created,a.state,a.binding,r.binding AS run_binding,r.state AS run_state
     FROM assignment_progress a JOIN assignment_runs r ON r.assignment=a.id AND r.binding=a.binding
     WHERE a.owner=? AND a.state='open' AND json_valid(a.binding) AND json_extract(a.binding,'$[0]')=a.owner AND json_extract(a.binding,'$[1]')=?
-      AND r.state IN ('active','waiting','checking') ORDER BY a.rowid DESC LIMIT 4`).all(owner,session);
-  const current=rows.map(a=>progressText(db,owner,a,now,true,activity)?.text).filter(Boolean).join('\n\n');
+      AND r.state IN ('active','waiting','checking','held') ORDER BY a.rowid DESC LIMIT 4`).all(owner,session);
+  const current=rows.map(a=>{
+    const text=progressText(db,owner,a,now,true,activity)?.text;
+    if (!text || !controls || !['waiting','held'].includes(a.run_state)) return text;
+    const action=checkpointControl(db,owner,session,a.id);
+    if (!action) return text;
+    if (rows.length===1) controls.push([action.label,action.args]);
+    return text+'\n'+action.label+' · /atlas '+action.args;
+  }).filter(Boolean).join('\n\n');
   if (current || !recent) return current;
 
   const last=latestRun(db,owner,session);
@@ -371,9 +398,9 @@ export async function progressCard(db, owner, deliver, guard=() => true,channel=
     const text=snapshot
       ? '📋 Ход поручения на '+new Date(now).toLocaleTimeString('ru-RU',{timeZone:'Europe/Moscow',hour:'2-digit',minute:'2-digit'})+' МСК\n'+
         card.text+'\nОбновить · /atlas now'
-      : copyHints({text:'📋 **Ход поручения**\n'+card.text},'telegram').text;
+      : copyHints({text:'📋 **Ход поручения**\n'+card.text+(!card.final && a.run_state!=='held'?'\nПодробнее · /atlas now':'')},'telegram').text;
     if (exists && a.attempted === text) continue;
-    if (!await guard(a.binding,exists)) continue;
+    if (!await guard(a.binding,exists,hint)) continue;
     // Both loading the transport and formatting a send can yield to the final answer.
     const fresh=()=>{
       const current=db.prepare(`SELECT a.id,a.created,a.state,a.binding,r.state AS run_state,
@@ -416,7 +443,10 @@ export async function notify(current, ownerKey, signal, deliver=send, dir=join(h
         try {
           let adapter;
           const access=opts.access ?? globalAccess;
-          const active=()=>!signal.aborted && ownerKey(current(),channel,target)===owner &&
+          // The VK transport may already be updating a native progress message.
+          // Preserve a retrieval hint for a lost final response in either mode.
+          const active=hint=>!signal.aborted && ownerKey(current(),channel,target)===owner &&
+            (channel!=='vk' || hint || current().channels?.vk?.streaming?.mode!=='progress') &&
             !db.prepare('SELECT 1 FROM atlas_stop').get() && !restricted(db,owner) &&
             (channel==='telegram' || !!watching.get(owner));
           await progressCard(db,owner,async (text,id,fresh,binding) => {
@@ -441,13 +471,13 @@ export async function notify(current, ownerKey, signal, deliver=send, dir=join(h
             args.push('--json');
             const result=await run(process.execPath,[join(homedir(),'.local/bin/openclaw'),...args],{timeout:30000,signal,maxBuffer:65536});
             return deliveryId(channel,target,result,id).slice(channel.length+1);
-          },async (binding,exists) => {
-            if (!await allowNotice() || !active()) return false;
+          },async (binding,exists,hint) => {
+            if (!await allowNotice() || !active(hint)) return false;
             if (channel==='telegram' && !exists && opts.outbound?.loadAdapter && !adapter) {
               try { adapter=await opts.outbound.loadAdapter(channel); }
               catch { return false; } // Nothing sent or claimed. Wait for a healthy transport.
             }
-            return await access(db,owner,binding) && active();
+            return await access(db,owner,binding) && active(hint);
           },channel,opts.activity);
         } catch { /* Progress delivery must not interrupt ordinary notices. */ }
       }
