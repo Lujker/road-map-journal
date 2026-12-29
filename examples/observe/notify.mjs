@@ -151,7 +151,6 @@ function progressText(db,owner,a,now,live=false,activity) {
   const lines=[stage+(busy>1?' · активных заданий '+busy:'')];
   if (total) lines.push(meter+details.filter(Boolean).join(' · '));
   if (agent) lines.push('Исполнитель задания · '+agent);
-  if (!live && !final && pending.length && pending.length<total) lines.push('К проверке · '+pending.length);
   if (a.run_state==='held') lines.push('План сохранён. Управление · /atlas now');
   if (live && !final && pending.length) {
     const more=pending.length>5?' и ещё '+(pending.length-5):'';
@@ -203,6 +202,7 @@ function progressText(db,owner,a,now,live=false,activity) {
   if (!final) {
     const hint=waitHint(db,owner,a.id,live);
     if (hint) lines.push(hint);
+    else if (!live && !blocked && a.run_state==='active') lines.push('Отвечать не нужно.');
     if (live) {
       const minutes=Math.max(0,Math.floor((now-a.created)/60000));
       const elapsed=minutes>=60?Math.floor(minutes/60)+' ч '+minutes%60+' мин.':minutes?minutes+' мин.':'меньше минуты';
@@ -293,9 +293,9 @@ function attentionRows(db,owner,session,personal,config) {
     const verify=job.state==='verify';
     const ref=typeof job.ref==='string' && /^[a-f0-9]{10}$/.test(job.ref)?job.ref:'';
     const initiative=initiatives.get(job.id);
-    add(verify?0:3,verify?'⚠️ Сверьте результат записи':initiative?'💡 Инициатива на проверке':'📋 Нужен ваш просмотр',
+    add(verify?0:3,verify?'⚠️ Сверьте результат записи':initiative?'💡 Инициатива на проверке':'📋 Правка на рассмотрении',
       verify?'Неизвестно, завершилась ли запись. Повторять её нельзя.':
-        initiative?'Есть локальная правка. Решение о применении за вами.':'Правка готова к проверке. Решение за вами.',
+        initiative?'Есть локальная правка. Решение о применении за вами.':'Сверьте изменения перед применением.',
       'К проверке',ref?'status '+ref:'list review');
   }
   let index=0;
@@ -362,10 +362,16 @@ export function attentionText(db,owner,session,personal=false,page=1,controls,co
   } else {
     const [main,...rest]=shown;
     lines.push(main.title,main.reason);
-    if (main.ref) lines.push('№ '+main.ref);
+    if (main.ref && !main.args.endsWith(' '+main.ref)) lines.push('№ '+main.ref);
     link(main.label,main.args,true);
     if (rows.length>1) lines.push('','Всего · '+rows.length+(last>1?'   Страница '+page+' из '+last:''));
-    for (const item of rest) lines.push('',item.title+(item.ref?' · '+item.ref:''),'/atlas '+item.args);
+    let previous;
+    for (const {title,ref,args} of rest) {
+      const code=ref && !args.endsWith(' '+ref);
+      if (code || title!==previous) lines.push('',title+(code?' · '+ref:''));
+      lines.push('/atlas '+args);
+      previous=code?undefined:title;
+    }
     if (page>1) link('Назад','attention '+(page-1));
     if (page<last) link('Далее','attention '+(page+1));
   }

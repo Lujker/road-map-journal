@@ -71,6 +71,7 @@ test('attention separates an owner question, a runner wait and a missing deliver
   d.prepare("UPDATE assignment_progress SET binding=NULL WHERE id=?").run(q);
   d.prepare("UPDATE assignment_runs SET state='sent',answer='Какой проект выбрать?',receipt='telegram:7' WHERE assignment=?").run(q);
   assert.ok(read('question').includes('Открыть вопрос · /atlas result '+q));
+  assert.equal(read('question').split(q).length,2);
   assert.doesNotMatch(read('question'),/проект|PRIVATE/);
   assert.match(resultText(d,'me',{session:'question',id:q}),/Какой проект/);
   d.prepare("UPDATE assignment_progress SET binding=NULL,state='closed' WHERE id=?").run(lost);

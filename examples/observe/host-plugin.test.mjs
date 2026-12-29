@@ -316,6 +316,16 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       const key=JSON.stringify([vkOwner,vkChat.sessionKey,'open-list']);
       const work=beginProgress(clock,vkOwner,key,'Проверить сборку',undefined,true);
       const open='Что осталось незавершённым?';
+      const grant=clock.prepare('SELECT * FROM host_pilot WHERE owner=?').get(vkOwner);
+      const real=Date.now;
+      let tick=grant.issued-20;
+      Date.now=()=>tick;
+      const afterClockChange=ask(open,{messageId:'clock'});
+      tick=grant.issued;
+      const caughtUp=await afterClockChange;
+      Date.now=real;
+      assert.ok(caughtUp?.text?.includes(work),'a quick read must wait out a small clock rollback');
+      assert.deepEqual(clock.prepare('SELECT * FROM host_pilot WHERE owner=?').get(vkOwner),grant);
       const visible=(await ask(open)).text;
       assert.ok(visible.includes(work));
       assert.doesNotMatch(visible,/Проверить сборку/);

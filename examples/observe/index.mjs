@@ -397,9 +397,14 @@ export default {
       let db;
       try {
         db=openJobs();
+        const wait=grantClockWait(db,owner);
+        const pin=wait && await wait;
         const full=globalAccess(db,owner);
-        const allowed=()=>ownerKey(api.runtime.config.current(),ctx.channelId,ctx.senderId)===owner &&
-          full===globalAccess(db,owner) && !restricted(db,owner) && !stopped(db);
+        const allowed=()=>{
+          pin?.();
+          return ownerKey(api.runtime.config.current(),ctx.channelId,ctx.senderId)===owner &&
+            full===globalAccess(db,owner) && !restricted(db,owner) && !stopped(db);
+        };
         if (!allowed() || (!full && topic!=='progress')) return topic==='attention'?{handled:true,text:refusal}:undefined;
         // A queued reply also stalls the next inbound message in the same chat.
         // Keep exact read-only questions off a running turn's delivery queue.

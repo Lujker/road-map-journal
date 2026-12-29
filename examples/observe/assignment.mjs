@@ -1053,7 +1053,7 @@ export function waitHint(db,owner,id,live=true) {
   const row=db.prepare(`SELECT r.due,r.delay_reason AS reason FROM assignment_progress a JOIN assignment_runs r
     ON a.id=r.assignment AND a.binding=r.binding WHERE a.id=? AND a.owner=? AND a.state='open' AND r.state IN ('active','waiting')`).get(id,owner);
   if (!row) return;
-  const labels={quota_reserve:'Бережём резерв подписки',unverified:'Не удалось получить лимиты',retry:'Повторная сверка',receipt:'Проверяю подтверждение запуска'};
+  const labels={quota_reserve:'Бережём резерв подписки',unverified:'Не удалось получить лимиты',retry:'Повторная сверка',receipt:'Жду подтверждение запуска'};
   let reason=Object.hasOwn(labels,row.reason) && labels[row.reason], due=row.due;
   if (!reason && has('local_work',['phase','tries','next','reason','owner']) && has('local_steps',['plan','work']) &&
       has('assignment_local_plans',['assignment','plan'])) {
