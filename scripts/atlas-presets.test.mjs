@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -32,5 +32,22 @@ test('shipped presets can be selected, edited and exported without local details
     assert.deepEqual(behavior, { ...original, level: 'manual' });
     assert.ok(Object.keys(behavior).every(key => ['version', 'role', 'level', 'workHours', 'quietHours'].includes(key)));
     assert.doesNotMatch(exported.stdout, /Private goal|projects|grant|access|\//i);
+  }
+});
+
+test('the launcher finds its own folder on a minimal PATH, even from another directory', t => {
+  if (process.platform !== 'linux' || Number(process.versions.node.split('.')[0]) < 24) return t.skip('Requires Linux and Node 24+');
+  const home = mkdtempSync(join(tmpdir(), 'atlas location '));
+  t.after(() => rmSync(home,{recursive:true,force:true}));
+  const location = join(home, 'Atlas copy');
+  symlinkSync(repo, location, 'dir');
+  symlinkSync(process.execPath, join(home, 'node'));
+  const env = { HOME:home, PATH:[home,location].join(':') };
+  const preset = join(location, 'examples/observe/presets/assistant.json');
+  for (const [command,args,cwd] of [[join(location,'atlas'),[],home],['atlas',[],home],['/bin/sh',['atlas'],repo]]) {
+    const run = spawnSync(command,[...args,'--preset',preset],{cwd,env,encoding:'utf8',timeout:15000});
+    assert.equal(run.status,0,run.stderr);
+    assert.doesNotMatch(run.stderr,/not found/);
+    assert.equal(JSON.parse(run.stdout).config.behavior.level,JSON.parse(readFileSync(preset,'utf8')).level);
   }
 });

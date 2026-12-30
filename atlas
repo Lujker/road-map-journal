@@ -1,6 +1,10 @@
 #!/bin/sh
 set -eu
-root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+case $0 in
+  */*) base=${0%/*} ;;
+  *) base=. ;;
+esac
+root=$(CDPATH= cd -- "${base:-/}" && pwd)
 if ! command -v node >/dev/null || ! node -e 'process.exit(Number(process.versions.node.split(".")[0]) < 24 ? 1 : 0)'; then
   echo 'Atlas requires Node 24+ on Linux or WSL.' >&2
   exit 1
