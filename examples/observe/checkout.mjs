@@ -1,4 +1,6 @@
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
+import { realpath } from 'node:fs/promises';
+import { promisify } from 'node:util';
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 
@@ -13,10 +15,24 @@ const text = data => {
   return value;
 };
 const guards = ['--no-optional-locks', '--no-replace-objects', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null'];
-export const gitFor = root => (...args) => execFileSync('/usr/bin/git', [...guards, ...args], {
+const gitOptions = root => ({
   cwd: root, timeout: 2500, maxBuffer: 1024 * 1024, stdio: ['pipe', 'pipe', 'ignore'],
   env: { PATH: '/usr/bin:/bin', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CEILING_DIRECTORIES: join(root, '..'), GIT_NO_LAZY_FETCH: '1' },
 });
+export const gitFor = root => (...args) => execFileSync('/usr/bin/git',[...guards,...args],gitOptions(root));
+const exec = promisify(execFile);
+
+// A hint for an otherwise empty discovery cycle only. Never authorize work
+// from this read or infer that the worktree is clean. A mismatch or any
+// unsupported Git output falls back to the full pinned inspection.
+export async function unchangedHead(root,branch,revision) {
+  try {
+    if (!isAbsolute(root) || await realpath(root)!==root) return false;
+    const {stdout}=await exec('/usr/bin/git',[...guards,'rev-parse','--show-toplevel','HEAD','--symbolic-full-name','HEAD'],gitOptions(root));
+    return stdout===root+'\n'+revision+'\nrefs/heads/'+branch+'\n';
+  } catch { return false; }
+}
+
 const output = b => b.toString('utf8').trim();
 const plain = o => o !== null && typeof o === 'object' && !Array.isArray(o) && (Object.getPrototypeOf(o) === Object.prototype || Object.getPrototypeOf(o) === null);
 

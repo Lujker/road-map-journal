@@ -1376,3 +1376,93 @@ test('stopping after a board refusal never links an unwritten task in the journa
   f.start();await tick();
   assert.equal(started.length,1);
 });
+
+function mixed(t,pairs=6,checks=4) {
+  const h=harness(t,pairs);
+  const {f,tick,cards,items}=h;
+  let now=Date.now(),probes=0,local=0;
+  t.mock.method(Date,'now',()=>now);
+  const source="import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('loads',()=>assert.ok(true));\n";
+  for (let i=0;i<checks;i++) writeFileSync(join(f.root,'workflow'+i+'.test.mjs'),source);
+  f.commit();
+  const attempts=()=>({probes,local});
+  const ready=()=>items().filter(i=>i.road && i.road!=='closed');
+  const step=(extra={})=>tick({budget:async()=>{probes++;return false;},checkSuite:async (guard,{tests,expected:{revision}})=>{
+    guard();local++;
+    const open=cards().filter(c=>['doing','ready'].includes(c.header.status));
+    assert.ok(open.length<=3);
+    const doing=open.filter(c=>c.header.status==='doing');
+    assert.equal(doing.length,1);assert.ok(doing[0].sections.Goal.includes(tests[0]));
+    return {ran:true,revision,passed:true,passedCount:2};
+  },...extra});
+  f.start();
+  return {...h,step,attempts,ready,advance:time=>{now=time;}};
+}
+
+test('quota on a fresh project leaves capacity for independent tests across several pages',sandboxed,async t=>{
+  const {f,step,attempts,items,reports,cards,ready,started,tick,run,advance}=mixed(t,6,9);
+  await step();
+  const initial=attempts();
+  assert.ok(initial.probes>0);
+  const first=items()[0];
+  assert.ok(first.next>Date.now());
+  for(let i=0;i<18;i++) {
+    f.restart();await step();
+    assert.ok(ready().length<=3);
+    assert.deepEqual(items()[0],first);
+  }
+  assert.deepEqual(attempts(),{probes:initial.probes,local:9});
+  assert.equal(cards().filter(c=>c.criteria[0].mark==='x').length,9);
+  assert.equal(started.length,0);
+  assert.equal(reports.length,1);
+  assert.match(reports[0].text,/Тестов пройдено · 18/);
+  assert.match(f.control('away').text,/отложено 1/);
+  const quiet=f.active().cursor;
+  await step();assert.equal(f.active().cursor,quiet);
+  advance(first.next);await tick();
+  assert.equal(started.length,1);
+  assert.equal(items()[0].job,started[0].id);
+  for(let i=0;i<15 && f.active().reason!=='empty';i++) {
+    if (started.at(-1) && f.db.prepare('SELECT state FROM jobs WHERE id=?').get(started.at(-1).id).state==='starting') await run();
+    await step({budget:async()=>true});
+  }
+  assert.equal(f.active().reason,'empty');
+  assert.equal(new Set(started.map(j=>j.files)).size,6);
+  assert.equal(started.length,6);
+  assert.equal(attempts().local,9);
+  assert.equal(cards().length,15);
+  assert.equal(reports.length,2);
+  assert.equal(f.git('status','--porcelain'),'');
+});
+
+test('a concurrent refill can claim the last slot once and a stop cannot take it back',async t=>{
+  const {f,items,ready,step,attempts,reports}=mixed(t);
+  await step();
+  const due=items()[0].next;
+  await Promise.all([step(),step()]);
+  assert.equal(attempts().local,1);
+  assert.ok(ready().length<=3);
+  assert.equal(items()[0].next,due);
+  f.control('away stop');
+  f.restart();await step();await step();
+  assert.equal(attempts().local,1);
+  assert.equal(reports.length,0);
+  assert.equal(f.active(),undefined);
+});
+
+test('a mixed queue waits for access, foreground and a matching revision before looking past the first batch',async t=>{
+  for (const reason of ['hours','busy','branch','withdrawal']) {
+    const {f,step,attempts,items,ready}=mixed(t);
+    await step();
+    const before=attempts(),original=items()[0];
+    const opts={};
+    if(reason==='hours') opts.allowWork=false;
+    if(reason==='busy') beginProgress(f.db,'owner',JSON.stringify(['owner','channel','important']),'Моя задача',undefined,true);
+    if(reason==='branch') {writeFileSync(join(f.root,'README.md'),'Updated');f.commit();}
+    if(reason==='withdrawal') f.p.allowEdits=false;
+    await step(opts);await step(opts);
+    assert.deepEqual(attempts(),before,reason);
+    if(reason!=='withdrawal')assert.equal(items()[0].next,original.next);
+    assert.ok(ready().length<=3);
+  }
+});

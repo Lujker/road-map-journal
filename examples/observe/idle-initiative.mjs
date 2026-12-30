@@ -4,7 +4,7 @@ import { boardCard } from './journal.mjs';
 import { hasAway, awayAllowed, localPermission } from './local-lease.mjs';
 import { quotaMessages } from './limits.mjs';
 import { recordedUsage } from './accounting.mjs';
-import { gitFor, readBase, sensitive, validPath } from './checkout.mjs';
+import { gitFor, readBase, sensitive, unchangedHead, validPath } from './checkout.mjs';
 import { keepLocal } from './worktree.mjs';
 import { checkIssue, testWarnings, validTest, unchangedText, confirmedNoChange } from './checks.mjs';
 import { parentPort, workerData } from 'node:worker_threads';
@@ -550,20 +550,20 @@ function standaloneSuite(file,text,profile) {
       /^\s*(?:await )?test\s*\(/m.test(body) && /\bassert[.(]/.test(body);
 }
 
-function* candidates(blobs,card,signals) {
+function candidates(blobs,card,signals) {
   const paths=[...blobs.keys()];
   const generic=new Set(['test','tests','testing','check','fix','add','work','task','code','file','update','improve','review','проверить','проверка','задача','ошибка','исправить','тест','тесты','работа']);
   const words=card?.title.toLowerCase().match(/[\p{L}\d]{3,}/gu)?.filter(w=>!generic.has(w))??[];
   const score=new Map();
   if (card) {
     const explicit=new Set(card.paths??[]);
-    if (!words.length && !explicit.size) return;
+    if (!words.length && !explicit.size) return [];
     for (const path of paths) {
       const terms=new Set(path.replace(/([a-z])([A-Z])/g,'$1 $2').toLowerCase().split(/[^\p{L}\d]+/u));
       const weight=explicit.size?Number(explicit.has(path)):words.filter(w=>terms.has(w)).length;
       if (weight) score.set(path,weight);
     }
-    if (!score.size) return;
+    if (!score.size) return [];
     paths.sort((a,b)=>(score.get(b)??0)-(score.get(a)??0));
   }
   // A recent source without a matching test change is a lead, not proof.
@@ -590,12 +590,12 @@ function* candidates(blobs,card,signals) {
     }
   }
   // Only an explicit request for ideas can spend the turn on an untestable file.
-  if (!pairs.length && !signals.ideasOnly) return;
+  if (!pairs.length && !signals.ideasOnly) return [];
   const rows=pairs.length ? pairs : paths.filter(path=>(!card || score.has(path)) && !validTest(path) &&
     /\.(?:[cm]?js|tsx?|jsx|py|rs|go|java|cpp|luau?|css|html)$/i.test(path))
     .sort((a,b)=>(card?(score.get(b)??0)-(score.get(a)??0):0) || weight([b])-weight([a])).map(path=>[path]);
   const start=!card && rows.length && signals.offset?signals.offset%rows.length:0;
-  for (let i=0;i<rows.length;i++) yield rows[(i+start)%rows.length];
+  return start ? rows.slice(start).concat(rows.slice(0,start)) : rows;
 }
 
 // Use the latest two observations of exactly one suite, newest first.
@@ -673,19 +673,27 @@ export function nextSearch(run) {
 
 // The existing scan, queue, evidence and reviewer also serve an explicit
 // series. Reserve the next batch only when its predecessor is reconciled.
-export async function refillAway(db,config,run,check) {
+export async function refillAway(db,config,run,check,waiting=[]) {
   const {owner,project,scope:target}=run;
   const now=Date.now();
-  const pending=()=>db.prepare("SELECT 1 FROM local_work WHERE away=? AND (phase<>'done' OR road<>'closed')").get(run.id);
+  // A read in another thread may outlive a slot. Check the same waiting
+  // rows and deadlines again under the write lock before filling it.
+  const held=waiting.length;
+  const pending=()=>{
+    const rows=db.prepare(`SELECT id,phase,next FROM local_work WHERE away=? AND owner=?
+      AND (phase<>'done' OR road<>'closed') ORDER BY rowid LIMIT 4`).all(run.id,owner);
+    return rows.length!==held || rows.some((row,i)=>row.id!==waiting[i].id || row.phase!=='ready' ||
+      row.next!==waiting[i].retry || i===0 && row.next<=Date.now());
+  };
   if (nextSearch(run)>now || pending() || idleBusy(db,owner,'',false,now)) return;
   check();
   const {root,trustedBranch,testProfile}=config.projects[project];
   const cursor=JSON.parse(run.cursor??'null');
   const checks=recentChecks(db,owner,project,now);
   if (run.due>now && cursor?.signal===fingerprint([checks,true])) {
-    const head=await readSnapshot('inspection',[root,[]]);
+    const quiet=await unchangedHead(root,trustedBranch,cursor.revision);
     check();
-    if (head.revision===cursor.revision && head.branch===trustedBranch) {
+    if (quiet) {
       db.prepare(`UPDATE away_runs SET cursor=? WHERE owner=? AND id=? AND state='active'
         AND reason='empty' AND cursor=? AND due=?`)
         .run(JSON.stringify({...cursor,checked:now}),owner,run.id,run.cursor,run.due);
@@ -695,9 +703,10 @@ export async function refillAway(db,config,run,check) {
   const seen=new Set(db.prepare('SELECT hash FROM idle_pairs WHERE owner=?').all(owner).map(r=>r.hash));
   const decisions=recentDecisions(db,owner,project,target,now);
   const page=await readSnapshot('initiative',[root,trustedBranch,project,null,seen,
-    {decisions,checks,profile:testProfile,rank:true,batch:true,cursor}],import.meta.url);
+    {decisions,checks,profile:testProfile,rank:true,batch:true,cursor,held}],import.meta.url);
   check();
-  if (!Array.isArray(page?.matches)) throw Error('Project changed');
+  if (!Array.isArray(page?.matches) || page.matches.length>3-held ||
+      held && page.matches.some(row=>row.files.length!==1)) throw Error('Project changed');
   if (idleBusy(db,owner,'',false,Date.now()) || JSON.stringify(checks)!==JSON.stringify(recentChecks(db,owner,project,Date.now()))) return;
   return transaction(db,()=>{
     check();
@@ -716,13 +725,20 @@ export async function refillAway(db,config,run,check) {
         ? {project,mode:'diagnostic',key:'checks',files,snapshot:revision,...(match.repeated?{repeat:true}:{})}
         : {project,mode:'develop',agent:'auto',files,tests:[files[1]],snapshot:revision,task};
       if (!db.prepare('INSERT OR IGNORE INTO idle_pairs(owner,hash) VALUES(?,?)').run(owner,match.hash).changes) continue;
-      const held=[match.hash];
+      const reserved=[match.hash];
       if (match.baseHash && db.prepare('INSERT OR IGNORE INTO idle_pairs(owner,hash) VALUES(?,?)').run(owner,match.baseHash).changes)
-        held.push(match.baseHash);
-      const road=JSON.stringify({created:Date.now(),failed:!!match.repeated,held});
+        reserved.push(match.baseHash);
+      const road=JSON.stringify({created:Date.now(),failed:!!match.repeated,held:reserved});
       db.prepare("INSERT INTO local_work(id,owner,scope,args,phase,delivery,away,road) VALUES(?,?,?,?,'ready','idle',?,?)")
         .run(randomUUID(),owner,target,JSON.stringify(args),run.id,road);
       count++;
+    }
+    if (held) {
+      // The subscription deadline belongs to the original task. Independent
+      // checks advance only their position within this same snapshot.
+      db.prepare("UPDATE away_runs SET cursor=? WHERE id=? AND owner=?")
+        .run(JSON.stringify(page.cursor),run.id,owner);
+      return count || (page.cursor.checksAt===null?0:undefined);
     }
     // A bounded page is not evidence that the whole project is exhausted.
     const empty=!count && !page.cursor;
@@ -866,7 +882,7 @@ export async function discover(db, config, owner, check, scope, options={}) {
   });
 }
 
-function scan(root,branch,project,goal,seen,{decisions=[],checks=[],profile,rank=false,ideasOnly=false,offset=0,batch=false,cursor}={}) {
+function scan(root,branch,project,goal,seen,{decisions=[],checks=[],profile,rank=false,ideasOnly=false,offset=0,batch=false,cursor,held=0}={}) {
   const base=readBase(root,[]);
   if (base.branch!==branch) return;
   const git=gitFor(root),blobs=new Map();
@@ -910,14 +926,21 @@ function scan(root,branch,project,goal,seen,{decisions=[],checks=[],profile,rank
   const paged=batch && cursor!==undefined;
   const suites=paged && !goal && !ideasOnly;
   const signal=paged && fingerprint([checks,suites]);
-  const skip=cursor?.revision===base.revision && cursor.signal===signal && Number.isSafeInteger(cursor.after)?cursor.after:0;
-  let inspected=0,position=0,more=false;
+  const same=cursor?.revision===base.revision && cursor.signal===signal;
+  if (held && (!suites || !same || !Number.isSafeInteger(cursor.checksAt) || cursor.checksAt<0))
+    return {matches:[],cursor:{...cursor,checksAt:null}};
+  const pool=candidates(blobs,goal,{score,changed,priority,offset,ideasOnly,batch,suites});
+  // Only an explicit mixed batch needs a spare position. Searching its
+  // unpaired tests cannot advance the ordinary position past pending edits.
+  const unpaired=suites && !(same && cursor.checksAt===null) ? pool.findIndex(files=>files[0]===null) : -1;
+  let position=held ? cursor.checksAt : same && Number.isSafeInteger(cursor.after) && cursor.after>=0 ? cursor.after : 0;
+  let inspected=0;
   const matches=[];
-  for (const files of candidates(blobs,goal,{score,changed,priority,offset,ideasOnly,batch,suites})) {
-    if (position<skip) { position++;continue; }
-    if (batch && (matches.length===3 || inspected===8)) { more=true;break; }
-    position++;
+  while (position<pool.length) {
+    if (batch && (matches.length===3-held || inspected===8)) break;
+    const files=pool[position++];
     const imported=files[0]===null;
+    if (held && !imported) continue;
     if (imported) {
       // Unresolvable hints also consume a slot in the bounded rotation.
       inspected++;
@@ -925,6 +948,7 @@ function scan(root,branch,project,goal,seen,{decisions=[],checks=[],profile,rank
         const test=files[1];
         const body=git('cat-file','blob',blobs.get(test).hash).toString('utf8');
         files[0]=/\.test\.(?:mjs|js)$/.test(test) && importedSource(test,body,blobs);
+        if (held && files[0]) continue;
         if (!files[0]) {
           if (!suites || !standaloneSuite(test,body,profile)) continue;
           files.shift();
@@ -939,6 +963,13 @@ function scan(root,branch,project,goal,seen,{decisions=[],checks=[],profile,rank
     // Repeated failing runs alone are not new hypotheses.
     const hash=lead?fingerprint([project,base.revision,files,lead]):baseHash;
     if (seen.has(hash) || batch && lead===1) continue;
+    if (!held && unpaired>=0 && position<pool.length && matches.length===2 && files.length===2 &&
+        matches.every(m=>m.files.length===2)) {
+      // Keep this pair first on the next page. A real subscription pause
+      // may use the remaining slot without dropping or parking any task.
+      position--;
+      break;
+    }
     if (!imported) inspected++;
     if (!batch && inspected>4) break;
     try {
@@ -957,7 +988,10 @@ function scan(root,branch,project,goal,seen,{decisions=[],checks=[],profile,rank
   }
   if (paged) {
     const head={revision:base.revision,signal};
-    return {matches,head,cursor:more || matches.length ? {...head,after:position} : null};
+    const more=position<pool.length;
+    const checksAt=more && unpaired>=0 ? Math.max(unpaired,position,same?cursor.checksAt??0:0) : null;
+    if (held) return {matches,cursor:{...cursor,checksAt}};
+    return {matches,head,cursor:more || matches.length ? {...head,after:position,checksAt} : null};
   }
   if (batch) return matches;
 }

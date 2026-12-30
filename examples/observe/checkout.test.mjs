@@ -123,3 +123,31 @@ test('compact review, executable bit, unrelated work and a branch change at iden
   assert.equal(statSync(join(root,'a.txt')).mode & 0o111, 0o111);
   assert.equal(readFileSync(join(root, 'dir/b.txt'), 'utf8'), 'unrelated');
 });
+
+test('an idle head hint distinguishes a real local branch and never treats it as clean file proof',async t=>{
+  const {unchangedHead}=await import('./checkout.mjs');
+  const {root,git}=repo(t);
+  const {revision,branch}=readBase(root,[]);
+  const matches=(dir=root,name=branch,rev=revision)=>unchangedHead(dir,name,rev);
+  assert.equal(await matches(),true);
+  assert.equal(await matches(root,branch,revision.slice(0,8)),false);
+  assert.equal(await matches(join(root,'dir')),false);
+  assert.equal(await matches(join(root,'missing')),false);
+  symlinkSync(root,join(root,'alias'));
+  assert.equal(await matches(join(root,'alias')),false);
+  writeFileSync(join(root,'a.txt'),'Edited by owner');
+  assert.equal(await matches(),true);
+  assert.throws(()=>readBase(root,['a.txt'],[],{revision,branch}));
+  git('checkout','-q','--detach',revision);
+  assert.equal(await matches(),false);
+  git('switch','-qc','other');
+  assert.equal(await matches(),false);
+  assert.equal(await matches(root,'other'),true);
+  git('commit','-qam','next');
+  assert.equal(await matches(root,'other'),false);
+  const linked=join(root,'work tree');
+  git('worktree','add','-q',linked,branch);
+  assert.equal(await matches(linked),true);
+  git('worktree','remove',linked);
+  assert.equal(await matches(linked),false);
+});

@@ -694,7 +694,7 @@ async function seriesTurn(db,config,run,guard,deliver,options,execute) {
         ORDER BY h.at LIMIT 1`).all(owner,run.id).map(r=>r.id);
     await notifyIdleResults(db,config,owner,ids,check,scope,options.channel,deliver,run);
     check();
-    if (!ids.length && (run.reason==='empty' || cards[0]?.phase==='ready' && cards[0].retry>Date.now())) await reportChecks(db,run,options.channel,deliver,check);
+    if (!ids.length && run.reason==='empty') await reportChecks(db,run,options.channel,deliver,check);
   }
   if (nextSearch(run)>Date.now()) return;
   if (idleBusy(db,owner,'',false,Date.now())) {
@@ -702,10 +702,23 @@ async function seriesTurn(db,config,run,guard,deliver,options,execute) {
     return;
   }
   if ((options.memory??process.availableMemory())<1024**3) {delay('waiting',60000);return;}
-  if (!openCards(db,run).length) {
+  const queue=openCards(db,run);
+  const waiting=queue[0]?.phase==='ready' && queue[0].retry>Date.now();
+  const canFill=waiting && options.checkSuite && queue.length<3 && Object.values(quotaMessages).includes(queue[0].reason) &&
+    queue.every(r=>r.phase==='ready' && r.work===r.id && JSON.parse(r.args).mode==='develop') &&
+    Number.isSafeInteger(JSON.parse(run.cursor??'null')?.checksAt);
+  if (waiting && !canFill) {
+    if (deliver) await reportChecks(db,run,options.channel,deliver,check);
+    return;
+  }
+  if (!queue.length || canFill) {
     let selected;
-    try { selected=await refillAway(db,config,run,check); }
-    catch { delay('project',300000);return; }
+    try { selected=await refillAway(db,config,run,check,queue); }
+    catch {
+      // A failed optional inspection cannot postpone the actual retry.
+      delay('project',canFill?Math.max(0,Math.min(300000,queue[0].retry-Date.now())):300000);
+      return;
+    }
     if (!selected) {
       if (selected===0 && deliver) await reportChecks(db,run,options.channel,deliver,check);
       return;
