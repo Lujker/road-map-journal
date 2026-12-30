@@ -1018,3 +1018,22 @@ test('retain owner data across hooks without admitting another amendment or sens
     assert.equal(ownerMessage(invalid),undefined);
   assert.equal(initialMode(ownerMessage('Какой\n  прогресс?')),'quick');
 });
+
+test('an internal typing slip can suggest a mode but never creates a shortcut or edits the request',()=>{
+  for (const [mode,phrases] of Object.entries({
+    action:['Запши результат в Тест.csv.','Сохрнаи документ в draft.md.','Схорани список в products.json.',
+      'Сохранни отчёт в Note.txt.','Создй задачу «Проверить сборку».','Внеси запись об этом в журнал.',
+      'Приостанови выполнение инициатив.','Выдай мне копию отчёта файлом.'],
+    quick:['Посмтри состояние сервера.','Какой пргресс по моей задаче?','Ты на свзяи?',
+      'Какой прогрес по задаче?','Какой прогрессс по задаче?'],
+    persistent:['Сохрни текст в файл, затем проверь итог.','Проверь тесты. При ошибке перезапусти их и проверь лог.',
+      'После моего следующего сообщения сравни эти суммы и проверь результат.'],
+    chat:['Не сохрни этот текст в draft.txt.','Сохранил заметку в test.txt.','Сохранила отчёт в report.csv.',
+      'Как лучше сформулировать «создй задачу»?','Например, сохрни заметку в test.txt.',
+      'Если мне понадобится помощь со сборкой, сможешь подключиться?', 'Только обсуждаем. Сохрни результат в Note.txt.']
+  })) for (const text of phrases) {
+    assert.equal(initialMode(text),mode,text);
+    assert(!quickTopic(text),text);
+    assert.equal(ownerMessage(text),text);
+  }
+});

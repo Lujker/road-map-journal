@@ -1397,3 +1397,13 @@ test('server acknowledgements and examples do not require a message from the own
   assert(replyCandidate('Уточнение.\nВот второй список: чай, кофе, вода.'));
   assert.equal(goalLimits('Проверь только чат-бота.').chatOnly,false);
 });
+
+test('a typing slip in a request does not weaken file evidence or correct the requested filename',async t=>{
+  const x=outputRun(t,'Сохрни эти слова в Notte.txt.');
+  assert.equal(x.end().reason,'file');
+  x.observe('note.txt','готово');
+  assert.equal(x.end().reason,'file');
+  const {goalLimits}=await import('./assignment.mjs');
+  assert(goalLimits('После моего следующего сообщения объедини обе части и проверь пропуски.').waiting);
+  assert(!goalLimits('Что будет после моего следующего сообщения?').waiting);
+});

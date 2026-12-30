@@ -82,9 +82,10 @@ function oneArtifact(operation) {
   if (hasSeveralSteps(operation) || compose.test(operation)) return false;
   if (/^(?:запусти|запустить)$/u.test(verb)) return /^(?:только )?(?:(?:один |этот |указанный )?(?:тест|сценарий)(?!\p{L})|[\w./-]+(?:\.test\.[\w-]+|_test\.py)$)/u.test(target);
   if (/^(?:сделай|сделать)$/u.test(verb)) return /^(?:[\p{L}-]+ ){0,2}(?:копию|скриншот|снимок)(?!\p{L})/u.test(target);
+  if (verb==='внеси') return /^запись (?:.+ )?в журнал(?:е)?(?!\p{L})/u.test(target);
   if (verb==='зафиксируй') return /^(?:[\p{L}-]+ ){0,2}(?:изменения|правки|патч)(?!\p{L})/u.test(target);
   if (verb==='проверь') return /^(?:этот|указанный|выбранный|прикрепленный) файл$/u.test(target);
-  if (/^(?:повтори|отправь|пришли|перешли)$/u.test(verb)) return /^(?:мне )?(?:[\p{L}-]+ ){0,2}(?:результат|отчет|файл|документ|архив|снимок|фотографию|фото|скриншот|изображение|видео)(?!\p{L})/u.test(target);
+  if (/^(?:повтори|отправь|пришли|перешли|выдай)$/u.test(verb)) return /^(?:мне )?(?:[\p{L}-]+ ){0,2}(?:результат|отчет|файл|документ|архив|копию|снимок|фотографию|фото|скриншот|изображение|видео)(?!\p{L})/u.test(target);
   if (!artifactVerb.test(verb)) return false;
   if (verb==='покажи') return /^(?:мне )?(?:содержимое|текст) .+/u.test(target);
   if (/^(?:скопируй|перемести|переименуй)$/u.test(verb)) return / (?:в|из|на) /u.test(target);
@@ -128,7 +129,7 @@ function controlOnly(text) {
   const command=operation.replace(/^поставим /u,'поставь ').replace(/ на паузу| (?:с|из) паузы| в работу| еще раз/gu,'')
     .replace(/ (?:для |в )?(?:этого проекта|этом проекте)$/u,'');
   if (/^(?:поставь|поставить|сними|снять) /u.test(command) && command===operation) return false;
-  return /^(?:(?:включ|выключ|отключ|приостанов|останов|возобнов|восстанов|отмен|отлож)(?:и|ить|им)|прекрати|перестань (?:пока )?(?:запускать|выполнять|обрабатывать)|запусти|продолжи|переведи|поставь|поставить|сними|снять|верни|вернуть|прерви|прервать) (?:[\p{L}-]+ ){0,2}(?:(?:этот|текущий) проект|задач[уи]?|задани[еяй]|поручени[еяй]|(?:авто)?проверк[уи]|работ[уы]|(?:задания|задачи) в очереди|очередь|выполнение|паузу|активность|автономност[ьи]|автоматизацию|инициатив[уы]|инициативность|автообновление|(?:уведомления|оповещения)(?: об инициативах| о (?:проверках|запусках|результатах))?|запуски?|действия|(?:звук|отправку) (?:уведомлений|оповещений|отчетов)|(?:очередь|обработку|выполнение) (?:[\p{L}-]+ )?(?:очереди|задач|заданий|сообщений|проверок|работ))$/u.test(command);
+  return /^(?:(?:включ|выключ|отключ|приостанов|останов|возобнов|восстанов|отмен|отлож)(?:и|ить|им)|прекрати|перестань (?:пока )?(?:запускать|выполнять|обрабатывать)|запусти|продолжи|переведи|поставь|поставить|сними|снять|верни|вернуть|прерви|прервать) (?:[\p{L}-]+ ){0,2}(?:(?:этот|текущий) проект|задач[уи]?|задани[еяй]|поручени[еяй]|(?:авто)?проверк[уи]|работ[уы]|(?:задания|задачи) в очереди|очередь|выполнение|паузу|активность|автономност[ьи]|автоматизацию|инициатив[уы]|инициативность|автообновление|(?:уведомления|оповещения)(?: об инициативах| о (?:проверках|запусках|результатах))?|запуски?|действия|(?:звук|отправку) (?:уведомлений|оповещений|отчетов)|(?:очередь|обработку|выполнение) (?:[\p{L}-]+ )?(?:очереди|задач|заданий|сообщений|проверок|работ|инициатив))$/u.test(command);
 }
 
 const wishLead=/^(?:после [^!?;.]+? )?(?:(?:я|мы) )?(?:(?:еще|тоже|также) )?(?:бы (?:(?:еще|тоже|также) )?хотел[аи]?|хотел[аи]? бы|хотелось бы|хочу|хотим),? (?:(?:еще|тоже|также) )?/u;
@@ -146,7 +147,7 @@ const progressRead=/^(?:(?:(?:покажи|скажи|напомни|какой|
 const statusSubject=/(?:^|[ ,])(?:релиз|коммит|сборк|ветк|очеред|доступ|срок|времени|разрешение(?!\p{L})|бот(?!\p{L})|сервер|сервис|служб|стади|этап|статус|проект|результат|инициатив|верси[яию]|проверен|режим|уведомлен|поручени|задани|загрузк|расследовани)\p{L}*(?!\p{L})/u;
 const stateQuestion=/(?:^| )(?:в сети|новости(?!\p{L})|жив(?!\p{L})|проверил|проверен|проверяешь|успел|жд(?:ем|ешь)|идут|готов(?:[оыа]|(?!\p{L}))|занимаешься|занят|на паузе|свободен|тестируешь|получилось|удалось|этап|запланирован|прошел|прошл[аои]|пришл[ои]|получил|получен|идет|(?:проверки|тесты) (?:зелен|красн)|видишь|у тебя получа|running|pending|подключен|запущен|доступен|включен|отключен|актив|отвечает|выполня|закончил|завершил|остановил|на связи|последн|в работе|работа[ею]|делаешь|(?:он|она|бот) делает|выполнен|установлен|установил|открыт|на месте|остал[оаи]|доходят)\p{L}*(?!\p{L})/u;
 const recentQuestion=/(?:^| )(?:были|было|есть ли|за (?:день|ночь|час|неделю)|сегодня|вчера)(?!\p{L})/u;
-const instruction=/(?:^|[\s,])(?:воспроизведи|пройди|перенеси|оптимизируй|улучши|улучшим|закончи|разберемся|займись|отследи|выяви|сверяй|проконтролируй|исследуй|выясни|обойди|построй|докажи|делай|исправь|исправим|подготовь|доработай|добавь|перепроверь|заверши|отремонтируй|собери|восстанови|выполни|доделай|реализуй|реализуем|опубликуй|публикуй|обнови|обновим|выпусти|внедри|почини|сделай|сделаем|разработай|продолжай|продолжи|запушь|устрани|добейся|разберись|разбери|(?:по|про)?следи|отслеживай|наблюдай|мониторь|жди|проверяй|установи|устанавливай|протестируй|тестируй|дождись|доведи|прогони|deploy|implement|fix|monitor|investigate|watch)(?!\p{L})/u;
+const instruction=/(?:^|[\s,])(?:воспроизведи|пройди|перенеси|оптимизируй|улучши|улучшим|закончи|разберемся|займись|поработай|отследи|выяви|сверяй|проконтролируй|исследуй|выясни|обойди|построй|докажи|делай|исправь|исправим|подготовь|доработай|добавь|перепроверь|заверши|отремонтируй|собери|восстанови|выполни|доделай|реализуй|реализуем|опубликуй|публикуй|обнови|обновим|выпусти|внедри|почини|сделай|сделаем|разработай|продолжай|продолжи|запушь|устрани|добейся|разберись|разбери|(?:по|про)?следи|отслеживай|наблюдай|мониторь|жди|проверяй|установи|устанавливай|протестируй|тестируй|дождись|доведи|прогони|deploy|implement|fix|monitor|investigate|watch)(?!\p{L})/u;
 // Bare -ть/-ти also match есть, новости and nouns ending in -ность.
 const infinitive=/^[\p{L}-]+(?:[аеиоуыя]ть|ести|[йз]ти)(?:ся|сь)?(?!\p{L})/u;
 
@@ -216,7 +217,7 @@ const comparison=/(?:^|[\s,])(?:сравни|сопоставь|сверь|compa
 const stepSeparator=/, (?:и |and )?| (?:и|and) /u;
 function startsStep(part) {
   part=part.replace(/^(?:(?:сразу|затем|потом|также|отдельно) )+/u,'');
-  return /^(?:убедись|удостоверься|извлеки|распакуй)(?!\p{L})/u.test(part) || inspection.test(part) || deliver.test(part) || instruction.test(part.split(' ',1)[0]) || controlOnly(part);
+  return /^(?:убедись|удостоверься|извлеки|распакуй|объедини|подведи)(?!\p{L})/u.test(part) || comparison.test(part) || inspection.test(part) || deliver.test(part) || instruction.test(part.split(' ',1)[0]) || controlOnly(part);
 }
 function activeClauses(intent) {
   // An imperative reminder with an infinitive is a positive obligation.
@@ -244,7 +245,29 @@ function exampleOnly(text) {
     !/[.!?;]\s+\S/u.test(requestText(text));
 }
 
-const hypothetical=/(?:завтра|позже|потом) попрошу|когда-нибудь|когда я решу,? (?:я )?попрошу|только (?:обсудим|обсуждаем|обсуждение|в теории)|(?:пока|сейчас) обсуждаем(?!\p{L})|^(?:хочу обсудить|переведи (?:на|фразу)|идея на будущее)|(?:если|когда) я (?:попрошу|скажу|разрешу|подтвержу)|only discuss/u;
+const hypothetical=/^если (?:мне|нам) понадоб(?:ится|ятся)|(?:завтра|позже|потом) попрошу|когда-нибудь|когда я решу,? (?:я )?попрошу|только (?:обсудим|обсуждаем|обсуждение|в теории)|(?:пока|сейчас) обсуждаем(?!\p{L})|^(?:хочу обсудить|переведи (?:на|фразу)|идея на будущее)|(?:если|когда) я (?:попрошу|скажу|разрешу|подтвержу)|only discuss/u;
+
+// Route an unambiguous omission, doubled letter or transposition inside
+// the leading verb. No substitution, suffix repair, target change or grant.
+// Only routing and the requirement for evidence see this interpretation.
+function taskIntent(normalized) {
+  const text=requestText(normalized);
+  const match=/^((?:какой |ты на )?)([а-я]{4,10})(?= |[?.!]|$)/u.exec(text);
+  if (!match) return text;
+  const [,prefix,word]=match;
+  const words=prefix?['прогресс','связи']:['посмотри','проверь','создай','запиши','сохрани'];
+  for (const verb of words) {
+    if (word===verb) return text;
+    if (verb[0]!==word[0] || verb.at(-1)!==word.at(-1) || Math.abs(verb.length-word.length)>1) continue;
+    let i=1;
+    while (i<word.length-1 && i<verb.length-1 && word[i]===verb[i]) ++i;
+    const slip=word.length<verb.length ? word.slice(i)===verb.slice(i+1) :
+      word.length>verb.length ? word[i]===word[i-1] && word.slice(i+1)===verb.slice(i) :
+      word[i]===verb[i+1] && word[i+1]===verb[i] && word.slice(i+2)===verb.slice(i+2);
+    if (slip) return prefix+verb+text.slice(match[0].length);
+  }
+  return text;
+}
 
 // Scope negation and discussion to their own clauses. A question can precede
 // a real assignment, and a negative constraint can limit one without cancelling it.
@@ -252,7 +275,7 @@ export function initialMode(input) {
   const normalized=normalizeRequest(input);
   if (exactTopic(input,normalized)) return 'quick';
   if (exampleOnly(normalized) || /^(?:(?:пока |сейчас )?без действий(?!\p{L})|(?:я )?(?:пока )?только (?:спрашиваю|уточняю):|не (?:делай|выполняй|(?:нужно|надо) выполнять)(?: следующее)? ?:)/u.test(normalized)) return 'chat';
-  const intent=requestText(normalized);
+  const intent=taskIntent(normalized);
   if (hypothetical.test(intent)) return 'chat';
   const brief=(text=intent)=>!webCapability(text) && asksForFacts(text)?'quick':'chat';
   if (/(?:не сейчас|не (?:начинай|приступай)(?: сейчас| пока| ничего| к работе)?(?=$|[,;.!?])|не выполняй (?:эту работу|ничего)|ничего (?:пока )?не делай|не (?:надо|нужно) ничего делать|not now)(?!\p{L})/u.test(intent)) return brief();
@@ -272,7 +295,10 @@ export function initialMode(input) {
     const event=line.match(/^(?:как закончишь,|(?:когда|как только|после того как) [^,?!.;]+,) (.+)$/u);
     if (event && !exampleOnly(event[1]) && (comparison.test(event[1]) || event[1].split(stepSeparator).some(startsStep))) return 'persistent';
     if (/^после (?:выхода|установки|перезапуска|запуска|завершения|обновления|окончания)(?: [^?!.;]+)? (?:проверь|пришли|сообщи|зафиксируй|напомни|вернись|запусти)(?!\p{L})/u.test(line)) return 'persistent';
-    if ((controlled || reading) && deliver.test(line)) return 'persistent';
+    if (controlled || reading) {
+      const fallback=line.match(/^при (?:ошибке|сбое|неудаче|необходимости),? (.+)$/u);
+      if (deliver.test(line) || (fallback && startsStep(fallback[1]))) return 'persistent';
+    }
     if (webCapability(line) || progressRead.test(line) || discussion(line) || /^(?:как|what|how|is it possible to)(?!\p{L})/u.test(line)) continue;
     if (compose.test(line)) return 'persistent';
     if ((artifactVerb.test(line) && !line.startsWith('покажи ') || /^(?:сделай|отправь|пришли|перешли|поставь) /u.test(line)) &&
@@ -542,11 +568,13 @@ function steeringParts(text) {
 // An explicit wait is a requirement on the task regardless of the model's
 // choice of mode. Bare ordinals can also refer to builds, pages or events.
 function inputRequest(text,chatOnly=false,clauses) {
-  if (!/(?:чат|диалог|переписк|this chat|wait for|(?:до|подо)?жди|пока (?:я )?не )/u.test(text) || exampleOnly(text) || hypothetical.test(text))
+  if (!/(?:чат|диалог|переписк|this chat|wait for|(?:до|подо)?жди|пока (?:я )?не |моего следующего сообщения)/u.test(text) || exampleOnly(text) || hypothetical.test(text))
     return {chatOnly,waiting:false};
   const lines=(clauses??activeClauses(text)).map(part=>part.trim()).filter(line=>!exampleOnly(line) && !discussion(line));
   chatOnly ||= lines.some(line=>/(?:^|[\s,])(?:(?:только|исключительно) (?:(?:(?:с|по) )?(?:текст(?:ом)?|данны(?:е|ми)|сообщени(?:я|ям|ями)) )?(?:(?:из|по|в) )?(?:(?:этот|этого|этой|этому|эту|этом) )?(?:чат[ауе]?|диалог[ауе]?|переписк[еиу])(?!-)|use only (?:the text (?:of|in) )?this chat)(?!\p{L})/u.test(line));
-  const waiting=lines.some(line=>/(?:^|[\s,])(?:(?:дождись|жди|подожди),? (?:моего (?:следующего )?(?:сообщения|ответа)|следующего сообщения|(?:ответа|сообщения) от меня|(?:его |ее )?в моем (?:следующем )?сообщении|пока я (?:пришлю|отправлю|дам|передам))|wait for my (?:next )?(?:message|reply|input))(?!\p{L})/u.test(line) ||
+  const waiting=lines.some(line=>(line.startsWith('после моего следующего сообщения') &&
+      startsStep(line.replace(/^после моего следующего сообщения,? /u,''))) ||
+    /(?:^|[\s,])(?:(?:дождись|жди|подожди),? (?:моего (?:следующего )?(?:сообщения|ответа)|следующего сообщения|(?:ответа|сообщения) от меня|(?:его |ее )?в моем (?:следующем )?сообщении|пока я (?:пришлю|отправлю|дам|передам))|wait for my (?:next )?(?:message|reply|input))(?!\p{L})/u.test(line) ||
     (chatOnly && /(?:^|[\s,])(?:дождись|жди|подожди) (?:втор(?:ой|ого|ую)|следующ(?:ей|его|ую))(?: (?:част[ьи]|сообщения|набора|фрагмента|блока|списка|таблиц[ыу]|порци[ию]|письма|ведомост[ьи]))?(?= и |[,.!?]|$)/u.test(line))) ||
     /(?:^|[.!?;] )не (?:подводи итог|завершай|заканчивай|отвечай|начинай)[^.!?;]{0,80} пока (?:я )?не (?:пришлю|отправлю|отвечу|передам)(?!\p{L})/u.test(text);
   return {chatOnly,waiting};
@@ -2100,7 +2128,7 @@ function fileRequest(goal) {
   let compare=false,dates=false,project;
   const bare=work.replace(/[\x60"«“]((?:(?:windows|linux)\/)?[\p{L}\d_.-]+\.(?:csv|txt|md|json|zip))[\x60"»”]/giu,'$1');
   const actual=new Map(Array.from(bare.matchAll(fileNames),m=>[normalizeRequest(m[1]),m[1]]));
-  for (const part of activeClauses(requestText(normalizeRequest(bare)))) {
+  for (const part of activeClauses(taskIntent(normalizeRequest(bare)))) {
     if (discussion(part) || /^(?:как|how|если бы|for example|пример)(?!\p{L})/u.test(part)) continue;
     project??=part.match(/(?:^|[\s,])(?:проект[ае]?|project) ([\p{L}\d_-]+)/u)?.[1];
     const verbs=Array.from(part.matchAll(/(?:^|[\s,])(?:(?<compare>сравни(?:ть)?|сопоставь|compare)|созда[тй]ь?|запиши|записать|сохрани(?:ть)?|подготов(?:ь|ить)|собери|собрать|исправ(?:ь|ить)|измени(?:ть)?|обнови(?:ть)?|замени(?:ть)?|скопируй|сделай|упакуй|create|write|save|build|fix|edit|update|copy)(?!\p{L})/gu));
