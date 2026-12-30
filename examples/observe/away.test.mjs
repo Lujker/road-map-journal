@@ -7,7 +7,8 @@ import { join } from 'node:path';
 import { openJobs } from './jobs.mjs';
 import { awayControl, awayPhrase, localControl, localSchema, localTick } from './local-run.mjs';
 import { awayRun, localPermission, localState, pauseLocal } from './local-lease.mjs';
-import { awayBoard } from './journal.mjs';
+import * as roadctl from '../../scripts/roadctl.mjs';
+import { awayBoard, boardCard, syncRoad } from './journal.mjs';
 import { copyHints } from './rmj.mjs';
 import { commandControls, isButton } from './notify.mjs';
 import { localWorkerAllowed } from './worker.mjs';
@@ -207,4 +208,104 @@ test('direct Telegram and VK previews, callback, replay, stop and downgrade use 
   for (const channel of ['telegram','vk']) node('host-access.mjs','full-access',channel);
   try { node('--input-type=module','-e','await ('+channelProbe.toString()+')()'); }
   catch(e) { throw Error(e.stderr.toString().slice(-1100)); }
+});
+
+function roadFixture(t) {
+  const f=fixture(t);
+  f.start();
+  const run=f.active(), id=crypto.randomUUID();
+  const start=Date.now();
+  const add=key=>f.db.prepare("INSERT INTO local_work(id,owner,scope,args,away,road,delivery) VALUES(?,'owner',?,?,?,?, 'idle')")
+    .run(key,run.scope,JSON.stringify({project:'demo',mode:'analysis',probe:key}),run.id,JSON.stringify({created:start}));
+  add(id);
+  const file=key=>join(f.board,'cards',boardCard(key)+'-atlas.md');
+  const get=key=>f.db.prepare('SELECT road FROM local_work WHERE id=?').get(key).road;
+  const revision=f.git('rev-parse','HEAD');
+  const update=(patch={},guard=()=>{},key=id)=>syncRoad(f.db,f.config,run,[{id:key,road:get(key),
+    source:'sum0.mjs',test:'sum0.test.mjs',revision,...patch}],guard,roadctl);
+  const check=()=>{
+    const b=roadctl.loadBoard(f.board);
+    assert.deepEqual(roadctl.lint(b).filter(x=>x.level==='error'),[]);
+    assert.equal(roadctl.generateBoard(b),readFileSync(join(f.board,'BOARD.md'),'utf8'));
+    return b.cards;
+  };
+  return {f,run,id,file,add,update,check,get,start};
+}
+
+test('standard RMJ card before work, after interrupted index write and after independent review',async t=>{
+  const {f,run,id,file,update,check,get,start}=roadFixture(t);
+  await update();
+  assert.equal(check()[0].header.status,'ready');
+  assert.match(readFileSync(file(id),'utf8'),/sum0\.test\.mjs/);
+  const original=readFileSync(file(id),'utf8');
+  await update();
+  assert.equal(readFileSync(file(id),'utf8'),original);
+  let interrupted=false;
+  await assert.rejects(update({started:start},()=>{
+    if (readFileSync(file(id),'utf8').includes('status: doing')) {
+      interrupted=true;
+      throw Error('crash');
+    }
+  }),/crash/);
+  assert.ok(interrupted);
+  f.restart();
+  await update({started:start});
+  const doing=check();
+  assert.equal(doing.length,1);
+  assert.equal(doing[0].header.status,'doing');
+  assert.equal(doing[0].header.accepted,undefined);
+  await update({outcome:'REVIEW',ref:'1234567890',tests:'Тесты 1 → 2.',finished:start+500});
+  const [review]=check();
+  assert.equal(review.header.status,'review');
+  assert.equal(review.header.owner_acceptance,'required');
+  assert.equal(review.header.accepted,undefined);
+  assert.equal(review.criteria[0].mark,'x');
+  assert.match(review.sections.Handoff,/1234567890/);
+  assert.equal(get(id),'closed');
+  assert.equal(f.git('status','--porcelain'),'');
+  assert.equal(run.board,awayBoard(f.config,'demo'));
+});
+
+test('owner edits, substituted cards and foreign controls fail closed before work',async t=>{
+  const {f,id,file,update}=roadFixture(t);
+  await update();
+  const target=file(id);
+  const initial=readFileSync(target,'utf8');
+  const edited=initial+'\nМоя запись\n';
+  writeFileSync(target,edited);
+  await assert.rejects(update({started:Date.now()}),/Roadmap changed/);
+  assert.equal(readFileSync(target,'utf8'),edited);
+  rmSync(target);
+  const victim=join(f.dir,'outside');
+  writeFileSync(victim,initial);
+  symlinkSync(victim,target);
+  await assert.rejects(update({started:Date.now()}),/Invalid roadmap file/);
+  assert.equal(readFileSync(victim,'utf8'),initial);
+  writeFileSync(join(f.board,'mandate.json'),'{}');
+  assert.equal(awayBoard(f.config,'demo'),undefined);
+});
+
+test('a symlink cannot redirect a new board and versioned custom roadmaps require their own admission',t=>{
+  const f=fixture(t);
+  symlinkSync(f.root,join(f.config.workspace,'projects'));
+  assert.equal(awayBoard(f.config,'demo'),undefined);
+  assert.equal(f.control('away plan demo').actions,undefined);
+  assert.equal(f.active(),undefined);
+  assert.equal(f.git('status','--porcelain'),'');
+});
+
+test('a long series fits the native overview without accepting work on behalf of the owner',async t=>{
+  const {id,add,update,check,start,f}=roadFixture(t);
+  for (let i=0;i<60;i++) {
+    const key=i?crypto.randomUUID():id;
+    if (i) add(key);
+    await update({started:start},undefined,key);
+    await update({outcome:'REVIEW',ref:String(i).padStart(10,'0'),finished:start+i+500},undefined,key);
+  }
+  const cards=check();
+  assert.equal(cards.length,60);
+  assert.ok(cards.some(c=>c.header.status==='review'));
+  assert.ok(cards.some(c=>c.header.status==='parked'));
+  assert.ok(cards.every(c=>!c.header.accepted && c.evidence.has('a1')));
+  assert.ok(readFileSync(join(f.board,'BOARD.md')).length<=6144);
 });

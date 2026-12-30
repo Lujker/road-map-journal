@@ -1,8 +1,8 @@
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { linkSync, mkdirSync, mkdtempSync, renameSync, rmdirSync, unlinkSync, writeFileSync, lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { sensitive } from './checkout.mjs';
+import { sensitive, validPath } from './checkout.mjs';
 import { isAbsolute, join, resolve, dirname, relative } from 'node:path';
 
 const run = (file, args, cwd) => execFileSync(file, args, { cwd, encoding: 'utf8', timeout: 30000, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -101,9 +101,174 @@ export function awayBoard(config,project) {
     if (!directory(join(dir,'cards'))) return;
     const raw=regular(join(dir,'config.json'),65536), settings=JSON.parse(raw);
     // Managed or custom roadmaps have their own admission path.
-    if (settings.board_version!==1 || settings.roadmap_link?.rule || settings.course || settings.mandate ||
+    if (settings.board_version!==1 || settings.personal_inbox || settings.roadmap_link?.rule || settings.course || settings.mandate ||
         Object.keys(settings.status_map??{}).length || settings.autonomy?.enabled===true ||
         ['course.json','mandate.json','plan.json'].some(file=>lstatSync(join(dir,file),{throwIfNoEntry:false}))) return;
     return hash(dir,raw);
   } catch { return; }
+}
+
+export const boardCard=id=>'AW.'+id.replaceAll('-','').slice(0,16);
+const changed=()=>{throw Error('Roadmap changed');};
+const roadDir=(config,run)=>join(config.workspace,'projects',run.project,'board');
+const sameBoard=(a,b)=>a?.replace(/\r\n/g,'\n').split('\n').slice(1).join('\n').trimEnd()===
+  b?.replace(/\r\n/g,'\n').split('\n').slice(1).join('\n').trimEnd();
+
+function ensureBoard(db,config,run,guard,api) {
+  const dir=roadDir(config,run), project=dirname(dir);
+  const target=awayBoard(config,run.project);
+  if (!target || target!==run.board && run.board!=='new') changed();
+  if (run.board==='new') {
+    // Opt in once for this exact path. Do not touch the checkout, enable a
+    // conductor, publish the board or create credentials for unattended use.
+    const raw=JSON.stringify({board_version:1,title:run.project,language:'ru',close_reviewed:false},null,2)+'\n';
+    guard();
+    if (target==='new') {
+      for (const p of [join(config.workspace,'projects'),project]) if (!directory(p)) mkdirSync(p,{mode:0o700});
+      if (awayBoard(config,run.project)!=='new') changed();
+      const stage=mkdtempSync(join(project,'.atlas-road-'));
+      try {
+        mkdirSync(join(stage,'cards'),{mode:0o700});
+        writeFileSync(join(stage,'config.json'),raw,{mode:0o600,flag:'wx'});
+        writeFileSync(join(stage,'BOARD.md'),api.generateBoard(api.loadBoard(stage)),{mode:0o600,flag:'wx'});
+        guard();
+        if (lstatSync(dir,{throwIfNoEntry:false})) changed();
+        renameSync(stage,dir);
+      } finally {
+        if (lstatSync(stage,{throwIfNoEntry:false})) {
+          for (const name of ['config.json','BOARD.md']) if (lstatSync(join(stage,name),{throwIfNoEntry:false})) unlinkSync(join(stage,name));
+          rmdirSync(join(stage,'cards'));
+          rmdirSync(stage);
+        }
+      }
+    }
+    const created=hash(dir,raw);
+    if (awayBoard(config,run.project)!==created) changed();
+    if (!db.prepare("UPDATE away_runs SET board=? WHERE id=? AND owner=? AND board='new'").run(created,run.id,run.owner).changes) changed();
+    run.board=created;
+  }
+  return dir;
+}
+
+function replaceKnown(file,before,after,guard) {
+  if (before===after) return;
+  const temp=join(dirname(file),'.atlas-'+randomUUID());
+  writeFileSync(temp,after,{flag:'wx',mode:0o600});
+  try {
+    guard();
+    if (regular(file)!==before) changed();
+    if (before===undefined) linkSync(temp,file);
+    else renameSync(temp,file);
+  } finally { if (lstatSync(temp,{throwIfNoEntry:false})) unlinkSync(temp); }
+}
+
+const dateOf=at=>new Date(at).toISOString().slice(0,10);
+function roadmapText(run,item,status) {
+  const {source,test,revision}=item;
+  const selected=dateOf(item.created), date=item.finished?dateOf(item.finished):selected;
+  const id=boardCard(item.id);
+  if (!validPath(source) || !validPath(test) || !/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(revision) ||
+      !/^AW\.[0-9a-f]{16}$/.test(id)) changed();
+  const outcome=item.outcome;
+  const review=outcome==='REVIEW';
+  const verified=review || outcome==='NO_CHANGE' && item.verified;
+  const facts={REVIEW:'Изменение прошло проверку и независимое ревью. Ожидается решение владельца.',
+    NO_CHANGE:verified?'Проверка пройдена. Оснований менять код нет.':'Изменения не подтверждены.',
+    SKIP:'Проверяемая гипотеза не подтверждена.',STOP:'Серия остановлена владельцем или доступ отозван.',
+    BLOCKED:'Нет подтверждённого результата. Нужна сверка перед повтором.'};
+  const reason=outcome ? facts[outcome]??facts.BLOCKED : '';
+  const evidence=[reason,item.tests,item.ref && /^[a-f0-9]{10}$/.test(item.ref) && 'Запуск '+item.ref+'.'].filter(Boolean).join(' ');
+  const subject=source.split('/').pop().slice(0,60);
+  const pending=status==='ready';
+  const title=(item.failed?'Сбой проверки':'Граничные условия')+' · '+subject;
+  return ['---','id: '+id,'title: '+title,'status: '+status,'owner_acceptance: required',
+    ...(!pending && item.started ? ['approved: owner, '+dateOf(run.started)+', scope=implementation, source=Atlas DM '+run.id+' local only'] : []),
+    'as_of: '+date,'---','','## Goal','',
+    'Проверить '+source+' на версии '+revision+'. '+(item.failed?'Установить причину повторной ошибки тестов.':'Найти непроверенное требование и проверить на конкретном входе.'),
+    '','## Plan','','1. Сопоставить поведение с '+test+'.',
+    '2. Воспроизвести расхождение или проверить пробел покрытия. Подготовить только обоснованную локальную правку.',
+    '3. Проверить результат на исходном наборе. Для изменения получить независимое ревью.',
+    '','## Acceptance','',
+    '- ['+(verified?'x':' ')+'] a1: Проверка выполнена на указанной версии, для правки есть подтверждение ревью.',
+    '','## Evidence','',...(evidence?['- '+(verified?'a1: ':'')+evidence]:[]),
+    '','## Log','','- '+selected+' [Atlas] Задача отобрана в режиме «Поработай без меня».',
+    ...(item.started?['- '+dateOf(item.started)+' [Atlas] Начата локальная проверка.']:[]),
+    ...(reason?['- '+date+' [Atlas] '+reason]:[]),
+    '','## Handoff','',review?'Сверить предложение · /atlas status '+item.ref+'. Решение за владельцем.':
+      reason || (pending?'Ждёт очереди.':'Дождаться проверенного результата.'),''].join('\n');
+}
+
+// Compare the recorded card and index before replacing either. Save the
+// expected digests before touching disk so a crash after either rename is
+// distinguishable from a manual edit. A finished card is never rewritten.
+export async function syncRoad(db,config,run,items,guard,api) {
+  if (!items.length) return;
+  api??=await import(join(homedir(),'.local/share/road-map-journal/roadctl.mjs'));
+  guard();
+  const dir=ensureBoard(db,config,run,guard,api);
+  const result=api.withRepoLock({dir,project:dirname(dir)},()=>{
+    const check=()=>{
+      guard();
+      if (awayBoard(config,run.project)!==run.board) changed();
+    };
+    check();
+    const cards=join(dir,'cards'), index=join(dir,'BOARD.md');
+    for (const sub of [cards,join(dir,'routines')]) if (directory(sub))
+      for (const file of readdirSync(sub)) if (file.endsWith('.md')) regular(join(sub,file));
+    const board=api.loadBoard(dir);
+    if (api.boardRequires(board.config) || board.cards.some(c=>c.errors.length)) changed();
+    const limit=board.config.limits?.board_bytes??6144;
+    let summary=regular(index);
+    if (summary!==undefined && !/^<!-- Generated by roadctl [^\r\n]+ -->\r?\n# /.test(summary)) changed();
+    for (const item of items) {
+      const file=join(cards,boardCard(item.id)+'-atlas.md');
+      const old=regular(file);
+      const prev=JSON.parse(item.road);
+      const prior=board.cards.find(c=>c.header.id===boardCard(item.id));
+      if (prior && prior.file!==file || old===undefined && prev.hash ||
+          old!==undefined && ![prev.hash,prev.next].includes(hash(old))) changed();
+      if (summary!==undefined && !sameBoard(summary,api.generateBoard(board)) &&
+          !(prev.index===hash(summary) && old!==undefined && prev.next===hash(old))) changed();
+      const expected={...item,created:prev.created,started:prev.started??item.started};
+      let status=item.outcome ? item.outcome==='REVIEW'?'review':'parked' : expected.started?'doing':'ready';
+      // Leave space for the next active card. Park older overflow in the
+      // native list; all evidence and the review in Atlas remain available.
+      const previous=board.cards.indexOf(prior);
+      // A repeated no-op needs only the already verified file and scope.
+      if (prev.hash && !prev.next && !item.outcome &&
+        (prev.started || !item.started) && prev.hash===hash(roadmapText(run,expected,status))) continue;
+      if (status==='review' && Buffer.byteLength(api.generateBoard({...board,cards:board.cards.filter(c=>c!==prior)}))+640>limit) {
+        status='parked';
+      }
+      const text=roadmapText(run,expected,status);
+      const next=hash(text);
+      const save=(value,from)=>{
+        if (!db.prepare('UPDATE local_work SET road=? WHERE owner=? AND away=? AND id=? AND road=?')
+          .run(value,run.owner,run.id,item.id,from).changes) changed();
+        return value;
+      };
+      const scratch=join(dir,'.atlas-'+randomUUID());
+      writeFileSync(scratch,text,{flag:'wx',mode:0o600});
+      let fresh;
+      try { fresh=api.parseCard(scratch); } finally { unlinkSync(scratch); }
+      if (fresh.errors.length || fresh.header.id!==boardCard(item.id)) changed();
+      fresh.name=boardCard(item.id)+'-atlas.md';
+      fresh.file=file;
+      if (previous<0) board.cards.push(fresh);
+      else board.cards[previous]=fresh;
+      board.cards.sort((a,b)=>a.name<b.name?-1:a.name>b.name?1:0);
+      const generated=api.generateBoard(board);
+      if (Buffer.byteLength(generated)>limit) changed();
+      check();
+      const writing=save(JSON.stringify({created:expected.created,started:expected.started,hash:old===undefined?undefined:hash(old),next,index:hash(summary)}),item.road);
+      replaceKnown(file,old,text,check);
+      if (regular(file)!==text) changed();
+      replaceKnown(index,summary,generated,check);
+      if (regular(file)!==text || regular(index)!==generated) changed();
+      summary=generated;
+      save(item.outcome?'closed':JSON.stringify({created:expected.created,started:expected.started,hash:next}),writing);
+    }
+    return true;
+  },100);
+  if (result!==true) changed();
 }

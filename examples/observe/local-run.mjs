@@ -7,6 +7,7 @@ import { combinedText, validTest } from './checks.mjs';
 import { readSnapshot } from './review.mjs';
 import { sensitive, validPath, gitFor, readBase } from './checkout.mjs';
 import { initiativeCard } from './rmj.mjs';
+import { boardCard, syncRoad } from './journal.mjs';
 import { unit } from './units.mjs';
 import { digest as scopeDigest, linkLocalPlan, stepStatus } from './assignment.mjs';
 
@@ -286,7 +287,7 @@ export function awayPhrase(text) {
 }
 export const awayCommand=/^away(?: (?:plan ([a-zA-Z0-9][\w.-]{0,62})|(start|stop)(?: ([a-f0-9]{16}))?))?$/;
 
-export const boardCard=id=>'AW.'+id.replaceAll('-','').slice(0,16);
+
 const awayLabels={
   owner:'Остановлено по вашей команде.',pause:'Локальная работа приостановлена.',access:'Доступ изменился. Для нового старта потребуется подтверждение.',
   board:'Сначала сверю запись в дорожной карте.',empty:'Новых оснований пока нет. Продолжу поиск автоматически.',
