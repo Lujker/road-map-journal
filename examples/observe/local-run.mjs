@@ -296,7 +296,7 @@ export function awayPhrase(text) {
   const ask=/^поработай без меня(?: (?:над |по )?(?:проект(?:ом|у)? )?([a-z0-9][a-z0-9_.-]{0,62}))?$/iu.exec(value);
   if (ask) return ask[1]?'away plan '+ask[1]:'away choose';
 }
-export const awayCommand=/^away(?: (?:choose|plan ([a-zA-Z0-9][\w.-]{0,62})|(start|stop)(?: ([a-f0-9]{16}))?|log(?: ([1-9]\d{0,8}))?))?$/;
+export const awayCommand=/^away(?: (?:choose|plan ([a-zA-Z0-9][\w.-]{0,62})|(start|stop)(?: ([a-f0-9]{16}))?|log(?: ([1-9]\d{0,8}|AW\.[0-9a-f]{16}))?))?$/;
 
 
 const awayLabels={
@@ -336,13 +336,26 @@ function subjectOf(row) {
 }
 
 const historySize=5;
+// A button names the first visible card, never a moving page number.
+// The short reference is only a locator. Read access is checked again.
+function journalLink(db,run,skip=0) {
+  const row=db.prepare("SELECT id FROM local_work WHERE owner=? AND away=? AND road='closed' ORDER BY rowid DESC LIMIT 1 OFFSET ?")
+    .get(run.owner,run.id,skip);
+  return row?'away log '+boardCard(row.id):'away log';
+}
+
 function awayLog(db,run,channel,page) {
-  const {n}=db.prepare("SELECT count(*) n FROM local_work WHERE owner=? AND away=? AND road='closed'").get(run.owner,run.id);
+  const {n,above}=db.prepare(`SELECT count(*) n,count(*) FILTER (WHERE rowid>?) above
+    FROM local_work WHERE owner=? AND away=? AND road='closed'`).get(run.anchor??null,run.owner,run.id);
   if (!n) return {text:'Завершённых карточек пока нет. Статус · /atlas away'};
-  const pages=Math.ceil(n/historySize);
-  if (page>pages) return {text:'Такой страницы нет. С начала · /atlas away log'};
+  const skip=run.anchor==null?(Number(page??1)-1)*historySize:above;
+  if (skip>=n) return {text:'Такой страницы нет. С начала · /atlas away log'};
+  const rows=seriesCards(db,run,skip);
+  const more=rows[historySize];
+  const position=skip%historySize ? (skip+1)+'–'+Math.min(n,skip+historySize)+' из '+n :
+    (1+skip/historySize)+' из '+Math.ceil(n/historySize);
   const bold=text=>channel==='telegram'?'**'+text+'**':text;
-  const lines=seriesCards(db,run,page).map(row=>{
+  const lines=rows.slice(0,historySize).map(row=>{
     const ref=/^[a-f0-9]{10}$/.test(row.ref)?'/atlas status '+row.ref:'';
     const name=subjectOf(row);
     const count=row.passed??row.passedCount;
@@ -361,11 +374,12 @@ function awayLog(db,run,channel,page) {
       (available || row.kind==='BLOCKED') && ref].filter(Boolean).join('\n');
   });
   const actions=[];
-  if (page>1) actions.push(['Новее','away log '+(page-1),'primary']);
+  if (skip) actions.push(['Новее',journalLink(db,run,Math.max(0,skip-historySize)),'primary']);
   actions.push(['Статус','away','primary']);
-  if (page<pages) actions.push(['Ранее','away log '+(page+1),'primary']);
-  return {text:['📒 '+bold('Журнал · '+run.project)+' · '+page+' из '+pages,...lines,
-    actions.map(([,cmd])=>'/atlas '+cmd).join(' · ')].join('\n\n'),actions};
+  if (more) actions.push(['Ранее','away log '+boardCard(more.id),'primary']);
+  const footer=run.anchor!=null?'Текущая серия · /atlas away':
+    ['/atlas away',more && '/atlas away log '+(2+skip/historySize)].filter(Boolean).join(' · ');
+  return {text:['📒 '+bold('Журнал · '+run.project)+' · '+position,...lines,footer].join('\n\n'),actions};
 }
 
 function awayStatus(db,run,channel) {
@@ -415,7 +429,7 @@ function awayStatus(db,run,channel) {
     totals.tasks && 'Карточки и результаты · /atlas away log',
     active?'\nСтоп · /atlas away stop':'\nНовая серия · /atlas away plan '+run.project].filter(Boolean).join('\n');
   const actions=active?[['Обновить','away','primary'],['Остановить','away stop '+run.id,'danger']]:[];
-  if (totals.tasks) actions.push(['Журнал','away log','primary']);
+  if (totals.tasks) actions.push(['Журнал',journalLink(db,run),'primary']);
   return {text,actions:actions.length?actions:undefined};
 }
 
@@ -464,8 +478,15 @@ export function awayControl(db,readConfig,owner,command,channel,board,guard) {
   }
   const latest=()=>db.prepare('SELECT * FROM away_runs WHERE owner=? AND started IS NOT NULL ORDER BY rowid DESC LIMIT 1').get(owner);
   if (command.startsWith('away log')) {
-    const target=run?.state==='active'?run:latest();
-    return target && readable(target) ? awayLog(db,target,channel,Number(page??1)) :
+    let target;
+    if (page?.startsWith('AW.')) {
+      const matches=db.prepare(`SELECT r.*,w.rowid anchor FROM local_work w
+        JOIN away_runs r ON r.id=w.away AND r.owner=w.owner
+        WHERE w.owner=? AND w.road='closed' AND r.started IS NOT NULL
+          AND substr(replace(w.id,'-',''),1,16)=? LIMIT 2`).all(owner,page.slice(3));
+      if (matches.length===1) target=matches[0];
+    } else target=run?.state==='active'?run:latest();
+    return target && readable(target) ? awayLog(db,target,channel,page) :
       {text:'Журнал для этого проекта недоступен. Статус · /atlas away'};
   }
   if (run?.state==='active') return awayStatus(db,run,channel);
@@ -569,7 +590,7 @@ export function expiryWarning(expires,now=Date.now()) {
 
 
 function openCards(db,run) {
-  const rows=seriesCards(db,run,0);
+  const rows=seriesCards(db,run);
   // A deferred provider cannot block an independently runnable local
   // check. Keep its deadline, and never skip a live claim or another job.
   const now=Date.now();
@@ -580,8 +601,9 @@ function openCards(db,run) {
   }
   return rows;
 }
-function seriesCards(db,run,page) {
-  const selection=page?"a.road='closed' ORDER BY a.rowid DESC":"a.road IS NOT NULL AND a.road<>'closed' ORDER BY a.rowid";
+function seriesCards(db,run,skip) {
+  const history=skip!==undefined;
+  const selection=history?"a.road='closed' ORDER BY a.rowid DESC":"a.road IS NOT NULL AND a.road<>'closed' ORDER BY a.rowid";
   return db.prepare(`SELECT a.id,a.road,a.args,a.passed,coalesce(d.id,a.id) work,coalesce(d.phase,a.phase) phase,
     coalesce(d.reason,a.reason) reason,coalesce(d.next,a.next) retry,coalesce(d.delivery,a.delivery) delivery,h.kind,h.at,j.ref,j.state,
     ${workFields},CASE WHEN json_valid(j.edit) THEN json_extract(j.edit,'$.noChange') END AS noChange
@@ -589,7 +611,7 @@ function seriesCards(db,run,page) {
     LEFT JOIN jobs j ON j.owner=a.owner AND j.id=CASE WHEN d.id IS NULL THEN a.job ELSE d.job END
     LEFT JOIN idle_history h ON h.owner=a.owner AND h.id=coalesce(d.id,a.id)
     WHERE a.owner=? AND a.away=? AND ${selection} LIMIT ? OFFSET ?`)
-    .all(run.owner,run.id,page?historySize:3,page?(page-1)*historySize:0);
+    .all(run.owner,run.id,history?historySize+1:3,skip??0);
 }
 
 function roadItem(row,run,start=false) {
@@ -643,7 +665,7 @@ async function reportChecks(db,run,channel,deliver,check) {
     'Продолжу поиск автоматически. Статус · '+(channel==='telegram'?'`/atlas away`':'/atlas away')].filter(Boolean).join('\n');
   try {
     check();
-    const receipt=confirmedReceipt(await deliver(text,[['Журнал','away log','primary'],['Статус','away','primary'],['Остановить','away stop '+run.id,'danger']]));
+    const receipt=confirmedReceipt(await deliver(text,[['Журнал',journalLink(db,run),'primary'],['Статус','away','primary'],['Остановить','away stop '+run.id,'danger']]));
     confirmLocalDelivery(db,run.owner,batch,receipt);
   } catch { /* The unconfirmed receipt remains visible in status. */ }
 }

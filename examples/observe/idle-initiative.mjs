@@ -508,9 +508,24 @@ export function* sourcePairs(paths, fallbackSources) {
 // An explicit series may look beyond a matching file name. Read only a
 // short, static import header from the pinned test. No module resolution,
 // execution, path normalization or traversal into another package.
-function importedSource(test,body,blobs) {
-  let source,header=true;
+function importedSources(test,body,blobs) {
+  const sources=[];
   const dir=test.slice(0,test.lastIndexOf('/')+1);
+  if (test.endsWith('.py')) {
+    // Match the check runner's two local roots. An ambiguous module, a
+    // package or a dynamic import cannot justify another check.
+    for (const [,from,imported] of body.matchAll(/^(?:from ([A-Za-z_]\w*) import|import ([A-Za-z_]\w*) *(?:as +\w+)? *$)/gm)) {
+      const name=from??imported;
+      const paths=[...new Set([dir+name,name])];
+      const files=paths.map(path=>path+'.py').filter(path=>blobs.has(path));
+      if (files.length===1 && !validTest(files[0]) && !paths.some(path=>blobs.has(path+'/__init__.py')))
+        sources.push(files[0]);
+      if (sources.length>4) return;
+    }
+    return sources;
+  }
+  if (!/\.test\.(?:mjs|js)$/.test(test)) return;
+  let header=true;
   for (const raw of body.split('\n')) {
     const line=raw.trim();
     if (!line || line.startsWith('//')) continue;
@@ -523,14 +538,16 @@ function importedSource(test,body,blobs) {
     if (!match) return;
     const path=match[2];
     if (/^node:[\w/-]+$/.test(path)) continue;
-    if (source || !/\.[cm]?js$/.test(path)) return;
+    if (sources.length>=4 || !/\.[cm]?js$/.test(path)) return;
+    let source;
     if (path.startsWith('./')) source=dir+path.slice(2);
     else if (path.startsWith('../') && /(?:^|\/)(?:tests?|__tests__)\/$/.test(dir))
       source=dir.slice(0,dir.lastIndexOf('/',dir.length-2)+1)+path.slice(3);
     else return;
     if (!blobs.has(source) || validTest(source)) return;
+    sources.push(source);
   }
-  return source;
+  return sources;
 }
 
 // Only explicit series can schedule an isolated test with no edit target.
@@ -632,6 +649,29 @@ function recentChecks(db,owner,project,now) {
   } catch { return []; } // Legacy receipts cannot establish a test history.
 }
 
+// Older runs reserved only the test itself. A new combination must also
+// have a confirmed earlier attempt and evidence of a changed direct input.
+function previousChecks(db,owner,target) {
+  const rows=db.prepare(`SELECT json_extract(args,'$.files[0]') file,
+      CASE WHEN passed>0 OR reason IN (?,?) THEN json_extract(args,'$.snapshot') END revision
+    FROM local_work WHERE owner=? AND scope=? AND away IS NOT NULL AND road='closed'
+      AND json_extract(args,'$.mode')='diagnostic' ORDER BY rowid DESC LIMIT 256`).all(
+    checkIssue('assertion'),checkIssue('syntax'),owner,target);
+  return new Map(rows.reverse().map(r=>[r.file,r.revision]));
+}
+// Older releases retained only the test fingerprint. Recover its exact
+// inputs in one read before allowing another run, including across rollback.
+function previousInputKey(git,previous,test,dependencies,blobs,baseHash) {
+  if (!dependencies?.length || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(previous)) return;
+  try {
+    const paths=[test,...dependencies].map(path=>previous+':'+path);
+    const [prior,...inputs]=git('rev-parse',...paths).toString().trim().split('\n');
+    if (prior===blobs.get(test).hash && inputs.length===dependencies.length &&
+        inputs.every(hash=>hash.length===prior.length && /^[a-f0-9]+$/.test(hash)))
+      return fingerprint([baseHash,...inputs]);
+  } catch { /* Missing objects cannot prove an input changed. */ }
+}
+
 // Only a pre-launch guard can prove that RMJ never received the request.
 export class InitiativeDeferred extends Error {}
 
@@ -703,7 +743,8 @@ export async function refillAway(db,config,run,check,waiting=[]) {
   const seen=new Set(db.prepare('SELECT hash FROM idle_pairs WHERE owner=?').all(owner).map(r=>r.hash));
   const decisions=recentDecisions(db,owner,project,target,now);
   const page=await readSnapshot('initiative',[root,trustedBranch,project,null,seen,
-    {decisions,checks,profile:testProfile,rank:true,batch:true,cursor,held}],import.meta.url);
+    {decisions,checks,previous:seen.size?previousChecks(db,owner,target):undefined,
+      profile:testProfile,rank:true,batch:true,cursor,held}],import.meta.url);
   check();
   if (!Array.isArray(page?.matches) || page.matches.length>3-held ||
       held && page.matches.some(row=>row.files.length!==1)) throw Error('Project changed');
@@ -725,6 +766,10 @@ export async function refillAway(db,config,run,check,waiting=[]) {
         ? {project,mode:'diagnostic',key:'checks',files,snapshot:revision,...(match.repeated?{repeat:true}:{})}
         : {project,mode:'develop',agent:'auto',files,tests:[files[1]],snapshot:revision,task};
       if (!db.prepare('INSERT OR IGNORE INTO idle_pairs(owner,hash) VALUES(?,?)').run(owner,match.hash).changes) continue;
+      // This historical run was already confirmed. Cancelling today's card
+      // releases only today's reservations, never the older result.
+      if (match.previousHash)
+        db.prepare('INSERT OR IGNORE INTO idle_pairs(owner,hash) VALUES(?,?)').run(owner,match.previousHash);
       const reserved=[match.hash];
       if (match.baseHash && db.prepare('INSERT OR IGNORE INTO idle_pairs(owner,hash) VALUES(?,?)').run(owner,match.baseHash).changes)
         reserved.push(match.baseHash);
@@ -882,7 +927,7 @@ export async function discover(db, config, owner, check, scope, options={}) {
   });
 }
 
-function scan(root,branch,project,goal,seen,{decisions=[],checks=[],profile,rank=false,ideasOnly=false,offset=0,batch=false,cursor,held=0}={}) {
+function scan(root,branch,project,goal,seen,{decisions=[],checks=[],profile,rank=false,ideasOnly=false,offset=0,batch=false,cursor,held=0,previous}={}) {
   const base=readBase(root,[]);
   if (base.branch!==branch) return;
   const git=gitFor(root),blobs=new Map();
@@ -941,16 +986,20 @@ function scan(root,branch,project,goal,seen,{decisions=[],checks=[],profile,rank
     const files=pool[position++];
     const imported=files[0]===null;
     if (held && !imported) continue;
+    let dependencies;
     if (imported) {
       // Unresolvable hints also consume a slot in the bounded rotation.
       inspected++;
       try {
         const test=files[1];
         const body=git('cat-file','blob',blobs.get(test).hash).toString('utf8');
-        files[0]=/\.test\.(?:mjs|js)$/.test(test) && importedSource(test,body,blobs);
+        const links=importedSources(test,body,blobs);
+        // Only the original unambiguous JS case may become an editable pair.
+        files[0]=!test.endsWith('.py') && links?.length===1 && links[0];
         if (held && files[0]) continue;
         if (!files[0]) {
           if (!suites || !standaloneSuite(test,body,profile)) continue;
+          dependencies=links;
           files.shift();
         }
       } catch { continue; }
@@ -961,8 +1010,16 @@ function scan(root,branch,project,goal,seen,{decisions=[],checks=[],profile,rank
     const lead=priority.get(files.at(-1));
     // A changed result can reopen an unchanged pair once per revision.
     // Repeated failing runs alone are not new hypotheses.
-    const hash=lead?fingerprint([project,base.revision,files,lead]):baseHash;
+    const hash=lead ? fingerprint([project,base.revision,files,lead]) :
+      dependencies?.length ? fingerprint([baseHash,...dependencies.map(path=>blobs.get(path).hash)]) : baseHash;
     if (seen.has(hash) || batch && lead===1) continue;
+    let prior;
+    if (!lead && seen.has(baseHash)) {
+      const revision=previous?.get(files[0]);
+      if (!revision || revision===base.revision) continue;
+      prior=previousInputKey(git,revision,files[0],dependencies,blobs,baseHash);
+      if (!prior || prior===hash) continue;
+    }
     if (!held && unpaired>=0 && position<pool.length && matches.length===2 && files.length===2 &&
         matches.every(m=>m.files.length===2)) {
       // Keep this pair first on the next page. A real subscription pause
@@ -980,9 +1037,10 @@ function scan(root,branch,project,goal,seen,{decisions=[],checks=[],profile,rank
         if (!ideasOnly && testWarnings(files[1],originals[files[1]],profile).length) continue;
       }
     } catch { continue; }
-    const candidate={files,hash,revision:base.revision,...(lead?{baseHash}:{}),
+    const candidate={files,hash,revision:base.revision,...(hash!==baseHash?{baseHash}:{}),
       ...(lead===2?{repeated:true}:lead===1?{receipts:conflicts.get(files[1])}:{})};
     if (!batch) return candidate;
+    if (prior && !seen.has(prior)) candidate.previousHash=prior;
     matches.push(candidate);
     seen.add(hash);
   }

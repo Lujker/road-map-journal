@@ -1199,11 +1199,13 @@ for (const channel of ['telegram','vk']) test(channel+' · a single combined rec
   assert.equal(isButton('away log 2'),true);
   for (const bad of ['away log 0','away log -1','away log 1 extra','away log 222222222222','away log ../../foo'])
     assert.equal(isButton(bad),false);
-  assert.ok(recent.actions.some(row=>row[1]==='away log 2'));
+  const previous=recent.actions.find(row=>row[0]==='Ранее')[1];
+  assert.match(previous,/^away log AW\.[a-f0-9]{16}$/);
   assert.ok(commandControls(channel,recent.actions).channelData[channel].buttons[0].every(b=>Buffer.byteLength(b.callback_data)<64));
   assert.equal(copyHints({text:'/atlas away log 2'},channel).text,channel==='telegram'?'\x60/atlas away log 2\x60':'/atlas away log 2');
   const older=f.control('away log 2','owner',channel);
   assert.match(older.text,/2 из 2/);
+  assert.deepEqual(f.control(previous,'owner',channel).text.match(/AW\.[0-9a-f]{16}/g),older.text.match(/AW\.[0-9a-f]{16}/g));
   assert.match(older.text,/ни одного пройденного теста/);
   assert.equal(new Set((recent.text+older.text).match(/AW\.[0-9a-f]{16}/g)).size,8);
   assert.doesNotMatch(f.control('away log 3').text,/AW\./);
@@ -1465,4 +1467,115 @@ test('a mixed queue waits for access, foreground and a matching revision before 
     if(reason!=='withdrawal')assert.equal(items()[0].next,original.next);
     assert.ok(ready().length<=3);
   }
+});
+
+for(const runtime of ['node','python']) test(runtime+' · standalone checks follow changed inputs, not unrelated commits or a new connection',sandboxed,async t=>{
+  const {f,put,next,reports,attempts,cards,items,started}=standalone(t);
+  const py=runtime==='python';
+  const module=py?'pricing.py':'pricing.mjs',test=py?'test_invoice.py':'invoice.test.mjs';
+  const change=n=>put(module,py?'fee='+n+'\n':'export const fee='+n+';\n');
+  change(3);
+  put(py?'limits.py':'limits.mjs',py?'cap=3\n':'export const cap=3;\n');
+  put(test,py ? 'import unittest\nfrom pricing import fee\nfrom limits import cap\nclass Invoice(unittest.TestCase):\n    def test_limit(self): self.assertEqual(fee,cap)\n' :
+    "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport {cap} from './limits.mjs';\nimport {fee} from './pricing.mjs';\ntest('discount',()=>assert.equal(fee,cap));\n");
+  const check=async()=>{
+    f.commit();f.restart();f.db.exec('UPDATE away_runs SET due=0');
+    for(let i=0;i<4;i++)await next();
+    assert.equal(f.active().reason,'empty');
+  };
+  f.start();await check();
+  assert.equal(cards().length,1);assert.equal(cards()[0].criteria[0].mark,'x');
+  put('unrelated.txt','no change');await check();
+  assert.deepEqual(attempts,[test]);
+  change(4);await check();
+  assert.deepEqual(attempts,[test,test]);
+  assert.match(f.control('away log').text,/не совпал/);
+  assert.equal(cards().filter(c=>c.criteria[0].mark===' ').length,1);
+  change(3);await check();
+  assert.equal(items().length,2);
+  assert.equal(reports.length,2);
+  assert.equal(started.length,0);
+  assert.ok(items().every(w=>!w.job && w.road==='closed'));
+  assert.equal(f.git('status','--porcelain'),'');
+});
+
+test('legacy standalone checks require proof of a changed local input, including after a lost response',async t=>{
+  for (const confirmed of [false,true]) {
+    const {createHash}=await import('node:crypto');
+    const {f,put,js,next,items}=standalone(t);
+    const path='integration.test.mjs';
+    put('first.mjs','export const a=1;');put('second.mjs','export const b=2;');
+    put(path,"import {a} from './first.mjs';\nimport {b} from './second.mjs';\n"+js());
+    f.commit();f.start();
+    let runs=0;
+    const advance=async()=>{
+      f.restart();f.db.exec('UPDATE away_runs SET due=0');
+      for (let i=0;i<5;i++)await next({checkSuite:async (_,{expected:{revision}})=>{
+        runs++;if(!confirmed)throw Error('response lost');
+        return {ran:true,revision,passed:true,passedCount:1};
+      }});
+    };
+    await advance();
+    const prior=createHash('sha256').update(JSON.stringify(['demo','checks',path,f.git('rev-parse','HEAD:'+path)])).digest('hex');
+    // 0.52 stored only the content key of the test itself.
+    f.db.prepare('DELETE FROM idle_pairs WHERE hash<>?').run(prior);
+    assert.ok(f.db.prepare('SELECT 1 FROM idle_pairs WHERE hash=?').get(prior));
+    await advance();
+    put('readme.txt','no change');f.commit();await advance();
+    assert.equal(runs,1);
+    put('first.mjs','export const a=2;');f.commit();await advance();
+    assert.equal(runs,confirmed?2:1);
+    put('first.mjs','export const a=1;');f.commit();await advance();
+    assert.equal(runs,confirmed?2:1,'returning to the input seen by the prior release');
+    assert.equal(items().length,runs);
+  }
+});
+
+for (const channel of ['telegram','vk']) test(channel+' · journal buttons follow the card across arrivals, restarts and a new series',async t=>{
+  const {f,put,js,next,cards,reports}=standalone(t,channel);
+  for (let i=0;i<8;i++) put('workflow-'+i+'.test.mjs',js(i+1));
+  f.commit();f.start();
+  const step=()=>next({checkSuite:async (_,{expected:{revision}})=>({ran:true,revision,passed:true,passedCount:1})});
+  for (let i=0;i<14;i++) await step();
+  assert.equal(cards().length,8);
+  const control=cmd=>f.control(cmd,'owner',channel);
+  const names=x=>x.text.match(/AW\.[0-9a-f]{16}/g)??[];
+  const choice=(response,label)=>response.actions.find(row=>row[0]===label)[1];
+  const recent=control('away log');
+  const before=names(recent);
+  const older=choice(recent,'Ранее');
+  const receipt=choice(reports[0],'Журнал');
+  assert.equal(receipt,'away log '+before[0]);
+  assert.equal(choice(control('away'),'Журнал'),receipt);
+  assert.equal(before.length,5);
+  for (const cmd of [older,receipt]) {
+    assert.equal(isButton(cmd),true);
+    const text='/atlas '+cmd;
+    assert.equal(copyHints({text},channel).text,channel==='telegram'?'\x60'+text+'\x60':text);
+  }
+  for (const cmd of [older+'1',older.slice(0,-1),older+' more','away log AW.01234/6789abcdef','away start '+before[0]])
+    assert.equal(isButton(cmd),false);
+  put('workflow-8.test.mjs',js(9));f.commit();f.db.exec('UPDATE away_runs SET due=0');
+  await step();await step();await step();
+  f.restart();
+  assert.equal(cards().length,9);
+  const later=control(older);
+  assert.deepEqual([before.length,names(later).length,new Set([...before,...names(later)]).size],[5,3,8]);
+  assert.equal(names(later)[0],older.split(' ').pop());
+  assert.deepEqual(names(control(choice(later,'Новее'))),before);
+  assert.deepEqual(names(control(receipt)),before);
+  const newest=names(control('away log'))[0];
+  assert.ok(newest && !before.includes(newest));
+  assert.doesNotMatch(control('away log AW.0000000000000000').text,/AW\.|workflow/);
+  control('away stop');
+  f.start();
+  const id=f.active().id;
+  assert.match(control('away log').text,/Завершённых карточек пока нет/);
+  assert.deepEqual(names(control(receipt)),before);
+  assert.deepEqual(names(control(older)),names(later));
+  assert.equal(f.active().id,id);
+  f.grant('guest');
+  assert.doesNotMatch(f.control(older,'guest',channel).text,/workflow|AW\./);
+  f.p.allowEdits=false;
+  assert.doesNotMatch(control(receipt).text,/workflow|AW\./);
 });
