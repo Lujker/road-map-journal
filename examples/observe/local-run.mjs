@@ -1,17 +1,17 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { awaySchema, awayRun, awayGrant, stopAway, localState, resumeLocal, pauseLocal, acknowledgeLocal, recordReport } from './local-lease.mjs';
+import { releaseUnstarted, awayAllowed, awaySchema, awayRun, awayGrant, stopAway, localState, resumeLocal, pauseLocal, acknowledgeLocal, recordReport } from './local-lease.mjs';
 import { confirmedReceipt } from './events.mjs';
 import { launch, preflight } from './jobs.mjs';
 import { quotaCause, quotaMessages } from './limits.mjs';
-import { combinedText, validTest } from './checks.mjs';
+import { confirmedNoChange, combinedText, validTest } from './checks.mjs';
 import { readSnapshot } from './review.mjs';
 import { sensitive, validPath, gitFor, readBase } from './checkout.mjs';
 import { initiativeCard } from './rmj.mjs';
-import { boardCard, syncRoad } from './journal.mjs';
+import { boardCard, roadCurrent, syncRoad } from './journal.mjs';
 import { unit } from './units.mjs';
 import { digest as scopeDigest, linkLocalPlan, stepStatus } from './assignment.mjs';
 
-import { localScope as scope, refusalReasons, idleSchema, idleStatus, preference, trusted, idleAllowed, discover, collectIdle, notifyIdleResults, confirmLocalDelivery, digest, idleBusy, formatLocal, sourcePairs } from './idle-initiative.mjs';
+import { localScope as scope, refusalReasons, idleSchema, idleStatus, preference, trusted, idleAllowed, discover, collectIdle, notifyIdleResults, confirmLocalDelivery, digest, idleBusy, formatLocal, refillAway, sourcePairs } from './idle-initiative.mjs';
 
 export function localSchema(db) {
   idleSchema(db);
@@ -428,19 +428,141 @@ export function expiryWarning(expires,now=Date.now()) {
   return `⚠️ Подтверждение истекает ${time} МСК.`;
 }
 
+
+function openCards(db,run) {
+  return db.prepare(`SELECT a.id,a.road,a.args,coalesce(d.id,a.id) work,coalesce(d.phase,a.phase) phase,
+    coalesce(d.next,a.next) retry,coalesce(d.delivery,a.delivery) delivery,h.kind,h.at,j.ref,j.state,
+    CASE WHEN json_valid(j.edit) THEN json_extract(j.edit,'$.passedCount') END AS passedCount,
+    CASE WHEN json_valid(j.edit) THEN json_extract(j.edit,'$.noChange') END AS noChange,
+    CASE WHEN json_valid(j.edit) THEN json_extract(j.edit,'$.addedTests.before') END AS prior,
+    CASE WHEN json_valid(j.edit) THEN json_extract(j.edit,'$.addedTests.after') END AS total
+    FROM local_work a LEFT JOIN local_work d ON d.analysis_id=a.id AND d.owner=a.owner AND d.away=a.away
+    LEFT JOIN jobs j ON j.owner=a.owner AND j.id=CASE WHEN d.id IS NULL THEN a.job ELSE d.job END
+    LEFT JOIN idle_history h ON h.owner=a.owner AND h.id=coalesce(d.id,a.id)
+    WHERE a.owner=? AND a.away=? AND a.road IS NOT NULL AND a.road<>'closed' ORDER BY a.rowid LIMIT 3`)
+    .all(run.owner,run.id);
+}
+
+function roadItem(row,run,start=false) {
+  const {files:[source,test],snapshot:revision}=JSON.parse(row.args);
+  const {failed,started,passed}=JSON.parse(row.road);
+  const done=row.phase==='done' && row.delivery!=='idle';
+  const review=row.kind==='REVIEW' && ['review','merged','discarded'].includes(row.state);
+  const baseline=row.kind==='NO_CHANGE' && row.state==='completed' && Number.isSafeInteger(passed) && passed>0;
+  const verified=baseline || !!(row.kind==='NO_CHANGE' && confirmedNoChange(row));
+  const tests=baseline?'Пройдено тестов · '+passed+'.':review && Number.isSafeInteger(row.prior) && Number.isSafeInteger(row.total) && row.total>row.prior
+    ? 'Тесты '+row.prior+' → '+row.total+'.' :
+    (verified || review) && Number.isSafeInteger(row.passedCount) && row.passedCount>0
+      ? 'Пройдено тестов · '+row.passedCount+'.' : undefined;
+  const outcome=!done?null:review?'REVIEW':baseline?'PASS':run.state==='stopped'?'STOP':
+    ['NO_CHANGE','SKIP'].includes(row.kind)?row.kind:'BLOCKED';
+  return {id:row.id,road:row.road,source,test,revision,failed,started:started || (start?Date.now():undefined),
+    outcome,verified,ref:row.ref,tests,finished:outcome?(row.at??run.ended??Date.now()):undefined};
+}
+
+// The board is a projection of durable work, never an input to the worker.
+// Only a matching live owner may complete these writes. No permission is
+// inherited by unrelated local plans, even when the ordinary lease is off.
+async function seriesTurn(db,config,run,guard,deliver,options,execute) {
+  const {owner,project}=run;
+  const check=()=>{
+    guard(project);
+    if (!config.fullAccess || !config.directLaunch || !trusted(config,project) || scope(config,project)!==run.scope ||
+        !idleAllowed(db,owner,{project,mode:'develop'}) || awayGrant(db,owner)!==run.grant_hash ||
+        !db.prepare('SELECT 1 FROM away_runs WHERE owner=? AND id=? AND state=?').get(owner,run.id,run.state)) throw Error();
+  };
+  const delay=(reason,ms=0)=>db.prepare("UPDATE away_runs SET reason=?,due=? WHERE owner=? AND id=? AND state='active'")
+    .run(reason,ms?Date.now()+ms:0,owner,run.id);
+  const closing=run.state==='stopped';
+  check();
+  if (closing) {
+    const cards=openCards(db,run);
+    for (const card of cards) if (!JSON.parse(card.road).hash && !JSON.parse(card.road).next) {
+      // Cancelled before the first file was created. Never start a board just to stop.
+      db.prepare("UPDATE local_work SET road='closed' WHERE owner=? AND id=? AND away=? AND road=?")
+        .run(owner,card.id,run.id,card.road);
+    }
+    const items=openCards(db,run).map(row=>roadItem({...row,phase:'done',delivery:'internal'},run));
+    await syncRoad(db,config,run,items,check,options.roadctl);
+    return;
+  }
+  if (!options.allowWork) { delay('hours');return; }
+  if (run.reason==='board' && run.due>Date.now()) return;
+  collectIdle(db,config,owner,check,scope,run.id);
+  const cards=openCards(db,run);
+  const save=async rows=>{
+    try { await syncRoad(db,config,run,rows,check,options.roadctl); }
+    catch { delay('board',300000);return false; }
+    check();
+    return true;
+  };
+  const changes=cards.filter(row=>row.phase==='done' || !JSON.parse(row.road).hash || JSON.parse(row.road).next);
+  if (changes.length && !await save(changes.map(row=>roadItem(row,run)))) return;
+  if (deliver) {
+    const ids=db.prepare(`SELECT w.id FROM local_work w JOIN idle_history h USING(id,owner)
+      JOIN local_work a ON a.id=coalesce(w.analysis_id,w.id) AND a.owner=w.owner AND a.away=w.away
+      WHERE w.owner=? AND w.away=? AND a.road='closed' AND h.announced=0 AND w.delivery='recorded'
+        AND (h.kind='BLOCKED' OR h.kind='REVIEW' AND EXISTS (SELECT 1 FROM jobs j WHERE j.id=w.job AND j.state='review'))
+        ORDER BY h.at LIMIT 1`).all(owner,run.id).map(r=>r.id);
+    await notifyIdleResults(db,config,owner,ids,check,scope,options.channel,deliver);
+    check();
+  }
+  if (run.due>Date.now()) return;
+  if (idleBusy(db,owner,'',false,Date.now())) {
+    if (!cards.some(r=>r.phase==='bound' || r.phase==='claim')) delay('foreground');
+    return;
+  }
+  if ((options.memory??process.availableMemory())<1024**3) {delay('waiting',60000);return;}
+  if (!openCards(db,run).length) {
+    try { if (!await refillAway(db,config,run,check)) return; }
+    catch { delay('project',300000);return; }
+    check();
+    if (!await save(openCards(db,run).map(row=>roadItem(row,run)))) return;
+  }
+  const [first]=openCards(db,run);
+  if (!first || first.phase!=='ready' || first.retry>Date.now()) return;
+  const item=db.prepare("SELECT * FROM local_work WHERE id=? AND away=? AND owner=? AND phase='ready' AND delivery='idle'")
+    .get(first.work,run.id,owner);
+  if (!item || !await save([roadItem(first,run,true)])) return;
+  delay('');
+  const current=()=>{
+    check();
+    if (!roadCurrent(db,config,run,first.id)) throw Error('Roadmap changed');
+  };
+  await execute(item,current);
+}
+
 export async function localTick(db,config,owner,guard,deliver,options={}) {
   localSchema(db);
   const state=()=>localState(db,owner);
   let s=state();
-  if (s.state==='off') return;
+  const currentRun=awayRun(db,owner);
+  let run=currentRun?.state==='active'?currentRun:undefined;
+  if (run && (!config.fullAccess || !config.directLaunch || !trusted(config,run.project) ||
+      scope(config,run.project)!==run.scope || !idleAllowed(db,owner,{project:run.project,mode:'develop'}) ||
+      awayGrant(db,owner)!==run.grant_hash)) {
+    stopAway(db,owner,'access',run.id);
+    run=undefined;
+  }
+  if (config.fullAccess && config.directLaunch) {
+    const closing=db.prepare(`SELECT r.* FROM away_runs r WHERE r.owner=? AND r.state='stopped'
+      AND r.reason IN ('owner','pause') AND r.grant_hash=? AND r.due<=? AND EXISTS
+        (SELECT 1 FROM local_work w WHERE w.away=r.id AND w.owner=r.owner AND w.road<>'closed') LIMIT 1`)
+      .get(owner,awayGrant(db,owner)??'',Date.now());
+    if (closing) {
+      try { await seriesTurn(db,config,closing,guard,null,options); }
+      catch { db.prepare("UPDATE away_runs SET due=? WHERE id=? AND state='stopped'").run(Date.now()+3600000,closing.id); }
+    }
+  }
+  if (s.state==='off' && !run) return;
   const check=project=>{
     guard(project);
     if (state().state!=='active' || !config.fullAccess) throw Error();
   };
   const stop=async()=>{
-    db.prepare("UPDATE jobs SET state='stopped' WHERE state='queued' AND id IN (SELECT job FROM local_work WHERE owner=?)").run(owner);
+    db.prepare("UPDATE jobs SET state='stopped' WHERE state='queued' AND id IN (SELECT job FROM local_work WHERE owner=? AND away IS NULL)").run(owner);
     for (const {id} of db.prepare(`SELECT j.id FROM local_work w JOIN jobs j ON j.id=w.job
-        WHERE w.owner=? AND j.state IN ('starting','running')`).all(owner))
+        WHERE w.owner=? AND j.state IN ('starting','running') AND w.away IS NULL`).all(owner))
       await (options.manage??unit)('stop',id);
     if (deliver && ['reports','expired'].includes(s.reason) && state().state==='paused' &&
         db.prepare("INSERT OR IGNORE INTO local_stop_notice(owner,generation) VALUES(?,?)").run(owner,s.generation).changes) {
@@ -452,7 +574,10 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
       }
     }
   };
-  if (s.state==='paused') return stop();
+  if (s.state==='paused') {
+    await stop();
+    if (!run) return;
+  }
   if (!config.fullAccess) { s=pauseLocal(db,owner); return stop(); }
   const defer=(item,reason,retry=false,delay=3600000)=>{
     const idle=item.delivery==='idle';
@@ -531,9 +656,12 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
       try { await deliver(options.channel ? `🔄 ${options.channel==='telegram'?`**${title}**`:title}\nРаботаю локально. Отвечать не нужно.` : `🌙 ${job.project} · ${message}`); } catch {}
     }
   };
+  const execute=(item,permit)=>dispatch(db,config,owner,item,options,{check:permit,defer,enabled,announceIdle});
+  const series=()=>seriesTurn(db,config,run,guard,deliver,options,execute);
+  if (s.state!=='active') return series();
   await announceIdle();
   if (enabled) {
-    const ids=collectIdle(db,config,owner,check,scope);
+    const ids=collectIdle(db,config,owner,check,scope,null);
     await notifyIdleResults(db,config,owner,ids,check,scope,options.channel,deliver);
   }
   const final=advancePlans(db,owner);
@@ -542,7 +670,7 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
   const canStart=s.expires-Date.now()>1800000 &&
     (options.memory??process.availableMemory())>=1024**3 &&
     !db.prepare("SELECT 1 FROM jobs WHERE state IN ('starting','running','queued','applying','revising')").get();
-  const ready=db.prepare("SELECT 1 FROM local_work WHERE owner=? AND phase='ready' AND next<=?").get(owner,Date.now());
+  const ready=db.prepare("SELECT 1 FROM local_work WHERE owner=? AND phase='ready' AND away IS NULL AND next<=?").get(owner,Date.now());
   const canGroup=!final && canStart && (options.allowPlan ?? options.allowWork)!==false && rows.length<4 && ready &&
     rows.every(row=>JSON.parse(row.args).snapshot && ['review','completed'].includes(row.state));
   const note=enabled && deliver && !ready ? digest(db,owner,false,(project,original)=>{
@@ -602,25 +730,32 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
   }
   // During quiet hours keep a bounded backlog, without counting unsent reports.
   if (!deliver && rows.length>=4) return;
+  if (run && !db.prepare("SELECT 1 FROM local_work WHERE owner=? AND phase<>'done' AND delivery IS NOT 'idle'").get(owner))
+    return series();
   if (!canStart) return;
-  const item=db.prepare("SELECT * FROM local_work WHERE owner=? AND phase='ready' AND next<=? ORDER BY CASE WHEN delivery='idle' THEN 1 ELSE 0 END,rowid LIMIT 1").get(owner,Date.now());
+  const item=db.prepare("SELECT * FROM local_work WHERE owner=? AND phase='ready' AND away IS NULL AND next<=? ORDER BY CASE WHEN delivery='idle' THEN 1 ELSE 0 END,rowid LIMIT 1").get(owner,Date.now());
   if (!item) {
-    if (enabled && !db.prepare("SELECT 1 FROM local_work WHERE owner=? AND phase!='done' AND NOT (delivery IS 'idle' AND phase='ready' AND next>?)").get(owner,Date.now())) {
+    if (!run && enabled && !db.prepare("SELECT 1 FROM local_work WHERE owner=? AND phase!='done' AND NOT (delivery IS 'idle' AND phase='ready' AND next>?)").get(owner,Date.now())) {
       const id=await discover(db,config,owner,check,scope,options);
       if (id) await notifyIdleResults(db,config,owner,[id],check,scope,options.channel,deliver);
     }
     return;
   }
+  return execute(item,check);
+}
+
+async function dispatch(db,config,owner,item,options,{check,defer,enabled,announceIdle}) {
   const {snapshot,card,cardTitle,ideasOnly,...args}=JSON.parse(item.args);
+  const recent=args.mode==='analysis' && !item.away;
   const p=args.project;
   const idle=item.delivery==='idle';
   if (!idle && (options.allowPlan ?? options.allowWork)===false) return;
   const occupied=()=>db.prepare("SELECT 1 FROM local_work WHERE owner=? AND phase!='done' AND id<>? AND (delivery IS NOT 'idle' OR phase IN ('bound','claim'))").get(owner,item.id);
   const allowed=()=>enabled && idleAllowed(db,owner,args) && trusted(config,p) && scope(config,p)===item.scope;
-  if (idle && (!enabled || idleBusy(db,owner,item.id,args.mode==='analysis',Date.now()))) return;
+  if (idle && (!enabled || idleBusy(db,owner,item.id,recent,Date.now()))) return;
   if (idle && !allowed()) {
     db.prepare("UPDATE local_work SET phase='done',reason='Изменились настройки или доступ.' WHERE id=? AND phase='ready' AND delivery='idle'").run(item.id);
-    collectIdle(db,config,owner,check,scope);
+    collectIdle(db,config,owner,check,scope,item.away??null);
     return;
   }
   const valid=()=>{
@@ -632,7 +767,7 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
   valid();
   if (idle && card) {
     const selected=await (options.selectCard??initiativeCard)(config);
-    if (idleBusy(db,owner,item.id,args.mode==='analysis',Date.now())) return;
+    if (idleBusy(db,owner,item.id,recent,Date.now())) return;
     if (selected?.project!==p || selected.id!==card || selected.title!==cardTitle ||
         (selected.paths?.length && ![...args.files,...args.tests??[]].some(f=>selected.paths.includes(f))))
       return defer(item,'RMJ больше не подтверждает выбор карточки.');
@@ -642,7 +777,8 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
   let expectedRevision=snapshot;
   try { probe=await (options.probe??preflight)(db,config,args,valid,options.budget,snapshot,owner,idle?item.id:undefined); }
   catch { return defer(item,'Не удалось проверить материалы проекта.',idle); }
-  if (idle && (idleBusy(db,owner,item.id,args.mode==='analysis',Date.now()) || !allowed() || state().state!=='active')) return;
+  if (idle && (idleBusy(db,owner,item.id,recent,Date.now()) || !allowed() ||
+      (item.away ? !awayAllowed(db,owner,item) : localState(db,owner).state!=='active'))) return;
   valid();
   if (!idle && !probe.ready && probe.reason==='conflict' && item.job==null && item.tries===0 &&
       !db.prepare('SELECT 1 FROM local_steps WHERE work=?').get(item.id) &&
@@ -680,6 +816,9 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
         item.tries?'Следующая проверка через час.':'Следующая проверка через 5 минут.';
       return defer(item,'Не удалось получить лимиты '+role+' '+who+'. '+next,true,item.tries?3600000:300000);
     }
+    if (item.away && probe.reason==='conflict' &&
+        !db.prepare("SELECT 1 FROM jobs WHERE state IN ('starting','running','applying','verify')").get())
+      return defer(item,'Есть пересечение с предложением на проверке. Перейду к следующей задаче.');
     const transientConflict=probe.reason==='conflict' && snapshot &&
       db.prepare(`SELECT 1 FROM local_steps s JOIN local_plans p ON p.id=s.plan
         WHERE s.work=? AND p.owner=?`).get(item.id,owner) &&
@@ -689,12 +828,21 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
       : 'Шаг отложен: временный конфликт сохраняется после повторных проверок.',true,60000);
     return defer(item,refusalReasons[reason]??'Предварительная проверка отклонила запуск.', ['quota','busy'].includes(probe.reason) || idle && probe.reason==='conflict');
   }
-  if (expectedRevision && probe.revision!==expectedRevision) return defer(item,'Ветка изменилась. Нужен свежий план.');
+  if (expectedRevision && probe.revision!==expectedRevision) {
+    if (!item.away) return defer(item,'Ветка изменилась. Нужен свежий план.');
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      releaseUnstarted(db,owner,item.id);
+      defer(item,'Версия изменилась. Перепроверю очередь.');
+      db.exec('COMMIT');
+    } catch (e) {db.exec('ROLLBACK');throw e;}
+    return;
+  }
   if (probe.warnings?.length) return defer(item,'Нужна сверка зависимостей тестов.');
   if (!db.prepare("UPDATE local_work SET phase='claim',next=?,reason='' WHERE id=? AND phase='ready' AND tries=? AND next=?").run(Date.now()+120000,item.id,item.tries,item.next).changes) return;
   try {
     await launch(db,config,owner,args,valid,options.manage??((op,id,guard)=>unit(op,id,guard,true)),options.budget,undefined,item.id,expectedRevision,{agent:probe.agent,reviewer:idle?probe.reviewer:undefined});
-    if (idle || options.channel) await announceIdle();
+    if (!item.away && (idle || options.channel)) await announceIdle();
   } finally {
     db.prepare("UPDATE local_work SET phase='done',reason='Задание не создано. Проверь существующую работу.' WHERE id=? AND phase='claim'").run(item.id);
   }

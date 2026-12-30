@@ -292,7 +292,7 @@ async function hostExec(check,signal,id,{settings,command,receipt}) {
   return {...result,output:sensitive.test(result.output)?'[sensitive output hidden]':result.output};
 }
 
-async function projectTests(check,signal,id,{settings,tests,expected,onStart}) {
+export async function projectTests(check,signal,id,{settings,tests,expected,onStart}) {
   if (!Array.isArray(tests) || tests.length!==1 || !validTest(tests[0])) throw Error();
   const root=settings.root, base=readBase(root,tests,[],expected);
   const warnings=dependencyWarnings(root,base.revision,tests);

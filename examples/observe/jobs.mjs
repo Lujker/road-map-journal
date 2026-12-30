@@ -197,16 +197,21 @@ export async function launch(db, config, owner, args, guard, manage, budget, pro
   args = auto && args.mode==='analysis' && ['terra','glm'].includes(localChoice?.agent)
     ? {...args,agent:localChoice.agent} : await selectAgent(args, guard, budget ?? quota);
   guard();
+  // A new local snapshot may legitimately select the same paths and task
+  // immediately after a completed check. Active and unresolved work still wins.
+  const snapshot=localId && expectedRevision || null;
   const previous = db.prepare(`SELECT ref,state FROM direct_jobs JOIN jobs USING(id) WHERE owner=? AND fingerprint=?
-      AND (state IN ('queued','starting','running','review','applying','verify') OR (created>? AND state<>'blocked'))
+      AND (state IN ('queued','starting','running','review','applying','verify') OR
+        (created>? AND state<>'blocked' AND (? IS NULL OR revision IS NULL OR revision=?)))
       ORDER BY created DESC LIMIT 1`);
   // Recheck inside the transaction in case another caller won while reading Git.
-  const details = previous.get(owner,fingerprint,Date.now()-ttl) ? null : await inspect(config,args);
+  const lookup=()=>previous.get(owner,fingerprint,Date.now()-ttl,snapshot,snapshot);
+  const details = lookup() ? null : await inspect(config,args);
   guard();
   let ref;
   db.exec('BEGIN IMMEDIATE');
   try {
-    const prior = previous.get(owner,fingerprint,Date.now()-ttl);
+    const prior = lookup();
     if (prior) {
       if (!linkLaunch(db,progress,prior.ref)) { db.exec('COMMIT'); return {replayed:true,next:'discoverAssignments'}; }
       db.exec('COMMIT');

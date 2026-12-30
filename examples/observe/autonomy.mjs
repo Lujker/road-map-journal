@@ -163,8 +163,9 @@ export async function maintain(load, current, signal, dir, subagent) {
         if (signal.aborted || stopped(db) || identify()!==owner || restricted(db,owner)) throw Error();
         return deliveryId(match[1],match[2],await send(match[1],match[2],text,signal,actions));
       } : null;
-      if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='local_leases'").get() &&
-          db.prepare("SELECT 1 FROM local_leases WHERE owner=?").get(owner)) {
+      if ((db.prepare("SELECT 1 FROM sqlite_master WHERE name='local_leases'").get() &&
+          db.prepare("SELECT 1 FROM local_leases WHERE owner=?").get(owner)) ||
+          (hasAway(db) && db.prepare("SELECT 1 FROM away_runs WHERE owner=? AND started IS NOT NULL").get(owner))) {
         await localTick(db,config,owner,p=>{
           guard(p);
           if (!globalAccess(db,owner)) throw Error();

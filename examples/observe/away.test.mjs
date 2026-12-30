@@ -11,7 +11,8 @@ import * as roadctl from '../../scripts/roadctl.mjs';
 import { awayBoard, boardCard, syncRoad } from './journal.mjs';
 import { copyHints } from './rmj.mjs';
 import { commandControls, isButton } from './notify.mjs';
-import { localWorkerAllowed } from './worker.mjs';
+import { beginProgress } from './assignment.mjs';
+import { work, localWorkerAllowed } from './worker.mjs';
 
 function fixture(t, n=1) {
   const dir=mkdtempSync(join(tmpdir(),'atlas-away-'));
@@ -308,4 +309,272 @@ test('a long series fits the native overview without accepting work on behalf of
   assert.ok(cards.some(c=>c.header.status==='parked'));
   assert.ok(cards.every(c=>!c.header.accepted && c.evidence.has('a1')));
   assert.ok(readFileSync(join(f.board,'BOARD.md')).length<=6144);
+});
+
+function harness(t,n=4,channel='telegram') {
+  const f=fixture(t,n);
+  const started=[],reports=[];
+  const opts={allowWork:true,channel,memory:2**31,roadctl,budget:async()=>true,
+    manage:async(op,id,guard)=>{
+      guard();
+      assert.equal(op,'start');
+      const job=f.db.prepare('SELECT * FROM jobs JOIN direct_jobs USING(id) WHERE id=?').get(id);
+      const item=f.db.prepare('SELECT * FROM local_work WHERE job=?').get(id);
+      assert.equal(job.local_only,1);
+      assert.equal(job.merge_allowed,0);
+      assert.equal(item.away,f.active().id);
+      const ticket=boardCard(item.analysis_id??item.id);
+      const card=roadctl.loadBoard(f.board).cards.find(c=>c.header.id===ticket);
+      assert.equal(card.header.status,'doing');
+      assert.ok(card.sections.Goal.includes(job.revision));
+      started.push(job);
+      return {state:'running'};
+    }};
+  const deliver=async (text,actions)=>{reports.push({text,actions});return channel+':'+reports.length;};
+  const tick=(extra={},post=deliver)=>localTick(f.db,f.config,'owner',()=>{},post,{...opts,...extra});
+  const run=async (text='SKIP: known')=>{
+    const job=started.at(-1);
+    assert.ok(job,'no worker started');
+    assert.equal(f.db.prepare('SELECT state FROM jobs WHERE id=?').get(job.id).state,'starting');
+    await work(f.db,job.id,f.config.projects,typeof text==='function'?text:async()=>({state:'completed',text}),async()=>true);
+    return f.db.prepare('SELECT * FROM jobs WHERE id=?').get(job.id);
+  };
+  const cards=()=>roadctl.loadBoard(f.board).cards;
+  const items=()=>f.db.prepare('SELECT * FROM local_work ORDER BY rowid').all();
+  return {f,started,reports,tick,run,cards,items};
+}
+
+test('drains multiple batches, stays armed on empty inputs and wakes on new evidence without renewing other work',
+  {skip:process.platform!=='linux'||!existsSync('/usr/bin/bwrap')},async t=>{
+  const {f,started,reports,tick,run,cards,items}=harness(t,7);
+  f.start();
+  for (let i=0;i<7;i++) {
+    await tick();
+    assert.equal(started.length,i+1,'start '+i+' '+JSON.stringify(f.active())+' '+JSON.stringify(items().map(r=>[r.phase,r.reason])));
+    assert.equal(cards().length,Math.min(7,3*Math.ceil((i+1)/3)));
+    assert.equal(cards().filter(c=>c.header.status==='doing').length,1);
+    if (i===1 || i===3) {
+      f.restart();
+      await tick();
+      assert.equal(started.length,i+1);
+    }
+    const job=await run();
+    assert.equal(job.state,'completed',job.result);
+    if (i%2===0) f.restart();
+  }
+  await tick();
+  assert.equal(new Set(started.map(j=>j.files)).size,7);
+  assert.equal(f.active().state,'active');
+  assert.equal(f.active().reason,'empty');
+  assert.equal(cards().filter(c=>c.header.status==='parked').length,7);
+  assert.ok(cards().every(c=>c.criteria[0].mark==='x' && c.sections.Evidence.includes('Пройдено тестов · 1')));
+  assert.equal(items().filter(r=>r.road==='closed').length,7);
+  for (let i=0;i<3;i++) await tick();
+  assert.equal(started.length,7);
+  assert.equal(localState(f.db,'owner').state,'off');
+  assert.equal(reports.length,0);
+  assert.equal(f.db.prepare('SELECT count(*) n FROM idle_attempts').get().n,0);
+  writeFileSync(join(f.root,'sum0.mjs'),'export const sum = (x,y=0) => x + y;\n');
+  f.commit();
+  f.db.exec('UPDATE away_runs SET due=0');
+  await tick();
+  assert.equal(started.length,8,JSON.stringify([f.active().reason,items().length,items().at(-1).phase,items().at(-1).reason]));
+  assert.equal(cards().length,8);
+  assert.equal(JSON.parse(started.at(-1).files)[0],'sum0.mjs');
+  f.control('away stop');
+  await tick();
+  assert.equal(cards().filter(c=>c.header.status==='doing').length,0);
+  assert.equal(f.active(),undefined);
+});
+
+test('one project, one series at a time even across channels with the same project access',t=>{
+  const f=fixture(t);
+  f.start(); f.grant('vk-owner');
+  const next=f.control('away plan demo','vk-owner','vk');
+  assert.match(f.control(next.actions[0][1],'vk-owner','vk').text,/не состоялся/);
+  assert.equal(awayRun(f.db,'vk-owner').state,'pending');
+  assert.equal(f.active().state,'active');
+});
+
+test('preflight defers a low reserve and rechecks the owner stop before starting',async t=>{
+  const {f,started,tick,cards}=harness(t);
+  f.start();
+  await tick({allowWork:false});
+  assert.equal(existsSync(f.board),false);
+  await tick({budget:async()=>false});
+  assert.equal(started.length,0);
+  assert.equal(cards().length,3);
+  assert.ok(f.db.prepare("SELECT 1 FROM local_work WHERE phase='ready' AND tries>0 AND next>?").get(Date.now()));
+  await tick();
+  assert.equal(started.length,0);
+  f.db.exec('UPDATE local_work SET next=0');
+  await tick({budget:async()=>{f.control('away stop');return true;}});
+  await tick();
+  assert.equal(started.length,0);
+  assert.equal(f.active(),undefined);
+  assert.ok(cards().every(c=>c.header.status==='parked'));
+  assert.ok(cards().every(c=>!c.header.accepted));
+});
+
+test('a direct owner assignment blocks analysis and an ignored project cannot resume after restart',async t=>{
+  const {f,tick,started}=harness(t);
+  f.start();
+  const key=beginProgress(f.db,'owner',JSON.stringify(['owner','chat','key']),'Проверь проект',undefined,true);
+  await tick();
+  assert.equal(started.length,0);
+  assert.equal(existsSync(f.board),false);
+  f.db.prepare("UPDATE assignment_progress SET state='done' WHERE id=?").run(key);
+  await tick();
+  assert.equal(started.length,1);
+  localControl(f.db,f.config,'owner',{action:'localPreference',project:'demo',task:'ignore'});
+  f.restart();
+  await tick();
+  assert.equal(f.active(),undefined);
+  assert.equal(localWorkerAllowed(f.db,started[0],f.config),false);
+});
+
+const sandboxed={skip:process.platform!=='linux'||!existsSync('/usr/bin/bwrap')};
+for (const channel of ['telegram','vk']) test(channel+' · real isolated test and second reviewer share one card and restart-safe delivery',sandboxed,async t=>{
+  const {f,started,reports,tick,run,cards,items}=harness(t,1,channel);
+  const original="import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport {accepts} from './sum0.mjs';\n"+
+    "test('positive',()=>assert.ok(accepts(3)));\n";
+  const extra="test('boundary',()=>assert.ok(accepts(2)));\n";
+  writeFileSync(join(f.root,'sum0.mjs'),'export const accepts=n=>n >= 2;\n');
+  writeFileSync(join(f.root,'sum0.test.mjs'),original);
+  f.commit();
+  const head=f.git('rev-parse','HEAD');
+  f.start();
+  await tick();
+  const review=cards()[0].header.id;
+  assert.equal((await run('IDEA: Добавить тест на точную границу допуска.')).state,'completed');
+  f.restart();
+  await tick();
+  assert.equal(started.length,2);
+  assert.equal(reports.length,0);
+  assert.equal(items()[0].id,items()[1].analysis_id);
+  assert.equal(cards().length,1);
+  const checked=await run(async agent=>{
+    const change=agent===started[1].agent;
+    return {state:'completed',text:JSON.stringify(change?
+      {summary:'Проверено граничное значение.',edits:[{file:'sum0.test.mjs',before:original,after:original+extra}]}:
+      {approve:true,reason:'Граница подтверждена.',proof:['n >= 2','n > 2']})};
+  });
+  assert.equal(checked.state,'review',checked.result);
+  f.restart();
+  if (channel==='vk') {
+    await tick({},null);
+    assert.equal(reports.length,0);
+  }
+  await tick();
+  await tick();
+  assert.equal(reports.length,1);
+  assert.ok(reports[0].text.includes(checked.ref));
+  const [card]=cards();
+  assert.equal(card.header.id,review);
+  assert.equal(card.header.status,'review');
+  assert.match(card.sections.Evidence,/1 → 2/);
+  assert.ok(card.sections.Handoff.includes(checked.ref));
+  assert.equal(items()[1].receipt,channel+':1');
+  assert.equal(f.git('rev-parse','HEAD'),head);
+  assert.equal(f.git('status','--porcelain'),'');
+  assert.equal(f.active().state,'active');
+  assert.equal(f.active().reason,'empty');
+  const edit=JSON.parse(f.db.prepare('SELECT edit FROM jobs WHERE id=?').get(checked.id).edit);
+  assert.equal(edit.addedTests.detected,true);
+  assert.notEqual(edit.reviewer,checked.agent);
+  assert.ok(edit.localCommit);
+  assert.equal(f.git('show',edit.localCommit+':sum0.test.mjs'),(original+extra).trim());
+});
+
+test('owner changes the native card between preflight and launch',async t=>{
+  const {f,tick,started}=harness(t,1);
+  f.start();
+  let changed;
+  await tick({budget:async()=>{
+    if (!changed) {
+      const file=roadctl.loadBoard(f.board).cards[0].file;
+      changed=readFileSync(file,'utf8')+'\nОстановить изменение.\n';
+      writeFileSync(file,changed);
+    }
+    return true;
+  }});
+  assert.equal(started.length,0);
+  assert.ok(changed);
+  const [card]=roadctl.loadBoard(f.board).cards;
+  assert.equal(readFileSync(card.file,'utf8'),changed);
+  assert.equal(f.db.prepare('SELECT count(*) n FROM jobs').get().n,0);
+});
+
+test('uncertain channel delivery is not replayed after the gateway restarts',async t=>{
+  const {f,tick,run,items}=harness(t,1);
+  f.start();await tick();
+  await run('IDEA: Проверить точную границу.');
+  await tick();
+  await run(async()=>({state:'failed',text:''}));
+  let calls=0;
+  const lost=async()=>{calls++; throw Error('reply lost');};
+  await tick({},lost);
+  f.restart();
+  await tick({},lost);await tick({},lost);
+  assert.equal(calls,1);
+  assert.equal(items()[0].road,'closed');
+  assert.ok(!items().at(-1).receipt);
+});
+
+test('a model saying no signal cannot hide a failing real suite and source correction never updates main',sandboxed,async t=>{
+  const {f,started,reports,tick,run,cards}=harness(t,1);
+  writeFileSync(join(f.root,'sum0.mjs'),'// Clamp negative values to zero.\nexport const value=x=>x;\n');
+  writeFileSync(join(f.root,'sum0.test.mjs'),"import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport {value} from './sum0.mjs';\ntest('regression',()=>assert.equal(value(-1),0));\n");
+  f.commit();
+  const head=f.git('rev-parse','HEAD');
+  f.start();
+  await tick();
+  const first=await run('SKIP: no_signal');
+  assert.match(first.result,/^FIX:/);
+  await tick();
+  assert.equal(started.length,2);
+  assert.equal(reports.length,0);
+  const fixed=await run(async agent=>({state:'completed',text:JSON.stringify(agent===started[1].agent?
+    {summary:'Отрицательное значение теперь даёт ноль.',edits:[{file:'sum0.mjs',before:'x=>x',after:'x=>Math.max(0,x)'}]}:
+    {approve:true,reason:'Результат соответствует исходному требованию.'})}));
+  assert.equal(fixed.state,'review',fixed.result);
+  await tick();
+  assert.equal(cards().length,1);
+  assert.equal(cards()[0].header.status,'review');
+  assert.equal(f.git('rev-parse','HEAD'),head);
+  assert.equal(f.git('status','--porcelain'),'');
+  assert.equal(reports.length,1);
+  assert.ok(reports[0].text.includes(fixed.ref));
+});
+
+test('stop frees only unstarted cards, not an unknown launch, for a later explicit series',async t=>{
+  const {f,started,items,tick,cards}=harness(t,3);
+  f.start();
+  await tick();
+  const first=started[0];
+  assert.equal(first.state,'starting');
+  f.control('away stop');
+  await tick();
+  assert.ok(items().every(w=>w.road==='closed'));
+  assert.equal(f.db.prepare('SELECT count(*) n FROM idle_pairs').get().n,1);
+  assert.equal(localWorkerAllowed(f.db,first,f.config),false);
+  f.db.prepare("UPDATE jobs SET state='stopped' WHERE id=?").run(first.id);
+  f.start();
+  await tick();
+  assert.equal(started.length,2);
+  assert.equal(cards().length,5);
+  assert.notEqual(started[1].files,first.files);
+  assert.equal(items().filter(r=>r.phase==='ready').length,1);
+});
+
+test('owner session always uses the same limits with an ordinary active lease',async t=>{
+  const {f,started,tick}=harness(t,3);
+  const old=localControl(f.db,f.config,'owner',{action:'localResume'});
+  f.start();
+  await tick();
+  assert.equal(started.length,1);
+  assert.equal(localState(f.db,'owner').expires,old.expires);
+  f.control('away stop');
+  assert.equal(localWorkerAllowed(f.db,started[0],f.config),false);
+  assert.deepEqual(localState(f.db,'owner'),old);
 });

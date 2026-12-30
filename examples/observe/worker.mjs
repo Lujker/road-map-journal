@@ -115,6 +115,37 @@ export async function initiativeReserve(agent,current,read=subscriptionStatus) {
   return current()?status:{ready:false,reason:'inactive'};
 }
 
+
+// A model declining to suggest a change is not a test result. In an
+// owner-requested series verify the pinned suite in the same isolated
+// worktree used for host checks. Only the controller can record this proof.
+async function verifySkip(db,job,project,files,current,progress) {
+  const row=db.prepare("SELECT * FROM local_work WHERE job=? AND owner=? AND phase='bound' AND delivery='idle'").get(job.id,job.owner);
+  if (!row?.away) return;
+  const args=JSON.parse(row.args);
+  if (args.mode!=='analysis' || job.revision!==args.snapshot || files.length!==2 ||
+      job.files!==JSON.stringify(args.files) || row.scope==null || JSON.stringify(JSON.parse(row.scope)[1])!==JSON.stringify(project))
+    throw Error('Analysis scope changed');
+  const {projectTests}=await import('./host-access.mjs');
+  const check=()=>{ if (!current()) throw Error('Series revoked'); };
+  check();
+  const proof=await projectTests(check,undefined,job.id,{settings:project,tests:[files[1]],
+    expected:{branch:project.trustedBranch,revision:job.revision}});
+  check();
+  if (proof.revision!==job.revision) throw Error();
+  if (proof.passed && Number.isSafeInteger(proof.passedCount) && proof.passedCount>0) {
+    if (!db.prepare(`UPDATE local_work SET road=json_set(road,'$.passed',?)
+        WHERE job=? AND phase='bound' AND owner=? AND away=? AND road=?`)
+        .run(proof.passedCount,job.id,job.owner,row.away,row.road).changes) throw Error();
+  } else if (['assertion','syntax'].includes(proof.reason)) {
+    // The follow-up must reproduce this independently before any proposal.
+    progress('FIX: Исходный тест не прошёл в изоляции. Найди причину, сохрани требования и проверь исправление.');
+  } else {
+    progress(checkIssue(proof.reason)??'Проверку подтвердить не удалось.');
+    return 'failed';
+  }
+}
+
 export async function work(db, id, projects, ask = invoke, budget = quota) {
   const job = db.prepare("SELECT * FROM jobs WHERE id=? AND state='starting'").get(id);
   if (!job || !db.prepare("UPDATE jobs SET state='running',updated=? WHERE id=? AND state='starting'").run(Date.now(), id).changes) return;
@@ -212,6 +243,11 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
       : edit ? await ask(job.agent,prompt) : await analyze(job,project.root,files,prompt,ask,budget,progress);
     if (!edit || answer.state !== 'completed') {
       state = answer.state;
+      if (!edit && state==='completed' && /^SKIP(?:: (?:known|no_signal))?$/.test(answer.text?.trim()) &&
+          db.prepare("SELECT 1 FROM sqlite_master WHERE name='away_runs'").get()) {
+        state='failed';
+        state=await verifySkip(db,job,project,files,current,progress)??'completed';
+      }
       if (edit && state==='failed' && checkIssue(answer.checkFailure)) {
         if (group && ['combined','planChanged'].includes(answer.checkFailure)) progress(checkIssue(answer.checkFailure));
         db.prepare("UPDATE jobs SET edit=json_set(edit,'$.checkFailure',?) WHERE id=? AND state='running'").run(answer.checkFailure,id);

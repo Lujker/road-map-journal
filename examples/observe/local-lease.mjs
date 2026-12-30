@@ -115,6 +115,20 @@ export function localPermission(db,owner,row,until=Date.now()) {
   return !!db.prepare("SELECT 1 FROM local_leases WHERE owner=? AND state='active' AND expires>?").get(owner,until);
 }
 
+// Release only reservations proven to have no job. An interrupted launch
+// and every attempt reaching a worker keep their original identity.
+export function releaseUnstarted(db,owner,id) {
+  const item=db.prepare(`SELECT road FROM local_work WHERE owner=? AND id=? AND away IS NOT NULL
+    AND phase='ready' AND job IS NULL AND road IS NOT NULL AND road<>'closed'`).get(owner,id);
+  if (!item) return;
+  const {held}=JSON.parse(item.road);
+  if (!held?.length) return;
+  db.prepare("DELETE FROM idle_pairs WHERE owner=? AND hash IN (SELECT value FROM json_each(?))")
+    .run(owner,JSON.stringify(held));
+  // Retain the cancelled record and allow the same unchanged task in a new series.
+  db.prepare("UPDATE local_work SET args=json_set(args,'$.cancelledBeforeStart',id) WHERE id=? AND owner=?").run(id,owner);
+}
+
 export function stopAway(db,owner,reason='owner',id) {
   if (!hasAway(db)) return false;
   db.exec('SAVEPOINT stop_away');
@@ -123,6 +137,8 @@ export function stopAway(db,owner,reason='owner',id) {
       WHERE owner=? AND state IN ('pending','active') AND (? IS NULL OR id=?) RETURNING id`)
       .get(Date.now(),reason,owner,id??null,id??null);
     if (stopped) {
+      for (const {id} of db.prepare("SELECT id FROM local_work WHERE away=? AND owner=? AND phase='ready' AND job IS NULL")
+          .all(stopped.id,owner)) releaseUnstarted(db,owner,id);
       // The watchdog sees phase=done even if the gateway goes away after commit.
       db.prepare(`UPDATE local_work SET phase='done',delivery='internal',reason='Серия остановлена.'
         WHERE owner=? AND away=? AND phase<>'done'`).run(owner,stopped.id);

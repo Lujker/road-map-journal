@@ -171,9 +171,10 @@ function roadmapText(run,item,status) {
       !/^AW\.[0-9a-f]{16}$/.test(id)) changed();
   const outcome=item.outcome;
   const review=outcome==='REVIEW';
-  const verified=review || outcome==='NO_CHANGE' && item.verified;
+  const verified=review || ['PASS','NO_CHANGE'].includes(outcome) && item.verified;
   const facts={REVIEW:'Изменение прошло проверку и независимое ревью. Ожидается решение владельца.',
     NO_CHANGE:verified?'Проверка пройдена. Оснований менять код нет.':'Изменения не подтверждены.',
+    PASS:'Исходные тесты прошли в изоляции. Новая правка не предложена.',
     SKIP:'Проверяемая гипотеза не подтверждена.',STOP:'Серия остановлена владельцем или доступ отозван.',
     BLOCKED:'Нет подтверждённого результата. Нужна сверка перед повтором.'};
   const reason=outcome ? facts[outcome]??facts.BLOCKED : '';
@@ -260,15 +261,23 @@ export async function syncRoad(db,config,run,items,guard,api) {
       const generated=api.generateBoard(board);
       if (Buffer.byteLength(generated)>limit) changed();
       check();
-      const writing=save(JSON.stringify({created:expected.created,started:expected.started,hash:old===undefined?undefined:hash(old),next,index:hash(summary)}),item.road);
+      const stamp={created:expected.created,failed:item.failed,held:prev.held,started:expected.started,passed:prev.passed};
+      const writing=save(JSON.stringify({...stamp,hash:old===undefined?undefined:hash(old),next,index:hash(summary)}),item.road);
       replaceKnown(file,old,text,check);
       if (regular(file)!==text) changed();
       replaceKnown(index,summary,generated,check);
       if (regular(file)!==text || regular(index)!==generated) changed();
       summary=generated;
-      save(item.outcome?'closed':JSON.stringify({created:expected.created,started:expected.started,hash:next}),writing);
+      save(item.outcome?'closed':JSON.stringify({...stamp,hash:next}),writing);
     }
     return true;
   },100);
   if (result!==true) changed();
+}
+
+export function roadCurrent(db,config,run,id) {
+  const {road}=db.prepare('SELECT road FROM local_work WHERE owner=? AND away=? AND id=?').get(run.owner,run.id,id)??{};
+  if (!road || road==='closed' || awayBoard(config,run.project)!==run.board) return false;
+  const stamp=JSON.parse(road);
+  return !!stamp.started && !stamp.next && stamp.hash===hash(regular(join(roadDir(config,run),'cards',boardCard(id)+'-atlas.md')));
 }
