@@ -1037,3 +1037,19 @@ test('an internal typing slip can suggest a mode but never creates a shortcut or
     assert.equal(ownerMessage(text),text);
   }
 });
+
+test('a time qualifier can move across a control without becoming a shortcut or hiding follow-up work',()=>{
+  for (const [mode,phrases] of Object.entries({
+    action:['На время выключи автоматические запуски.','Выключи на время автоматические запуски.',
+      'Приостанови выполнение задач на время.','Останови на полчаса очередь.'],
+    persistent:['Приостанови очередь на время и проверь работу приложения.',
+      'Выключи автоматические запуски на время, затем запусти тесты.'],
+    quick:['Что тут у нас с прогрессом?','Что здесь с очередью?'],
+    chat:['Не выключай на время автоматические запуски.','В какой момент мне стоит включить уведомления?',
+      'Когда нам лучше разрешить доступ к сайту?']
+  })) for (const phrase of phrases) {
+    assert.equal(initialMode(phrase),mode,phrase);
+    if (mode!=='quick') assert(!quickTopic(phrase),phrase);
+    assert.equal(ownerMessage(phrase),phrase);
+  }
+});
