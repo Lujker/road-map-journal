@@ -5,6 +5,22 @@ import { join } from 'node:path';
 
 const FRESH_MS = 5 * 60 * 1000;
 
+// This is the worker floor for a new job, separate from the owner's CLI reserve.
+export const workerReserve = 30;
+export const quotaMessages = Object.freeze({
+  quota: 'Резерв подписки не подтверждён.',
+  quota_reserve: 'Остаток подписки не выше ' + workerReserve + '%. Резерв сохранён.',
+  unverified: 'Не удалось получить лимиты подписки.',
+  adapter_missing: 'Нет подключения к модели.'
+});
+
+export function quotaCause(unavailable = []) {
+  const has = reason => unavailable.some(item => item.reason === reason);
+  if (has('quota_reserve')) return 'quota_reserve';
+  if (has('unverified') || has('stale')) return 'unverified';
+  return has('adapter_missing') ? 'adapter_missing' : 'quota';
+}
+
 const round2 = (x) => Math.round(x * 100) / 100;
 const iso = (t) => new Date(t).toISOString();
 const row = (provider, state, source = null, measuredAt = null, windows = []) => ({ provider, state, source, measuredAt, windows });

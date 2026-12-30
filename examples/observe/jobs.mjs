@@ -10,7 +10,7 @@ import { homedir, uptime } from 'node:os';
 import { join } from 'node:path';
 export { context } from './analysis-context.mjs';
 import { unit } from './units.mjs';
-import { observeLimits } from './limits.mjs';
+import { observeLimits, quotaCause, quotaMessages, workerReserve } from './limits.mjs';
 import { parseEdits } from './edits.mjs';
 import { renderDiff, sensitive, validPath, unchangedInputs } from './checkout.mjs';
 import { readAnalysis, readEditBase, reviewActions, reviewCommand } from './review.mjs';
@@ -245,8 +245,9 @@ async function startDirect(db,config,owner,ref,guard,manage,budget) {
   return { ref, state: getJob(db, owner, ref).state, message };
 }
 
+export const subscriptionAccount = agent => agent === 'astra' ? 'terra' : agent;
 export async function quota(agent) {
-  if (agent==='astra') agent='terra'; // Same subscription, same fresh reserve check.
+  agent = subscriptionAccount(agent);
   if (Object.hasOwn(deepseekModels, agent)) {
     try { return Boolean(deepseekKey()); } catch { return false; }
   }
@@ -259,11 +260,21 @@ export async function subscriptionStatus(agent,observe=observeLimits) {
   const model=models[agent], terra=agent==='terra';
   if (!terra && !existsSync(new URL('./glm.mjs', import.meta.url)))
     return {agent,model,ready:false,reason:'adapter_missing'};
-  const [q]=await observe([terra?'codex':'z.ai'],{liveCodex:true,liveGlm:true});
-  if (q.state!=='observed' || q.source!==(terra?'codex':'glm-agent') || !q.windows.length)
-    return {agent,model,ready:false,reason:q.state==='stale'?'stale':'unverified'};
-  const ready=q.windows.every(w=>w.remainingPercent>30);
+  let q;
+  try { [q]=await observe([terra?'codex':'z.ai'],{liveCodex:true,liveGlm:true}); }
+  catch { return {agent,model,ready:false,reason:'unverified'}; }
+  if (q?.state!=='observed' || q.source!==(terra?'codex':'glm-agent') || !Array.isArray(q.windows) ||
+      !q.windows.length || !q.windows.every(w=>Number.isFinite(w?.remainingPercent) && w.remainingPercent>=0 && w.remainingPercent<=100))
+    return {agent,model,ready:false,reason:q?.state==='stale'?'stale':'unverified'};
+  const ready=q.windows.every(w=>w.remainingPercent>workerReserve);
   return {agent,model,ready,reason:ready?undefined:'quota_reserve',measuredAt:q.measuredAt,windows:q.windows};
+}
+
+// Coalesce only aliases within this reservation. A new stage always takes a fresh reading.
+export async function launchAvailability(agents, observe=observeLimits) {
+  const accounts=[...new Set(agents.map(subscriptionAccount))];
+  const checks=await Promise.all(accounts.map(agent=>subscriptionStatus(agent,observe)));
+  return checks.length && checks.every(item=>item.ready) ? {ready:true} : {ready:false,reason:quotaCause(checks)};
 }
 
 function savedState(job) {
@@ -503,9 +514,11 @@ export async function command(db, config, owner, args, guard, manage = unit, bud
     for (const active of db.prepare("SELECT * FROM jobs WHERE state IN ('starting','running')").all())
       await status(db, active, manage);
     const required=[!edit?.recheck && agent,edit?.tests && edit.reviewer].filter(Boolean);
-    const enough=budget===quota ? (await Promise.all(required.map(quota))).every(Boolean)
-      : (edit?.recheck || await budget(agent)) && (!edit?.tests || await budget(edit.reviewer));
-    if (!enough) {
+    const check=budget===quota && !paid
+      ? await launchAvailability(required)
+      : {ready:(edit?.recheck || await budget(agent)) && (!edit?.tests || await budget(edit.reviewer))};
+    if (!check.ready) {
+      const refusal=quotaMessages[check.reason]??quotaMessages.quota;
       guard();
       db.exec('BEGIN IMMEDIATE');
       try {
@@ -519,8 +532,8 @@ export async function command(db, config, owner, args, guard, manage = unit, bud
           db.exec('COMMIT');
           return ref+' · Ожидание резерва подписки до '+new Date(job.created+ttl).toISOString();
         }
-        if (!db.prepare("UPDATE jobs SET state='blocked',nonce=NULL,result='Нет подтверждённого резерва подписки или доступа к модели.',updated=? WHERE id=? AND owner=? AND ref=? AND nonce=? AND state='draft'")
-          .run(Date.now(), id, owner, ref, key).changes) throw Error();
+        if (!db.prepare("UPDATE jobs SET state='blocked',nonce=NULL,result=?,updated=? WHERE id=? AND owner=? AND ref=? AND nonce=? AND state='draft'")
+          .run(refusal, Date.now(), id, owner, ref, key).changes) throw Error();
         if (direct) db.prepare("INSERT INTO local_refusals(job,reason) SELECT id,'quota' FROM direct_jobs WHERE id=? AND local_only=1").run(id);
         // Another assignment can attach to this draft while the quota probe awaits.
         if (direct && db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='assignment_launches'").get())
@@ -530,8 +543,10 @@ export async function command(db, config, owner, args, guard, manage = unit, bud
         db.exec('COMMIT');
       } catch (error) { db.exec('ROLLBACK'); throw error; }
       if (paid) return 'DSH или подписка для ревью недоступны. Запуска не было.';
-      return 'Нет свежего остатка выше резерва 30%. Запуска не было. ' + (edit?.tests
-        ? 'Для разработки нужны обе подписки.' : '/atlas handoff ' + ref + ' ' + other(agent));
+      const message=check.reason ? refusal : 'Не подтверждён остаток выше резерва '+workerReserve+'%.';
+      return message+' Запуска не было. ' + (edit?.tests
+        ? (edit.reviewer==='astra' ? 'Обе модели используют одну подписку.' : 'Для разработки нужны обе подписки.')
+        : '/atlas handoff ' + ref + ' ' + other(agent));
     }
     const validate = () => edit ? readEditBase(config.projects[project], files, edit.create, { ...edit, revision: job.revision })
       : readAnalysis(config.projects[project].root, files, job.revision, task);

@@ -1,5 +1,6 @@
 import { confirmedReceipt, needsReview } from './events.mjs';
 import { createHash, randomUUID } from 'node:crypto';
+import { quotaMessages } from './limits.mjs';
 import { recordedUsage } from './accounting.mjs';
 import { gitFor, readBase, sensitive, validPath } from './checkout.mjs';
 import { keepLocal } from './worktree.mjs';
@@ -74,7 +75,7 @@ export function idleWindow(db,owner,now) {
   return {attempts24h,limit24h,idleMinutes,spacingHours,earliestAttempt:windows[0],windows,...(emptyScan?{emptyScan}:{})};
 }
 export const refusalReasons=Object.freeze({
-  quota:'Резерв подписки не подтверждён.',
+  ...quotaMessages,
   busy:'Исполнитель занят.',
   conflict:'Возможно пересечение с другой работой. Нужна сверка условий запуска.'
 });
@@ -94,12 +95,16 @@ function currentInitiative(db,owner,config,status) {
       (SELECT role FROM calls WHERE owner=w.owner AND job=j.id AND duration IS NULL ORDER BY id DESC LIMIT 1) AS role
     FROM local_work w LEFT JOIN jobs j ON w.job=j.id AND j.owner=w.owner
     WHERE w.owner=? AND w.delivery='idle' AND w.phase IN ('ready','claim','bound') AND json_valid(w.args)
-    ORDER BY CASE w.phase WHEN 'bound' THEN 0 WHEN 'claim' THEN 1 ELSE 2 END,w.next,w.rowid LIMIT 8`).all(owner);
+    ORDER BY CASE w.phase WHEN 'bound' THEN 0 WHEN 'claim' THEN 1 ELSE 2 END,w.next,w.rowid`).iterate(owner);
   for (const {project,mode,scope,phase,tries,next,reason,state,bound,role} of rows) {
     if (!status.projects.sources.includes(project) || scope!==localScope(config,project) ||
         (mode!=='analysis' && (mode!=='develop' || status.task==='ideas'))) continue;
-    if (phase==='ready') return {project,stage:tries?'deferred':'queued',...(tries?{retryAt:next}:{}),
-      ...(tries && Object.values(refusalReasons).includes(reason)?{reason}:{})};
+    if (phase==='ready') {
+      if (!tries) return {project,stage:'queued'};
+      const retry={retryAt:next,...(Object.values(refusalReasons).includes(reason)?{reason}:{})};
+      status.retry={...retry,retries:tries};
+      return {project,stage:'deferred',...retry};
+    }
     if (phase==='claim') return {project,stage:'starting'};
     if (bound!==project) continue;
     if (state==='running') return {project,stage:mode==='analysis'?'analysis':role==='review'?'review':'checking'};
@@ -130,7 +135,8 @@ const why={
   skip:'Пропуск, причина не установлена', control:'Польза нового теста не доказана',
   refuted:'Пример не подтвердил ошибку', noProof:'Не хватило доказательств',
   unchanged:'Без правки, причина не установлена', dependency:'Нужна сверка зависимостей',
-  quota:'Не подтверждён резерв подписки', conflict:'Пересечение работ',
+  quota:'Не подтверждён резерв подписки', quota_reserve:quotaMessages.quota_reserve,
+  unverified:quotaMessages.unverified, adapter_missing:quotaMessages.adapter_missing, conflict:'Пересечение работ',
   rejected:'Ревью отклонило правку', review:'Ответ ревьюера не удалось подтвердить',
   draft:'Черновик сохранён, итог проверки неизвестен', check:'Технический сбой проверки',
   stopped:'Остановка, причина не установлена'
@@ -143,8 +149,9 @@ function outcomeCause(row) {
     if (row.noChange && (row.noChange==='noControl' || row.noChange.startsWith('control'))) return 'control';
     return row.noChange?'noProof':'unchanged';
   }
+  for (const [cause,text] of Object.entries(quotaMessages))
+    if (row.reason===text || row.reason?.endsWith(' '+text+' Ветка не изменена.')) return cause;
   if (row.refused==='quota' || row.refused==='conflict') return row.refused;
-  if (row.reason===refusalReasons.quota) return 'quota';
   if (row.reason===refusalReasons.conflict) return 'conflict';
   if (row.reason==='Нужна сверка зависимостей тестов.' || row.issue==='dependency') return 'dependency';
   if (row.reason===rejected) return 'rejected';
@@ -376,12 +383,9 @@ export function weekSummary(w,{telegram=false,controls,sample}={}) {
 
 export function idleStatus(db, owner, config, {sample=false,after}={}) {
   idleSchema(db);
-  const retry=db.prepare(`SELECT next AS retryAt,tries AS retries,reason FROM local_work
-    WHERE owner=? AND phase='ready' AND delivery='idle' AND tries>0 ORDER BY next,rowid LIMIT 1`).get(owner);
-  if (retry) retry.reason=localSafe(retry.reason,180);
   const now=Date.now();
   const history=[];
-  const status={...settings(db,owner),...idleWindow(db,owner,now),retry,history};
+  const status={...settings(db,owner),...idleWindow(db,owner,now),history};
   if (config?.fullAccess && config.directLaunch) status.projects=initiativeProjects(config,status);
   // A preference narrows the weekly view, not access to an earlier stop notice.
   const readable=status.projects && (status.focus || status.ignore ? initiativeProjects(config,{}) : status.projects);

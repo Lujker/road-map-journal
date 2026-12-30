@@ -1062,11 +1062,8 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       const due=Date.now()+3600000;
       leaseDb.prepare("INSERT INTO local_work(id,owner,scope,args,phase,delivery,next,tries,reason) VALUES('pending',?,'scope','{}','ready','idle',?,1,'Резерв подписки не подтверждён.')").run(owner,due);
       const pending=(await call({action:'localStatus'})).initiative;
-      assert.equal(pending.retry.retryAt,due);
+      assert.equal(pending.retry,undefined,'An old scope cannot publish a waiting reason');
       assert.equal(pending.enabled,true);
-      const waiting=await mode('now');
-      assert.match(waiting,/Повторная проверка не раньше .*МСК.*Резерв подписки/);
-      assert.match(waiting,/окна для новых инициатив/);
       leaseDb.exec("DELETE FROM local_work WHERE id='pending'");
       {
         const {localScope}=await import('./idle-initiative.mjs');
@@ -1081,6 +1078,11 @@ test('new private installation defaults to TRUSTED, respects live identity and l
         assert.match(text,/Инициатива · .*next[\\s\\S]*В очереди/);
         assert.doesNotMatch(text,/Hidden|hypothesis/);
         leaseDb.prepare("UPDATE local_work SET next=?,tries=1,reason='Резерв подписки не подтверждён.' WHERE id='observed'").run(due);
+        const pending=(await call({action:'localStatus'})).initiative;
+        assert.equal(pending.retry.retryAt,due);
+        const waiting=await mode('now');
+        assert.match(waiting,/Повторная проверка не раньше .*МСК.*Резерв подписки/);
+        assert.match(waiting,/окна для новых инициатив/);
         const delay=(await hooks.before_dispatch({content:'Покажи итоги инициатив',isGroup:false},
           {channelId:'telegram',conversationId:'7',senderId:'7',sessionKey:turn.sessionKey,messageId:'9101'})).text;
         assert.match(delay,/Проверка отложена[\\s\\S]*Резерв подписки/);

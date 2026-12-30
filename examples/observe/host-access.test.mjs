@@ -85,6 +85,26 @@ test('one project check at HEAD, owner revocation while running and restart reco
   assert.equal(hostStatus(db,'owner').running,undefined);
 });
 
+test('one reservation reads one subscription once, checks other providers separately and never reuses a stale decision',async()=>{
+  const {launchAvailability}=await import('./jobs.mjs');
+  const seen=[];
+  let percent=31;
+  const observe=async ([provider])=>{
+    seen.push(provider);
+    return [{state:'observed',source:provider==='codex'?'codex':'glm-agent',windows:[{remainingPercent:percent}]}];
+  };
+  assert.deepEqual(await launchAvailability(['terra','astra'],observe),{ready:true});
+  assert.deepEqual(seen,['codex']);
+  percent=30;
+  assert.equal((await launchAvailability(['terra','astra'],observe)).reason,'quota_reserve');
+  assert.deepEqual(seen,['codex','codex']);
+  percent=NaN;
+  assert.equal((await launchAvailability(['terra','glm'],observe)).reason,'unverified');
+  assert.deepEqual(seen.slice(-2).sort(),['codex','z.ai']);
+  assert.equal((await launchAvailability(['astra'],async()=>[])).reason,'unverified');
+  assert.equal((await launchAvailability(['terra'],async()=>{throw Error('offline');})).reason,'unverified');
+});
+
 test('subscription status distinguishes stale data from reserve and excludes metered models',async()=>{
   const {subscriptionStatus}=await import('./jobs.mjs');
   const read=(state,remainingPercent)=>async()=>[{state,source:'codex',windows:[{remainingPercent}]}];

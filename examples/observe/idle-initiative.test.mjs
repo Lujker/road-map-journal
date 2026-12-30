@@ -431,6 +431,43 @@ test('idle notices respect quiet delivery, owner, enabled and stale completion',
   assert.equal(messages.length,1);
 });
 
+for (const [reason,shown,delay] of [
+  ['quota_reserve',/Остаток подписки не выше 30%/,3600000],
+  ['unverified',/получить лимиты подписки/,300000],
+  ['stale',/получить лимиты подписки/,300000],
+  ['adapter_missing',/Нет подключения к модели/,3600000],
+]) test('confirmed limit and missing readings stay distinct without probing on status · '+reason,async t=>{
+  const f=fixture(t);
+  await analysisReady(f);
+  let probes=0;
+  await localTick(f.db,f.config,'owner',()=>{},null,{allowWork:true,memory:2**31,
+    probe:async()=>{probes++;return {ready:false,reason:'quota',unavailable:[{agent:'terra',role:'worker',reason}]};},
+    manage:()=>assert.fail()});
+  for(let i=0;i<2;i++) {
+    const {current,retry}=f.control({action:'localStatus'}).initiative;
+    assert.equal(current.stage,'deferred');
+    assert.match(current.reason,shown);
+    assert.equal(retry.reason,current.reason);
+    assert.equal(retry.retryAt-Date.now(),delay);
+  }
+  assert.equal(probes,1);
+  assert.equal(f.rows().length,1);
+  assert.equal(f.db.prepare('select count(*) n from jobs').get().n,0);
+});
+
+test('delayed checks never expose obsolete scopes or arbitrary stored text',async t=>{
+  const f=fixture(t), row=await analysisReady(f);
+  const status=()=>idleStatus(f.db,'owner',f.config);
+  f.db.prepare('UPDATE local_work SET tries=1,next=?,reason=? WHERE id=?')
+    .run(Date.now()+300000,'Private project detail',row.id);
+  assert.equal(status().retry.reason,undefined);
+  assert(!JSON.stringify(status()).includes('Private project'));
+  assert.equal(idleStatus(f.db,'owner',{...f.config,workspace:'/other'}).retry,undefined);
+  f.config.reviewedProjects.clear();
+  assert.equal(status().retry,undefined);
+  assert.equal(status().current,undefined);
+});
+
 test('quota denial prevents idle model start',async t=>{
   const f=fixture(t);
   await analysisReady(f);
@@ -936,6 +973,8 @@ test('late quota refusal keeps one idle item through restart, then checks again 
   });
   await tick();
   assert.equal(db.prepare('SELECT reason FROM local_refusals').get().reason,'quota');
+  const {quotaMessages}=await import('./limits.mjs');
+  db.prepare("UPDATE jobs SET result=? WHERE id IN (SELECT job FROM local_refusals)").run(quotaMessages.quota_reserve);
   assert.equal(starts.length,0);
   db=openJobs(join(f.config.workspace,'state'));
   t.after(()=>db.close());
@@ -947,9 +986,10 @@ test('late quota refusal keeps one idle item through restart, then checks again 
   assert.equal(waiting.args,row.args);
   assert.equal(waiting.tries,1);
   assert.equal(waiting.next-Date.now(),3600000);
-  assert.match(waiting.reason,/Резерв подписки/);
+  assert.equal(waiting.reason,quotaMessages.quota_reserve);
   const item=f.control({action:'localStatus'}).initiative.retry;
   assert.equal(item.retryAt,waiting.next);
+  assert.equal(item.reason,waiting.reason);
   assert.equal(item.retries,1);
   deny=false;
   f.advance();

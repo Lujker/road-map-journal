@@ -1,11 +1,12 @@
 import { analyze } from './analysis-session.mjs';
+import { quotaCause, quotaMessages } from './limits.mjs';
 import { spawn } from 'node:child_process';
 import { readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { openJobs, context, models, reviewModels, quota, subscriptionStatus } from './jobs.mjs';
+import { openJobs, context, models, reviewModels, quota, subscriptionAccount, subscriptionStatus } from './jobs.mjs';
 import { editBase, planChecks } from './review.mjs';
 import { renderDiff, sensitive } from './checkout.mjs';
 import { meter } from './accounting.mjs';
@@ -105,7 +106,7 @@ function originalLine(base,changes,proof) {
 // A missing reading is not a low balance. One new reading is allowed inside
 // the same local job, never a repeated model call or a change of reviewer.
 export async function initiativeReserve(agent,current,read=subscriptionStatus) {
-  const account=agent==='astra'?'terra':agent;
+  const account=subscriptionAccount(agent);
   if (!current()) return {ready:false,reason:'inactive'};
   let status=await read(account);
   if (!status.ready && ['stale','unverified'].includes(status.reason) && current())
@@ -175,8 +176,7 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
     const pauseForReserve=stage=>{
       if (reserveReason==='inactive') { state='stopped'; return; }
       state='blocked';
-      const reason=stage+(reserveReason==='quota_reserve'
-        ? ' Резерв подписки не превышает 30%.' : ' Не удалось подтвердить резерв подписки.')+' Ветка не изменена.';
+      const reason=stage+' '+quotaMessages[quotaCause([{reason:reserveReason}])]+' Ветка не изменена.';
       progress(reason);
       // A started job must not be requeued as a preflight refusal. Store only
       // controller text in the existing delivery row, never model output.

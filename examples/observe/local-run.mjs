@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { localState, resumeLocal, pauseLocal, acknowledgeLocal, recordReport } from './local-lease.mjs';
 import { confirmedReceipt } from './events.mjs';
 import { launch, preflight } from './jobs.mjs';
+import { quotaCause, quotaMessages } from './limits.mjs';
 import { combinedText, validTest } from './checks.mjs';
 import { readSnapshot } from './review.mjs';
 import { sensitive, validPath, gitFor, readBase } from './checkout.mjs';
@@ -358,15 +359,18 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
   try {
     // Only the reservation transaction can prove that no worker started.
     // Reuse the same backoff as preflight. Unknown outcomes keep their job.
-    const refused=db.prepare(`SELECT w.*,r.reason AS refusal FROM local_work w
+    const refused=db.prepare(`SELECT w.*,r.reason AS refusal,j.result AS refusalText FROM local_work w
       JOIN jobs j ON j.id=w.job AND j.owner=w.owner AND j.state='blocked'
       JOIN direct_jobs d ON d.id=j.id AND d.local_only=1
       JOIN local_refusals r ON r.job=j.id AND r.reason IN ('quota','conflict')
       WHERE w.owner=? AND w.phase='bound' AND (w.delivery='idle' OR
         (w.delivery IS NULL AND EXISTS (SELECT 1 FROM local_steps s JOIN local_plans p ON p.id=s.plan
           WHERE s.work=w.id AND p.owner=w.owner)))`).all(owner);
-    for (const row of refused)
-      defer(row,refusalReasons[row.refusal],true,row.refusal==='conflict' && row.delivery!=='idle' ? 60000 : 3600000);
+    for (const row of refused) {
+      const measured=row.refusal==='quota' && Object.values(quotaMessages).includes(row.refusalText);
+      defer(row,measured ? row.refusalText : refusalReasons[row.refusal],true,
+        row.refusal==='conflict' && row.delivery!=='idle' ? 60000 : 3600000);
+    }
     db.prepare(`UPDATE local_work SET phase='done' WHERE owner=? AND phase='bound'
       AND job IN (SELECT id FROM jobs WHERE state NOT IN ('draft','starting','running','queued','revising','applying'))`).run(owner);
     db.exec('RELEASE SAVEPOINT local_reconcile');
@@ -554,11 +558,13 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
     } catch { return defer(item,'Ветка изменилась. Нужна свежая проверка.'); }
   }
   if (!probe.ready) {
-    const unknown=probe.unavailable?.find(u=>['unverified','stale'].includes(u.reason));
-    if (probe.reason==='quota' && unknown && !probe.unavailable.some(u=>u.reason==='quota_reserve')) {
+    const reason=probe.reason==='quota' ? quotaCause(probe.unavailable) : probe.reason;
+    if (reason==='unverified') {
+      if (idle) return defer(item,quotaMessages.unverified,true,item.tries?3600000:300000);
+      const unknown=probe.unavailable.find(u=>['unverified','stale'].includes(u.reason));
       const who=unknown.agent==='glm'?'GLM':unknown.agent==='terra'?'Codex':'модели';
       const role=unknown.role==='reviewer'?'ревьюера':'исполнителя';
-      const next=idle?'Запуск отложен.':item.tries>=2?'Шаг не запущен. Повторов больше нет.':
+      const next=item.tries>=2?'Шаг не запущен. Повторов больше нет.':
         item.tries?'Следующая проверка через час.':'Следующая проверка через 5 минут.';
       return defer(item,'Не удалось получить лимиты '+role+' '+who+'. '+next,true,item.tries?3600000:300000);
     }
@@ -569,7 +575,7 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
     if (transientConflict) return defer(item,item.tries<2
       ? 'Шаг отложен из-за временного конфликта. Повторная проверка через минуту.'
       : 'Шаг отложен: временный конфликт сохраняется после повторных проверок.',true,60000);
-    return defer(item,refusalReasons[probe.reason]??'Предварительная проверка отклонила запуск.', ['quota','busy'].includes(probe.reason) || idle && probe.reason==='conflict');
+    return defer(item,refusalReasons[reason]??'Предварительная проверка отклонила запуск.', ['quota','busy'].includes(probe.reason) || idle && probe.reason==='conflict');
   }
   if (expectedRevision && probe.revision!==expectedRevision) return defer(item,'Ветка изменилась. Нужен свежий план.');
   if (probe.warnings?.length) return defer(item,'Нужна сверка зависимостей тестов.');
