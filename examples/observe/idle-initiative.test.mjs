@@ -2403,3 +2403,67 @@ test('natural checks measure the newest ten or the next ten after a boundary, wi
   assert.equal(changes(),older);
   assert(!db.prepare("SELECT 1 FROM pragma_table_info('local_work') WHERE name='analysis_id'").get());
 });
+
+function priorReview(f,{project='atlas',owner='owner',source='src/api.mjs',test='src/api.test.mjs'}={}) {
+  f.db.prepare("INSERT INTO jobs(id,owner,project,state,files,edit,revision,updated) VALUES('waiting',?,?,'review',?,?,?,?)")
+    .run(owner,project,JSON.stringify([source]),JSON.stringify({tests:[test]}),'1'.repeat(40),Date.now()-86400000);
+}
+
+test('open review leaves an independent candidate for the first idle analysis without reserving the blocked pair',async t=>{
+  const f=fixture(t),root=f.config.projects.atlas.root;
+  for (const ext of ['.mjs','.test.mjs']) writeFileSync(join(root,'src/zip'+ext),'// other '+ext);
+  execFileSync('git',['add','src'],{cwd:root});
+  execFileSync('git',['-c','user.name=Test','-c','user.email=test@example.org','commit','-qm','next'],{cwd:root});
+  priorReview(f,{test:'src/previous.test.mjs'});
+  await f.tick();f.advance();await f.tick();
+  assert.deepEqual(f.rows().map(r=>JSON.parse(r.args).files[0]),['src/zip.mjs']);
+  assert.equal(f.db.prepare('SELECT count(*) n FROM idle_pairs').get().n,1);
+  assert.equal(f.probes(),0);
+});
+
+test('open review does not hide a different owner, project or an explicit ideas pass',async t=>{
+  for (const options of [{owner:'other'},{project:'second'},{ideas:true}]) {
+    const f=fixture(t);priorReview(f,options);
+    if (options.ideas) f.control({action:'localPreference',task:'ideas'});
+    const row=await analysisReady(f);
+    assert.equal(!!JSON.parse(row.args).ideasOnly,!!options.ideas);
+  }
+});
+
+for (const local of [false,true]) test('open review between analysis and implementation avoids a probe · '+(local?'local':'earlier'),async t=>{
+  const f=fixture(t),row=await analysisReady(f);
+  complete(f,row);priorReview(f);
+  if (local) {
+    f.db.prepare("UPDATE jobs SET revision=? WHERE id='waiting'").run(JSON.parse(row.args).snapshot);
+    f.db.prepare("INSERT INTO direct_jobs(id,local_only) VALUES('waiting',1)").run();
+  }
+  await f.tick();f.advance();await f.tick();
+  const next=f.rows().at(-1);
+  assert.equal(f.probes(),0);
+  assert.equal(next.phase,'ready');
+  assert.equal(next.analysis_id,row.id);
+  assert.match(idleStatus(f.db,'owner',f.config).retry.reason,/на проверке/);
+  f.db.prepare("UPDATE jobs SET state='discarded' WHERE id='waiting'").run();
+  f.advance();f.advance();await f.tick();
+  assert.equal(f.probes(),1);
+  assert.equal(f.rows().length,2);
+});
+
+test('open review after a Git read leaves neither a claimed pair nor a completed inspection',async t=>{
+  const f=fixture(t);
+  await f.tick();f.advance();
+  let guards=0;
+  await discover(f.db,f.config,'owner',()=>{
+    if (++guards===2) priorReview(f);
+  },localScope,{selectCard:async()=>null});
+  assert.equal(f.rows().length,0);
+  assert.equal(f.db.prepare('SELECT count(*) n FROM idle_pairs').get().n,0);
+  assert.equal(idleStatus(f.db,'owner',f.config).emptyScan,undefined);
+});
+
+test('open review with damaged metadata cannot stop unrelated discovery',async t=>{
+  const f=fixture(t);
+  priorReview(f,{source:'src/other.mjs'});
+  f.db.prepare("UPDATE jobs SET edit=? WHERE id='waiting'").run('{"tests":"invalid"}');
+  await analysisReady(f);
+});

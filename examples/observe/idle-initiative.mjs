@@ -79,6 +79,7 @@ export function idleWindow(db,owner,now) {
 export const refusalReasons=Object.freeze({
   ...quotaMessages,
   busy:'Исполнитель занят.',
+  pending:'Файлы уже на проверке. Предложения · /atlas list review',
   conflict:'Возможно пересечение с другой работой. Нужна сверка условий запуска.'
 });
 // The worker is the only source of verification facts in presentation.
@@ -161,7 +162,7 @@ function outcomeCause(row) {
   for (const [cause,text] of Object.entries(quotaMessages))
     if (row.reason===text || row.reason?.endsWith(' '+text+' Ветка не изменена.')) return cause;
   if (row.refused==='quota' || row.refused==='conflict') return row.refused;
-  if (row.reason===refusalReasons.conflict) return 'conflict';
+  if (row.reason===refusalReasons.conflict || row.reason===refusalReasons.pending) return 'conflict';
   if (row.reason==='Нужна сверка зависимостей тестов.' || row.issue==='dependency') return 'dependency';
   if (row.reason===rejected) return 'rejected';
   if (row.reason===unconfirmed) return 'review';
@@ -676,6 +677,48 @@ function previousInputKey(git,previous,test,dependencies,blobs,baseHash) {
 // Only a pre-launch guard can prove that RMJ never received the request.
 export class InitiativeDeferred extends Error {}
 
+// Discovery only skips definite collisions. Full path, context and live
+// worker checks still belong to capacityReason at admission. A local review
+// can share one source at its revision with a different, independent test.
+function reviewInputs(db,owner,project) {
+  const inputs=new Map();
+  const add=(raw,revision)=>{
+    if (!raw || raw.length>2048) return;
+    const paths=JSON.parse(raw);
+    if (!Array.isArray(paths)) return;
+    for (const path of paths) if (validPath(path) && !privatePath.test(path))
+      inputs.set(path,inputs.has(path) && inputs.get(path)!==revision ? null : revision);
+  };
+  // No review text, owner ID, project settings or patches leave this thread.
+  for (const row of db.prepare(`SELECT
+      CASE WHEN d.local_only=1 AND d.merge_allowed=0 THEN lower(j.revision) END AS share,
+      CASE WHEN json_valid(j.files) THEN j.files END AS files,
+      CASE WHEN json_valid(j.edit) THEN j.edit -> '$.tests' END AS tests,
+      CASE WHEN json_valid(j.edit) THEN j.edit -> '$.create' END AS created
+    FROM jobs j LEFT JOIN direct_jobs d USING(id)
+    WHERE j.owner=? AND j.project=? AND j.state='review' ORDER BY j.rowid`).iterate(owner,project)) {
+    add(row.files,row.share);
+    add(row.tests,null);
+    add(row.created,null);
+  }
+  return inputs;
+}
+
+// An empty set retains the cursor of older installations.
+const scanSignal=(checks,reviews,suites=true)=>fingerprint([checks,suites,...reviews]);
+
+function underReview(inputs,files,revision,readTest) {
+  if (!Array.isArray(files) || !files.length) return false;
+  const [source,test]=files;
+  // A bug fix writes only the source. It may read a common test unless
+  // both proposals also touch the same source.
+  return inputs.has(test) || (inputs.has(source) && (inputs.get(source)!==revision || inputs.has(readTest)));
+}
+
+export function awaitingReview(db,owner,args,revision) {
+  return underReview(reviewInputs(db,owner,args.project),args.files,revision,args.tests?.[0]);
+}
+
 function recentDecisions(db,owner,project,target,now) {
   return db.prepare(`SELECT CASE WHEN length(j.files)<=2048 THEN j.files END AS files,j.state,j.revision,
     CASE WHEN json_valid(j.edit) THEN json_extract(j.edit,'$.tests[0]') END AS test FROM idle_history h
@@ -731,7 +774,9 @@ export async function refillAway(db,config,run,check,waiting=[]) {
   const {root,trustedBranch,testProfile}=config.projects[project];
   const cursor=JSON.parse(run.cursor??'null');
   const checks=recentChecks(db,owner,project,now);
-  if (run.due>now && cursor?.signal===fingerprint([checks,true])) {
+  const reviews=reviewInputs(db,owner,project);
+  const signal=scanSignal(checks,reviews);
+  if (run.due>now && cursor?.signal===signal) {
     const quiet=await unchangedHead(root,trustedBranch,cursor.revision);
     check();
     if (quiet) {
@@ -744,14 +789,15 @@ export async function refillAway(db,config,run,check,waiting=[]) {
   const seen=new Set(db.prepare('SELECT hash FROM idle_pairs WHERE owner=?').all(owner).map(r=>r.hash));
   const decisions=recentDecisions(db,owner,project,target,now);
   const page=await readSnapshot('initiative',[root,trustedBranch,project,null,seen,
-    {decisions,checks,previous:seen.size?previousChecks(db,owner,target):undefined,
+    {decisions,checks,reviews,previous:seen.size?previousChecks(db,owner,target):undefined,
       profile:testProfile,rank:true,batch:true,cursor,held}],import.meta.url);
   check();
   if (!Array.isArray(page?.matches) || page.matches.length>3-held ||
       held && page.matches.some(row=>row.files.length!==1)) throw Error('Project changed');
-  if (idleBusy(db,owner,'',false,Date.now()) || JSON.stringify(checks)!==JSON.stringify(recentChecks(db,owner,project,Date.now()))) return;
+  if (idleBusy(db,owner,'',false,Date.now())) return;
   return transaction(db,()=>{
     check();
+    if (signal!==scanSignal(recentChecks(db,owner,project,Date.now()),reviewInputs(db,owner,project))) return;
     if (pending() || !db.prepare("SELECT 1 FROM away_runs WHERE owner=? AND id=? AND state='active' AND due=? AND cursor IS ?")
         .get(owner,run.id,run.due,run.cursor??null)) return;
     let count=0;
@@ -886,7 +932,8 @@ export async function discover(db, config, owner, check, scope, options={}) {
       const decisions=recentDecisions(db,owner,project,target,now);
       const checks=recentChecks(db,owner,project,now);
       const ideasOnly=settings(db,owner).task==='ideas';
-      const match=await readSnapshot('initiative',[root,trustedBranch,project,goal,seen,{decisions,checks,profile:config.projects[project].testProfile,rank,ideasOnly,offset:rank?0:Math.floor(round/2)}],import.meta.url);
+      const reviews=ideasOnly?undefined:reviewInputs(db,owner,project);
+      const match=await readSnapshot('initiative',[root,trustedBranch,project,goal,seen,{decisions,checks,reviews,profile:config.projects[project].testProfile,rank,ideasOnly,offset:rank?0:Math.floor(round/2)}],import.meta.url);
       const current=settings(db,owner);
       if (ideasOnly!==(current.task==='ideas') || !selectedProject(current,project) || scope(config,project)!==target) return;
       check(project);
@@ -895,6 +942,7 @@ export async function discover(db, config, owner, check, scope, options={}) {
       const {files,hash,revision,receipts}=match;
       const claim=()=>{
         // Recheck the snapshot inputs after the asynchronous Git read.
+        if (!ideasOnly && !receipts && awaitingReview(db,owner,{project,files},revision)) return false;
         if (!allowed(project,'analysis') || scope(config,project)!==target ||
             JSON.stringify(checks)!==JSON.stringify(recentChecks(db,owner,project,Date.now())) || !advance()) return false;
         const remember=db.prepare('INSERT OR IGNORE INTO idle_pairs(owner,hash) VALUES(?,?)');
@@ -928,7 +976,7 @@ export async function discover(db, config, owner, check, scope, options={}) {
   });
 }
 
-function scan(root,branch,project,goal,seen,{decisions=[],checks=[],profile,rank=false,ideasOnly=false,offset=0,batch=false,cursor,held=0,previous}={}) {
+function scan(root,branch,project,goal,seen,{decisions=[],checks=[],reviews=new Map(),profile,rank=false,ideasOnly=false,offset=0,batch=false,cursor,held=0,previous}={}) {
   const base=readBase(root,[]);
   if (base.branch!==branch) return;
   const git=gitFor(root),blobs=new Map();
@@ -971,7 +1019,7 @@ function scan(root,branch,project,goal,seen,{decisions=[],checks=[],profile,rank
   // Read-only discovery without a cursor retains its original return type.
   const paged=batch && cursor!==undefined;
   const suites=paged && !goal && !ideasOnly;
-  const signal=paged && fingerprint([checks,suites]);
+  const signal=paged && scanSignal(checks,reviews,suites);
   const same=cursor?.revision===base.revision && cursor.signal===signal;
   if (held && (!suites || !same || !Number.isSafeInteger(cursor.checksAt) || cursor.checksAt<0))
     return {matches:[],cursor:{...cursor,checksAt:null}};
@@ -980,7 +1028,7 @@ function scan(root,branch,project,goal,seen,{decisions=[],checks=[],profile,rank
   // unpaired tests cannot advance the ordinary position past pending edits.
   const unpaired=suites && !(same && cursor.checksAt===null) ? pool.findIndex(files=>files[0]===null) : -1;
   let position=held ? cursor.checksAt : same && Number.isSafeInteger(cursor.after) && cursor.after>=0 ? cursor.after : 0;
-  let inspected=0;
+  let inspected=0,reviewing=position>0 && cursor?.reviewing===true;
   const matches=[];
   while (position<pool.length) {
     if (batch && (matches.length===3-held || inspected===8)) break;
@@ -1012,14 +1060,18 @@ function scan(root,branch,project,goal,seen,{decisions=[],checks=[],profile,rank
       } catch { continue; }
     }
     if (reviewed.has(JSON.stringify(files))) continue;
+    const lead=priority.get(files.at(-1));
     const baseHash=checkKey && files.length===1 ? checkKey :
       fingerprint([project,...files.map(f=>blobs.get(f).hash),...(goal?[goal.id]:[])]);
-    const lead=priority.get(files.at(-1));
     // A changed result can reopen an unchanged pair once per revision.
     // Repeated failing runs alone are not new hypotheses.
     const hash=lead ? fingerprint([project,base.revision,files,lead]) :
       dependencies?.length ? fingerprint([baseHash,...dependencies.map(path=>blobs.get(path).hash)]) : baseHash;
     if (seen.has(hash) || batch && lead===1) continue;
+    if (files.length===2 && lead!==1 && underReview(reviews,files,base.revision)) {
+      reviewing=true;
+      continue;
+    }
     let prior;
     if (!lead && seen.has(baseHash)) {
       const revision=previous?.get(files[0]);
@@ -1052,7 +1104,7 @@ function scan(root,branch,project,goal,seen,{decisions=[],checks=[],profile,rank
     seen.add(hash);
   }
   if (paged) {
-    const head={revision:base.revision,signal};
+    const head={revision:base.revision,signal,...(reviewing?{reviewing:true}:{})};
     const more=position<pool.length;
     const checksAt=more && unpaired>=0 ? Math.max(unpaired,position,same?cursor.checksAt??0:0) : null;
     if (held) return {matches,cursor:{...cursor,checksAt}};

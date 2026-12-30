@@ -11,7 +11,7 @@ import { boardCard, roadCurrent, syncRoad } from './journal.mjs';
 import { unit } from './units.mjs';
 import { digest as scopeDigest, linkLocalPlan, stepStatus } from './assignment.mjs';
 
-import { localScope as scope, refusalReasons, idleSchema, idleStatus, preference, trusted, seriesProject, idleAllowed, discover, collectIdle, notifyIdleResults, confirmLocalDelivery, digest, idleBusy, formatLocal, refillAway, nextSearch, sourcePairs, workFields, reviewFacts } from './idle-initiative.mjs';
+import { localScope as scope, refusalReasons, awaitingReview, idleSchema, idleStatus, preference, trusted, seriesProject, idleAllowed, discover, collectIdle, notifyIdleResults, confirmLocalDelivery, digest, idleBusy, formatLocal, refillAway, nextSearch, sourcePairs, workFields, reviewFacts } from './idle-initiative.mjs';
 
 export function localSchema(db) {
   idleSchema(db);
@@ -434,6 +434,7 @@ function awayStatus(db,run,channel) {
     (awayLabels[reason] || refusalReasons[reason] || (waiting?'Проверка отложена.':
       pending?'Сверяю итог с дорожной картой.':open.length?'Продолжаю по списку.':'Подбираю следующую задачу.'));
   const last=totals.review && !pending && latestReview(db,run,title);
+  const reviewing=active && reason==='empty' && JSON.parse(run.cursor??'null')?.reviewing;
   const text=[(active?'🌙 ':'⏹ ')+title(active?'Работа без меня':'Работа без меня остановлена')+' · '+run.project,
     active ? phase : awayLabels[run.reason]||'Остановлено.',
     active && !running && delay>0 && 'Следующая сверка '+when,
@@ -451,11 +452,13 @@ function awayStatus(db,run,channel) {
     totals.cancelled && 'Остановлено · '+totals.cancelled,
     totals.lost && 'Есть отчёт без квитанции. Проверьте чат перед повтором.',
     last,
-    totals.review && (!last || totals.review>1) && '/atlas list review',
+    reviewing && 'При поиске пропустил файлы, по которым уже есть предложения на проверке.',
+    (reviewing || totals.review && (!last || totals.review>1)) && '/atlas list review',
     (totals.closed || pending) && 'Карточки и результаты · /atlas away log',
     active?'\nСтоп · /atlas away stop':'\nНовая серия · /atlas away plan '+run.project].filter(Boolean).join('\n');
   const actions=active?[['Обновить','away','primary'],['Остановить','away stop '+run.id,'danger']]:[];
   if (totals.closed) actions.push(['Журнал',journalLink(db,run),'primary']);
+  else if (reviewing) actions.push(['На проверке','list review']);
   return {text,actions:actions.length?actions:undefined};
 }
 
@@ -1084,6 +1087,10 @@ async function dispatch(db,config,owner,item,options,{check,defer,enabled,announ
   let probe;
   let expectedRevision=snapshot;
   try {
+    // A reviewer can take the files after discovery or analysis. Keep a
+    // pending follow-up in its normal retry window without a quota probe.
+    if (idle && !suite && !ideasOnly && awaitingReview(db,owner,args,snapshot))
+      return defer(item,refusalReasons.pending,!item.away);
     if (suite) {
       if (!snapshot || !Array.isArray(args.files) || args.files.length!==1 || !validTest(args.files[0]) ||
           !options.checkSuite || !awayAllowed(db,owner,item)) throw Error();

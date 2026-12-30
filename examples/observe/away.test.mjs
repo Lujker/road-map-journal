@@ -1843,3 +1843,71 @@ for (const stage of ['finished','after hours','linked','blocked board','stop','c
     assert.equal(journal(),saved);
     assert.deepEqual([cards().length,started.length,reports.length],[1,stage==='linked'?2:1,0]);
   });
+
+test('open review picks free work in the same page and creates no card for the occupied test',async t=>{
+  const {f,tick,started,items,cards}=harness(t,4);
+  f.db.prepare("INSERT INTO jobs(id,owner,project,state,files,edit,revision) VALUES('waiting','owner','demo','review',?,?,?)")
+    .run('["other.mjs"]','{"tests":["sum0.test.mjs"]}',f.git('rev-parse','HEAD'));
+  f.start();await tick();
+  assert.equal(started.length,1);
+  assert.equal(cards().length,3);
+  assert.deepEqual(items().map(r=>JSON.parse(r.args).files[0]).sort(),['sum1.mjs','sum2.mjs','sum3.mjs']);
+});
+
+test('open review releasing the same revision wakes an empty series before the next deep scan',async t=>{
+  const {f,tick,started,items}=harness(t,1,'vk');
+  let now=Date.now(); t.mock.method(Date,'now',()=>now);
+  f.db.prepare("INSERT INTO jobs(id,owner,project,state,files,edit,revision) VALUES('waiting','owner','demo','review',?,?,?)")
+    .run('["sum0.mjs"]','{"tests":["sum0.test.mjs"]}',f.git('rev-parse','HEAD'));
+  f.start();await tick();
+  assert.equal(items().length,0);
+  assert.equal(f.db.prepare('SELECT count(*) n FROM idle_pairs').get().n,0);
+  assert.equal(f.active().reason,'empty');
+  const due=f.active().due;
+  f.restart();
+  for (const channel of ['telegram','vk']) {
+    const view=f.control('away','owner',channel);
+    assert.match(view.text,/уже есть предложения на проверке/);
+    assert.doesNotMatch(view.text,/sum0|waiting/);
+    assert.match(view.text,/Карточек · 0/);
+    const buttons=commandControls(channel,view.actions).channelData[channel].buttons[0];
+    assert.ok(buttons.some(b=>b.callback_data.endsWith('list review')));
+    assert.ok(buttons.some(b=>b.callback_data.includes('away stop')));
+  }
+  f.db.prepare("UPDATE jobs SET state='discarded' WHERE id='waiting'").run();
+  now+=120001;
+  assert.ok(now<due);
+  await tick();
+  assert.equal(started.length,1);
+  assert.equal(items().length,1);
+  assert.equal(JSON.parse(items()[0].args).files[0],'sum0.mjs');
+  assert.doesNotMatch(f.control('away').text,/уже есть предложения на проверке/);
+});
+
+test('open review arriving during a series scan cancels just that snapshot, not the next batch',async t=>{
+  const {f,items,tick,started}=harness(t,2);
+  f.start();
+  let guards=0;
+  await refillAway(f.db,f.config,f.active(),()=>{
+    if (++guards===2)
+      f.db.prepare("INSERT INTO jobs(id,owner,project,state,files,edit,revision) VALUES('waiting','owner','demo','review',?,?,?)")
+        .run('["sum0.mjs"]','{"tests":["sum0.test.mjs"]}',f.git('rev-parse','HEAD'));
+  });
+  assert.equal(items().length,0);
+  assert.equal(f.db.prepare('SELECT count(*) n FROM idle_pairs').get().n,0);
+  await tick();
+  assert.equal(started.length,1);
+  assert.deepEqual(items().map(r=>JSON.parse(r.args).files[0]),['sum1.mjs']);
+});
+
+test('open review shares one source with a different local test only at its own revision',async t=>{
+  const {f,items,tick,started}=harness(t,1);
+  const sha=f.git('rev-parse','HEAD');
+  const edit={root:f.root,branch:'main',tests:['other.test.mjs'],tree:sha,verdict:'approved',answer:'checked'};
+  f.db.prepare("INSERT INTO jobs(id,owner,project,state,files,edit,revision) VALUES('waiting','owner','demo','review',?,?,?)")
+    .run('["sum0.mjs"]',JSON.stringify(edit),sha.toUpperCase());
+  f.db.prepare("INSERT INTO direct_jobs(id,local_only,merge_allowed) VALUES('waiting',1,0)").run();
+  f.start();await tick();
+  assert.equal(items().length,1);
+  assert.equal(started.length,1);
+});
