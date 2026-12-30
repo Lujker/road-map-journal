@@ -349,3 +349,20 @@ test('numbered review options are bounded, deterministic and reconstructible usi
   assert.deepEqual(controlOptions('a < 0','a.txt'),[]);
   assert.deepEqual(controlOptions(null,'a.py'),[]);
 });
+
+test('control substitutions cannot cross languages, touch another test, or follow links',{skip},async t=>{
+  const dir=worktree(t,{
+    'flow.test.mjs':"import test from 'node:test';\ntest('number',()=>{});\n",
+    'sibling.test.js':'module.exports=true;',
+    'valid.mjs':'export default true;',
+    'note.txt':'literal',
+    'code.ts':'export default true;',
+    'rule.py':'ok=True\n',
+    'test_flow.py':'import unittest\nclass Suite(unittest.TestCase):\n    def test_one(self): self.assertTrue(True)\n'
+  });
+  symlinkSync('valid.mjs',join(dir,'link.js'));
+  const check=(test,file)=>countChecks(dir,[test],10000,undefined,undefined,undefined,{file,text:'ok=False\n'});
+  for(const name of ['rule.py','sibling.test.js','link.js','note.txt','code.ts','../sibling.js','/valid.js'])
+    await assert.rejects(check('flow.test.mjs',name),fail);
+  await assert.rejects(check('test_flow.py','valid.mjs'),fail);
+});

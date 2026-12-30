@@ -285,15 +285,19 @@ export function localControl(db,config,owner,args,key) {
 // Only an exact, personal control can propose a series. A proposal is not
 // permission. The model's tool schema deliberately has no "away" action.
 export function awayPhrase(text) {
-  if (typeof text!=='string' || /[\r\n]/.test(text)) return;
+  if (typeof text!=='string' || text.length>240 || /[\r\n]/.test(text)) return;
   const value=text.trim().replace(/[.!]$/,'').replace(/ +/g,' ')
-    .replace(/^пожалуйста,? |,? пожалуйста$/giu,'');
-  if (/^(?:статус работы без меня|что сделано без меня|как идёт работа без меня)\??$/iu.test(value)) return 'away';
-  if (/^(?:(?:покажи )?журнал работы без меня|что ты сделала? без меня|чем ты занимал(?:ся|ась) без меня)\??$/iu.test(value)) return 'away log';
-  const stop=value.replace(/^я вернул(?:ся|ась)[,.!]? /iu,'');
-  if (/^(?:стоп|остановись|(?:останови|прекрати|отмени) (?:работу без меня|серию задач)|хватит работать без меня)$/iu.test(stop) ||
+    .replace(/^(?:терра|terra), /iu,'').replace(/^пожалуйста,? |,? пожалуйста$/giu,'');
+  if (/^(?:статус работы без меня|что сделано без меня|как ид[её]т работа без меня)\??$/iu.test(value)) return 'away';
+  const report=value.replace(/,? пока меня не было\??$/iu,' без меня');
+  if (/^(?:(?:покажи )?(?:журнал|итоги) работы без меня|что (?:ты )?успела? сделать без меня|что ты сделала? без меня|чем ты занимал(?:ся|ась) без меня)\??$/iu.test(report)) return 'away log';
+  const stop=value.replace(/^я вернул(?:ся|ась)[,.!]? |, я вернул(?:ся|ась)$/giu,'');
+  if (/^(?:стоп|остановись|(?:останови|прекрати|отмени) (?:работу без меня|серию задач)|(?:хватит|перестань) работать без меня)$/iu.test(stop) ||
       /^(?:останови|отмени|заверши|выключи) режим (?:без меня|поработай без меня|[«„“"]поработай без меня[»“”"])$/iu.test(stop)) return 'away stop';
-  const ask=/^поработай без меня(?: (?:над |по )?(?:проект(?:ом|у)? )?([a-z0-9][a-z0-9_.-]{0,62}))?$/iu.exec(value);
+  if (/^включи режим [«„“"]поработай без меня[»“”"]$/iu.test(value)) return 'away choose';
+  const plan=value.replace(/^поработай,? пока меня нет,?(?= |$)/iu,'поработай без меня')
+    .replace(/^поработай ((?:над|по) [^,]{1,80}),? пока меня нет$/iu,'поработай без меня $1');
+  const ask=/^поработай без меня(?: (?:над |по )?(?:проект(?:ом|у)? )?([a-z0-9][a-z0-9_.-]{0,62}))?$/iu.exec(plan);
   if (ask) return ask[1]?'away plan '+ask[1]:'away choose';
 }
 export const awayCommand=/^away(?: (?:choose|plan ([a-zA-Z0-9][\w.-]{0,62})|(start|stop)(?: ([a-f0-9]{16}))?|log(?: ([1-9]\d{0,8}|AW\.[0-9a-f]{16}))?))?$/;
@@ -387,6 +391,7 @@ function awayStatus(db,run,channel) {
   // Bound memory use even for a series left running for months.
   const recorded="(w.road='closed' OR CASE WHEN json_valid(w.road) THEN json_extract(w.road,'$.hash') IS NOT NULL END)";
   const totals=db.prepare(`SELECT count(*) FILTER(WHERE ${recorded}) tasks,
+      count(*) FILTER(WHERE w.road='closed') closed,
       count(*) FILTER(WHERE h.kind='REVIEW' AND j.state='review') review,
       count(*) FILTER(WHERE h.kind='REVIEW' AND j.state='merged') applied,
       count(*) FILTER(WHERE h.kind='REVIEW' AND j.state='discarded') declined,
@@ -401,6 +406,7 @@ function awayStatus(db,run,channel) {
   const item=open[0];
   const now=Date.now();
   const {waiting,due,reason}=awayTiming(run,item,now);
+  const deferred=open.filter(card=>card.phase==='ready' && card.retry>now).length;
   const running=['claim','bound'].includes(item?.phase);
   const delay=due-now;
   const when=Math.ceil(delay/60000)<60 ? 'через '+Math.ceil(delay/60000)+' мин.' :
@@ -419,17 +425,18 @@ function awayStatus(db,run,channel) {
       return (i===0?(running?'Сейчас':'В очереди'):'Далее')+' · '+(source?source+' · ':'')+(JSON.parse(r.road).hash?boardCard(r.id):'жду записи в RMJ');
     }).join('\n'),
     '\n'+title('Карточек · '+totals.tasks),
-    'На проверку '+totals.review+' · без правок '+totals.clean+' · отложено '+Number(waiting),
+    [totals.review && 'На проверку '+totals.review,totals.clean && 'Завершено без правок '+totals.clean,
+      deferred && 'Пока отложено '+deferred].filter(Boolean).join(' · '),
     [totals.applied && 'Применено · '+totals.applied,totals.declined && 'Отклонено · '+totals.declined].filter(Boolean).join('   '),
     totals.blocked && 'Без подтверждённого результата · '+totals.blocked,
     totals.cancelled && 'Остановлено · '+totals.cancelled,
     totals.lost && 'Есть отчёт без квитанции. Проверьте чат перед повтором.',
     last,
     totals.review && (!last || totals.review>1) && '/atlas list review',
-    totals.tasks && 'Карточки и результаты · /atlas away log',
+    totals.closed && 'Карточки и результаты · /atlas away log',
     active?'\nСтоп · /atlas away stop':'\nНовая серия · /atlas away plan '+run.project].filter(Boolean).join('\n');
   const actions=active?[['Обновить','away','primary'],['Остановить','away stop '+run.id,'danger']]:[];
-  if (totals.tasks) actions.push(['Журнал',journalLink(db,run),'primary']);
+  if (totals.closed) actions.push(['Журнал',journalLink(db,run),'primary']);
   return {text,actions:actions.length?actions:undefined};
 }
 
@@ -661,6 +668,7 @@ async function reportChecks(db,run,channel,deliver,check) {
     total && 'Тестов пройдено · '+total,
     issues.size && '\n⚠️ '+title('Нужна сверка · '+(rows.length-clean.length)),
     ...[...issues].sort((a,b)=>b[1]-a[1]).slice(0,3).map(([issue,n])=>'• '+issue+(n>1?' × '+n:'')),
+    issues.size && 'Сверьте отмеченные тесты в окружении проекта.',
     '\nКарточки RMJ · '+(channel==='telegram'?'`/atlas away log`':'/atlas away log'),
     'Продолжу поиск автоматически. Статус · '+(channel==='telegram'?'`/atlas away`':'/atlas away')].filter(Boolean).join('\n');
   try {

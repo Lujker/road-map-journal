@@ -271,8 +271,10 @@ export async function countChecks(cwd, tests, ms = timeout, signal, profile, pro
     };
     if (probe!==undefined) mount(tests[0],probe,'probe');
     if (control!==undefined) {
-      if (!validPath(control?.file) || validTest(control.file) ||
-          control.file.split('.').at(-1)!==tests[0].split('.').at(-1)) throw error();
+      // Node loads .js, .cjs and .mjs in the same runner. The original
+      // suite and the proposed case must actually exercise this module.
+      const source=tests[0].endsWith('.py') ? /\.py$/ : /\.[cm]?js$/;
+      if (!validPath(control?.file) || validTest(control.file) || !source.test(control.file)) throw error();
       mount(control.file,control.text,'control');
     }
     let passed=0;

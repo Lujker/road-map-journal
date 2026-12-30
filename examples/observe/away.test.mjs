@@ -190,7 +190,9 @@ async function channelProbe() {
       for (const extra of [{isGroup:true},{replyToId:'7'},{isForwarded:true},{conversationId:'8'},{senderId:'9'},{threadId:3}])
         assert.equal(await ask(plan,extra),undefined);
       assert.equal(run(),undefined);
-      const preview=await ask(plan);
+      assert.equal(await ask('Терра, поработай над demo, пока меня нет!',{isForwarded:true}),undefined);
+      assert.equal(run(),undefined);
+      const preview=await ask('Терра, поработай над demo, пока меня нет!');
       assert.match(preview.text,/Подберу/);
       const data=preview.channelData[channel].buttons[0][0].callback_data;
       const start=data.replace(/^(atlas:|\/atlas )/,'');
@@ -228,7 +230,11 @@ async function channelProbe() {
       const board=()=>readFileSync('workspace/projects/demo/board/BOARD.md','utf8');
       assert.match(board(),/AW\.[a-f0-9]+.* — ready/);
       assert.doesNotMatch(board(),/ — doing/);
-      const stop=()=>ask('Остановись',{messageId:'103'});
+      const read=await ask('Что ты успела сделать, пока меня не было?',{messageId:'107'});
+      assert.match(read.text,/Завершённых карточек пока нет/);
+      assert.equal(await ask('Стоп, я вернулась!',{messageId:'108',isForwarded:true}),undefined);
+      assert.equal(run().state,'active');
+      const stop=()=>ask('Стоп, я вернулась!',{messageId:'109'});
       assert.match((await stop()).text,/остановлена/);
       await cycle();
       assert.doesNotMatch(board(),/ — (ready|doing)/);
@@ -770,7 +776,8 @@ test('a series waits for quota before marking a card started and wakes from a fr
     assert.match(text,/30%/);
     assert.match(text,/отложено 1/);
     assert.match(text,/В очереди/);
-    assert.doesNotMatch(text,/Сейчас ·/);
+    assert.doesNotMatch(text,/Сейчас ·|На проверку 0|без правок 0|away log/);
+    assert.ok(!f.control('away','owner',channel).actions.some(a=>a[0]==='Журнал'));
   }
   const status=localControl(f.db,f.config,'owner',{action:'localStatus'}).away;
   assert.equal(status.due,first.next);
@@ -1186,6 +1193,8 @@ for (const channel of ['telegram','vk']) test(channel+' · a single combined rec
   assert.equal(reports.length,1);
   assert.match(reports[0].text,/без правок · 3/);
   assert.match(reports[0].text,/Нужна сверка · 5/);
+  assert.match(reports[0].text,/Сверьте отмеченные тесты/);
+  assert.doesNotMatch(reports[0].text,/RAW-SUITE-MESSAGE|\.mjs|\/work\/|home\//);
   assert.match(reports[0].text,/\/atlas away log/);
   assert.ok(items().every(r=>r.receipt===channel+':1'));
   const actual=()=>f.control('away log','owner',channel);
@@ -1300,6 +1309,10 @@ test('a subscription deferral does not hold a ready local suite or repeat a mode
   const opts={budget:async()=>{asked++;return false;},checkSuite:async (check,{tests,expected:{revision}})=>{
     check();
     assert.deepEqual(tests,['integration.test.mjs']);
+    const live=f.control('away');
+    assert.match(live.text,/Запускаю тесты без правок/);
+    assert.match(live.text,/отложено 1/);
+    assert.doesNotMatch(live.text,/без правок 0|На проверку 0/);
     assert.equal(cards().filter(c=>c.header.status==='doing').length,1);
     executed++;
     return {ran:true,revision,passed:true,passedCount:1};
@@ -1578,4 +1591,87 @@ for (const channel of ['telegram','vk']) test(channel+' · journal buttons follo
   assert.doesNotMatch(f.control(older,'guest',channel).text,/workflow|AW\./);
   f.p.allowEdits=false;
   assert.doesNotMatch(control(receipt).text,/workflow|AW\./);
+});
+
+for (const [suite,ext] of [['mjs','js'],['mjs','cjs'],['cjs','js'],['js','cjs']])
+test('a .'+suite+' suite can demonstrate a real regression in a .'+ext+' import',sandboxed,async t=>{
+  const {f,started,reports,tick,run,cards,items}=harness(t,1,'vk');
+  const dep='fees.'+ext;
+  const path='sum0.test.'+suite;
+  const original=(suite==='mjs'?"import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport accepts from './"+dep+"';\n":
+    "'use strict';\nconst {test} = require('node:test');\nconst assert = require('node:assert/strict');\nconst accepts = require('./"+dep+"');\n")+
+    "test('positive',()=>assert.ok(accepts(3)));\n";
+  const extra="test('boundary',()=>assert.ok(accepts(2)));\n";
+  f.git('mv','sum0.mjs',dep);
+  if(suite!=='mjs') f.git('mv','sum0.test.mjs',path);
+  writeFileSync(join(f.root,dep),'module.exports=n=>n >= 2;\n');
+  writeFileSync(join(f.root,path),original);
+  f.commit(); const head=f.git('rev-parse','HEAD');f.start();await tick();
+  assert.equal(started.length,1);assert.deepEqual(JSON.parse(started[0].files),[dep,path]);
+  const result=await run(async (agent,prompt)=>{
+    const change=agent===started[0].agent;
+    if(change)assert.match(prompt,/All 1 original tests passed/);
+    return {state:'completed',text:JSON.stringify(change?
+      {summary:'Проверено граничное значение.',edits:[{file:path,before:original,after:original+extra}]}:
+      {approve:true,reason:'Граница подтверждена.',proof:['n >= 2','n > 2']})};
+  });
+  f.restart();await tick();await tick();
+  const edit=JSON.parse(f.db.prepare('SELECT edit FROM jobs WHERE id=?').get(result.id).edit);
+  assert.equal(result.state,'review',edit.noChange);
+  assert.deepEqual(edit.addedTests,{before:1,after:2,detected:true});
+  assert.equal(cards()[0].header.status,'review');
+  assert.equal(items().length,1);
+  assert.equal(reports.length,1);
+  assert.equal(f.git('show',edit.localCommit+':'+path),(original+extra).trim());
+  assert.equal(f.git('show',edit.localCommit+':'+dep),'module.exports=n=>n >= 2;');
+  assert.equal(f.git('rev-parse','HEAD'),head);
+  assert.equal(f.git('status','--porcelain'),'');
+});
+
+test('CommonJS discovery sticks to static local inputs and keeps a diagnostic reservation read-only',async t=>{
+  const {f,put,next,cards,items,started}=standalone(t);
+  const path='basket.test.cjs';
+  const base="const test = require('node:test');\nconst assert = require('node:assert/strict');\n";
+  const call="const sum = require('./total.cjs');\n";
+  const end="test('simple',()=>assert.equal(1,1));\n";
+  put('total.cjs','module.exports=n=>n+1;');
+  put('extra.cjs','module.exports=n=>n+2;');
+  put(path,base+call+end);
+  put('other.test.cjs',base+call+"const extra = require('./extra.cjs');\n"+end);
+  put('dynamic.test.cjs',base+call+"const extra = require(name);\n"+end);
+  put('hidden.test.cjs',base+call+"const extra = require('./private.cjs');\n"+end);
+  put('chain.test.cjs',base+call+"const extra = require('./extra.cjs').other;\n"+end);
+  put('scripts.test.cjs',base+call+"throw Error('not a test');\n");
+  f.commit();f.start();
+  const {createHash}=await import('node:crypto');
+  const hash=createHash('sha256').update(JSON.stringify(['demo','checks',path,f.git('rev-parse','HEAD:'+path)])).digest('hex');
+  f.db.prepare('INSERT INTO idle_pairs(owner,hash) VALUES(?,?)').run('owner',hash);
+  for (let i=0;i<14;i++) await next({checkSuite:async (_,{expected:{revision}})=>({ran:true,revision,passed:true,passedCount:1})});
+  assert.equal(started.length,0);
+  assert(items().every(row=>JSON.parse(row.args).mode==='diagnostic'));
+  assert.deepEqual(items().map(row=>JSON.parse(row.args).files[0]).sort(),['chain.test.cjs','dynamic.test.cjs','other.test.cjs']);
+  assert.equal(cards().length,3);
+});
+
+test('short direct requests can propose work or read it without granting permission',t=>{
+  for (const [command,examples] of [
+    ['away choose',['Терра, поработай без меня, пожалуйста!', 'Поработай, пока меня нет.', 'Включи режим «Поработай без меня»']],
+    ['away plan demo',['Terra, поработай над demo, пока меня нет!', 'Поработай, пока меня нет, над проектом demo.', 'Поработай без меня над demo, пожалуйста.']],
+    ['away',['Как идет работа без меня?', 'Терра, как идёт работа без меня?']],
+    ['away log',['Что успела сделать без меня?', 'Что ты успел сделать, пока меня не было?', 'Покажи итоги работы без меня', 'Что ты сделала, пока меня не было?']],
+    ['away stop',['Терра, остановись!', 'Стоп, я вернулся.', 'Пожалуйста, перестань работать без меня.', 'Останови серию задач, я вернулась.']]
+  ]) for (const phrase of examples) assert.equal(awayPhrase(phrase),command,phrase);
+  for(const phrase of ['Терра, не останавливайся', 'Терра, остановись?', 'Включи режим «Поработай без меня»?',
+    'Поработай, пока меня нет, два часа', 'Поработай над demo, пока меня нет, но не запускай тесты',
+    'Что значит «поработай, пока меня нет»?', 'Пока меня нет, включи полный доступ',
+    'Терра, поработай без меня над demo и сделай релиз', 'Скажи «Стоп, я вернулся»',
+    'Я вернулся', 'Остановись, если будут ошибки', 'Терра, поработай\nбез меня', 'Поработай над ../demo, пока меня нет',
+    'Поработай над demo, пока меня нет, до утра', 'Включи режим доступа', 'Что успела сделать без меня и отправь всем?'])
+    assert.equal(awayPhrase(phrase),undefined,phrase);
+  const f=fixture(t);
+  f.control(awayPhrase('Терра, поработай над demo, пока меня нет.'));
+  assert.equal(f.active().state,'pending');
+  assert.equal(existsSync(f.board),false);
+  assert.equal(awayPhrase('Начать'),undefined);
+  assert.equal(awayPhrase('Да!'),undefined);
 });

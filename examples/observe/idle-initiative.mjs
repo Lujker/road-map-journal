@@ -508,7 +508,7 @@ export function* sourcePairs(paths, fallbackSources) {
 // An explicit series may look beyond a matching file name. Read only a
 // short, static import header from the pinned test. No module resolution,
 // execution, path normalization or traversal into another package.
-function importedSources(test,body,blobs) {
+function importedSources(test,body,blobs,common) {
   const sources=[];
   const dir=test.slice(0,test.lastIndexOf('/')+1);
   if (test.endsWith('.py')) {
@@ -524,18 +524,19 @@ function importedSources(test,body,blobs) {
     }
     return sources;
   }
-  if (!/\.test\.(?:mjs|js)$/.test(test)) return;
+  const declaration=common
+    ? /^const +(?:[a-zA-Z_$][\w$]*|\{[\w$ ,]+\}) *= *require\((['"])([\w./:-]+)\1\);?$/
+    : /^import +[\w$*,{} ]+ from +(['"])([\w./:-]+)\1;?$/;
   let header=true;
   for (const raw of body.split('\n')) {
     const line=raw.trim();
-    if (!line || line.startsWith('//')) continue;
-    if (!header || !line.startsWith('import ')) {
+    if (!line || line.startsWith('//') || common && header && /^(['"])use strict\1;?$/.test(line)) continue;
+    const match=header && line.length<=256 && declaration.exec(line);
+    if (!match) {
       if (/\b(?:require|import)\b/.test(line)) return;
       header=false;
       continue;
     }
-    const match=line.length<=256 && /^import +[\w$*,{} ]+ from +(['"])([\w./:-]+)\1;?$/.exec(line);
-    if (!match) return;
     const path=match[2];
     if (/^node:[\w/-]+$/.test(path)) continue;
     if (sources.length>=4 || !/\.[cm]?js$/.test(path)) return;
@@ -986,26 +987,32 @@ function scan(root,branch,project,goal,seen,{decisions=[],checks=[],profile,rank
     const files=pool[position++];
     const imported=files[0]===null;
     if (held && !imported) continue;
-    let dependencies;
+    let dependencies,checkKey;
     if (imported) {
       // Unresolvable hints also consume a slot in the bounded rotation.
       inspected++;
       try {
         const test=files[1];
         const body=git('cat-file','blob',blobs.get(test).hash).toString('utf8');
-        const links=importedSources(test,body,blobs);
-        // Only the original unambiguous JS case may become an editable pair.
+        const common=test.endsWith('.cjs') || test.endsWith('.js') && /\brequire\b/.test(body);
+        const links=importedSources(test,body,blobs,common);
         files[0]=!test.endsWith('.py') && links?.length===1 && links[0];
+        // Only a new, explicit suite may promote a static require to a pair.
+        // Earlier diagnostic reservations keep their original, read-only scope.
+        if (common || !files[0]) {
+          if (!suites || !standaloneSuite(test,body,profile)) continue;
+          checkKey=fingerprint([project,'checks',test,blobs.get(test).hash]);
+          if (seen.has(checkKey)) files[0]=null;
+        }
         if (held && files[0]) continue;
         if (!files[0]) {
-          if (!suites || !standaloneSuite(test,body,profile)) continue;
           dependencies=links;
           files.shift();
         }
       } catch { continue; }
     }
     if (reviewed.has(JSON.stringify(files))) continue;
-    const baseHash=imported && files.length===1 ? fingerprint([project,'checks',files[0],blobs.get(files[0]).hash]) :
+    const baseHash=checkKey && files.length===1 ? checkKey :
       fingerprint([project,...files.map(f=>blobs.get(f).hash),...(goal?[goal.id]:[])]);
     const lead=priority.get(files.at(-1));
     // A changed result can reopen an unchanged pair once per revision.
