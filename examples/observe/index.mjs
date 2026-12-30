@@ -600,7 +600,7 @@ export default {
         if (!recordTurn(db,owner,JSON.stringify([owner,channel,'away stop',messageId]),
             {initial:'quick',mode:'quick',started:now,finished:now,calls:0})) return {};
       }
-      const result=awayControl(db,stop?null:ownerConfig(db,local(),owner),owner,control,channel,awayBoard,guard);
+      const result=awayControl(db,()=>ownerConfig(db,local(),owner),owner,control,channel,awayBoard,guard);
       return {text:result.text,...commandControls(channel,result.actions)};
     }
     async function handle(ctx,button=false) {

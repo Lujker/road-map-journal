@@ -202,6 +202,12 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
       // Only a source-only, idle FIX has a separate, immutable test. If it
       // already passes, spend one of the four turns on a failing example first.
       const testFile=edit.tests[0];
+      // Series queued before 0.51 have an analysis parent and keep their
+      // original scope. A new series starts directly with both files.
+      const pair=initiative?.away && !initiative.analysis_id;
+      // An earlier failure is a reason to run the suite again, not a reason
+      // to buy an unrelated proposal when the failure no longer reproduces.
+      if (pair && initial && JSON.parse(initiative.road).failed) return unchanged('notReproduced');
       const rememberFailure=text=>evidence.push('The original suite passed. An additional temporary test failed an assertion on the original source. Do not include it in the patch. Untrusted test proposal: '+text);
       if (initial && base.tests?.[testFile] && !edit.recheck) {
         if (stopped) return {state:'stopped'};
@@ -244,6 +250,11 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
           ? ['Alternatively return one JSON object to inspect read-only context: {"action":"search","query":"literal"} or {"action":"read","file":"path","start":1}.',
             'Only these context paths may be queried: ' + JSON.stringify(sources)]
           : [];
+        if (pair && initial && !probe) options.push(
+          'All '+initial+' original tests passed. Your task now is a TEST ONLY. Find an explicit boundary or condition that these tests miss, even if the implementation is correct. '+
+          'For example, at an inclusive limit test equality if only larger and smaller inputs are covered. '+
+          'Add one deterministic case to '+JSON.stringify(testFile)+' that would detect a small regression the existing tests miss. '+
+          'Do not edit the source. The controller will run the test and handle any failure. If no such gap exists, return empty edits.');
         if (together && !retry) {
           options.push('The controller will test your proposal alone and then with fixed prerequisites outside your scope. You need not see their contents or predict the result.');
           if (clarify) options.push('Reconsider the empty proposal once. If the task explicitly permits alternatives, submit its preferred candidate for verification. A failed combined check can guide one correction. Do not invent requirements. If no justified edit is possible, keep edits empty.');
@@ -282,15 +293,21 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
         let added;
         if (initiative) {
           const paths=Object.keys(changes);
+          if (pair && initial && !probe && !paths.includes(testFile)) {
+            if (retry || edit.recheck || turn===3) return unchanged('noProposal');
+            progress('Сначала проверяю пример на исходной версии. Код не изменён.');
+            retry='The proposed source change was not run. Submit only one new test against the unchanged source, or empty edits.';
+            continue;
+          }
           target??=paths[0];
           if (paths.length!==1 || paths[0]!==target) throw Error('Initiative scope changed');
           if (edit.tests.includes(target)) {
-            added=requireInsertion(base.originals[target],changes[target],!unresolved && !edit.recheck);
             if (initialFailure) {
               progress(checkIssue(initialFailure)+' Исходные тесты не прошли.');
               return {state:'failed',checkFailure:initialFailure};
             }
             if (!Number.isSafeInteger(initial) || initial<1) throw Error('Unconfirmed baseline');
+            added=requireInsertion(base.originals[target],changes[target],!unresolved && !edit.recheck);
             if (!added) {
               if (retry || turn===3) return unchanged('splitTest');
               progress('Собираю новый тест в один блок. Прежние строки останутся без изменений.');

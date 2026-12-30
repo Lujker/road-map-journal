@@ -43,6 +43,7 @@ const unchanged=new Map([
   ['noContract','Пример показал расхождение. Требование к результату не подтверждено.'],
   ['noExample','Не удалось подобрать воспроизводимый пример.'],
   ['passedProbe','Дополнительный тест не подтвердил ошибку.'],
+  ['notReproduced','При повторной проверке исходный сбой не воспроизвёлся.'],
   ['noProposal','Польза правки не подтверждена.']
 ]);
 export function confirmedNoChange({noChange,passedCount}={}) {

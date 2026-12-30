@@ -203,7 +203,8 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
     }
     const project = projects[job.project];
     const local=edit?.tests && db.prepare('SELECT 1 FROM direct_jobs WHERE id=? AND local_only=1 AND merge_allowed=0').get(id);
-    const initiative=local && db.prepare("SELECT 1 FROM local_work WHERE job=? AND owner=? AND delivery='idle'").get(id,job.owner);
+    const initiative=local && (assignment ? assignment.delivery==='idle' && assignment :
+      db.prepare("SELECT * FROM local_work WHERE job=? AND owner=? AND delivery='idle'").get(id,job.owner));
     const changed=()=>{
       progress(checkIssue('planChanged'));
       db.prepare("UPDATE jobs SET edit=json_set(edit,'$.checkFailure','planChanged') WHERE id=? AND state='running'").run(id);
@@ -267,7 +268,7 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
         .run(JSON.stringify(edit), Date.now(), id).changes) throw Error();
     };
     const prompt = [...developer, 'Previous partial answer: ' + job.checkpoint, text].join('\n');
-    const answer = edit?.tests ? await develop(job, edit, base, prompt, ask, budget, progress, saveCandidate, project.testProfile, !!initiative, group)
+    const answer = edit?.tests ? await develop(job, edit, base, prompt, ask, budget, progress, saveCandidate, project.testProfile, initiative, group)
       : edit ? await ask(job.agent,prompt) : await analyze(job,project.root,files,prompt,ask,budget,progress);
     checkSeries();
     if (!edit || answer.state !== 'completed') {

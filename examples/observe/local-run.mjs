@@ -11,7 +11,7 @@ import { boardCard, roadCurrent, syncRoad } from './journal.mjs';
 import { unit } from './units.mjs';
 import { digest as scopeDigest, linkLocalPlan, stepStatus } from './assignment.mjs';
 
-import { localScope as scope, refusalReasons, idleSchema, idleStatus, preference, trusted, idleAllowed, discover, collectIdle, notifyIdleResults, confirmLocalDelivery, digest, idleBusy, formatLocal, refillAway, sourcePairs } from './idle-initiative.mjs';
+import { localScope as scope, refusalReasons, idleSchema, idleStatus, preference, trusted, idleAllowed, discover, collectIdle, notifyIdleResults, confirmLocalDelivery, digest, idleBusy, formatLocal, refillAway, sourcePairs, workFields, reviewFacts } from './idle-initiative.mjs';
 
 export function localSchema(db) {
   idleSchema(db);
@@ -284,9 +284,11 @@ export function localControl(db,config,owner,args,key) {
 // permission. The model's tool schema deliberately has no "away" action.
 export function awayPhrase(text) {
   if (typeof text!=='string' || /[\r\n]/.test(text)) return;
-  const value=text.trim().replace(/[.!]$/,'').replace(/ +/g,' ');
+  const value=text.trim().replace(/[.!]$/,'').replace(/ +/g,' ')
+    .replace(/^пожалуйста,? |,? пожалуйста$/giu,'');
   if (/^(?:статус работы без меня|что сделано без меня|как идёт работа без меня)\??$/iu.test(value)) return 'away';
-  if (/^(?:стоп|останови(?:сь| работу без меня| режим без меня)|хватит работать без меня)$/iu.test(value)) return 'away stop';
+  if (/^(?:стоп|остановись|останови работу без меня|хватит работать без меня)$/iu.test(value) ||
+      /^(?:останови|заверши|выключи) режим (?:без меня|поработай без меня|[«„“"]поработай без меня[»“”"])$/iu.test(value)) return 'away stop';
   const ask=/^поработай без меня(?: (?:над |по )?(?:проект(?:ом|у)? )?([a-z0-9][a-z0-9_.-]{0,62}))?$/iu.exec(value);
   if (ask) return ask[1]?'away plan '+ask[1]:'away choose';
 }
@@ -294,8 +296,8 @@ export const awayCommand=/^away(?: (?:choose|plan ([a-zA-Z0-9][\w.-]{0,62})|(sta
 
 
 const awayLabels={
-  owner:'Остановлено по вашей команде.',pause:'Локальная работа приостановлена.',access:'Доступ изменился. Для нового старта потребуется подтверждение.',
-  board:'Сначала сверю запись в дорожной карте.',empty:'Новых оснований пока нет. Продолжу поиск автоматически.',
+  owner:'Новых запусков не будет.',pause:'Локальная работа приостановлена.',access:'Доступ изменился. Для нового старта потребуется подтверждение.',
+  search:'Проверяю остальные файлы проекта.',board:'Сначала сверю запись в дорожной карте.',empty:'Новых оснований пока нет. Продолжу поиск автоматически.',
   quota:'Жду доступного лимита.',project:'Сверю проект перед повтором.',hours:'Жду разрешённого времени работы.',
   foreground:'Сначала завершу ваше поручение.',waiting:'Жду свободного исполнителя.'
 };
@@ -309,11 +311,28 @@ function awayTiming(run,item,now=Date.now()) {
   return {project:run.project,reason,due,waiting,command:'/atlas away'};
 }
 
+// Returning to a series should not require scrolling back through chat.
+// Only display controller evidence for an outstanding review in this series.
+function latestReview(db,run,title) {
+  const row=db.prepare(`SELECT a.id,j.ref,${workFields} FROM local_work w
+    JOIN local_work a ON a.id=coalesce(w.analysis_id,w.id) AND a.owner=w.owner AND a.away=w.away
+    JOIN jobs j ON j.id=w.job AND j.owner=w.owner
+    JOIN idle_history h ON h.id=w.id AND h.owner=w.owner
+    WHERE w.owner=? AND w.away=? AND a.road='closed' AND h.kind='REVIEW' AND j.state='review'
+    ORDER BY h.at DESC,h.rowid DESC LIMIT 1`).get(run.owner,run.id);
+  if (!row || !/^[a-f0-9]{10}$/.test(row.ref)) return;
+  const facts=reviewFacts(row);
+  return ['\n'+title(facts.title)+' · '+boardCard(row.id),facts.reproduced,facts.tests,facts.detected,
+    '/atlas status '+row.ref].filter(Boolean).join('\n');
+}
+
 function awayStatus(db,run,channel) {
   const title=text=>channel==='telegram'?'**'+text+'**':text;
   // Bound memory use even for a series left running for months.
   const totals=db.prepare(`SELECT count(w.road) tasks,
       count(*) FILTER(WHERE h.kind='REVIEW' AND j.state='review') review,
+      count(*) FILTER(WHERE h.kind='REVIEW' AND j.state='merged') applied,
+      count(*) FILTER(WHERE h.kind='REVIEW' AND j.state='discarded') declined,
       count(*) FILTER(WHERE h.kind='NO_CHANGE') clean,
       count(*) FILTER(WHERE h.announced=-1) lost,
       count(*) FILTER(WHERE h.kind='BLOCKED') blocked
@@ -328,10 +347,11 @@ function awayStatus(db,run,channel) {
   const delay=due-now;
   const when=Math.ceil(delay/60000)<60 ? 'через '+Math.ceil(delay/60000)+' мин.' :
     '· '+localTime(Math.ceil(due/60000)*60000)+' МСК.';
-  const phase=running ? (item.work!==item.id?'Проверяю изменение':'Изучаю задачу') :
+  const phase=running ? (item.work!==item.id || JSON.parse(item.args).mode==='develop'?'Проверяю код и тесты':'Изучаю задачу') :
     (awayLabels[reason] || refusalReasons[reason] || (waiting?'Проверка отложена.':
       open.length?'Продолжаю по списку.':'Подбираю следующую задачу.'));
-  const text=[(active?'🌙 ':'⏹ ')+title('Работа без меня')+' · '+run.project,
+  const last=totals.review && latestReview(db,run,title);
+  const text=[(active?'🌙 ':'⏹ ')+title(active?'Работа без меня':'Работа без меня остановлена')+' · '+run.project,
     active ? phase : awayLabels[run.reason]||'Остановлено.',
     active && !running && delay>0 && 'Следующая сверка '+when,
     open.length && '\n'+open.map((r,i)=>{
@@ -340,14 +360,16 @@ function awayStatus(db,run,channel) {
     }).join('\n'),
     '\n'+title('Карточек · '+totals.tasks),
     'На проверку '+totals.review+' · без правок '+totals.clean+' · отложено '+Number(waiting),
+    [totals.applied && 'Применено · '+totals.applied,totals.declined && 'Отклонено · '+totals.declined].filter(Boolean).join('   '),
     totals.blocked && 'Без подтверждённого результата · '+totals.blocked,
     totals.lost && 'Есть отчёт без квитанции. Проверьте чат перед повтором.',
-    totals.review && '/atlas list review',
+    last,
+    totals.review && (!last || totals.review>1) && '/atlas list review',
     active?'\nСтоп · /atlas away stop':'\nНовая серия · /atlas away plan '+run.project].filter(Boolean).join('\n');
   return {text,actions:active?[['Обновить','away','primary'],['Остановить','away stop '+run.id,'danger']]:undefined};
 }
 
-export function awayControl(db,config,owner,command,channel,board,guard) {
+export function awayControl(db,readConfig,owner,command,channel,board,guard) {
   const parsed=awayCommand.exec(command);
   if (!parsed) return;
   localSchema(db);
@@ -356,17 +378,36 @@ export function awayControl(db,config,owner,command,channel,board,guard) {
   guard();
   let run=awayRun(db,owner);
   if (action==='stop') {
-    if (!run || id && run.id!==id) return {text:'Эта серия уже не активна. Статус · /atlas away'};
-    stopAway(db,owner,'owner',run.id);
-    return {text:'⏹ Работа без меня остановлена · '+run.project+'\nНовых запусков не будет. Сохранил уже полученные результаты.\nСтатус · /atlas away'};
+    if (!run || id && run.id!==id || !stopAway(db,owner,'owner',run.id))
+      return {text:'Эта серия уже не активна. Статус · /atlas away'};
+    if (run.state==='pending') return {text:'Предложение отменено. Работа не начиналась.'};
+  }
+  // Stop is already durable. A missing profile must never block revocation
+  // or turn a successful stop into a refusal while rendering the summary.
+  const stopped={text:'⏹ Работа без меня остановлена. Новых запусков не будет.\nИтоги · /atlas away'};
+  let config;
+  try { config=typeof readConfig==='function'?readConfig():readConfig; }
+  catch (error) {
+    if (action==='stop') return stopped;
+    throw error;
   }
   const grant=awayGrant(db,owner);
-  if (!grant || !config.fullAccess || !config.directLaunch) throw Error();
+  const access=grant && config?.fullAccess && config.directLaunch;
+  if (!access) {
+    if (action==='stop') return stopped;
+    throw Error();
+  }
   const allowedRole=!Object.hasOwn(config,'behavior') ||
     config.behavior?.level==='authorized' && config.behavior.role==='coordinator';
   const suitable=p=>allowedRole && trusted(config,p) && idleAllowed(db,owner,{project:p,mode:'develop'}) &&
     p.length<=63 && !sensitive.test(p);
-  if (run && (run.grant_hash!==grant || !suitable(run.project) || run.scope!==scope(config,run.project))) {
+  const readable=r=>r.grant_hash===grant && suitable(r.project) && r.scope===scope(config,r.project);
+  if (action==='stop') {
+    try { if (readable(run)) return awayStatus(db,{...run,state:'stopped',reason:'owner'},channel); }
+    catch { /* No details without a current scope and verified history. */ }
+    return stopped;
+  }
+  if (run && !readable(run)) {
     stopAway(db,owner,'access',run.id);
     run=undefined;
   }
@@ -397,7 +438,7 @@ export function awayControl(db,config,owner,command,channel,board,guard) {
     }
     const list=projects.slice(0,6).map(p=>'/atlas away plan '+p).join('\n');
     const more=projects.slice(6,24).join(', ');
-    return {text:[latest && latest.grant_hash===grant && suitable(latest.project) && latest.scope===scope(config,latest.project)
+    return {text:[latest && readable(latest)
         ? awayStatus(db,latest,channel).text : 'Работа без меня · выключена',
       list?'Выберите проект. Сначала покажу условия.':!allowedRole?'Профиль не разрешает инициативы координатора. Настройки не изменены.':
         'Нужен разрешённый локальный проект с тестами. Проверьте доступ и настройки инициатив.',list,more && 'Другие проекты · '+more].filter(Boolean).join('\n\n')};
@@ -471,10 +512,7 @@ export function expiryWarning(expires,now=Date.now()) {
 function openCards(db,run) {
   return db.prepare(`SELECT a.id,a.road,a.args,coalesce(d.id,a.id) work,coalesce(d.phase,a.phase) phase,
     coalesce(d.reason,a.reason) reason,coalesce(d.next,a.next) retry,coalesce(d.delivery,a.delivery) delivery,h.kind,h.at,j.ref,j.state,
-    CASE WHEN json_valid(j.edit) THEN json_extract(j.edit,'$.passedCount') END AS passedCount,
-    CASE WHEN json_valid(j.edit) THEN json_extract(j.edit,'$.noChange') END AS noChange,
-    CASE WHEN json_valid(j.edit) THEN json_extract(j.edit,'$.addedTests.before') END AS prior,
-    CASE WHEN json_valid(j.edit) THEN json_extract(j.edit,'$.addedTests.after') END AS total
+    ${workFields},CASE WHEN json_valid(j.edit) THEN json_extract(j.edit,'$.noChange') END AS noChange
     FROM local_work a LEFT JOIN local_work d ON d.analysis_id=a.id AND d.owner=a.owner AND d.away=a.away
     LEFT JOIN jobs j ON j.owner=a.owner AND j.id=CASE WHEN d.id IS NULL THEN a.job ELSE d.job END
     LEFT JOIN idle_history h ON h.owner=a.owner AND h.id=coalesce(d.id,a.id)
@@ -489,14 +527,13 @@ function roadItem(row,run,start=false) {
   const review=row.kind==='REVIEW' && ['review','merged','discarded'].includes(row.state);
   const baseline=row.kind==='NO_CHANGE' && row.state==='completed' && Number.isSafeInteger(passed) && passed>0;
   const verified=baseline || !!(row.kind==='NO_CHANGE' && confirmedNoChange(row));
-  const tests=baseline?'Пройдено тестов · '+passed+'.':review && Number.isSafeInteger(row.prior) && Number.isSafeInteger(row.total) && row.total>row.prior
-    ? 'Тесты '+row.prior+' → '+row.total+'.' :
-    (verified || review) && Number.isSafeInteger(row.passedCount) && row.passedCount>0
-      ? 'Пройдено тестов · '+row.passedCount+'.' : undefined;
+  const facts=review && reviewFacts(row);
+  const tests=review ? [facts.reproduced,facts.tests && facts.tests+'.',facts.detected].filter(Boolean).join(' ') :
+    verified ? 'Пройдено тестов · '+(baseline?passed:row.passedCount)+'.' : undefined;
   const outcome=!done?null:review?'REVIEW':baseline?'PASS':run.state==='stopped'?'STOP':
     ['NO_CHANGE','SKIP'].includes(row.kind)?row.kind:'BLOCKED';
   return {id:row.id,road:row.road,source,test,revision,failed,started:started || (start?Date.now():undefined),
-    outcome,verified,ref:row.ref,tests,finished:outcome?(row.at??run.ended??Date.now()):undefined};
+    outcome,verified,notReproduced:row.noChange==='notReproduced',ref:row.ref,tests,finished:outcome?(row.at??run.ended??Date.now()):undefined};
 }
 
 // On an exhausted queue, verified suites without changes share one receipt.

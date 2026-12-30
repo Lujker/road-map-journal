@@ -85,6 +85,8 @@ export function awaySchema(db) {
     CREATE UNIQUE INDEX IF NOT EXISTS away_owner ON away_runs(owner) WHERE state IN ('pending','active');
     CREATE UNIQUE INDEX IF NOT EXISTS away_project ON away_runs(project) WHERE state='active';
     CREATE INDEX IF NOT EXISTS away_work ON local_work(away,owner) WHERE away IS NOT NULL;`);
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('away_runs') WHERE name='cursor'").get())
+    db.exec('ALTER TABLE away_runs ADD COLUMN cursor TEXT');
 }
 export const hasAway=db=>!!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='away_runs'").get();
 export function awayRun(db,owner) {

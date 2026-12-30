@@ -11,7 +11,7 @@ import * as roadctl from '../../scripts/roadctl.mjs';
 import { awayBoard, boardCard, syncRoad } from './journal.mjs';
 import { copyHints } from './rmj.mjs';
 import { commandControls, isButton } from './notify.mjs';
-import { idleStatus } from './idle-initiative.mjs';
+import { idleStatus, refillAway } from './idle-initiative.mjs';
 import { beginProgress } from './assignment.mjs';
 import { work, localWorkerAllowed } from './worker.mjs';
 
@@ -34,7 +34,7 @@ function fixture(t, n=1) {
   localSchema(db);
   const grant=owner=>db.prepare("INSERT OR REPLACE INTO host_pilot(owner,instance,boot,issued,token,scope) VALUES(?,'test','test',?,?,'owner-v1:test')").run(owner,Date.now(),crypto.randomUUID());
   grant('owner');
-  const control=(command,owner='owner',channel='telegram')=>awayControl(db,config,owner,command,channel,awayBoard,()=>{});
+  const control=(command,owner='owner',channel='telegram')=>awayControl(db,()=>config,owner,command,channel,awayBoard,()=>{});
   const preview=()=>control('away plan demo').actions[0][1];
   const start=()=>control(preview());
   const board=join(workspace,'projects','demo','board');
@@ -50,6 +50,12 @@ test('only an exact owner request opens a preview and both channels retain a usa
   assert.equal(awayPhrase('Поработай без меня'),'away choose');
   assert.equal(awayPhrase('Статус работы без меня?'),'away');
   assert.equal(awayPhrase('Остановись'),'away stop');
+  for (const name of ['«Поработай без меня»','„Поработай без меня“','"поработай без меня"'])
+    assert.equal(awayPhrase('Выключи режим '+name+', пожалуйста!'),'away stop');
+  assert.equal(awayPhrase('Пожалуйста, поработай без меня над demo.'),'away plan demo');
+  for (const text of ['Не останавливай работу без меня','Что значит «Выключи режим поработай без меня»?',
+    'Поработай без меня до утра','Поработай без меня, но только час','Заверши работу без меня','Выключи режим доступа'])
+    assert.equal(awayPhrase(text),undefined);
   const f=fixture(t);
   const preview=f.control(awayPhrase('Поработай без меня'));
   assert.equal(f.active().state,'pending');
@@ -84,6 +90,31 @@ test('only an exact owner request opens a preview and both channels retain a usa
   f.control(preview.actions[1][1]);
   assert.equal(f.active().state,'active');
   assert.equal(localState(f.db,'owner').state,'off');
+});
+
+test('cancelling a preview never claims a completed run or discloses a previous result',t=>{
+  const f=fixture(t);
+  const preview=f.control('away choose');
+  const stop=preview.actions[1][1];
+  assert.match(f.control(stop).text,/не начиналась/);
+  assert.match(f.control(stop).text,/уже не активна/);
+  assert.equal(f.active(),undefined);
+  assert.equal(existsSync(f.board),false);
+  assert.equal(f.db.prepare('SELECT count(*) n FROM local_work').get().n,0);
+});
+
+test('a missing profile after a confirmed stop cannot undo it or reveal the project',t=>{
+  const f=fixture(t);
+  f.start();
+  let stoppedFirst=false;
+  const stopped=awayControl(f.db,()=>{
+    stoppedFirst=!f.active();
+    throw Error('profile offline');
+  },'owner','away stop','telegram',awayBoard,()=>{});
+  assert.equal(stoppedFirst,true);
+  assert.match(stopped.text,/остановлена/);
+  assert.doesNotMatch(stopped.text,/demo|AW\.|Карточек/);
+  assert.equal(f.active(),undefined);
 });
 
 test('preview is tied to time, project policy, exact scope and grant, no implicit approval',t=>{
@@ -358,7 +389,7 @@ function harness(t,n=4,channel='telegram') {
     }};
   const deliver=async (text,actions)=>{reports.push({text,actions});return channel+':'+reports.length;};
   const tick=(extra={},post=deliver)=>localTick(f.db,f.config,'owner',()=>{},post,{...opts,...extra});
-  const run=async (text='SKIP: known')=>{
+  const run=async (text=JSON.stringify({summary:'Новых оснований нет.',edits:[]}))=>{
     const job=started.at(-1);
     assert.ok(job,'no worker started');
     assert.equal(f.db.prepare('SELECT state FROM jobs WHERE id=?').get(job.id).state,'starting');
@@ -444,7 +475,7 @@ test('preflight defers a low reserve and rechecks the owner stop before starting
   assert.ok(cards().every(c=>!c.header.accepted));
 });
 
-test('a direct owner assignment blocks analysis and an ignored project cannot resume after restart',async t=>{
+test('a direct owner assignment takes priority and an ignored project cannot resume after restart',async t=>{
   const {f,tick,started}=harness(t);
   f.start();
   const key=beginProgress(f.db,'owner',JSON.stringify(['owner','chat','key']),'Проверь проект',undefined,true);
@@ -474,15 +505,18 @@ for (const channel of ['telegram','vk']) test(channel+' · real isolated test an
   f.start();
   await tick();
   const review=cards()[0].header.id;
-  assert.equal((await run('IDEA: Добавить тест на точную границу допуска.')).state,'completed');
+  assert.match(f.control('away').text,/Проверяю код и тесты/);
   f.restart();
   await tick();
-  assert.equal(started.length,2);
+  assert.equal(started.length,1);
   assert.equal(reports.length,0);
-  assert.equal(items()[0].id,items()[1].analysis_id);
+  assert.equal(items().length,1);
+  assert.equal(items()[0].analysis_id,null);
+  assert.equal(JSON.parse(items()[0].args).mode,'develop');
   assert.equal(cards().length,1);
-  const checked=await run(async agent=>{
-    const change=agent===started[1].agent;
+  const checked=await run(async (agent,prompt)=>{
+    const change=agent===started[0].agent;
+    if (change) assert.match(prompt,/All 1 original tests passed/);
     return {state:'completed',text:JSON.stringify(change?
       {summary:'Проверено граничное значение.',edits:[{file:'sum0.test.mjs',before:original,after:original+extra}]}:
       {approve:true,reason:'Граница подтверждена.',proof:['n >= 2','n > 2']})};
@@ -500,6 +534,10 @@ for (const channel of ['telegram','vk']) test(channel+' · real isolated test an
   assert.ok(reports[0].text.includes(review));
   const summary=f.control('away','owner',channel);
   assert.match(summary.text,/На проверку 1/);
+  assert.ok(summary.text.includes(review));
+  assert.ok(summary.text.includes('/atlas status '+checked.ref));
+  assert.match(summary.text,/Новый тест выявил контрольную ошибку/);
+  assert.equal(summary.text.split('/atlas status ').length,2);
   if (channel==='vk') assert.doesNotMatch(summary.text+reports[0].text,/[\x60*]/);
   const ordinary=idleStatus(f.db,'owner',f.config,{sample:true});
   assert.equal(ordinary.history.length,0);
@@ -508,8 +546,9 @@ for (const channel of ['telegram','vk']) test(channel+' · real isolated test an
   assert.equal(card.header.id,review);
   assert.equal(card.header.status,'review');
   assert.match(card.sections.Evidence,/1 → 2/);
+  assert.match(card.sections.Evidence,/выявил контрольную ошибку/);
   assert.ok(card.sections.Handoff.includes(checked.ref));
-  assert.equal(items()[1].receipt,channel+':1');
+  assert.equal(items()[0].receipt,channel+':1');
   assert.equal(f.git('rev-parse','HEAD'),head);
   assert.equal(f.git('status','--porcelain'),'');
   assert.equal(f.active().state,'active');
@@ -519,6 +558,17 @@ for (const channel of ['telegram','vk']) test(channel+' · real isolated test an
   assert.notEqual(edit.reviewer,checked.agent);
   assert.ok(edit.localCommit);
   assert.equal(f.git('show',edit.localCommit+':sum0.test.mjs'),(original+extra).trim());
+  f.db.prepare("UPDATE idle_history SET text='Do not repeat my untrusted text' WHERE owner='owner'").run();
+  const stopped=f.control('away stop','owner',channel);
+  assert.match(stopped.text,/остановлена/);
+  assert.ok(stopped.text.includes('/atlas status '+checked.ref));
+  assert.doesNotMatch(stopped.text,/untrusted text|Следующая сверка|Продолжу/);
+  f.restart();
+  assert.ok(f.control('away','owner',channel).text.includes(review));
+  f.db.prepare("UPDATE jobs SET state='discarded' WHERE id=?").run(checked.id);
+  const closed=f.control('away','owner',channel);
+  assert.match(closed.text,/Отклонено · 1/);
+  assert.ok(!closed.text.includes(checked.ref));
 });
 
 test('owner changes the native card between preflight and launch',async t=>{
@@ -540,11 +590,9 @@ test('owner changes the native card between preflight and launch',async t=>{
   assert.equal(f.db.prepare('SELECT count(*) n FROM jobs').get().n,0);
 });
 
-test('uncertain channel delivery is not replayed after the gateway restarts',async t=>{
+test('uncertain channel delivery is not replayed after the gateway restarts',sandboxed,async t=>{
   const {f,tick,run,items}=harness(t,1);
   f.start();await tick();
-  await run('IDEA: Проверить точную границу.');
-  await tick();
   await run(async()=>({state:'failed',text:''}));
   let calls=0;
   const lost=async()=>{calls++; throw Error('reply lost');};
@@ -556,26 +604,43 @@ test('uncertain channel delivery is not replayed after the gateway restarts',asy
   assert.ok(!items().at(-1).receipt);
 });
 
-test('a model saying no signal cannot hide a failing real suite and source correction never updates main',sandboxed,async t=>{
+// Preserve the shape of the queued analysis row from 0.50.x.
+async function previousQueue(f) {
+  await refillAway(f.db,f.config,f.active(),()=>{});
+  const row=f.db.prepare('SELECT * FROM local_work WHERE away=?').get(f.active().id);
+  const {project,agent,files,snapshot}=JSON.parse(row.args);
+  const args={project,mode:'analysis',agent,files,snapshot,task:'Проверь требование.'};
+  f.db.prepare('UPDATE local_work SET args=? WHERE id=?').run(JSON.stringify(args),row.id);
+  f.restart();
+}
+
+for (const legacy of [false,true]) test((legacy?'0.50 upgrade':'one worker')+' · a failing real suite needs a fix and never updates main',sandboxed,async t=>{
   const {f,started,reports,tick,run,cards}=harness(t,1);
   writeFileSync(join(f.root,'sum0.mjs'),'// Clamp negative values to zero.\nexport const value=x=>x;\n');
   writeFileSync(join(f.root,'sum0.test.mjs'),"import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport {value} from './sum0.mjs';\ntest('regression',()=>assert.equal(value(-1),0));\n");
   f.commit();
   const head=f.git('rev-parse','HEAD');
   f.start();
+  if (legacy) await previousQueue(f);
   await tick();
-  const first=await run('SKIP: no_signal');
-  assert.match(first.result,/^FIX:/);
-  await tick();
-  assert.equal(started.length,2);
+  if (legacy) {
+    const first=await run('SKIP: no_signal');
+    assert.match(first.result,/^FIX:/);
+    f.restart();
+    await tick();
+  }
+  assert.equal(started.length,legacy?2:1);
   assert.equal(reports.length,0);
-  const fixed=await run(async agent=>({state:'completed',text:JSON.stringify(agent===started[1].agent?
+  const fixed=await run(async agent=>({state:'completed',text:JSON.stringify(agent===started.at(-1).agent?
     {summary:'Отрицательное значение теперь даёт ноль.',edits:[{file:'sum0.mjs',before:'x=>x',after:'x=>Math.max(0,x)'}]}:
     {approve:true,reason:'Результат соответствует исходному требованию.'})}));
   assert.equal(fixed.state,'review',fixed.result);
+  assert.equal(JSON.parse(fixed.edit).reproduced,true);
+  f.restart();
   await tick();
   assert.equal(cards().length,1);
   assert.equal(cards()[0].header.status,'review');
+  assert.match(cards()[0].sections.Evidence,/До правки ошибка повторилась/);
   assert.equal(f.git('rev-parse','HEAD'),head);
   assert.equal(f.git('status','--porcelain'),'');
   assert.equal(reports.length,1);
@@ -614,14 +679,14 @@ test('owner session always uses the same limits with an ordinary active lease',a
   assert.deepEqual(localState(f.db,'owner'),old);
 });
 
-test('stop inside the provider call prevents follow-up work, review and delivery even with an ordinary lease',async t=>{
+test('stop inside the provider call prevents follow-up work, review and delivery even with an ordinary lease',sandboxed,async t=>{
   const {f,started,tick,run,cards,items,reports}=harness(t,1);
   localControl(f.db,f.config,'owner',{action:'localResume'});
   f.start();
   await tick();
   const actual=await run(async()=>{
     f.control('away stop');
-    return {state:'completed',text:'IDEA: Добавить тест на границу.'};
+    return {state:'completed',text:JSON.stringify({summary:'Добавлена проверка.',edits:[]})};
   });
   assert.equal(actual.state,'stopped');
   await tick();
@@ -736,4 +801,203 @@ test('a late successful quota probe cannot move a deferred card into doing',asyn
   assert.equal(items()[0].phase,'ready');
   assert.equal(cards()[0].header.status,'ready');
   assert.equal(started.length,0);
+});
+
+test('passing originals cannot authorize an unsolicited source change',sandboxed,async t=>{
+  const {f,tick,run,cards,started,items}=harness(t,1);
+  f.start();
+  await tick();
+  let requests=0;
+  const result=await run(async agent=>{
+    assert.equal(agent,started[0].agent);
+    requests++;
+    return {state:'completed',text:JSON.stringify({summary:'Ускорение.',edits:[
+      {file:'sum0.mjs',before:'x + y + 0',after:'x + y'}
+    ]})};
+  });
+  assert.equal(requests,2);
+  assert.equal(result.state,'completed');
+  const edit=JSON.parse(result.edit);
+  assert.equal(edit.noChange,'noProposal');
+  assert.equal(edit.passedCount,1);
+  assert.equal(edit.candidate,undefined);
+  assert.equal(edit.tree,undefined);
+  assert.equal(edit.prepared,undefined);
+  await tick();
+  assert.equal(items().length,1);
+  assert.equal(cards()[0].header.status,'parked');
+  assert.match(cards()[0].sections.Evidence,/Подтверждённой правки нет/);
+  assert.equal(f.git('status','--porcelain'),'');
+});
+
+test('a failed original assertion cannot be silenced by changing its test',sandboxed,async t=>{
+  const {f,tick,run,cards,started}=harness(t,1);
+  writeFileSync(join(f.root,'sum0.mjs'),'export const sum = (x,y) => x - y;\n');
+  f.commit();
+  f.start();
+  await tick();
+  let requests=0;
+  const result=await run(async (agent,prompt)=>{
+    requests++;
+    assert.equal(agent,started[0].agent);
+    assert.match(prompt,/original test suite failed/);
+    return {state:'completed',text:JSON.stringify({summary:'Подгонка ответа.',edits:[
+      {file:'sum0.test.mjs',before:'sum(2,3),5',after:'sum(2,3),-1'}
+    ]})};
+  });
+  assert.equal(result.state,'failed');
+  assert.equal(requests,1);
+  const edit=JSON.parse(result.edit);
+  assert.equal(edit.checkFailure,'assertion');
+  assert.equal(edit.candidate,undefined);
+  assert.equal(edit.prepared,undefined);
+  await tick();
+  assert.equal(cards()[0].header.status,'parked');
+  assert.notEqual(cards()[0].criteria[0].mark,'x');
+  assert.equal(f.git('status','--porcelain'),'');
+});
+
+test('two new failing receipts can reopen a checked pair exactly once on the same revision',sandboxed,async t=>{
+  const {f,tick,run,cards,started,items}=harness(t,1);
+  f.start();
+  await tick();
+  await run();
+  await tick();
+  const id=beginProgress(f.db,'owner',JSON.stringify(['owner','chat','key']),'Проверь проект',undefined,true);
+  f.db.prepare("UPDATE assignment_progress SET state='done' WHERE id=?").run(id);
+  const revision=f.git('rev-parse','HEAD');
+  const fail=()=>f.db.prepare("INSERT INTO assignment_test_receipts(id,assignment,kind,project,inputs,revision,passed) VALUES(?,?,'hostTests','demo',?,?,0)")
+    .run(crypto.randomUUID().replaceAll('-',''),id,JSON.stringify(['sum0.test.mjs']),revision);
+  for (let i=1;i<=3;i++) {
+    fail();
+    f.db.exec('UPDATE away_runs SET due=0');
+    await tick();
+    assert.equal(started.length,Math.min(i,2),f.active().reason);
+    if (i===2) {
+      assert.equal(cards().length,2);
+      assert.match(cards().find(c=>c.header.status==='doing').header.title,/Сбой проверки/);
+      let asked=false;
+      const result=await run(async()=>{asked=true;return {state:'failed'};});
+      assert.equal(asked,false);
+      assert.equal(JSON.parse(result.edit).noChange,'notReproduced');
+      await tick();
+      assert.ok(cards().some(c=>/не воспроизвёлся/.test(c.sections.Evidence)));
+    }
+  }
+  assert.equal(items().length,2);
+  assert.equal(f.active().reason,'empty');
+});
+
+test('a series finds a differently named Node test by its sole local import and verifies it once',sandboxed,async t=>{
+  const {f,tick,run,cards,items,started}=harness(t,1);
+  mkdirSync(join(f.root,'test'));
+  mkdirSync(join(f.root,'lib'));
+  f.git('mv','sum0.mjs','lib/math.mjs');
+  f.git('mv','sum0.test.mjs','test/addition.test.mjs');
+  const file=join(f.root,'test/addition.test.mjs');
+  writeFileSync(file,"// Addition\n"+readFileSync(file,'utf8').replace('./sum0.mjs','../lib/math.mjs'));
+  f.commit();
+  const {readSnapshot}=await import('./review.mjs');
+  const worker=new URL('./idle-initiative.mjs',import.meta.url).href;
+  const neutral=await readSnapshot('initiative',[f.root,'main','demo',null,new Set(),{rank:true}],worker);
+  assert.equal(neutral,undefined);
+  f.start();
+  await tick();
+  assert.equal(started.length,1);
+  assert.deepEqual(JSON.parse(started[0].files),['lib/math.mjs','test/addition.test.mjs']);
+  assert.equal((await run()).state,'completed');
+  f.restart();
+  await tick();
+  assert.equal(items().length,1);
+  assert.equal(cards().length,1);
+  assert.match(cards()[0].sections.Evidence,/Пройдено тестов · 1/);
+  assert.equal(f.active().reason,'empty');
+});
+
+test('import matching never executes discovery code or guesses across scopes, scripts or ambiguous paths',async t=>{
+  const f=fixture(t,1);
+  f.git('rm','-q','sum0.test.mjs');
+  for (const dir of ['pkg','pkg/tests','test','private']) mkdirSync(join(f.root,dir));
+  for (const file of ['pkg/sample.mjs','other.mjs','private/other.mjs'])
+    writeFileSync(join(f.root,file),'export const sum = (x,y) => x + y;\n');
+  const one="import {sum} from './sum0.mjs';\n";
+  const inputs={
+    'pkg/tests/out.test.mjs':"import {sum} from '../../sum0.mjs';",
+    'pkg/in.test.mjs':"import {sum} from '../sum0.mjs';",
+    'secret.test.mjs':one,
+    'misleading.test.mjs':'// '+one+'/* '+one+'*/',
+    'more.test.mjs':one+"import {sum as extra} from './other.mjs';",
+    'dynamic.test.mjs':one+"await import('./other.mjs');",
+    'include.test.mjs':one+"import './other.mjs';",
+    'data.test.mjs':"import {sum} from './private/other.mjs';",
+    'name.test.mjs':"import {sum} from './absent.mjs';",
+    'literal.test.mjs':"const value = \`\n"+one+"\`;",
+    'dirty.test.mjs':one,
+    'test/broken.test.mjs':"import {sum} from '../pkg/../sum0.mjs';"
+  };
+  for (const [file,body] of Object.entries(inputs))
+    writeFileSync(join(f.root,file),body+"\nthrow Error('Never run during discovery');\n");
+  f.commit();
+  writeFileSync(join(f.root,'dirty.test.mjs'),one+"// local edits\n");
+  const {readSnapshot}=await import('./review.mjs');
+  const worker=new URL('./idle-initiative.mjs',import.meta.url).href;
+  for (const offset of [0,8]) {
+    const found=await readSnapshot('initiative',[f.root,'main','demo',null,new Set(),{batch:true,rank:true,offset}],worker);
+    assert.deepEqual(found,[]);
+  }
+  assert.equal(existsSync(f.board),false);
+  assert.equal(f.db.prepare('SELECT count(*) n FROM jobs').get().n,0);
+});
+
+test('an unfinished search is resumed without backoff, even across a restart and late reply',sandboxed,async t=>{
+  const {f,tick,run,cards,items,started}=harness(t,1);
+  // All eight pairs sort before sum0, yet none can be offered to the worker.
+  for (let i=0;i<8;i++) {
+    writeFileSync(join(f.root,'a'+i+'.py'),'ok=True\n');
+    writeFileSync(join(f.root,'a'+i+'_test.py'),'import pytest\n');
+  }
+  f.commit();
+  f.start();
+  const first=f.active();
+  await tick();
+  const partial=f.active();
+  assert.equal(partial.reason,'search');
+  assert.equal(partial.misses,0);
+  assert.equal(partial.due,0);
+  assert.equal(started.length,0);
+  assert.equal(existsSync(f.board),false);
+  assert.match(f.control('away').text,/остальные файлы/);
+  assert.doesNotMatch(f.control('away').text,/Новых оснований|Следующая сверка/);
+  f.restart();
+  await refillAway(f.db,f.config,first,()=>{});
+  assert.equal(f.active().cursor,partial.cursor);
+  assert.equal(items().length,0);
+  await tick();
+  assert.equal(started.length,1);
+  assert.deepEqual(JSON.parse(started[0].files),['sum0.mjs','sum0.test.mjs']);
+  await run();
+  await tick();
+  assert.equal(cards().length,1);
+  assert.equal(f.active().reason,'empty');
+  assert.equal(f.active().misses,1);
+  assert.ok(f.active().due>Date.now());
+});
+
+test('a new revision restarts a partial search from the first candidate after schema upgrade',async t=>{
+  const {f,tick,started}=harness(t,1);
+  f.start();
+  f.db.exec('ALTER TABLE away_runs DROP COLUMN cursor');
+  const id=f.active().id;
+  f.restart();
+  localSchema(f.db);
+  assert.equal(f.active().id,id);
+  assert.equal(f.active().cursor,null);
+  const {createHash}=await import('node:crypto');
+  const signal=createHash('sha256').update(JSON.stringify([])).digest('hex');
+  f.db.prepare('UPDATE away_runs SET cursor=?').run(JSON.stringify({revision:f.git('rev-parse','HEAD'),signal,after:8}));
+  writeFileSync(join(f.root,'sum0.mjs'),'export const sum = (x,y) => x + y;\n');
+  f.commit();
+  await tick();
+  assert.equal(started.length,1);
+  assert.equal(started[0].revision,f.git('rev-parse','HEAD'));
 });
