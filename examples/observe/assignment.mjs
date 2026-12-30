@@ -683,7 +683,7 @@ function storeAmendment(db,item,updated,note) {
     if (item.web) {
       const requested=browserRequest(note);
       const data=JSON.parse(item.web);
-      if (!data.blocked && !Object.keys(data.pending).length && (requested || browserRequest(item.goal)))
+      if (!data.blocked && !data.manual && !Object.keys(data.pending).length && (requested || browserRequest(item.goal)))
         db.prepare('UPDATE assignment_runs SET web=? WHERE assignment=?').run(
           requested?null:JSON.stringify({...data,verified:false,pages:undefined,redirects:undefined,refresh:undefined}),item.id);
     }
@@ -1700,6 +1700,7 @@ const browserReasons={
   reload:'нет проверки после перезагрузки нужной вкладки',
   condition:'результат в браузере не проверен',
   uncertain:'неизвестен исход действия в браузере',
+  manual:'нужен ручной шаг владельца. Пароли и коды в чат не присылайте',
   write_blocked:'браузер заблокировал отправку данных'
 };
 function browserStatus(id,goal,raw) {
@@ -1711,7 +1712,7 @@ function browserStatus(id,goal,raw) {
     data.refresh?.[destination(id,data,required.refreshOne)]===data.last);
   const totals=required?.pages>1 ? {checked:checkedPages(id,required,data),required:required.pages,
     ...(required.refreshAll?{refreshAll:true}:{}),...(required.sites?{sites:true}:{})} : undefined;
-  const reason=data.blocked?'write_blocked':pending.includes('uncertain')?'uncertain':
+  const reason=data.blocked?'write_blocked':pending.includes('uncertain')?'uncertain':data.manual?'manual':
     required?.target && (!data.source || data.last && data.last!==data.source)?'source':
     required?.operation && !data.acted?'operation':required?.reload && !refreshed?'reload':
     totals && totals.checked<totals.required?'pages':
@@ -1741,6 +1742,7 @@ export function browserHint(db,owner,id,final) {
     if (browser.reloaded) return '🌐 Временная вкладка · проверено после перезагрузки';
     if (final) return '🌐 Проверено во временной вкладке';
   }
+  if (browser.reason==='manual') return '🌐 Нужен ручной шаг · пароли и коды в чат не присылайте';
   if (browser.reason==='write_blocked') return '🌐 Сайт запросил отправку данных · действие остановлено';
   if (!final && browser.reason==='reload') return '🌐 Осталось сверить страницу после перезагрузки';
 }
@@ -1792,12 +1794,17 @@ export function startBrowserCheck(db,owner,key,{action,url},scope) {
   const effect=scope && ['click','press','fill','select'].includes(action);
   const original=row.web, required=browserRequest(row.goal);
   if (effect) {
-    if (data.blocked || Object.values(data.pending).includes('uncertain') || Object.keys(data.pending).length>=4 && !data.pending[scope])
+    if (data.manual || data.blocked || Object.values(data.pending).includes('uncertain') || Object.keys(data.pending).length>=4 && !data.pending[scope])
       throw Error('Inspect browser state before continuing');
     save({...data,acted:true,last:scope,reloaded:false,pending:{...data.pending,[scope]:'uncertain'}});
   }
   return (result,tab)=>{
-    if (effect && ['invalid_arguments','busy','stale_or_unsafe_ref','sensitive_control','not_checkable','state_unavailable','open_first'].includes(result.reason))
+    // A denied control was never invoked. Earlier evidence and a second
+    // read of the same access screen cannot certify a manual step.
+    if (result.reason==='sensitive_control' || (!effect && result.manual && required?.target &&
+        (url===required.target || result.url===required.target || tab && tab===data.source)))
+      return save({...data,verified:false,reloaded:false,manual:digest(key)});
+    if (effect && ['invalid_arguments','busy','stale_or_unsafe_ref','not_checkable','state_unavailable','open_first'].includes(result.reason))
       return save(JSON.parse(original));
     if (effect && result.writeBlocked) return save({...data,blocked:true});
     if (!tab || !result.url || effect && tab!==scope) return;
@@ -1862,7 +1869,10 @@ export function startBrowserCheck(db,owner,key,{action,url},scope) {
       delete data.pending[tab];
       // Evidence on an additional tab can fill a document slot, never stand
       // in for the check after a change on the original tab.
-      if (primary && wanted) data.verified=true;
+      if (primary && wanted) {
+        if (data.manual && data.manual!==digest(key) && ['open','read','reload'].includes(action)) delete data.manual;
+        data.verified=!data.manual;
+      }
       if (document && wanted && (primary || multiple) && (!required.refreshAll || data.refresh?.[document]===tab)) {
         data.pages=[...new Set([...(data.pages??[]),document])].slice(-40);
         if (required.sites) {
@@ -2256,6 +2266,8 @@ function fileAssurance(db,id,goal,config,answer,outputs) {
 export function completionAssurance(db,owner,id,progress,review,proof=new Map(),config,answer) {
   if (goalLimits(progress.goal).waiting) return {next:'inspect',reason:'input',
     instruction:'Не хватает данных от владельца. Отметь соответствующий пункт blocked с одним вопросом о недостающих данных. Не подставляй значения и не проси разрешения продолжить.'};
+  if (progress.browser?.reason==='manual') return {next:'inspect',reason:'manual',
+    instruction:'Остановись. Отметь blocked и спроси, когда можно проверить общедоступный результат. Не запрашивай пароль, код или cookies. Возобновляй только по явной просьбе владельца.'};
   if (progress.browser?.reason==='pages') return {next:'inspect',reason:'pages',
     instruction:progress.browser.detail+(progress.browser.refreshAll
       ? '. Для каждой оставшейся страницы выполни hostBrowser reload с expect. Не повторяй ввод.'

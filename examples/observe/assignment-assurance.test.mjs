@@ -1407,3 +1407,82 @@ test('a typing slip in a request does not weaken file evidence or correct the re
   assert(goalLimits('После моего следующего сообщения объедини обе части и проверь пропуски.').waiting);
   assert(!goalLimits('Что будет после моего следующего сообщения?').waiting);
 });
+
+test('manual browser handoff needs a new foreground run and fresh public proof on the required page',
+  {skip:!browserInstalled() && 'requires the isolated browser'},async t=>{
+  const url='https://public.test/Result';
+  const goal='В браузере открой '+url+' и проверь состояние.';
+  const {db,key,owner,id}=setup(t,goal);
+  const methods=[];
+  let ready=false;
+  const session=()=>createBrowser({transport:async({method})=>{
+    methods.push(method);
+    const html=ready?'<h1>Проверено</h1>':'<h1>Ожидание</h1><input type="password" aria-label="Закрыто" value="private-value">';
+    return {status:200,headers:{'content-type':'text/html; charset=utf-8'},body:Buffer.from(html)};
+  }});
+  let browser=session(),current=key;
+  t.after(()=>browser.close());
+  const run=async input=>{
+    const checked=startBrowserCheck(db,owner,current,input,browser.scope());
+    const result=await browser.run(input);
+    checked?.(result,browser.scope());
+    return result;
+  };
+  const state=()=>discoverProgress(db,owner,id)[0].browser;
+  checklist(db,owner,key,{criteria:['Проверить состояние'],item:1,outcome:'done',evidence:'Было видно состояние ожидания'});
+  const opened=await run({action:'open',url,expect:'Ожидание'});
+  assert.equal(opened.verified,true);
+  assert.doesNotMatch(opened.content,/private-value/);
+  const ref=opened.content.match(/\[([^\]]+)\].*Закрыто/u)?.[1];
+  assert(ref);
+  const blocked=await run({action:'fill',ref,text:'placeholder'});
+  assert.equal(blocked.reason,'sensitive_control');
+  assert.equal(blocked.retry,false);
+  assert.equal(blocked.manual,true);
+  assert.match(blocked.next,/never ask/i);
+  assert.equal(state().reason,'manual');
+  assert.equal(finishGoal(db,owner,key).reason,'manual');
+  await assert.rejects(run({action:'click',ref}),/Inspect browser state/);
+  await run({action:'read',expect:'Ожидание'});
+  assert.equal(state().reason,'manual');
+  const stored=db.prepare('SELECT web FROM assignment_runs WHERE assignment=?').get(id).web;
+  assert.doesNotMatch(stored,/public\.test|private-value|Закрыто|placeholder|Ожидание|session|owner/);
+  checklist(db,owner,key,{item:1,outcome:'blocked',evidence:'Пробовал: открыть результат; Нужен владелец: Сообщите, когда результат будет доступен публично?'});
+  assert.equal(finishGoal(db,owner,key).next,'blocked');
+  await browser.close();
+  ready=true;
+  current=JSON.stringify([owner,'session','later']);
+  assert.equal(beginProgress(db,owner,current,goal,id,true),id);
+  browser=session();
+  await run({action:'open',url:'https://public.test/Other',expect:'Проверено'});
+  assert.equal(state().reason,'manual');
+  await run({action:'open',url,expect:'Проверено'});
+  assert.equal(state().state,'verified');
+  checklist(db,owner,current,{item:1,outcome:'done',evidence:'Состояние «Проверено» доступно по указанному адресу'});
+  review(db,owner,current);
+  assert.equal(finishGoal(db,owner,current,undefined,false,'Проверено').closed,true);
+  assert.equal(methods.filter(m=>m!=='GET').length,0);
+});
+
+test('a protected target revokes old evidence and yields one safe status after a restart',async t=>{
+  const {browserHint}=await import('./assignment.mjs');
+  const url='https://public.test/Result';
+  const {db,key,owner,id,a,b,step,status,start}=webRun(t,'Открой '+url+' и проверь состояние в браузере.');
+  step('open',a,{url,verified:true});
+  const denied={ok:false,manual:true,reason:'http_error',status:403,verified:false};
+  step('open',b,{...denied,url:'https://public.test/Other'});
+  assert.equal(status().state,'verified');
+  step('reload',a,{...denied,url});
+  assert.equal(status().reason,'manual');
+  assert.match(browserHint(db,owner,id),/ручной шаг/);
+  assert.equal(amendGoal(db,owner,key,'Уточнение. В браузере проверь состояние.'),true);
+  assert.equal(status().reason,'manual');
+  assert.throws(()=>start('press'));
+  db.exec("UPDATE assignment_runs SET gateway='previous'");
+  const sent=[];
+  for(let i=0;i<2;++i) await resumeGoals(db,owner,()=>{},async text=>{sent.push(text);return 'telegram:7'},
+    new AbortController().signal,{ask:async()=>assert.fail('no model'),budget:async()=>assert.fail('no budget')});
+  assert.equal(sent.length,1);
+  assert.match(sent[0],/ручной шаг/);
+  assert.doesNotMatch(sent[0],/public\.test|private/);
+});

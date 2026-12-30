@@ -133,7 +133,11 @@ test('real DOM search, scoped references, controls, asynchronous proof, tabs and
   const read=()=>run({action:'read'});
   const selected=await run({action:'select',ref:ref(await read(),'Время'),text:'Вечер'});
   assert.match(selected.content,/Вечер selected/);
-  assert.equal((await run({action:'fill',ref:ref(selected,'Пароль'),text:'ab'})).reason,'sensitive_control');
+  const denied=await run({action:'fill',ref:ref(selected,'Пароль'),text:'ab'});
+  assert.equal(denied.reason,'sensitive_control');
+  assert.equal(denied.manual,true);
+  assert.equal(denied.retry,false);
+  assert.match(denied.next,/never ask/i);
   const clicked=await run({action:'click',ref:ref(await read(),'Выбрать'),expect:'Готово'});
   assert.equal(clicked.verified,true);
   // A client can discard a click result and recover current state without replaying it.
@@ -514,4 +518,22 @@ test('a lost submission response can be reconciled by separate reads without res
   assert.equal((await run(send)).reason,'submission_disabled_or_consumed');
   assert.equal(writes,1);
   assert.equal(reads,2);
+});
+
+test('authorization pages instruct a private manual handoff and never expose the body or screenshot',live,async t=>{
+  const {run}=fixture(t,{transport:async({url})=>
+    html('<title>private-title</title><p>private-body</p><button>private-link</button>',Number(url.pathname.slice(1)))});
+  for (const status of [401,403]) {
+    const url=home+status;
+    for (const input of [{action:'open',url},{action:'read'},{action:'screenshot'}]) {
+      const row=await run(input);
+      assert.equal(row.status,status);
+      assert.equal(row.reason,'http_error');
+      assert.equal(row.retry,false);
+      assert.equal(row.manual,true);
+      assert.equal(row.verified,false);
+      assert(!row.image);
+      assert.doesNotMatch(JSON.stringify(row),/private-/);
+    }
+  }
 });
