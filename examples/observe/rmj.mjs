@@ -25,6 +25,10 @@ export function validateBehavior(b, parseHours) {
   return b;
 }
 
+// Role changes revoke a series. A closed work window only defers it.
+export const initiativeRole=config=>!Object.hasOwn(config,'behavior') ||
+  config.behavior?.level==='authorized' && config.behavior.role==='coordinator';
+
 export async function allows(config, action, ms = Date.now(), clock) {
   if (!['routine', 'initiative', 'notice', 'plan'].includes(action)) throw Error('Invalid Atlas action');
   if (!Object.hasOwn(config, 'behavior')) return true; // Pre-preset installations use their existing gates.
@@ -34,7 +38,7 @@ export async function allows(config, action, ms = Date.now(), clock) {
   validateBehavior(b, clock?.parseHours);
   const inside = value => clock.withinHours(value, ms, { overnight: true });
   if (action === 'notice') return b.level !== 'manual' && !(b.quietHours && inside(b.quietHours));
-  return b.level === 'authorized' && (action === 'plan' || b.role === (action === 'initiative' ? 'coordinator' : 'employee')) &&
+  return (action==='initiative' ? initiativeRole(config) : b.level==='authorized' && (action==='plan' || b.role==='employee')) &&
     (!b.workHours || inside(b.workHours));
 }
 
@@ -229,7 +233,7 @@ export function copyHints(reply, channel) {
     if (fenced) return line;
     if (/^node host-access\.mjs /.test(line)) return '`'+line+'`';
     // Keep punctuation and explanatory text out of the copied command.
-    const commands=/(^|[\s(])\/(?:atlas\b(?: (?:mode(?: (?:status|trusted|restricted|full-access|full))?|metrics(?: live)?|away(?: plan [\w.-]+| start [a-f0-9]{16}| stop(?: [a-f0-9]{16})?)?|attention(?: [1-9]\d{0,8})?|list(?: review)?(?: [1-9]\d{0,8})?|host (?:projects|off|status)|profile export|rmj (?:pause|resume)|autonomy (?:off|on)|access (?:full|trusted|manual) [\w.-]+|handoff [\w-]+ [\w-]+|(?:hold|continue|open|result|run|more|merge|apply|journal|record|refresh|discard|show|brief|status|stop|pause|resume|diff|screen|usage|ack|watch) [\w-]+|[a-z]+))?|tasks\b(?: (?:да [\w-]+|отмена|расписание(?: \d+)?|\d+|график [\w-]+|(?:изменить|добавить|регулярно) .+))?)(?![\w-])/gu;
+    const commands=/(^|[\s(])\/(?:atlas\b(?: (?:mode(?: (?:status|trusted|restricted|full-access|full))?|metrics(?: live)?|away(?: log(?: [1-9]\d{0,8})?| plan [\w.-]+| start [a-f0-9]{16}| stop(?: [a-f0-9]{16})?)?|attention(?: [1-9]\d{0,8})?|list(?: review)?(?: [1-9]\d{0,8})?|host (?:projects|off|status)|profile export|rmj (?:pause|resume)|autonomy (?:off|on)|access (?:full|trusted|manual) [\w.-]+|handoff [\w-]+ [\w-]+|(?:hold|continue|open|result|run|more|merge|apply|journal|record|refresh|discard|show|brief|status|stop|pause|resume|diff|screen|usage|ack|watch) [\w-]+|[a-z]+))?|tasks\b(?: (?:да [\w-]+|отмена|расписание(?: \d+)?|\d+|график [\w-]+|(?:изменить|добавить|регулярно) .+))?)(?![\w-])/gu;
     return line.split(/(`[^`]*`)/).map((part,i)=>i%2?part:part.replace(commands,
       (match,prefix)=>prefix+'`'+match.slice(prefix.length)+'`')).join('');
   }).join('\n');

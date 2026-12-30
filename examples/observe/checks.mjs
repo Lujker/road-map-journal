@@ -16,14 +16,17 @@ const issues=new Map([
   ['combined','Совместная проверка шагов не прошла.'],
   ['planChanged','Изменились условия плана или не удалось подтвердить предыдущий шаг.'],
   ['dependency','Для тестов в изоляции не хватает библиотеки.'],
+  ['tool','Тестам нужна программа, недоступная в изоляции.'],
   ['timeout','Время на тесты истекло.'],
   ['interrupted','Запуск тестов прервался.'],
-  ['empty','Тесты не подтвердили результат.'],
+  ['empty','Нет ни одного пройденного теста.'],
   ['syntax','При запуске тестов обнаружена синтаксическая ошибка.'],
   ['assertion','Результат не совпал с ожидаемым в тесте.'],
   ['failed','Тесты завершились с ошибкой.']
 ]);
 export const checkIssue=reason=>issues.get(reason);
+// Never display free text from a failed job or a test.
+export const knownIssue=text=>[...issues.values()].find(issue=>text?.startsWith(issue));
 export function combinedText({steps,passed}) {
   const count=new Intl.PluralRules('ru').select(passed);
   return 'Совместно проверены шаги '+steps.join(', ')+' · '+passed+' '+(count==='one'?'тест':count==='few'?'теста':'тестов');
@@ -56,7 +59,7 @@ export function unchangedText({noChange,passedCount}={}) {
 }
 
 // These are hints about the sandbox, not evidence that a test will fail.
-export function dependencyWarnings(root, revision, tests) {
+export function dependencyWarnings(root, revision, tests, profile) {
   if (!absolute(root) || !/^[a-f0-9]{40,64}$/.test(revision) ||
       !Array.isArray(tests) || tests.length > 4 || !tests.every(validTest)) throw error();
   const git = gitFor(root), warnings = new Set();
@@ -64,13 +67,13 @@ export function dependencyWarnings(root, revision, tests) {
     let source;
     try { source = git('cat-file','blob',revision+':'+file).toString('utf8'); }
     catch { continue; }
-    for (const warning of testWarnings(file,source)) warnings.add(warning);
+    for (const warning of testWarnings(file,source,profile)) warnings.add(warning);
   }
   return [...warnings];
 }
 
 // Discovery and preflight apply the same rules to the same committed content.
-export function testWarnings(file,source) {
+export function testWarnings(file,source,profile) {
   const warnings=[];
   if (file.endsWith('.py')) {
     if (/^\s*(?:from\s+telethon(?:\.|\s)|import\s+telethon(?:\.|\s|$))/m.test(source))
@@ -80,6 +83,9 @@ export function testWarnings(file,source) {
   } else if (/['"]\.\.\/road-map-journal-p7\.2['"]/.test(source)) {
     warnings.push('external-rmj-checkout-unavailable');
   }
+  if (!file.endsWith('.py') && profile!=='rmj' &&
+      /^\s*(?:let|const|var)\s+[\w$]+\s*=\s*(?:await\s+)?(?:spawn|execFile)(?:Sync)?\(\s*['"](?:python3|sh|git)['"]\s*,/m.test(source))
+    warnings.push('sandbox-command-unavailable');
   return warnings;
 }
 
@@ -134,7 +140,7 @@ if len(result.failures) == 1 and not result.errors:
     if code and code.co_filename == path:
         print('atlas-failed-line', code.co_firstlineno, file=sys.stderr)
 print('atlas-passed', result.passed, file=sys.stderr)
-sys.exit(0 if result.wasSuccessful() and result.passed > 0 else 1)
+sys.exit(0 if result.wasSuccessful() else 1)
 `;
 
 // Hide the linked checkout's Git metadata and expose only a read-only project snapshot.
@@ -196,7 +202,8 @@ const run = (args, ms, signal) => new Promise((resolve, reject) => {
       const output = tail + stderr;
       const reason = timedOut ? 'timeout' : code === null ? 'interrupted'
         : /ModuleNotFoundError|ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND/.test(output) ? 'dependency'
-        : (/Ran 0 tests/.test(output) || (code===0 && /^# pass 0$/m.test(output))) ? 'empty'
+        : /(?:in _execute_child\n[\s\S]{0,300}?\nFileNotFoundError:|(?:spawn|execFile)(?:Sync)? [^\r\n]{1,140} ENOENT\b)/.test(output) ? 'tool'
+        : code===0 && passed===0 ? 'empty'
         : /SyntaxError/.test(output) ? 'syntax'
         : asserted || /AssertionError|ERR_ASSERTION/.test(output) ? 'assertion' : 'failed';
       const location = new RegExp('(?:/work/|file:///work/)' + escaped + ':(\\d{1,7}):\\d{1,7}(?:[)\\s]|$)', 'm').exec(output);

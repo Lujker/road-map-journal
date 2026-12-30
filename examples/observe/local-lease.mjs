@@ -77,6 +77,8 @@ export function awaySchema(db) {
   for (const name of ['analysis_id','away','road'])
     if (!columns.has(name))
       db.exec('ALTER TABLE local_work ADD COLUMN '+name+' TEXT');
+  // A compact verified count outlives the detailed job's retention window.
+  if (!columns.has('passed')) db.exec('ALTER TABLE local_work ADD COLUMN passed INTEGER');
   db.exec(`CREATE TABLE IF NOT EXISTS away_runs(
     id TEXT PRIMARY KEY, owner TEXT NOT NULL, project TEXT NOT NULL, scope TEXT NOT NULL,
     grant_hash TEXT NOT NULL, board TEXT NOT NULL, state TEXT NOT NULL,
@@ -141,6 +143,12 @@ export function stopAway(db,owner,reason='owner',id) {
     if (stopped) {
       for (const {id} of db.prepare("SELECT id FROM local_work WHERE away=? AND owner=? AND phase='ready' AND job IS NULL")
           .all(stopped.id,owner)) releaseUnstarted(db,owner,id);
+      // Freeze completed work under the same write lock as revocation. A
+      // worker finishing after the stop cannot cross this boundary.
+      if (reason==='owner' || reason==='pause')
+        db.prepare(`UPDATE local_work SET phase='done' WHERE owner=? AND away=? AND phase='bound'
+          AND delivery='idle' AND job IN (SELECT id FROM jobs WHERE owner=? AND state IN ('completed','review'))`)
+          .run(owner,stopped.id,owner);
       // The watchdog sees phase=done even if the gateway goes away after commit.
       db.prepare(`UPDATE local_work SET phase='done',delivery='internal',reason='Серия остановлена.'
         WHERE owner=? AND away=? AND phase<>'done'`).run(owner,stopped.id);

@@ -147,8 +147,9 @@ class Cases(unittest.TestCase):
   assert.equal(await countChecks(wt,['test_good.py']),1);
   assert.equal(await countChecks(wt,['test_mixed.py']),1);
   assert.equal(await countChecks(wt,['test_good.py','test_mixed.py']),2);
-  for(const name of ['test_no_pass.py','test_expected.py','test_unexpected.py'])
-    await assert.rejects(countChecks(wt,[name]),fail);
+  for(const name of ['test_no_pass.py','test_expected.py'])
+    await assert.rejects(countChecks(wt,[name]),e=>e.reason==='empty');
+  await assert.rejects(countChecks(wt,['test_unexpected.py']),e=>e.reason==='failed');
 });
 
 // Install a tiny synthetic pack under an isolated HOME. No host venv, cache or network.
@@ -214,15 +215,28 @@ test('missing dependency reports only a fixed classification', {skip:skip || !py
     error.reason==='dependency' && !JSON.stringify(error).includes('missing_private_identifier'));
 });
 
+test('an absent child program is distinct from a missing data file',{skip:skip || !python},async t=>{
+  const head='import unittest,subprocess\nclass Suite(unittest.TestCase):\n    def test_child(self): ';
+  const dir=worktree(t,{
+    'test_command.py':head+"subprocess.run(['node','-v'])\n",
+    'test_data.py':head+"open('private-input-file.txt')\n"
+  });
+  await assert.rejects(runChecks(dir,['test_command.py']),e=>e.reason==='tool');
+  await assert.rejects(runChecks(dir,['test_data.py']),e=>e.reason==='failed' && !JSON.stringify(e).includes('private-input'));
+});
+
 test('dependency warnings inspect committed tests and use fixed codes', t => {
   const dir=worktree(t,{'test_import.py':'from telethon.tl.types import User\ndef test_one(tmp_path): pass\n',
     'run.test.mjs':"const path = '../road-map-journal-p7.2';",
+    'child.test.mjs':"const child = spawnSync('python3', ['-V']);",
     'plain.test.mjs':"import test from 'node:test';"});
   const repo=dirname(dir)+'/repo';
   const revision=execFileSync('git',['rev-parse','HEAD'],{cwd:repo,encoding:'utf8'}).trim();
   assert.deepEqual(dependencyWarnings(repo,revision,['test_import.py','run.test.mjs','plain.test.mjs']),
     ['python-telethon-unavailable','python-pytest-unavailable','external-rmj-checkout-unavailable']);
   assert.deepEqual(dependencyWarnings(repo,revision,['plain.test.mjs']),[]);
+  assert.deepEqual(dependencyWarnings(repo,revision,['child.test.mjs']),['sandbox-command-unavailable']);
+  assert.deepEqual(dependencyWarnings(repo,revision,['child.test.mjs'],'rmj'),[]);
 });
 
 test('identify the declaring test before a long TAP footer without retaining text',{skip}, async t=>{

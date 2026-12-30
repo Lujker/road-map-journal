@@ -295,7 +295,7 @@ async function hostExec(check,signal,id,{settings,command,receipt}) {
 export async function projectTests(check,signal,id,{settings,tests,expected,onStart}) {
   if (!Array.isArray(tests) || tests.length!==1 || !validTest(tests[0])) throw Error();
   const root=settings.root, base=readBase(root,tests,[],expected);
-  const warnings=dependencyWarnings(root,base.revision,tests);
+  const warnings=dependencyWarnings(root,base.revision,tests,settings.testProfile);
   const ready=check();
   if (ready) await ready;
   return developInWorktree(root,id,base,async cwd=>{

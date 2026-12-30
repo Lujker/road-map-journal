@@ -1,6 +1,6 @@
 import { awayRun, hasAway, localPermission } from './local-lease.mjs';
 import { roadCurrent } from './journal.mjs';
-import { idleAllowed } from './idle-initiative.mjs';
+import { idleAllowed, seriesProject } from './idle-initiative.mjs';
 import { analyze } from './analysis-session.mjs';
 import { quotaCause, quotaMessages } from './limits.mjs';
 import { spawn } from 'node:child_process';
@@ -148,7 +148,7 @@ async function verifySkip(db,job,project,files,current,progress) {
   }
 }
 
-export async function work(db, id, projects, ask = invoke, budget = quota) {
+export async function work(db, id, projects, ask = invoke, budget = quota, currentOwner) {
   const job = db.prepare("SELECT * FROM jobs WHERE id=? AND state='starting'").get(id);
   if (!job || !db.prepare("UPDATE jobs SET state='running',updated=? WHERE id=? AND state='starting'").run(Date.now(), id).changes) return;
   const progress = text => db.prepare("UPDATE jobs SET result=?,updated=? WHERE id=? AND state='running'").run(text, Date.now(), id);
@@ -162,7 +162,7 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
       try {
         const run=awayRun(db,job.owner);
         const [workspace,project]=JSON.parse(assignment.scope);
-        if (run?.project===job.project && localPermission(db,job.owner,assignment) &&
+        if (run?.project===job.project && (!currentOwner || currentOwner()) && localPermission(db,job.owner,assignment) &&
             JSON.stringify(project)===JSON.stringify(projects[job.project]) && idleAllowed(db,job.owner,JSON.parse(assignment.args)) &&
             db.prepare("SELECT 1 FROM jobs WHERE id=? AND state='running'").get(id) &&
             roadCurrent(db,{workspace,projects},run,assignment.analysis_id??assignment.id)) return;
@@ -423,6 +423,7 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
 export function localWorkerAllowed(db,job,config,now=Date.now(),starting=false) {
   const row=job.id && db.prepare('SELECT * FROM local_work WHERE job=?').get(job.id);
   return !!(config.fullAccess && config.directLaunch && config.reviewedProjects.has(job.project) &&
+    (!row?.away || seriesProject(db,config,job.owner,job.project,row.scope)) &&
     localPermission(db,job.owner,row,now+(starting?1795000:0)) &&
     !db.prepare('SELECT 1 FROM atlas_stop').get());
 }
@@ -431,27 +432,28 @@ if (process.argv[1] === fileURLToPath(import.meta.url) && /^[a-f0-9]{32}$/.test(
   const { discoverProjects } = await import('./projects.mjs');
   const { localPath } = await import('./host-access.mjs');
   const { ownerConfig } = await import('./autonomy.mjs');
-  const config=discoverProjects(JSON.parse(readFileSync(localPath,'utf8')));
+  const load=()=>discoverProjects(JSON.parse(readFileSync(localPath,'utf8')));
   const db = openJobs();
   try {
     const id=process.argv[2];
     const job=db.prepare('SELECT id,owner,project FROM jobs WHERE id=?').get(id);
     if (job) {
-      const live=ownerConfig(db,config,job.owner);
+      const live=ownerConfig(db,load(),job.owner);
+      const currentOwner=()=>localWorkerAllowed(db,job,ownerConfig(db,load(),job.owner));
       let watchdog;
       if (db.prepare('SELECT local_only FROM direct_jobs WHERE id=?').get(id)?.local_only) {
         const stop=()=>db.prepare("UPDATE jobs SET state='stopped',updated=? WHERE id=? AND state IN ('starting','running')").run(Date.now(),id);
         if (!localWorkerAllowed(db,job,live,Date.now(),true)) stop();
         else watchdog=setInterval(()=>{
           try {
-            if (localWorkerAllowed(db,job,ownerConfig(db,config,job.owner))) return;
+            if (currentOwner()) return;
             stop();
           } catch { /* Fail closed even when access cannot be revalidated. */ }
           // This CLI runs in its own systemd unit; leaving it also terminates its children.
           process.exit(1);
         },5000).unref();
       }
-      try { await work(db,id,live.projects); }
+      try { await work(db,id,live.projects,invoke,quota,currentOwner); }
       finally { clearInterval(watchdog); }
     }
   } finally { db.close(); }

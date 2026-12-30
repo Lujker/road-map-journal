@@ -234,6 +234,20 @@ async function channelProbe() {
       assert.doesNotMatch(board(),/ — (ready|doing)/);
       assert.equal(run(),undefined);
       assert.match((await cmd(start)).text,/устарело/);
+      // The same exhausted subscription must not prevent a real hostTests
+      // run. Stop after the result and before any scheduled notifications.
+      if ((await import('node:fs')).existsSync('/usr/bin/bwrap')) {
+        await cmd('away plan suite');
+        await cmd('away start '+run().id);
+        await cycle();
+        assert.equal(db.prepare("SELECT count(*) n FROM host_audit WHERE owner=? AND action='hostTests' AND outcome='ok'").get(owner).n,1);
+        assert.equal(db.prepare("SELECT count(*) n FROM host_operation").get().n,0);
+        const ended=await ask('Остановись',{messageId:'104'});
+        assert.match(ended.text,/без правок 1/);
+        await cycle();
+        assert.equal(db.prepare('SELECT count(*) n FROM jobs').get().n,0);
+        assert.equal(db.prepare('SELECT count(*) n FROM calls').get().n,0);
+      }
       await cmd('away plan demo');
       await cmd('away start '+run().id);
       await stop();
@@ -254,8 +268,14 @@ test('direct Telegram and VK previews, callback, replay, stop and downgrade use 
   const account={allowFrom:['7'],dmPolicy:'allowlist',groupPolicy:'disabled'};
   writeFileSync(join(dir,'.openclaw/openclaw.json'),JSON.stringify({channels:{telegram:account,vk:account},
     commands:{ownerAllowFrom:['telegram:7','vk:7']},tools:{elevated:{enabled:false}}}));
+  const suite=join(dir,'suite');
+  mkdirSync(suite);
+  const git=(...args)=>execFileSync('git',args,{cwd:suite,env:{HOME:dir,PATH:'/usr/bin:/bin',GIT_CONFIG_NOSYSTEM:'1'}});
+  git('init','-q','-b','main','--template=');
+  writeFileSync(join(suite,'flow.test.mjs'),"import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('flow',()=>assert.ok(true));\n");
+  git('add','.');git('-c','user.name=Atlas','-c','user.email=test@localhost','commit','-qm','suite');
   writeFileSync(join(dir,'local.json'),JSON.stringify({workspace:config.workspace,directLaunch:true,
-    projects:{demo:{root,allowEdits:true,allowDevelop:true}}}));
+    projects:{demo:{root,allowEdits:true,allowDevelop:true},suite:{root:suite,allowEdits:true,allowDevelop:true}}}));
   const store=join(dir,'.local/share/road-map-journal');
   mkdirSync(store,{recursive:true});
   writeFileSync(join(store,'roadctl.mjs'),
@@ -1000,4 +1020,359 @@ test('a new revision restarts a partial search from the first candidate after sc
   await tick();
   assert.equal(started.length,1);
   assert.equal(started[0].revision,f.git('rev-parse','HEAD'));
+});
+
+function standalone(t,channel='telegram') {
+  const h=harness(t,1,channel);
+  const {f,tick,cards}=h;
+  f.git('rm','-q','sum0.test.mjs');
+  const js=(n=1)=>"import test from 'node:test';\nimport assert from 'node:assert/strict';\n"+
+    "test('combined behavior',()=>assert.equal(1,"+n+",'RAW-SUITE-MESSAGE'));\n";
+  const py="import unittest\nclass TestFlow(unittest.TestCase):\n    def test_limit(self): self.assertTrue(True)\n";
+  const put=(name,body)=>writeFileSync(join(f.root,name),body);
+  const attempts=[],limits=[];
+  const suite=async (check,request)=>{
+    check();
+    const card=cards().filter(c=>c.header.status==='doing');
+    assert.equal(card.length,1);
+    assert(card[0].sections.Goal.includes(f.git('rev-parse','HEAD')));
+    attempts.push(request.tests[0]);
+    const {projectTests}=await import('./host-access.mjs');
+    return {ran:true,...await projectTests(check,new AbortController().signal,crypto.randomUUID().replaceAll('-',''),request)};
+  };
+  return {...h,put,js,py,attempts,limits,suite,next:(extra={},post)=>tick({
+    checkSuite:suite,budget:async name=>{limits.push(name);return false;},...extra},post)};
+}
+
+test('standalone Node and Python checks cover two batches with no provider, edit, or duplicated delivery',sandboxed,async t=>{
+  const {f,put,js,py,attempts,limits,next,reports,started,cards,items}=standalone(t,'vk');
+  put('flow.test.mjs',js());
+  put('test_sample.py',py);
+  put('startup.test.cjs',"const test = require('node:test');\nconst assert = require('node:assert');\ntest('loads',()=>assert.ok(true));\n");
+  put('extra_test.py',py.replace('test_limit','test_higher'));
+  put('example.mjs','export const x=0;\n');
+  put('unrelated.test.mjs',"throw Error('Not a suite');\n");
+  put('private.test.mjs',js());
+  put('test_empty.py',"import unittest\n");
+  put('test_placeholder.py',py.replace('self.assertTrue(True)','pass # self.assertEqual(value, 3)'));
+  put('later.test.mjs',js().replace(/=>.*/,"=>{}); // assert.equal(4,4)"));
+  put('test_unsupported.py','import pytest\n'+py);
+  put('dirty.test.mjs',js());
+  f.commit();put('dirty.test.mjs',js(2));
+  const before=f.git('status','--porcelain');
+  f.start();
+  for(let i=0;i<12 && f.active().reason!=='empty';i++) {
+    await next();
+    f.restart();
+  }
+  assert.deepEqual(attempts.sort(),['extra_test.py','flow.test.mjs','startup.test.cjs','test_sample.py']);
+  assert.deepEqual(limits,[]);
+  assert.deepEqual(started,[]);
+  assert.equal(cards().length,4);
+  assert.ok(cards().every(c=>c.header.status==='parked' && c.criteria[0].mark==='x' &&
+    c.sections.Evidence.includes('Пройдено тестов · 1') && c.sections.Goal.includes('без правок')));
+  assert.equal(f.active().reason,'empty');
+  assert.equal(reports.length,1);
+  assert.match(reports[0].text,/без правок · 4/);
+  assert.ok(items().every(r=>r.phase==='done' && r.road==='closed' && r.receipt==='vk:1' && !r.job));
+  assert.equal(f.db.prepare('SELECT count(*) n FROM calls').get().n,0);
+  assert.equal(f.git('status','--porcelain'),before);
+  f.db.exec('UPDATE away_runs SET due=0');
+  await next();
+  assert.equal(attempts.length,4);
+  assert.equal(reports.length,1);
+});
+
+test('a standalone assertion or a skipped suite is recorded without fabricated success or raw logs',sandboxed,async t=>{
+  const {f,put,js,py,attempts,next,reports,cards}=standalone(t);
+  put('large.test.mjs',js(2));
+  put('test_flow.py',py.replace('    def test_', "    @unittest.skip('later')\n    def test_"));
+  f.commit();f.start();
+  for(let i=0;i<6;i++) await next();
+  assert.equal(attempts.length,2);
+  assert.equal(cards().length,2);
+  const data=cards().map(c=>c.sections.Evidence).join(' ');
+  assert(cards().every(c=>c.criteria[0].mark===' '));
+  assert.match(data,/не совпал/);
+  assert.match(data,/ни одного пройденного теста/);
+  assert.doesNotMatch(data+JSON.stringify(reports),/RAW-SUITE-MESSAGE|Error: |\/work\/|assert\.equal/);
+  assert.match(f.control('away').text,/Без подтверждённого результата · 2/);
+  assert.equal(f.git('status','--porcelain'),'');
+});
+
+test('a standalone check cannot pass on stale proof or after a stop, even during a late response',async t=>{
+  for (const stop of [false,true]) {
+    const {f,put,js,next,reports,cards,items}=standalone(t);
+    put('flow.test.mjs',js());f.commit();f.start();
+    let attempts=0;
+    await next({checkSuite:async check=>{
+      check(); attempts++;
+      if (stop) {
+        f.control('away stop');
+        assert.throws(check);
+      }
+      return {ran:true,passed:true,passedCount:6,revision:stop?f.git('rev-parse','HEAD'):'1'.repeat(40)};
+    }});
+    f.restart();await next();await next();
+    assert.equal(attempts,1);
+    assert.equal(items().length,1);
+    assert.equal(cards()[0].criteria[0].mark,' ');
+    assert.doesNotMatch(cards()[0].sections.Evidence,/Пройдено тестов/);
+    if(stop) assert.equal(reports.length,0);
+  }
+});
+
+test('stop between worker completion and collection preserves the verified result but cancels other cards',sandboxed,async t=>{
+  const {f,tick,run,started,reports,cards}=harness(t,2);
+  f.start();
+  await tick();
+  const result=await run();
+  assert.equal(result.state,'completed');
+  assert.match(f.control('away stop').text,/без правок 1/);
+  f.restart();await tick();await tick();
+  assert.equal(started.length,1);
+  assert.equal(reports.length,0);
+  assert.equal(cards().filter(c=>c.criteria[0].mark==='x').length,1);
+  assert.equal(cards().filter(c=>c.sections.Evidence.includes('остановлена')).length,1);
+  assert.equal(cards().filter(c=>c.sections.Evidence.includes('Пройдено тестов · 1')).length,1);
+  assert.match(f.control('away').text,/без правок 1/);
+  const history=()=>f.control('away log').text;
+  const before=history();
+  assert.match(before,/Тестов пройдено · 1/);
+  // Worker results expire after seven days. The closed roadmap entry remains.
+  assert.equal(f.db.prepare("DELETE FROM jobs WHERE state='completed'").run().changes,1);
+  f.restart();
+  assert.equal(history(),before);
+  assert.equal(f.git('status','--porcelain'),'');
+});
+
+test('a busy host defers its standalone check, never replays an unknown result and keeps a completed proof on stop',sandboxed,async t=>{
+  const {f,put,js,next,attempts,reports,cards,items}=standalone(t);
+  put('flow.test.mjs',js());f.commit();f.start();
+  await next({checkSuite:async()=>({ran:false,reason:'busy_or_revoked'})});
+  assert.equal(items()[0].phase,'ready');
+  assert.ok(items()[0].next>Date.now());
+  await next();assert.equal(attempts.length,0);
+  f.db.exec('UPDATE local_work SET next=0');
+  await next();
+  assert.equal(attempts.length,1);
+  assert.match(f.control('away stop').text,/без правок 1/);
+  f.restart();await next();
+  assert.equal(cards()[0].criteria[0].mark,'x');
+  assert.equal(reports.length,0);
+  f.start();
+  put('second.test.mjs',js(2));f.commit();
+  let called=0;
+  await next({checkSuite:async()=>{called++;throw Error('response lost');}});
+  f.restart();await next();await next();
+  assert.equal(called,1);
+  assert.equal(attempts.length,1);
+  assert.equal(cards().filter(c=>c.criteria[0].mark===' ').length,1);
+});
+
+for (const channel of ['telegram','vk']) test(channel+' · a single combined receipt and an owner-only journal across restarts',async t=>{
+  const {f,put,js,next,cards,items,reports}=standalone(t,channel);
+  for(let i=0;i<8;i++)put('workflow-'+i+'.test.mjs',js(i));
+  f.commit();f.start();
+  let calls=0;
+  const checkSuite=async (check,{expected:{revision}})=>{
+    check();
+    const reason=[null,'empty','empty','tool','assertion',null,null,'dependency'][calls++];
+    return {ran:true,revision,...(reason?{passed:false,reason,detail:'RAW-SUITE-MESSAGE'}:{passed:true,passedCount:2})};
+  };
+  for(let i=0;i<17 && f.active().reason!=='empty';i++) await next({checkSuite});
+  assert.equal(calls,8);
+  assert.equal(cards().length,8);
+  assert.equal(reports.length,1);
+  assert.match(reports[0].text,/без правок · 3/);
+  assert.match(reports[0].text,/Нужна сверка · 5/);
+  assert.match(reports[0].text,/\/atlas away log/);
+  assert.ok(items().every(r=>r.receipt===channel+':1'));
+  const actual=()=>f.control('away log','owner',channel);
+  const recent=actual();
+  assert.match(recent.text,/1 из 2/);
+  assert.match(recent.text,/workflow 7/);
+  assert.match(recent.text,/программ/);
+  assert.match(recent.text,/Тестов пройдено · 2/);
+  assert.doesNotMatch(recent.text,/RAW-SUITE-MESSAGE|\.mjs|\/work\/|home\//);
+  assert.equal(recent.text.includes('**'),channel==='telegram');
+  assert.equal(isButton('away log 2'),true);
+  for (const bad of ['away log 0','away log -1','away log 1 extra','away log 222222222222','away log ../../foo'])
+    assert.equal(isButton(bad),false);
+  assert.ok(recent.actions.some(row=>row[1]==='away log 2'));
+  assert.ok(commandControls(channel,recent.actions).channelData[channel].buttons[0].every(b=>Buffer.byteLength(b.callback_data)<64));
+  assert.equal(copyHints({text:'/atlas away log 2'},channel).text,channel==='telegram'?'\x60/atlas away log 2\x60':'/atlas away log 2');
+  const older=f.control('away log 2','owner',channel);
+  assert.match(older.text,/2 из 2/);
+  assert.match(older.text,/ни одного пройденного теста/);
+  assert.equal(new Set((recent.text+older.text).match(/AW\.[0-9a-f]{16}/g)).size,8);
+  assert.doesNotMatch(f.control('away log 3').text,/AW\./);
+  assert.ok(f.control('away stop').text.includes('/atlas away log'));
+  f.restart();await next();
+  assert.equal(actual().text,recent.text);
+  f.grant('guest');
+  assert.doesNotMatch(f.control('away log','guest',channel).text,/workflow|AW\./);
+  f.p.allowEdits=false;
+  assert.doesNotMatch(actual().text,/workflow|AW\./);
+  assert.equal(reports.length,1);
+});
+
+test('a lost digest for standalone checks is not sent twice, even if the gateway restarts',async t=>{
+  const {f,put,js,next,items}=standalone(t);
+  put('bad.test.mjs',js(2));put('good.test.mjs',js());f.commit();f.start();
+  let calls=0,sent=0;
+  const proof={checkSuite:async (check,{expected:{revision}})=>({ran:true,revision,
+    ...(calls++?{passed:true,passedCount:1}:{passed:false,reason:'assertion'})})};
+  const lost=async()=>{sent++;throw Error('response lost');};
+  await next(proof);await next(proof);await next(proof,lost);
+  f.restart();
+  await next(proof,lost);await next(proof,lost);
+  assert.equal(sent,1);
+  assert.equal(calls,2);
+  assert.ok(items().every(r=>!r.receipt));
+  assert.match(f.control('away').text,/без квитанции/);
+  assert.match(f.control('away log').text,/не совпал/);
+});
+
+test('an empty series detects a new revision before the four-hour deep scan and remains quiet on unchanged input',sandboxed,async t=>{
+  const {f,tick,run,started,reports,items}=harness(t,1);
+  let now=Date.now();
+  t.mock.method(Date,'now',()=>now);
+  f.start();await tick();await run();await tick();
+  for(let i=0;i<6;i++) { now=f.active().due+1; await tick(); }
+  const empty=f.active();
+  assert.equal(empty.due-now,4*3600000);
+  assert.equal(reports.length,1);
+  assert.equal(items().length,1);
+  const view=localControl(f.db,f.config,'owner',{action:'localStatus'}).away;
+  assert.ok(view.due<=now+120000 && view.due>now);
+  for(let n=0;n<3;n++) { now+=30000;await tick(); }
+  assert.equal(f.active().cursor,empty.cursor);
+  now+=30000;f.restart();await tick();
+  assert.equal(f.active().due,empty.due);
+  assert.equal(f.active().misses,empty.misses);
+  assert.equal(started.length,1);
+  assert.equal(reports.length,1);
+  const probe=f.active().cursor;
+  assert.notEqual(probe,empty.cursor);
+  writeFileSync(join(f.root,'sum0.mjs'),'export const sum = (x,y=0) => x + y;\n');
+  f.commit();now+=120000;
+  f.restart();await tick();
+  assert.equal(started.length,2);
+  assert.equal(started[1].revision,f.git('rev-parse','HEAD'));
+  assert.equal(f.active().misses,0);
+  assert.equal(items().length,2);
+  assert.equal(reports.length,1);
+});
+
+test('a change in current test receipts wakes discovery but never a quota or board wait',sandboxed,async t=>{
+  const {f,tick,run,started,items}=harness(t,1);
+  let now=Date.now();
+  t.mock.method(Date,'now',()=>now);
+  f.start();await tick();await run();await tick();
+  const id=beginProgress(f.db,'owner',JSON.stringify(['owner','channel','signal']),'Проверь проект',undefined,true);
+  f.db.prepare("UPDATE assignment_progress SET state='done' WHERE id=?").run(id);
+  for(let i=0;i<2;i++)f.db.prepare("INSERT INTO assignment_test_receipts(id,assignment,kind,project,inputs,revision,passed) VALUES(?,?,'hostTests','demo',?,?,0)")
+    .run(crypto.randomUUID().replaceAll('-',''),id,JSON.stringify(['sum0.test.mjs']),f.git('rev-parse','HEAD'));
+  now+=120000;f.restart();
+  await tick({budget:async()=>false});
+  assert.equal(items().length,2);
+  assert.ok(JSON.parse(items()[1].road).failed);
+  assert.equal(started.length,1);
+  const wait=items()[1].next;
+  writeFileSync(join(f.root,'sum0.mjs'),'export const sum = (x,y=0) => x + y;\n');
+  f.commit();now+=120000;await tick();
+  assert.equal(items()[1].next,wait);
+  assert.equal(started.length,1);
+  f.db.prepare("UPDATE away_runs SET reason='board',due=?").run(now+3600000);
+  now+=120000;await tick();
+  assert.equal(started.length,1);
+  assert.equal(f.active().reason,'board');
+});
+
+test('a subscription deferral does not hold a ready local suite or repeat a model probe',sandboxed,async t=>{
+  const {f,tick,cards,reports,started,items}=harness(t,1);
+  writeFileSync(join(f.root,'integration.test.mjs'),"import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('loads',()=>assert.ok(true));\n");
+  f.commit();f.start();
+  let asked=0,executed=0;
+  const opts={budget:async()=>{asked++;return false;},checkSuite:async (check,{tests,expected:{revision}})=>{
+    check();
+    assert.deepEqual(tests,['integration.test.mjs']);
+    assert.equal(cards().filter(c=>c.header.status==='doing').length,1);
+    executed++;
+    return {ran:true,revision,passed:true,passedCount:1};
+  }};
+  await tick(opts);
+  const consumed=asked;
+  const due=items()[0].next;
+  assert.ok(due>Date.now() && consumed>0);
+  f.restart();await tick(opts);await tick(opts);await tick(opts);
+  assert.equal(asked,consumed);
+  assert.equal(executed,1);
+  assert.equal(started.length,0);
+  assert.equal(items()[0].next,due);
+  assert.equal(items()[1].road,'closed');
+  assert.equal(cards().filter(c=>c.criteria[0].mark==='x').length,1);
+  assert.equal(reports.length,1);
+  assert.match(f.control('away').text,/отложено 1/);
+});
+
+test('natural return requests only stop or inspect a series on an explicit direction',t=>{
+  for(const name of ['Я вернулся, остановись!', 'Я вернулась. Останови работу без меня.', 'Останови серию задач', 'Прекрати работу без меня', 'Отмени режим «Поработай без меня»'])
+    assert.equal(awayPhrase(name),'away stop',name);
+  for (const name of ['Покажи журнал работы без меня', 'Что ты сделал без меня?', 'Чем ты занимался без меня?'])
+    assert.equal(awayPhrase(name),'away log',name);
+  for (const name of ['Я вернулся','Я вернулась, не останавливайся', 'Скажи «остановись»', 'Когда я вернусь, остановись',
+    'Останови серию задач и отмени изменения', 'Стоп?','Можно остановить серию задач?', 'Покажи журнал чужого проекта'])
+    assert.equal(awayPhrase(name),undefined,name);
+  const f=fixture(t);
+  const query=awayPhrase('Поработай без меня над Atlas.');
+  assert.equal(query,'away plan Atlas');
+  const found=f.control('away plan Demo');
+  assert.equal(f.active().project,'demo');
+  assert.match(found.text,/Локальные/);
+  f.control('away stop');
+  f.config.projects.DEMO={...f.p}; f.config.reviewedProjects.add('DEMO');
+  assert.match(f.control('away plan Demo').text,/недоступен|уточните/i);
+  assert.equal(f.active(),undefined);
+});
+
+for(const changed of ['role','scope','focus']) test('a change in '+changed+' withdraws a running series before the next job',async t=>{
+  const {f,tick,started,items}=harness(t,2);
+  f.config.behavior={version:1,level:'authorized',role:'coordinator'};
+  f.start();
+  await tick();
+  const id=f.active().id,job=started[0];
+  assert.equal(localWorkerAllowed(f.db,job,f.config),true);
+  if (changed==='role') f.config.behavior.level='manual';
+  if (changed==='scope') f.p.testProfile='rmj';
+  if (changed==='focus') localControl(f.db,f.config,'owner',{action:'localPreference',task:'ideas'});
+  assert.equal(localWorkerAllowed(f.db,job,f.config),false);
+  assert.equal(localControl(f.db,f.config,'owner',{action:'localStatus'}).away,undefined);
+  await tick({allowWork:false});
+  assert.equal(f.active(),undefined);
+  assert(items().every(row=>row.phase==='done'));
+  f.config.behavior.level='authorized';delete f.p.testProfile;
+  localControl(f.db,f.config,'owner',{action:'localPreference',task:'all'});
+  f.restart();await tick();
+  assert.equal(started.length,1);
+  assert.equal(f.active(),undefined);
+  assert.match(f.control('away start '+id).text,/устарело/);
+});
+
+test('stopping after a board refusal never links an unwritten task in the journal',async t=>{
+  const {f,started,tick,items}=harness(t,1);
+  f.start();
+  await tick({roadctl:{...roadctl,withRepoLock(){throw Error('locked');}}});
+  assert.equal(f.active().reason,'board');
+  assert.equal(started.length,0);
+  assert.equal(items().length,1);
+  assert.doesNotMatch(f.control('away').text,/AW\./);
+  assert.match(f.control('away stop').text,/Карточек · 0/);
+  f.restart();await tick();
+  assert.doesNotMatch(f.control('away log').text,/AW\./);
+  assert.match(f.control('away').text,/Карточек · 0/);
+  assert.equal(f.db.prepare('SELECT count(*) n FROM idle_pairs').get().n,0);
+  f.start();await tick();
+  assert.equal(started.length,1);
 });

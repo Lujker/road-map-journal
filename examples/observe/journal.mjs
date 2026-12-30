@@ -182,16 +182,22 @@ function roadmapText(run,item,status) {
   const evidence=[reason,item.tests,item.ref && /^[a-f0-9]{10}$/.test(item.ref) && 'Запуск '+item.ref+'.'].filter(Boolean).join(' ');
   const subject=source.split('/').pop().slice(0,60);
   const pending=status==='ready';
-  const title=(item.failed?'Сбой проверки':'Граничные условия')+' · '+subject;
+  const title=(item.suite?'Проверка набора':item.failed?'Сбой проверки':'Граничные условия')+' · '+subject;
   return ['---','id: '+id,'title: '+title,'status: '+status,'owner_acceptance: required',
     ...(!pending && item.started ? ['approved: owner, '+dateOf(run.started)+', scope=implementation, source=Atlas DM '+run.id+' local only'] : []),
     'as_of: '+date,'---','','## Goal','',
-    'Проверить '+source+' на версии '+revision+'. '+(item.failed?'Установить причину повторной ошибки тестов.':'Найти непроверенное требование и проверить на конкретном входе.'),
-    '','## Plan','','1. Сопоставить поведение с '+test+'.',
-    '2. Воспроизвести расхождение или проверить пробел покрытия. Подготовить только обоснованную локальную правку.',
-    '3. Проверить результат на исходном наборе. Для изменения получить независимое ревью.',
+    'Проверить '+source+' на версии '+revision+'. '+(item.suite?'Запустить набор в изоляции без правок.':item.failed?'Установить причину повторной ошибки тестов.':'Найти непроверенное требование и проверить на конкретном входе.'),
+    '','## Plan','',...(item.suite?[
+      '1. Сверить версию, доступ и доступность набора.',
+      '2. Запустить существующие тесты без сети и модели. Записать число пройденных тестов либо причину остановки.'
+    ]:[
+      '1. Сопоставить поведение с '+test+'.',
+      '2. Воспроизвести расхождение или проверить пробел покрытия. Подготовить только обоснованную локальную правку.',
+      '3. Проверить результат на исходном наборе. Для изменения получить независимое ревью.'
+    ]),
     '','## Acceptance','',
-    '- ['+(verified?'x':' ')+'] a1: Проверка выполнена на указанной версии, для правки есть подтверждение ревью.',
+    '- ['+(verified?'x':' ')+'] a1: '+(item.suite?'На указанной версии пройден хотя бы один тест, нет сбоев.':
+      'Проверка выполнена на указанной версии, для правки есть подтверждение ревью.'),
     '','## Evidence','',...(evidence?['- '+(verified?'a1: ':'')+evidence]:[]),
     '','## Log','','- '+selected+' [Atlas] Задача отобрана в режиме «Поработай без меня».',
     ...(item.started?['- '+dateOf(item.started)+' [Atlas] Начата локальная проверка.']:[]),
@@ -245,8 +251,9 @@ export async function syncRoad(db,config,run,items,guard,api) {
       const text=roadmapText(run,expected,status);
       const next=hash(text);
       const save=(value,from)=>{
-        if (!db.prepare('UPDATE local_work SET road=? WHERE owner=? AND away=? AND id=? AND road=?')
-          .run(value,run.owner,run.id,item.id,from).changes) changed();
+        const passed=value==='closed' && item.verified && Number.isSafeInteger(item.passed) && item.passed>0 ? item.passed : null;
+        if (!db.prepare('UPDATE local_work SET road=?,passed=? WHERE owner=? AND away=? AND id=? AND road=?')
+          .run(value,passed,run.owner,run.id,item.id,from).changes) changed();
         return value;
       };
       const scratch=join(dir,'.atlas-'+randomUUID());
@@ -262,7 +269,7 @@ export async function syncRoad(db,config,run,items,guard,api) {
       const generated=api.generateBoard(board);
       if (Buffer.byteLength(generated)>limit) changed();
       check();
-      const stamp={created:expected.created,failed:item.failed,held:prev.held,started:expected.started,passed:prev.passed};
+      const stamp={created:expected.created,failed:item.failed,held:prev.held,started:expected.started,passed:prev.passed,issue:prev.issue};
       const writing=save(JSON.stringify({...stamp,hash:old===undefined?undefined:hash(old),next,index:hash(summary)}),item.road);
       replaceKnown(file,old,text,check);
       if (regular(file)!==text) changed();

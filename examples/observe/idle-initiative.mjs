@@ -9,7 +9,7 @@ import { keepLocal } from './worktree.mjs';
 import { checkIssue, testWarnings, validTest, unchangedText, confirmedNoChange } from './checks.mjs';
 import { parentPort, workerData } from 'node:worker_threads';
 import { editInputLimit, readSnapshot, reviewActions, validateEditInputs } from './review.mjs';
-import { initiativeCard, valid } from './rmj.mjs';
+import { initiativeCard, initiativeRole, valid } from './rmj.mjs';
 import { environmentFindings, workerPolicy } from './host-adapters.mjs';
 const clean = value => typeof value === 'string' && value.length <= 500 && !sensitive.test(value) && !/[\p{Cc}\p{Cf}]/u.test(value) ? value.trim() : '';
 const transaction = (db, fn) => {
@@ -454,6 +454,13 @@ export function trusted(config, project) {
   const p=config.projects[project];
   return p && config.reviewedProjects?.has(project) && !('rmjProfile' in p) && p.allowDevelop===true && p.allowEdits===true && !!p.trustedBranch;
 }
+// One admission rule for a preview, a running worker and a read-only
+// history view. Durable grant identity is checked separately by the lease.
+export function seriesProject(db,config,owner,project,target) {
+  return !!(config.fullAccess && config.directLaunch && initiativeRole(config) &&
+    trusted(config,project) && project.length<=63 && !sensitive.test(project) &&
+    idleAllowed(db,owner,{project,mode:'develop'}) && (target===undefined || target===localScope(config,project)));
+}
 const fingerprint=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const privatePath=/private|credential|secret|personal|finance|password|token|auth|cookie|(?:^|\/)(?:node_modules|vendor|dist|build)\//i;
 
@@ -526,6 +533,23 @@ function importedSource(test,body,blobs) {
   return source;
 }
 
+// Only explicit series can schedule an isolated test with no edit target.
+// A name alone is not enough. Keep regular initiatives and mere scripts out.
+function standaloneSuite(file,text,profile) {
+  if (!validTest(file) || testWarnings(file,text,profile).length ||
+      text.split('\n').some(line=>/\b(?:require|from|import)\b/.test(line) && privatePath.test(line))) return false;
+  const python=file.endsWith('.py');
+  // A method stub or an assertion left in a comment is a poor lead. This
+  // only selects candidates. The isolated test runner must still show a pass.
+  const body=python?text.replace(/#.*/g,''):text.replace(/\/\/.*/g,'');
+  return python
+    ? /^(?:from unittest import|import unittest\b)/m.test(body) && /^\s+def test_\w+\s*\(/m.test(body) &&
+      /(?:\bself\.assert\w+\s*\(|(?:^\s+|:\s*)assert\s+\S)/m.test(body)
+    : /(?:from |require\()['"]node:test['"]/.test(body) &&
+      /(?:from |require\()['"]node:assert(?:\/strict)?['"]/.test(body) &&
+      /^\s*(?:await )?test\s*\(/m.test(body) && /\bassert[.(]/.test(body);
+}
+
 function* candidates(blobs,card,signals) {
   const paths=[...blobs.keys()];
   const generic=new Set(['test','tests','testing','check','fix','add','work','task','code','file','update','improve','review','проверить','проверка','задача','ошибка','исправить','тест','тесты','работа']);
@@ -561,7 +585,7 @@ function* candidates(blobs,card,signals) {
     const paired=new Set(pairs.map(([,test])=>test));
     for (const path of paths) {
       const {size}=blobs.get(path);
-      if (size>0 && size<=49152 && validTest(path) && /\.test\.(?:mjs|js)$/.test(path) && !paired.has(path))
+      if (size>0 && size<=49152 && validTest(path) && !paired.has(path) && (signals.suites || /\.test\.(?:mjs|js)$/.test(path)))
         pairs.push([null,path]);
     }
   }
@@ -639,20 +663,39 @@ function analysisSpec(db,owner,project,target,goal,match,ideasOnly) {
   if (task.length>1000) return;
   return {project,mode:'analysis',agent:'auto',files,snapshot:revision,task,...(ideasOnly?{ideasOnly}:{}),...(goal?{card:goal.id,cardTitle:goal.title}:{})};}
 
+// Probe only a finished, empty search. The existing timer and the same
+// persisted cursor cover restarts without shortening any refusal window.
+export function nextSearch(run) {
+  if (run.reason!=='empty' || !run.cursor) return run.due;
+  const {checked}=JSON.parse(run.cursor);
+  return Number.isSafeInteger(checked)?Math.min(run.due,checked+120000):run.due;
+}
+
 // The existing scan, queue, evidence and reviewer also serve an explicit
 // series. Reserve the next batch only when its predecessor is reconciled.
 export async function refillAway(db,config,run,check) {
   const {owner,project,scope:target}=run;
   const now=Date.now();
   const pending=()=>db.prepare("SELECT 1 FROM local_work WHERE away=? AND (phase<>'done' OR road<>'closed')").get(run.id);
-  if (run.due>now || pending() || idleBusy(db,owner,'',false,now)) return;
+  if (nextSearch(run)>now || pending() || idleBusy(db,owner,'',false,now)) return;
   check();
-  const {root,trustedBranch}=config.projects[project];
+  const {root,trustedBranch,testProfile}=config.projects[project];
+  const cursor=JSON.parse(run.cursor??'null');
+  const checks=recentChecks(db,owner,project,now);
+  if (run.due>now && cursor?.signal===fingerprint([checks,true])) {
+    const head=await readSnapshot('inspection',[root,[]]);
+    check();
+    if (head.revision===cursor.revision && head.branch===trustedBranch) {
+      db.prepare(`UPDATE away_runs SET cursor=? WHERE owner=? AND id=? AND state='active'
+        AND reason='empty' AND cursor=? AND due=?`)
+        .run(JSON.stringify({...cursor,checked:now}),owner,run.id,run.cursor,run.due);
+      return;
+    }
+  }
   const seen=new Set(db.prepare('SELECT hash FROM idle_pairs WHERE owner=?').all(owner).map(r=>r.hash));
   const decisions=recentDecisions(db,owner,project,target,now);
-  const checks=recentChecks(db,owner,project,now);
   const page=await readSnapshot('initiative',[root,trustedBranch,project,null,seen,
-    {decisions,checks,rank:true,batch:true,cursor:JSON.parse(run.cursor??'null')}],import.meta.url);
+    {decisions,checks,profile:testProfile,rank:true,batch:true,cursor}],import.meta.url);
   check();
   if (!Array.isArray(page?.matches)) throw Error('Project changed');
   if (idleBusy(db,owner,'',false,Date.now()) || JSON.stringify(checks)!==JSON.stringify(recentChecks(db,owner,project,Date.now()))) return;
@@ -669,7 +712,9 @@ export async function refillAway(db,config,run,check) {
         ? 'Две проверки на этой версии не прошли. Воспроизведи сбой и исправь только подтверждённую причину в исходнике. '
         : 'Проверь одно явное требование. Для проходящих тестов найди пробел в покрытии. Для падающих установи причину и исправь её в исходнике. ')+
         'Не придумывай требований. В summary до 90 символов на русском опиши эффект без имён файлов и команд.';
-      const args={project,mode:'develop',agent:'auto',files,tests:[files[1]],snapshot:revision,task};
+      const args=files.length===1
+        ? {project,mode:'diagnostic',key:'checks',files,snapshot:revision,...(match.repeated?{repeat:true}:{})}
+        : {project,mode:'develop',agent:'auto',files,tests:[files[1]],snapshot:revision,task};
       if (!db.prepare('INSERT OR IGNORE INTO idle_pairs(owner,hash) VALUES(?,?)').run(owner,match.hash).changes) continue;
       const held=[match.hash];
       if (match.baseHash && db.prepare('INSERT OR IGNORE INTO idle_pairs(owner,hash) VALUES(?,?)').run(owner,match.baseHash).changes)
@@ -683,7 +728,7 @@ export async function refillAway(db,config,run,check) {
     const empty=!count && !page.cursor;
     const due=empty?Date.now()+Math.min(4*3600000,300000*2**Math.min(run.misses,6)):0;
     db.prepare('UPDATE away_runs SET cursor=?,misses=?,due=?,reason=? WHERE id=? AND owner=?')
-      .run(page.cursor?JSON.stringify(page.cursor):null,count?0:run.misses+Number(empty),due,
+      .run(JSON.stringify(page.cursor??{...page.head,checked:Date.now()}),count?0:run.misses+Number(empty),due,
         count?'':empty?'empty':'search',run.id,owner);
     return count || (empty?0:undefined);
   });
@@ -779,7 +824,7 @@ export async function discover(db, config, owner, check, scope, options={}) {
       const decisions=recentDecisions(db,owner,project,target,now);
       const checks=recentChecks(db,owner,project,now);
       const ideasOnly=settings(db,owner).task==='ideas';
-      const match=await readSnapshot('initiative',[root,trustedBranch,project,goal,seen,{decisions,checks,rank,ideasOnly,offset:rank?0:Math.floor(round/2)}],import.meta.url);
+      const match=await readSnapshot('initiative',[root,trustedBranch,project,goal,seen,{decisions,checks,profile:config.projects[project].testProfile,rank,ideasOnly,offset:rank?0:Math.floor(round/2)}],import.meta.url);
       const current=settings(db,owner);
       if (ideasOnly!==(current.task==='ideas') || !selectedProject(current,project) || scope(config,project)!==target) return;
       check(project);
@@ -821,7 +866,7 @@ export async function discover(db, config, owner, check, scope, options={}) {
   });
 }
 
-function scan(root,branch,project,goal,seen,{decisions=[],checks=[],rank=false,ideasOnly=false,offset=0,batch=false,cursor}={}) {
+function scan(root,branch,project,goal,seen,{decisions=[],checks=[],profile,rank=false,ideasOnly=false,offset=0,batch=false,cursor}={}) {
   const base=readBase(root,[]);
   if (base.branch!==branch) return;
   const git=gitFor(root),blobs=new Map();
@@ -863,11 +908,12 @@ function scan(root,branch,project,goal,seen,{decisions=[],checks=[],rank=false,i
   // A new revision or a new test signal may move a candidate to the front.
   // Read-only discovery without a cursor retains its original return type.
   const paged=batch && cursor!==undefined;
-  const signal=paged && fingerprint(checks);
+  const suites=paged && !goal && !ideasOnly;
+  const signal=paged && fingerprint([checks,suites]);
   const skip=cursor?.revision===base.revision && cursor.signal===signal && Number.isSafeInteger(cursor.after)?cursor.after:0;
   let inspected=0,position=0,more=false;
   const matches=[];
-  for (const files of candidates(blobs,goal,{score,changed,priority,offset,ideasOnly,batch})) {
+  for (const files of candidates(blobs,goal,{score,changed,priority,offset,ideasOnly,batch,suites})) {
     if (position<skip) { position++;continue; }
     if (batch && (matches.length===3 || inspected===8)) { more=true;break; }
     position++;
@@ -878,13 +924,17 @@ function scan(root,branch,project,goal,seen,{decisions=[],checks=[],rank=false,i
       try {
         const test=files[1];
         const body=git('cat-file','blob',blobs.get(test).hash).toString('utf8');
-        files[0]=importedSource(test,body,blobs);
+        files[0]=/\.test\.(?:mjs|js)$/.test(test) && importedSource(test,body,blobs);
+        if (!files[0]) {
+          if (!suites || !standaloneSuite(test,body,profile)) continue;
+          files.shift();
+        }
       } catch { continue; }
-      if (!files[0]) continue;
     }
     if (reviewed.has(JSON.stringify(files))) continue;
-    const baseHash=fingerprint([project,...files.map(f=>blobs.get(f).hash),...(goal?[goal.id]:[])]);
-    const lead=priority.get(files[1]);
+    const baseHash=imported && files.length===1 ? fingerprint([project,'checks',files[0],blobs.get(files[0]).hash]) :
+      fingerprint([project,...files.map(f=>blobs.get(f).hash),...(goal?[goal.id]:[])]);
+    const lead=priority.get(files.at(-1));
     // A changed result can reopen an unchanged pair once per revision.
     // Repeated failing runs alone are not new hypotheses.
     const hash=lead?fingerprint([project,base.revision,files,lead]):baseHash;
@@ -896,7 +946,7 @@ function scan(root,branch,project,goal,seen,{decisions=[],checks=[],rank=false,i
       // Do not spend a discovery slot on a pair too large for development.
       if (files.length===2) {
         validateEditInputs(originals);
-        if (!ideasOnly && testWarnings(files[1],originals[files[1]]).length) continue;
+        if (!ideasOnly && testWarnings(files[1],originals[files[1]],profile).length) continue;
       }
     } catch { continue; }
     const candidate={files,hash,revision:base.revision,...(lead?{baseHash}:{}),
@@ -905,7 +955,10 @@ function scan(root,branch,project,goal,seen,{decisions=[],checks=[],rank=false,i
     matches.push(candidate);
     seen.add(hash);
   }
-  if (paged) return {matches,cursor:more || matches.length ? {revision:base.revision,signal,after:position} : null};
+  if (paged) {
+    const head={revision:base.revision,signal};
+    return {matches,head,cursor:more || matches.length ? {...head,after:position} : null};
+  }
   if (batch) return matches;
 }
 if (parentPort && workerData?.atlasRead==='initiative') parentPort.postMessage(scan(...workerData.args));
@@ -984,7 +1037,7 @@ export function collectIdle(db, config, owner, check, scope,only) {
         const counts=reviewed && edit.addedTests;
         const proof=Number.isSafeInteger(counts?.before) && Number.isSafeInteger(counts.after) && counts.after>counts.before
           ? 'Тесты '+counts.before+' → '+counts.after+'. ' : '';
-        if (proof && edit.prepared) {
+        if (series && proof && edit.prepared) {
           try { saveTest(db,config,owner,row,args,edit,check,scope); }
           catch { /* No implicit retry or claim about an unconfirmed ref. */ }
         }
@@ -995,7 +1048,13 @@ export function collectIdle(db, config, owner, check, scope,only) {
         kind=skip?'SKIP':reviewed?'REVIEW':row.state==='completed' && args.mode==='develop'?'NO_CHANGE':'BLOCKED';
         detail={SKIP:skips.get(analysis)??'Причина не установлена.',REVIEW:proof+(summary || 'Подготовлено локальное изменение.'),NO_CHANGE:unchangedText(pinned && row.job_project===args.project && edit ? edit : undefined),BLOCKED:'Нет проверенного результата.'}[kind];
       }
-      if (row.away && kind==='NO_CHANGE') {
+      if (row.away && args.mode==='diagnostic' && args.key==='checks' && !row.job) {
+        const {passed}=JSON.parse(row.road);
+        if (Number.isSafeInteger(passed) && passed>0) {
+          kind='NO_CHANGE';
+          detail='Пройдено тестов · '+passed+'. Без правок.';
+        }
+      } else if (row.away && kind==='NO_CHANGE') {
         let facts;
         try {facts=JSON.parse(row.edit);} catch {}
         if (!pinned || !facts || !confirmedNoChange(facts)) {kind='BLOCKED';detail='Не удалось подтвердить результат тестов.';}

@@ -149,7 +149,7 @@ export async function preflight(db,config,args,guard,budget=quota,localSnapshot=
   if (fallback) unavailable.pop();
   const enough=unavailable.length===0;
   const reason = enough ? capacityReason(db,{project,task,files:JSON.stringify(files),edit,revision,...(localSnapshot===revision ? {owner:localOwner} : {})},config.projects,Boolean(revision && localSnapshot===revision)) : 'quota';
-  const warnings = args.tests ? dependencyWarnings(config.projects[project].root,revision,args.tests) : [];
+  const warnings = args.tests ? dependencyWarnings(config.projects[project].root,revision,args.tests,config.projects[project].testProfile) : [];
   return {ready:!reason,reason,warnings,unavailable,...(!enough && retryAt?{retryAt}:{}),canQueue:reason==='busy' && !edit,agent,model:models[agent],reviewer:fallback?'astra':reviewer,revision,truncated};
 }
 
@@ -688,7 +688,7 @@ export function recoverJob(db,config,owner,{project,ref}) {
   return {ref,project,task:job.task,state:job.state,agent:job.agent,revision:job.revision,mode:modeOf(edit),
     files:JSON.parse(job.files),create:edit?.create,context:edit?.context,tests:edit?.tests,reviewer:edit?.reviewer,
     parent:parent?.ref,feedback:revision?.feedback,replacement,successor,calls,available,recheck,commit:edit?.commit,reviewErrors:edit?.reviewErrors,
-    warnings:edit?.tests ? dependencyWarnings(edit.root,job.revision,edit.tests) : [],
+    warnings:edit?.tests ? dependencyWarnings(edit.root,job.revision,edit.tests,config.projects[project].testProfile) : [],
     next:['superseded','revising'].includes(job.state) ? 'inspect_replacement' : successor ? 'inspect_successor' : job.state==='review' ? 'owner_review' :
       ['starting','running','queued','applying','verify','interrupted'].includes(job.state) ? 'verify_status' :
       recheck && edit.reviewErrors?.length && !replacement ? 'recheck' : available ? 'inspect_candidate' : 'status'};

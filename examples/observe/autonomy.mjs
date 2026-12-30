@@ -1,15 +1,14 @@
-import { InitiativeDeferred } from './idle-initiative.mjs';
+import { InitiativeDeferred, seriesProject } from './idle-initiative.mjs';
 import { unit } from './units.mjs';
 import { checkpointTest, localTick, resumeInspection } from './local-run.mjs';
 import { confirmedReceipt } from './events.mjs';
 import { send, deliveryId } from './notify.mjs';
-import { initiativeCard, workPolicy } from './rmj.mjs';
+import { initiativeCard, initiativeRole, ownerKey, workPolicy } from './rmj.mjs';
 import { verifiedOutputs, goalLimits, goalSchema, reportLimit, pairedPlan, replyLiteral, requiredReplyText, missingReplyText, missingBrowserLinks, ownsRun, claimUnsent, linkedSteps, stepStatus, completionAssurance, successfulTestJob, jobFacts, revokeAll, gateway, discoverProgress, checklist, finishGoal, ownerQuestion, questionText, missingTestReceipt, substantive, pendingDelivery } from './assignment.mjs';
 import { sourceProject } from './projects.mjs';
 import { active, globalAccess, grantClockWait, pilotAction, restricted, useTrusted } from './host-access.mjs';
 import { eligibleIds, queueControl } from './queue-control.mjs';
 import { trustedMerge } from './trusted-merge.mjs';
-import { ownerKey } from './rmj.mjs';
 import { validTest } from './checks.mjs';
 import { sensitive } from './checkout.mjs';
 import { readAnalysis } from './review.mjs';
@@ -120,9 +119,10 @@ export async function stopRevokedLocal(db,config,manage=unit) {
     WHERE d.local_only=1 AND j.state IN ('starting','running')`).all();
   for (const job of jobs) {
     const row=db.prepare('SELECT * FROM local_work WHERE job=?').get(job.id);
+    const current=()=>ownerConfig(db,config,job.owner);
     if (!config.directLaunch || stopped(db) || restricted(db,job.owner) || !localPermission(db,job.owner,row) ||
-        !globalAccess(db,job.owner) ||
-        !ownerConfig(db,config,job.owner).reviewedProjects.has(job.project)) {
+        !globalAccess(db,job.owner) || (row?.away ? !seriesProject(db,current(),job.owner,job.project,row.scope)
+          : !current().reviewedProjects.has(job.project))) {
       const result=await manage('stop',job.id);
       if (result.state==='ended') db.prepare("UPDATE jobs SET state='stopped',updated=? WHERE id=? AND state IN ('starting','running')").run(Date.now(),job.id);
     }
@@ -145,7 +145,8 @@ export async function maintain(load, current, signal, dir, subagent) {
       const guard = project => {
         const live = ownerConfig(db,load(),owner);
         if (signal.aborted || stopped(db) || restricted(db,owner) || identify()!==owner || live.directLaunch!==true ||
-            live.fullAccess!==config.fullAccess || live.workspace!==config.workspace || JSON.stringify(live.projects[project])!==JSON.stringify(config.projects[project])) throw Error();
+            live.fullAccess!==config.fullAccess || live.workspace!==config.workspace || initiativeRole(live)!==initiativeRole(config) ||
+            JSON.stringify(live.projects[project])!==JSON.stringify(config.projects[project])) throw Error();
       };
       for (const job of db.prepare(`SELECT j.* FROM direct_jobs d JOIN jobs j USING(id)
           WHERE j.owner=? AND (j.state IN ('starting','running') OR
@@ -169,7 +170,8 @@ export async function maintain(load, current, signal, dir, subagent) {
         await localTick(db,config,owner,p=>{
           guard(p);
           if (!globalAccess(db,owner)) throw Error();
-        },deliver,{eligibleIds,runCard:(card,check)=>runCard(db,config,owner,card,check),runtime:current(),allowWork:policy.work,allowPlan:policy.plan,channel:match[1]});
+        },deliver,{eligibleIds,checkSuite:(check,request)=>pilotAction(db,owner,'hostTests',check,signal,request),
+          runCard:(card,check)=>runCard(db,config,owner,card,check),runtime:current(),allowWork:policy.work,allowPlan:policy.plan,channel:match[1]});
       }
       if ((deliver || policy.plan) && globalAccess(db,owner)) await resumeGoals(db,owner,project=>{
         guard(project);
