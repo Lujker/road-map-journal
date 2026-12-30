@@ -2,6 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { linkLaunch, linkFollowup, launchFingerprint } from './assignment.mjs';
 import { dependencyWarnings } from './checks.mjs';
 import { forgetLocal } from './worktree.mjs';
+import { awayGrant } from './local-lease.mjs';
 import { selectAgent } from './select-agent.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomBytes } from 'node:crypto';
@@ -168,14 +169,28 @@ function insertDraft(db,owner,details,parent) {
   const {project,agent,task,files,mode,create,tests,page,sources,reviewer,revision,branch,truncated,edit} = details;
   const now = Date.now();
   const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(row => row.name));
-  const protections = [];
+  const protections = [], params=[now-ttl,now-7*86400000];
+  const local=new Set(db.prepare('PRAGMA table_info(local_work)').all().map(row=>row.name));
   if (['assignment_jobs','assignment_progress'].every(name => tables.has(name)))
     protections.push("NOT EXISTS (SELECT 1 FROM assignment_jobs j JOIN assignment_progress a ON a.id=j.assignment WHERE j.job=jobs.id AND a.state='open')");
-  if (['assignment_local_plans','assignment_progress','local_plans','local_steps','local_work'].every(name => tables.has(name)) &&
-      db.prepare('PRAGMA table_info(local_work)').all().some(column => column.name === 'job'))
+  if (local.has('job') && ['assignment_local_plans','assignment_progress','local_plans','local_steps'].every(name=>tables.has(name)))
     protections.push("NOT EXISTS (SELECT 1 FROM assignment_local_plans l JOIN assignment_progress a ON a.id=l.assignment JOIN local_plans p ON p.id=l.plan JOIN local_steps s ON s.plan=p.id JOIN local_work w ON w.id=s.work WHERE a.state='open' AND w.job=jobs.id)");
+  // A worker can finish just before downtime. Keep its proof until RMJ
+  // has the result, including a stop waiting for its last journal write.
+  if (tables.has('away_runs') && ['job','away','analysis_id','road'].every(name=>local.has(name))) {
+    const owners=db.prepare('SELECT owner FROM host_pilot').all();
+    const grants=Object.fromEntries(owners.map(({owner})=>[owner,awayGrant(db,owner)]));
+    protections.push(`NOT EXISTS (SELECT 1 FROM local_work w
+      JOIN local_work a ON a.id=coalesce(w.analysis_id,w.id) AND a.owner=w.owner AND a.away=w.away
+      JOIN away_runs r ON r.id=w.away AND r.owner=w.owner AND r.scope=w.scope
+      WHERE w.job=jobs.id AND w.owner=jobs.owner AND r.project=jobs.project AND a.road<>'closed'
+        AND jobs.state IN ('completed','failed','blocked') AND w.phase IN ('bound','done')
+        AND (r.state='active' OR (r.state='stopped' AND r.reason IN ('owner','pause')))
+        AND r.grant_hash=(SELECT value FROM json_each(?) WHERE key=w.owner))`);
+    params.push(JSON.stringify(grants));
+  }
   db.prepare(`DELETE FROM jobs WHERE ((state='draft' AND created<?) OR (state NOT IN ('starting','running','review','revising','applying','verify') AND updated<?)) ${protections.map(p => 'AND ' + p).join(' ')}`)
-    .run(now - ttl, now - 7 * 86400000);
+    .run(...params);
   db.exec('DELETE FROM local_refusals WHERE NOT EXISTS (SELECT 1 FROM jobs WHERE jobs.id=local_refusals.job)');
   if (db.prepare("SELECT count(*) AS n FROM jobs WHERE state='draft' AND owner=?").get(owner).n >= 10) throw Error();
   const id = random(16);

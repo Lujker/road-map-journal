@@ -348,11 +348,25 @@ function journalLink(db,run,skip=0) {
   return row?'away log '+boardCard(row.id):'away log';
 }
 
+// The worker and the roadmap commit at different times. Never show a
+// finished job as queued or count an unsaved result in the page cursor.
+function awaitingRoad(row) {
+  return JSON.parse(row.road).hash && (row.delivery!=='internal' || row.kind) &&
+    (row.phase==='done' || row.phase==='bound' && ['completed','review','failed','blocked'].includes(row.state));
+}
+function pendingResults(rows) {
+  return rows.filter(awaitingRoad).map(row=>{
+    const ref=row.state==='review' && /^[a-f0-9]{10}$/.test(row.ref) ? '\n/atlas status '+row.ref : '';
+    return ['⏳ Ждёт записи в RMJ',subjectOf(row),boardCard(row.id)].filter(Boolean).join(' · ')+ref;
+  }).join('\n');
+}
+
 function awayLog(db,run,channel,page) {
   const {n,above}=db.prepare(`SELECT count(*) n,count(*) FILTER (WHERE rowid>?) above
     FROM local_work WHERE owner=? AND away=? AND road='closed'`).get(run.anchor??null,run.owner,run.id);
-  if (!n) return {text:'Завершённых карточек пока нет. Статус · /atlas away'};
   const skip=run.anchor==null?(Number(page??1)-1)*historySize:above;
+  const pending=!skip && run.anchor==null ? pendingResults(openCards(db,run)) : '';
+  if (!n) return {text:pending ? pending+'\n\nСтатус · /atlas away' : 'Завершённых карточек пока нет. Статус · /atlas away'};
   if (skip>=n) return {text:'Такой страницы нет. С начала · /atlas away log'};
   const rows=seriesCards(db,run,skip);
   const more=rows[historySize];
@@ -383,7 +397,7 @@ function awayLog(db,run,channel,page) {
   if (more) actions.push(['Ранее','away log '+boardCard(more.id),'primary']);
   const footer=run.anchor!=null?'Текущая серия · /atlas away':
     ['/atlas away',more && '/atlas away log '+(2+skip/historySize)].filter(Boolean).join(' · ');
-  return {text:['📒 '+bold('Журнал · '+run.project)+' · '+position,...lines,footer].join('\n\n'),actions};
+  return {text:['📒 '+bold('Журнал · '+run.project)+' · '+position,pending,...lines,footer].filter(Boolean).join('\n\n'),actions};
 }
 
 function awayStatus(db,run,channel) {
@@ -403,7 +417,9 @@ function awayStatus(db,run,channel) {
     FROM local_work w LEFT JOIN idle_history h ON h.id=w.id AND h.owner=w.owner
     LEFT JOIN jobs j ON j.id=w.job AND j.owner=w.owner WHERE w.owner=? AND w.away=?`).get(run.owner,run.id);
   const active=run.state==='active';
-  const open=active?openCards(db,run):[];
+  const rows=openCards(db,run);
+  const pending=pendingResults(rows);
+  const open=active?rows.filter(row=>!awaitingRoad(row)):[];
   const item=open[0];
   const now=Date.now();
   const {waiting,due,reason}=awayTiming(run,item,now);
@@ -416,11 +432,12 @@ function awayStatus(db,run,channel) {
   const phase=running ? (mode==='diagnostic'?'Запускаю тесты без правок':
     item.work!==item.id || mode==='develop'?'Проверяю код и тесты':'Изучаю задачу') :
     (awayLabels[reason] || refusalReasons[reason] || (waiting?'Проверка отложена.':
-      open.length?'Продолжаю по списку.':'Подбираю следующую задачу.'));
-  const last=totals.review && latestReview(db,run,title);
+      pending?'Сверяю итог с дорожной картой.':open.length?'Продолжаю по списку.':'Подбираю следующую задачу.'));
+  const last=totals.review && !pending && latestReview(db,run,title);
   const text=[(active?'🌙 ':'⏹ ')+title(active?'Работа без меня':'Работа без меня остановлена')+' · '+run.project,
     active ? phase : awayLabels[run.reason]||'Остановлено.',
     active && !running && delay>0 && 'Следующая сверка '+when,
+    pending && '\n'+pending,
     open.length && '\n'+open.map((r,i)=>{
       const source=subjectOf(r);
       return (i===0?(running?'Сейчас':'В очереди'):'Далее')+' · '+(source?source+' · ':'')+(JSON.parse(r.road).hash?boardCard(r.id):'жду записи в RMJ');
@@ -435,7 +452,7 @@ function awayStatus(db,run,channel) {
     totals.lost && 'Есть отчёт без квитанции. Проверьте чат перед повтором.',
     last,
     totals.review && (!last || totals.review>1) && '/atlas list review',
-    totals.closed && 'Карточки и результаты · /atlas away log',
+    (totals.closed || pending) && 'Карточки и результаты · /atlas away log',
     active?'\nСтоп · /atlas away stop':'\nНовая серия · /atlas away plan '+run.project].filter(Boolean).join('\n');
   const actions=active?[['Обновить','away','primary'],['Остановить','away stop '+run.id,'danger']]:[];
   if (totals.closed) actions.push(['Журнал',journalLink(db,run),'primary']);

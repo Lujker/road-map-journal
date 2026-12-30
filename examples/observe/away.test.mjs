@@ -4,7 +4,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdir
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { openJobs } from './jobs.mjs';
+import { draft, openJobs } from './jobs.mjs';
 import { awayControl, awayPhrase, localControl, localSchema, localTick } from './local-run.mjs';
 import { awayRun, localPermission, localState, pauseLocal } from './local-lease.mjs';
 import * as roadctl from '../../scripts/roadctl.mjs';
@@ -548,6 +548,21 @@ for (const channel of ['telegram','vk']) test(channel+' · real isolated test an
       {approve:true,reason:'Граница подтверждена.',proof:['n >= 2','n > 2']})};
   });
   assert.equal(checked.state,'review',checked.result);
+  f.restart();
+  const silent={allowWork:false,allowPlan:false};
+  await tick(silent,null);
+  const held=f.control('away','owner',channel).text;
+  const waiting=f.control('away log','owner',channel).text;
+  for (const text of [held,waiting]) {
+    assert.match(text,/Ждёт записи в RMJ/);
+    assert.ok(text.includes(review));
+    assert.ok(text.includes('/atlas status '+checked.ref));
+    assert.doesNotMatch(text,/В очереди|Проверяю код|Нет подтверждённого результата/);
+  }
+  assert.equal(cards()[0].header.status,'doing');
+  assert.equal(started.length,1);
+  assert.equal(reports.length,0);
+  assert.equal(JSON.parse(f.db.prepare('SELECT edit FROM jobs WHERE id=?').get(checked.id).edit).localCommit,undefined);
   f.restart();
   if (channel==='vk') {
     await tick({},null);
@@ -1569,7 +1584,15 @@ for (const channel of ['telegram','vk']) test(channel+' · journal buttons follo
   for (const cmd of [older+'1',older.slice(0,-1),older+' more','away log AW.01234/6789abcdef','away start '+before[0]])
     assert.equal(isButton(cmd),false);
   put('workflow-8.test.mjs',js(9));f.commit();f.db.exec('UPDATE away_runs SET due=0');
-  await step();await step();await step();
+  for (let i=0;i<3 && cards().length===8;i++) await step();
+  const waiting=control('away log');
+  assert.match(waiting.text,/Ждёт записи в RMJ/);
+  assert.deepEqual(names(control(receipt)),before);
+  assert.deepEqual(names(waiting).slice(1),before);
+  assert.equal(choice(waiting,'Ранее'),older);
+  assert.doesNotMatch(control(older).text,/Ждёт записи/);
+  await step();
+  assert.doesNotMatch(control('away log').text,/Ждёт записи/);
   f.restart();
   assert.equal(cards().length,9);
   const later=control(older);
@@ -1762,3 +1785,54 @@ test('the initial and reviewed suite retain their skipped cases in the journal',
     assert.doesNotMatch(text,/RAW-SUITE-MESSAGE/);
   }
 });
+
+for (const stage of ['finished','after hours','linked','blocked board','stop','closed','withdrawn','new grant'])
+  test('after eight days only unfinished roadmap writes keep their proof · '+stage,sandboxed,async t=>{
+    const {f,tick,run,started,reports,cards,items}=harness(t,1);
+    const file=join(f.root,'sum0.test.mjs');
+    writeFileSync(file,readFileSync(file,'utf8')+"test.skip('later',()=>{});\n");
+    f.commit();f.start();
+    if (stage==='linked') {
+      await previousQueue(f);
+      await tick();
+      const idea=await run('IDEA: Проверь нулевое значение.');
+      assert.equal(idea.state,'completed');
+    }
+    await tick();
+    const job=await run();
+    assert.equal(job.state,'completed');
+    const silent={allowWork:false,allowPlan:false};
+    if (stage==='after hours') await tick(silent,null);
+    if (stage==='stop' || stage==='new grant') {
+      const stopped=f.control('away stop');
+      assert.match(stopped.text,/Ждёт записи в RMJ/);
+      if (stage==='new grant') f.grant('owner');
+    }
+    if (stage==='blocked board') await tick({roadctl:{...roadctl,withRepoLock(){throw Error('locked');}}},null);
+    if (stage==='closed') await tick({},null);
+    if (stage==='withdrawn') { f.p.allowDevelop=false;await tick(silent,null); }
+    f.restart();
+    const later=Date.now()+8*86400000;
+    t.mock.method(Date,'now',()=>later);
+    const expire=()=>draft(f.db,f.config,'other',{project:'demo',agent:'terra',task:'Check changes'});
+    const exists=()=>!!f.db.prepare('SELECT 1 FROM jobs WHERE id=?').get(job.id);
+    await expire();
+    const waiting=!['closed','withdrawn','new grant'].includes(stage);
+    assert.equal(exists(),waiting);
+    if (stage==='withdrawn' || stage==='new grant') {
+      assert.equal(f.active(),undefined);
+      assert.doesNotMatch(f.control('away log').text,/AW\./);
+      return;
+    }
+    f.restart();await tick({},null);await tick({},null);
+    assert.equal(items()[0].road,'closed');
+    const journal=()=>f.control('away log').text;
+    const saved=journal();
+    assert.match(saved,/Тестов пройдено · 1/);
+    assert.match(saved,/Не засчитано · 1/);
+    assert.match(cards()[0].sections.Evidence,/Пройдено тестов · 1/);
+    await expire();
+    assert.equal(exists(),false);
+    assert.equal(journal(),saved);
+    assert.deepEqual([cards().length,started.length,reports.length],[1,stage==='linked'?2:1,0]);
+  });
