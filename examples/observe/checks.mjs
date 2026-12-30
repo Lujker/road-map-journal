@@ -20,6 +20,8 @@ const issues=new Map([
   ['timeout','Время на тесты истекло.'],
   ['interrupted','Запуск тестов прервался.'],
   ['empty','Нет ни одного пройденного теста.'],
+  ['omitted','Есть пропуски или ожидаемые сбои, нет ни одного пройденного теста.'],
+  ['lostCases','После правки изменился состав исходных проверок.'],
   ['syntax','При запуске тестов обнаружена синтаксическая ошибка.'],
   ['assertion','Результат не совпал с ожидаемым в тесте.'],
   ['failed','Тесты завершились с ошибкой.']
@@ -52,10 +54,17 @@ const unchanged=new Map([
 export function confirmedNoChange({noChange,passedCount}={}) {
   if (unchanged.has(noChange) && Number.isSafeInteger(passedCount) && passedCount>0) return noChange;
 }
-export function unchangedText({noChange,passedCount}={}) {
+// Skips, TODOs and expected failures are reported separately. A skipped
+// subtest need not correspond to a whole test case, so never add totals.
+export function skippedText(n,explain=false) {
+  if (!Number.isSafeInteger(n) || n<=0) return '';
+  return 'Не засчитано · '+n+(explain?' · пропуски, отложенные проверки или ожидаемые сбои':'');
+}
+
+export function unchangedText({noChange,passedCount,skippedCount}={}) {
   const reason=unchanged.get(confirmedNoChange({noChange,passedCount}));
   if (!reason) return 'Проверенной правки нет.';
-  return reason+' Исходных тестов пройдено · '+passedCount+'.';
+  return [reason+' Исходных тестов пройдено · '+passedCount+'.',skippedText(skippedCount)].filter(Boolean).join(' ');
 }
 
 // These are hints about the sandbox, not evidence that a test will fail.
@@ -113,7 +122,7 @@ function pythonRuntime(cwd) {
 
 // Running a Python file directly can exit successfully without collecting any tests.
 const unittest = `
-import os, sys, importlib.util, unittest
+import os, sys, importlib.util, unittest, hashlib
 path = os.path.abspath(sys.argv[1])
 sys.path[:0] = [os.path.dirname(path), '/work']
 if sys.flags.no_site:
@@ -125,8 +134,26 @@ spec.loader.exec_module(module)
 suite = unittest.defaultTestLoader.loadTestsFromModule(module)
 # A single test case can have several skipped subtests. Count successful
 # cases directly instead of subtracting outcomes with different units.
+def definition(case):
+    method = getattr(type(case), getattr(case, '_testMethodName', ''), None)
+    return getattr(method, '__code__', None)
+
 class Checks(unittest.TextTestResult):
     passed = 0
+    cases = hashlib.sha256()
+
+    def record(self, test):
+        code = definition(test)
+        key = (test.id(), code.co_filename, code.co_firstlineno) if code else (test.id(),)
+        self.cases.update(repr(key).encode('utf-8', 'replace'))
+
+    def startTest(self, test):
+        self.record(test)
+        super().startTest(test)
+
+    def addSubTest(self, test, subtest, err):
+        self.record(subtest)
+        super().addSubTest(test, subtest, err)
 
     def addSuccess(self, test):
         super().addSuccess(test)
@@ -135,13 +162,40 @@ class Checks(unittest.TextTestResult):
 result = unittest.TextTestRunner(resultclass=Checks).run(suite)
 if len(result.failures) == 1 and not result.errors:
     case = result.failures[0][0]
-    method = getattr(type(case), getattr(case, '_testMethodName', ''), None)
-    code = getattr(method, '__code__', None)
+    code = definition(case)
     if code and code.co_filename == path:
         print('atlas-failed-line', code.co_firstlineno, file=sys.stderr)
-print('atlas-passed', result.passed, file=sys.stderr)
+omitted = result.skipped + result.expectedFailures
+for case, _ in omitted:
+    result.record(case)
+print('atlas-count', result.passed, len(omitted), result.cases.hexdigest(), file=sys.stderr)
 sys.exit(0 if result.wasSuccessful() else 1)
 `;
+
+// Node's cumulative TAP count treats a process exiting with code 0 as
+// one passing file even if no test ran. Forward TAP for diagnostics but
+// take counts from the entry file's own summary. One file per sandbox.
+// The in-memory fingerprint compares registrations before and after a
+// source fix. Never record the names in a receipt, prompt or chat.
+const reporter = 'data:text/javascript,'+encodeURIComponent(String.raw`
+import {tap} from 'node:test/reporters';
+import {createHash} from 'node:crypto';
+export default async function* (stream) {
+  let counts;
+  const cases=createHash('sha256');
+  async function* events() {
+    for await (const event of stream) {
+      const {type,data}=event;
+      if (type==='test:summary' && data.file) counts=data.counts;
+      if ((type==='test:pass' || type==='test:fail') && data.details.type==='test')
+        cases.update(JSON.stringify([data.file,data.line,data.column,data.name,!!(data.skip || data.todo)]));
+      yield event;
+    }
+  }
+  yield* tap(events());
+  yield 'atlas-count '+(counts ? counts.passed+' '+(counts.skipped+counts.todo)+' '+cases.digest('hex') : 'script 0 -')+'\n';
+}
+`);
 
 // Hide the linked checkout's Git metadata and expose only a read-only project snapshot.
 const argv = (cwd, dotgit, file, profile, overlays) => {
@@ -161,10 +215,10 @@ const argv = (cwd, dotgit, file, profile, overlays) => {
     '--ro-bind', cwd, '/work', '--ro-bind', dotgit, '/work/.git',
     ...overlays,
     '--remount-ro', '/', '--chdir', '/work', '--',
-    executable, ...(python ? [runtime ? '-IBS' : '-IB', '-c', unittest] : ['--test', '--test-reporter=tap', '--']), file];
+    executable, ...(python ? [runtime ? '-IBS' : '-IB', '-c', unittest] : ['--test', '--test-reporter='+reporter, '--']), file];
 };
 
-const run = (args, ms, signal) => new Promise((resolve, reject) => {
+const run = (args, ms, signal, scripts) => new Promise((resolve, reject) => {
   const node = !args.at(-1).endsWith('.py');
   signal?.throwIfAborted();
   const cmd = signal ? ['/usr/bin/nice','-n','15','/usr/bin/prlimit','--cpu=10','--fsize=8388608','--nofile=256','--','/usr/bin/bwrap']
@@ -195,8 +249,13 @@ const run = (args, ms, signal) => new Promise((resolve, reject) => {
   child.once('close', code => {
     clearTimeout(timer);
     signal?.removeEventListener('abort',cancel);
-    const passed=Number((node ? /^# pass (\d+)$/m.exec(tail) : /atlas-passed (\d+)\s*$/.exec(stderr))?.[1]);
-    if (!signal?.aborted && code === 0 && Number.isSafeInteger(passed) && passed>0) resolve(passed);
+    const tally=/(?:^|\n)atlas-count (\d+|script) (\d+) ([0-9a-f]{64}|-)\s*$/.exec(node?tail:stderr);
+    const script=node && tally?.[1]==='script';
+    const passed=script ? 0 : Number(tally?.[1]);
+    const skipped=Number(tally?.[2]);
+    const cases=tally && tally[3]!=='-' ? tally[3] : undefined;
+    if (!signal?.aborted && !timedOut && code===0 && Number.isSafeInteger(passed) && Number.isSafeInteger(skipped) &&
+        (passed>0 && cases || script && scripts)) resolve({passed,skipped,cases});
     else {
       // Only fixed classifications leave the sandbox. Never expose test output to the model.
       const output = tail + stderr;
@@ -237,7 +296,8 @@ const run = (args, ms, signal) => new Promise((resolve, reject) => {
         ? /^# fail 1$/m.test(tail) && /^# cancelled 0$/m.test(tail)
         : /^FAILED \(failures=1\)$/m.test(stderr));
       if (!node) testLine=Number(/^atlas-failed-line (\d{1,7})\s*$/m.exec(stderr)?.[1]);
-      reject(Object.assign(error(), {reason,...(singleAssertion && Number.isSafeInteger(passed) && {passedBeforeFailure:passed}),
+      reject(Object.assign(error(), {reason,cases,...(reason==='empty' && skipped>0 && {skippedCount:skipped}),
+        ...(singleAssertion && Number.isSafeInteger(passed) && {passedBeforeFailure:passed}),
         ...(singleAssertion && testLine>0 && (!node || asserted) && {testLine}),
         ...(location && {line:Number(location[1])}),
         ...(actual && expected ? {actual:actual[1], expected:expected[1]} : objectStatuses)}));
@@ -246,11 +306,17 @@ const run = (args, ms, signal) => new Promise((resolve, reject) => {
 });
 
 export async function runChecks(cwd, tests, ms = timeout, signal, profile) {
-  await countChecks(cwd, tests, ms, signal, profile);
+  // A plain assertion script can satisfy a boolean exit-code check.
+  // Never turn it into counted evidence for an autonomous task.
+  await checkResults(cwd,tests,ms,signal,profile,{scripts:true});
   return true;
 }
 
-export async function countChecks(cwd, tests, ms = timeout, signal, profile, probe, control) {
+export async function countChecks(cwd,tests,ms,signal,profile,probe,control) {
+  return (await checkResults(cwd,tests,ms,signal,profile,{probe,control})).passedCount;
+}
+
+export async function checkResults(cwd, tests, ms = timeout, signal, profile, {probe,control,scripts=false}={}) {
   if (typeof cwd !== 'string' || !absolute(cwd) || realpathSync(cwd) !== cwd || !Array.isArray(tests) ||
       tests.length < 1 || tests.length > 4 || !tests.every(validTest) || new Set(tests).size !== tests.length ||
       !Number.isSafeInteger(ms) || ms <= 0) throw error();
@@ -277,8 +343,13 @@ export async function countChecks(cwd, tests, ms = timeout, signal, profile, pro
       if (!validPath(control?.file) || validTest(control.file) || !source.test(control.file)) throw error();
       mount(control.file,control.text,'control');
     }
-    let passed=0;
-    for (const file of tests) passed+=await run(argv(cwd, join(scratch, 'git'), file, profile, overlays), ms, signal);
-    return passed;
+    let passedCount=0, skippedCount=0, cases;
+    for (const file of tests) {
+      const result=await run(argv(cwd, join(scratch, 'git'), file, profile, overlays),ms,signal,scripts);
+      passedCount+=result.passed;
+      skippedCount+=result.skipped;
+      if (tests.length===1) cases=result.cases;
+    }
+    return {passedCount,skippedCount,cases};
   } finally { rmSync(scratch, { recursive: true, force: true }); }
 }

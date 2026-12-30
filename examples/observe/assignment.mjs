@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { fileSnapshot, readableResult } from './host-files.mjs';
 import { gitFor, readBase, sensitive } from './checkout.mjs';
-import { checkIssue, validTest } from './checks.mjs';
+import { checkIssue, skippedText, validTest } from './checks.mjs';
 
 const TTL_MS = 15 * 60 * 1000;
 
@@ -1132,7 +1132,7 @@ function prepareProgress(db) {
   CREATE TABLE IF NOT EXISTS assignment_goal_reviews (assignment TEXT PRIMARY KEY, item INTEGER NOT NULL);
   CREATE TABLE IF NOT EXISTS assignment_waits (assignment TEXT NOT NULL, ref TEXT NOT NULL, PRIMARY KEY(assignment,ref));
   CREATE TABLE IF NOT EXISTS assignment_test_receipts (
-    id TEXT PRIMARY KEY, assignment TEXT NOT NULL, kind TEXT NOT NULL, project TEXT, inputs TEXT, revision TEXT, passed INTEGER, passed_count INTEGER
+    id TEXT PRIMARY KEY, assignment TEXT NOT NULL, kind TEXT NOT NULL, project TEXT, inputs TEXT, revision TEXT, passed INTEGER, passed_count INTEGER, skipped_count INTEGER
   );
   CREATE TABLE IF NOT EXISTS assignment_test_scope (
     assignment TEXT NOT NULL, item INTEGER NOT NULL, project TEXT NOT NULL, inputs TEXT NOT NULL, PRIMARY KEY(assignment,item)
@@ -1145,8 +1145,9 @@ function prepareProgress(db) {
     assignment TEXT NOT NULL, item INTEGER NOT NULL, title TEXT NOT NULL,
     outcome TEXT NOT NULL, evidence TEXT, PRIMARY KEY(assignment,item), UNIQUE(assignment,title)
   );`);
-  if (!db.prepare("SELECT 1 FROM pragma_table_info('assignment_test_receipts') WHERE name='passed_count'").get())
-    db.exec('ALTER TABLE assignment_test_receipts ADD COLUMN passed_count INTEGER');
+  const receipts=new Set(db.prepare("SELECT name FROM pragma_table_info('assignment_test_receipts')").all().map(row=>row.name));
+  for (const field of ['passed_count','skipped_count']) if (!receipts.has(field))
+    db.exec('ALTER TABLE assignment_test_receipts ADD COLUMN '+field+' INTEGER');
   const columns=new Set(db.prepare("SELECT name FROM pragma_table_info('assignment_runs')").all().map(row=>row.name));
   for (const [name,type] of Object.entries({inspection:'TEXT',pending_tests:'TEXT',direct_ready:'INTEGER',previous_receipt:'TEXT',delay_reason:'TEXT',web:'TEXT',control_epoch:'INTEGER NOT NULL DEFAULT 0'}))
     if (!columns.has(name)) db.exec('ALTER TABLE assignment_runs ADD COLUMN '+name+' '+type);
@@ -1528,10 +1529,11 @@ export function startHostTest(db,owner,id,{project,tests,progressKey},revision) 
       .run(id,goal.id,project,inputs,revision,goal.id,project,inputs).changes) throw Error('Unconfirmed test operation');
   return result=>{
     if (result.revision!==revision || typeof result.passed!=='boolean' ||
-        !db.prepare(`UPDATE assignment_test_receipts SET passed=?,passed_count=?
+        !db.prepare(`UPDATE assignment_test_receipts SET passed=?,passed_count=?,skipped_count=?
           WHERE id=? AND assignment=? AND passed IS NULL AND revision=? AND
           EXISTS(SELECT 1 FROM assignment_progress WHERE id=? AND owner=? AND binding=? AND state='open')`)
-          .run(Number(result.passed),result.passedCount??null,id,goal.id,revision,goal.id,owner,progressKey).changes)
+          .run(Number(result.passed),result.passedCount??null,result.passed?result.skippedCount??null:null,
+            id,goal.id,revision,goal.id,owner,progressKey).changes)
       throw Error('Test outcome cannot be confirmed');
     result.operation=id;
   };
@@ -1544,7 +1546,8 @@ function scopedRun(db,id,project,inputs) {
 }
 
 function passedSummary(row) {
-  return Number.isSafeInteger(row.passed_count) && row.passed_count>0 ? 'тестов пройдено '+row.passed_count : 'проверка пройдена';
+  const count=Number.isSafeInteger(row.passed_count) && row.passed_count>0 ? 'тестов пройдено '+row.passed_count : 'проверка пройдена';
+  return [count,skippedText(row.skipped_count)].filter(Boolean).join(' · ');
 }
 
 function testEvidence(db,id) {
@@ -1558,7 +1561,8 @@ function testEvidence(db,id) {
     const state=verified?'completed':row.passed===0?'failed':'unverified';
     const result=[row.project,row.inputs,row.revision?.slice(0,12),verified?passedSummary(row):'нет подтверждения'].filter(Boolean).join(' · ');
     return {sourceId:'test:'+row.id,operation:row.id,kind:row.kind,project:row.project,state,result,
-      ...(verified && row.passed_count>0 ? {passedCount:row.passed_count}:{})};
+      ...(verified && row.passed_count>0 ? {passedCount:row.passed_count}:{}),
+      ...(verified && row.skipped_count>0 ? {skippedCount:row.skipped_count}:{})};
   })};
 }
 

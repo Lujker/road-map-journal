@@ -1,4 +1,5 @@
 import { copyHints } from './rmj.mjs';
+import { skippedText } from './checks.mjs';
 import { goalLimits, checkpointControl, resultStatus, uncertainActions, runLabels, savedAnswer, savedQuestions, recentDelivery, waitHint, browserHint, browserProgress } from './assignment.mjs';
 import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -170,7 +171,14 @@ function progressText(db,owner,a,now,live=false,activity) {
   // Launches and successful test cases are different quantities. Only show a
   // total when every successful run reported a count, including after upgrades.
   if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='assignment_test_receipts'").get()) {
-    let {ok,failed,unknown}=db.prepare(`SELECT
+    // Read previous schemas without migrating or loading an unbounded run list.
+    const columns=new Set(db.prepare("SELECT name FROM pragma_table_info('assignment_test_receipts')").all().map(c=>c.name));
+    const cases=columns.has('passed_count')?'passed_count':'NULL';
+    const gaps=columns.has('skipped_count')?'skipped_count':'NULL';
+    let {ok,failed,unknown,measured,completed,skipped}=db.prepare(`SELECT
+      count(*) FILTER (WHERE passed=1 AND typeof(${cases})='integer' AND ${cases}>0) AS measured,
+      total(${cases}) FILTER (WHERE passed=1) AS completed,
+      total(${gaps}) FILTER (WHERE passed=1 AND typeof(${gaps})='integer' AND ${gaps}>0) AS skipped,
       count(*) FILTER (WHERE passed=1) AS ok, count(*) FILTER (WHERE passed=0) AS failed,
       count(*) FILTER (WHERE passed IS NULL) AS unknown
       FROM assignment_test_receipts WHERE assignment=?`).get(a.id);
@@ -180,14 +188,7 @@ function progressText(db,owner,a,now,live=false,activity) {
       unknown--;
       lines[0]='Запущена изолированная проверка';
     }
-    let passed;
-    if (ok && db.prepare("SELECT 1 FROM pragma_table_info('assignment_test_receipts') WHERE name='passed_count'").get()) {
-      const runs=db.prepare('SELECT passed_count AS count FROM assignment_test_receipts WHERE assignment=? AND passed=1').all(a.id);
-      if (runs.every(r=>Number.isSafeInteger(r.count) && r.count>0)) {
-        const sum=runs.reduce((total,row)=>total+row.count,0);
-        if (Number.isSafeInteger(sum)) passed=sum;
-      }
-    }
+    const passed=ok===measured && Number.isSafeInteger(completed) && completed;
     if (passed && !failed && !unknown) {
       const ru=new Intl.PluralRules('ru');
       const count=(n,one,few,many)=>n+' '+({one,few}[ru.select(n)] ?? many);
@@ -198,6 +199,8 @@ function progressText(db,owner,a,now,live=false,activity) {
       lines.push(['Запуски тестов',ok && 'успешно '+ok,failed && 'с ошибкой '+failed,unknown && 'без итога '+unknown].filter(Boolean).join(' · '));
       if (passed) lines.push('Пройдено тестов в успешных запусках · '+passed);
     }
+    const omitted=skippedText(skipped,true);
+    if (omitted) lines.push(omitted);
   }
   if (!final) {
     const hint=waitHint(db,owner,a.id,live);

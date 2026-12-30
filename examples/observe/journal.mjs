@@ -178,7 +178,8 @@ function roadmapText(run,item,status) {
     PASS:'Исходные тесты прошли в изоляции. Новая правка не предложена.',
     SKIP:'Проверяемая гипотеза не подтверждена.',STOP:'Серия остановлена владельцем или доступ отозван.',
     BLOCKED:'Нет подтверждённого результата. Нужна сверка перед повтором.'};
-  const reason=outcome ? facts[outcome]??facts.BLOCKED : '';
+  const reason=item.skipped && verified && !review ? 'Проверка с пропусками. Правок нет.' :
+    outcome ? facts[outcome]??facts.BLOCKED : '';
   const evidence=[reason,item.tests,item.ref && /^[a-f0-9]{10}$/.test(item.ref) && 'Запуск '+item.ref+'.'].filter(Boolean).join(' ');
   const subject=source.split('/').pop().slice(0,60);
   const pending=status==='ready';
@@ -252,8 +253,8 @@ export async function syncRoad(db,config,run,items,guard,api) {
       const next=hash(text);
       const save=(value,from)=>{
         const passed=value==='closed' && item.verified && Number.isSafeInteger(item.passed) && item.passed>0 ? item.passed : null;
-        if (!db.prepare('UPDATE local_work SET road=?,passed=? WHERE owner=? AND away=? AND id=? AND road=?')
-          .run(value,passed,run.owner,run.id,item.id,from).changes) changed();
+        if (!db.prepare('UPDATE local_work SET road=?,passed=?,skipped=? WHERE owner=? AND away=? AND id=? AND road=?')
+          .run(value,passed,value==='closed'?item.skipped??null:null,run.owner,run.id,item.id,from).changes) changed();
         return value;
       };
       const scratch=join(dir,'.atlas-'+randomUUID());

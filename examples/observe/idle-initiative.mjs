@@ -6,7 +6,7 @@ import { quotaMessages } from './limits.mjs';
 import { recordedUsage } from './accounting.mjs';
 import { gitFor, readBase, sensitive, unchangedHead, validPath } from './checkout.mjs';
 import { keepLocal } from './worktree.mjs';
-import { checkIssue, testWarnings, validTest, unchangedText, confirmedNoChange } from './checks.mjs';
+import { checkIssue, testWarnings, validTest, skippedText, unchangedText, confirmedNoChange } from './checks.mjs';
 import { parentPort, workerData } from 'node:worker_threads';
 import { editInputLimit, readSnapshot, reviewActions, validateEditInputs } from './review.mjs';
 import { initiativeCard, initiativeRole, valid } from './rmj.mjs';
@@ -84,7 +84,7 @@ export const refusalReasons=Object.freeze({
 // The worker is the only source of verification facts in presentation.
 function resultFields(reviewOnly) {
   return Object.entries({
-    localCommit:'localCommit',passedCount:'passedCount',reproduced:'reproduced',
+    localCommit:'localCommit',passedCount:'passedCount',skippedCount:'skippedCount',reproduced:'reproduced',
     testsBefore:'addedTests.before',testsAfter:'addedTests.after',detected:'addedTests.detected'
   }).map(([name,path])=>
     `CASE WHEN ${reviewOnly?"j.state='review' AND ":''}json_valid(j.edit) THEN json_extract(j.edit,'$.${path}') END AS ${name}`).join(', ');
@@ -1287,11 +1287,12 @@ function localSafe(value,max=300) {
 // Keep evidence independent of the model's wording and the locale of older reports.
 export function reviewFacts(item) {
   const {testsBefore:before,testsAfter:after,passedCount:passed}=item;
+  const counts=text=>[text,skippedText(item.skippedCount)].filter(Boolean).join(' · ');
   if (Number.isSafeInteger(before) && before>0 && Number.isSafeInteger(after) && after>before)
-    return {title:after-before===1?'Добавлен тест':'Добавлены тесты',tests:'Тесты '+before+' → '+after,
+    return {title:after-before===1?'Добавлен тест':'Добавлены тесты',tests:counts('Тесты '+before+' → '+after),
       detected:after===before+1 && (item.detected===1 || item.detected===true) ? 'Новый тест выявил контрольную ошибку.' : ''};
   const reproduced=item.reproduced===1 || item.reproduced===true ? 'До правки ошибка повторилась, после — нет.' : '';
-  const tests=Number.isSafeInteger(passed) && passed>0 ? 'Пройдено тестов · '+passed : '';
+  const tests=Number.isSafeInteger(passed) && passed>0 ? counts('Пройдено тестов · '+passed) : '';
   return {title:reproduced?'Исправление проверено':tests?'Правка проверена':'Проверено локально',tests,reproduced};
 }
 export function formatLocal(items,{title,telegram=true,summary=true,planSize=0}={}) {

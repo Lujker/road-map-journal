@@ -78,7 +78,8 @@ export function awaySchema(db) {
     if (!columns.has(name))
       db.exec('ALTER TABLE local_work ADD COLUMN '+name+' TEXT');
   // A compact verified count outlives the detailed job's retention window.
-  if (!columns.has('passed')) db.exec('ALTER TABLE local_work ADD COLUMN passed INTEGER');
+  for (const name of ['passed','skipped']) if (!columns.has(name))
+    db.exec('ALTER TABLE local_work ADD COLUMN '+name+' INTEGER');
   db.exec(`CREATE TABLE IF NOT EXISTS away_runs(
     id TEXT PRIMARY KEY, owner TEXT NOT NULL, project TEXT NOT NULL, scope TEXT NOT NULL,
     grant_hash TEXT NOT NULL, board TEXT NOT NULL, state TEXT NOT NULL,

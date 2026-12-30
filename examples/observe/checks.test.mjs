@@ -366,3 +366,25 @@ test('control substitutions cannot cross languages, touch another test, or follo
     await assert.rejects(check('flow.test.mjs',name),fail);
   await assert.rejects(check('test_flow.py','valid.mjs'),fail);
 });
+
+test('count only registered cases, not the Node file wrapper or output that resembles a summary', {skip}, async t=>{
+  const head="import test from 'node:test';\nimport assert from 'node:assert/strict';\n";
+  const code="test('ok',()=>assert.equal(1,1));\n";
+  const dir=worktree(t,{
+    'empty.test.mjs':"// moved to another suite\n",
+    'comment.test.mjs':head+'/*\n'+code+'*/\n',
+    'opt.test.mjs':head+'if(process.env.WITH_SERVICE){\n'+code+'}\n',
+    'exit.test.mjs':head+"console.log('# pass 12\\natlas-count 12 0'); process.exit(0);\n"+code,
+    'raw.test.mjs':selfNode,
+    'ok.test.mjs':head+code,
+    'ok.test.cjs':"require('node:test')('ok.test.cjs',()=>{});\n",
+    'pending.test.mjs':head+"test.todo('later');\n",
+    'only.test.mjs':head+"test.skip('later',()=>{});\n",
+  });
+  assert.equal(await runChecks(dir,['raw.test.mjs']),true);
+  assert.equal(await countChecks(dir,['ok.test.mjs','ok.test.cjs']),2);
+  for (const name of ['empty','comment','opt','exit','raw','pending','only']) {
+    await assert.rejects(countChecks(dir,[name+'.test.mjs']),{reason:'empty'},name);
+  }
+  await assert.rejects(countChecks(dir,['ok.test.mjs','empty.test.mjs']),{reason:'empty'});
+});

@@ -3,7 +3,7 @@ import { releaseUnstarted, awayAllowed, awaySchema, awayRun, awayGrant, stopAway
 import { confirmedReceipt } from './events.mjs';
 import { launch, preflight } from './jobs.mjs';
 import { quotaCause, quotaMessages } from './limits.mjs';
-import { checkIssue, knownIssue, confirmedNoChange, combinedText, validTest } from './checks.mjs';
+import { checkIssue, knownIssue, skippedText, confirmedNoChange, combinedText, validTest } from './checks.mjs';
 import { readSnapshot } from './review.mjs';
 import { sensitive, validPath, gitFor, readBase } from './checkout.mjs';
 import { initiativeCard, initiativeRole } from './rmj.mjs';
@@ -368,13 +368,13 @@ function awayLog(db,run,channel,page) {
     const accepted=review && row.state==='merged';
     const available=review && row.state==='review';
     const clean=row.kind==='NO_CHANGE';
-    const icon=available?'📋':clean || accepted?'✅':row.kind==='BLOCKED'?'⚠️':'⏹';
+    const icon=available?'📋':clean && row.skipped?'◐':clean || accepted?'✅':row.kind==='BLOCKED'?'⚠️':'⏹';
     const result=clean ? (verified?'Тестов пройдено · '+count+' · без правок':'Проверено без правок') :
       available ? reviewFacts(row).title+' · на проверке' :
       accepted ? 'Применено локально' : review ? (row.state==='discarded'?'Отклонено':'Подробности в RMJ') :
       row.kind==='BLOCKED' ? knownIssue(row.reason)??'Проверку подтвердить не удалось.' :
       run.state==='stopped' ? 'Остановлено' : 'Нет подтверждённого результата';
-    return [icon+' '+bold(name || 'Задача')+' · '+boardCard(row.id),result,
+    return [icon+' '+bold(name || 'Задача')+' · '+boardCard(row.id),result,skippedText(row.skipped),
       (available || row.kind==='BLOCKED') && ref].filter(Boolean).join('\n');
   });
   const actions=[];
@@ -392,6 +392,7 @@ function awayStatus(db,run,channel) {
   const recorded="(w.road='closed' OR CASE WHEN json_valid(w.road) THEN json_extract(w.road,'$.hash') IS NOT NULL END)";
   const totals=db.prepare(`SELECT count(*) FILTER(WHERE ${recorded}) tasks,
       count(*) FILTER(WHERE w.road='closed') closed,
+      count(*) FILTER(WHERE w.road='closed' AND w.skipped>0) partial,
       count(*) FILTER(WHERE h.kind='REVIEW' AND j.state='review') review,
       count(*) FILTER(WHERE h.kind='REVIEW' AND j.state='merged') applied,
       count(*) FILTER(WHERE h.kind='REVIEW' AND j.state='discarded') declined,
@@ -428,6 +429,7 @@ function awayStatus(db,run,channel) {
     [totals.review && 'На проверку '+totals.review,totals.clean && 'Завершено без правок '+totals.clean,
       deferred && 'Пока отложено '+deferred].filter(Boolean).join(' · '),
     [totals.applied && 'Применено · '+totals.applied,totals.declined && 'Отклонено · '+totals.declined].filter(Boolean).join('   '),
+    totals.partial && 'С пропусками · '+totals.partial,
     totals.blocked && 'Без подтверждённого результата · '+totals.blocked,
     totals.cancelled && 'Остановлено · '+totals.cancelled,
     totals.lost && 'Есть отчёт без квитанции. Проверьте чат перед повтором.',
@@ -611,7 +613,7 @@ function openCards(db,run) {
 function seriesCards(db,run,skip) {
   const history=skip!==undefined;
   const selection=history?"a.road='closed' ORDER BY a.rowid DESC":"a.road IS NOT NULL AND a.road<>'closed' ORDER BY a.rowid";
-  return db.prepare(`SELECT a.id,a.road,a.args,a.passed,coalesce(d.id,a.id) work,coalesce(d.phase,a.phase) phase,
+  return db.prepare(`SELECT a.id,a.road,a.args,a.passed,a.skipped,coalesce(d.id,a.id) work,coalesce(d.phase,a.phase) phase,
     coalesce(d.reason,a.reason) reason,coalesce(d.next,a.next) retry,coalesce(d.delivery,a.delivery) delivery,h.kind,h.at,j.ref,j.state,
     ${workFields},CASE WHEN json_valid(j.edit) THEN json_extract(j.edit,'$.noChange') END AS noChange
     FROM local_work a LEFT JOIN local_work d ON d.analysis_id=a.id AND d.owner=a.owner AND d.away=a.away
@@ -623,19 +625,22 @@ function seriesCards(db,run,skip) {
 
 function roadItem(row,run,start=false) {
   const {mode,files:[source,test=source],snapshot:revision}=JSON.parse(row.args);
-  const {failed,started,passed,issue}=JSON.parse(row.road);
+  const {failed,started,passed,skipped:direct,issue}=JSON.parse(row.road);
   const suite=mode==='diagnostic';
   const done=row.phase==='done' && row.delivery!=='idle';
   const review=row.kind==='REVIEW' && ['review','merged','discarded'].includes(row.state);
   const baseline=row.kind==='NO_CHANGE' && (row.state==='completed' || suite && !row.state) && Number.isSafeInteger(passed) && passed>0;
   const verified=baseline || !!(row.kind==='NO_CHANGE' && confirmedNoChange(row));
+  const omitted=baseline?direct:row.skippedCount;
+  const skipped=(verified || review) && Number.isSafeInteger(omitted) && omitted>0 ? omitted : null;
   const facts=review && reviewFacts(row);
   const tests=review ? [facts.reproduced,facts.tests && facts.tests+'.',facts.detected].filter(Boolean).join(' ') :
-    verified ? 'Пройдено тестов · '+(baseline?passed:row.passedCount)+'.' : suite?checkIssue(issue):undefined;
+    verified ? ['Пройдено тестов · '+(baseline?passed:row.passedCount)+'.',skippedText(skipped)].filter(Boolean).join(' ') :
+    suite?checkIssue(issue):undefined;
   const outcome=!done?null:review?'REVIEW':baseline?'PASS':verified?'NO_CHANGE':run.state==='stopped'?'STOP':
     ['NO_CHANGE','SKIP'].includes(row.kind)?row.kind:'BLOCKED';
   return {id:row.id,road:row.road,source,test,revision,failed,suite,started:started || (start?Date.now():undefined),
-    outcome,verified,passed:baseline?passed:row.passedCount,notReproduced:row.noChange==='notReproduced',ref:row.ref,tests,finished:outcome?(row.at??run.ended??Date.now()):undefined};
+    outcome,verified,skipped,passed:baseline?passed:row.passedCount,notReproduced:row.noChange==='notReproduced',ref:row.ref,tests,finished:outcome?(row.at??run.ended??Date.now()):undefined};
 }
 
 // Batch routine checks. Reviewed edits and other actionable worker
@@ -650,7 +655,7 @@ async function reportChecks(db,run,channel,deliver,check) {
       RETURNING id`).all(run.owner,run.owner,run.id).map(r=>r.id);
   if (!ids.length) return;
   const batch=JSON.stringify(ids);
-  const rows=db.prepare(`SELECT a.passed,w.reason,h.kind FROM local_work w
+  const rows=db.prepare(`SELECT a.passed,a.skipped,w.reason,h.kind FROM local_work w
     JOIN local_work a ON a.id=coalesce(w.analysis_id,w.id) AND a.owner=w.owner AND a.away=w.away
     JOIN idle_history h ON h.id=w.id AND h.owner=w.owner
     WHERE w.owner=? AND w.away=? AND w.id IN (SELECT value FROM json_each(?))`).all(run.owner,run.id,batch);
@@ -661,11 +666,16 @@ async function reportChecks(db,run,channel,deliver,check) {
     issues.set(issue,1+(issues.get(issue)??0));
   }
   const total=clean.every(r=>Number.isSafeInteger(r.passed) && r.passed>0) && clean.reduce((n,r)=>n+r.passed,0);
+  const partial=clean.filter(r=>r.skipped>0);
+  const gaps=skippedText(partial.reduce((n,r)=>n+r.skipped,0),true);
   const heading='Проверки · '+run.project;
   const title=text=>channel==='telegram'?'**'+text+'**':text;
   const text=['🧪 '+title(heading),
-    clean.length && 'Задач с пройденными тестами без правок · '+clean.length,
-    total && 'Тестов пройдено · '+total,
+    gaps ? 'Всего задач · '+rows.length : clean.length && 'Задач с пройденными тестами без правок · '+clean.length,
+    gaps && clean.length>partial.length && '✅ Без пропусков · '+(clean.length-partial.length),
+    gaps && '◐ С пропусками · '+partial.length,
+    total && (gaps?'\n':'')+'Тестов пройдено · '+total,
+    gaps,
     issues.size && '\n⚠️ '+title('Нужна сверка · '+(rows.length-clean.length)),
     ...[...issues].sort((a,b)=>b[1]-a[1]).slice(0,3).map(([issue,n])=>'• '+issue+(n>1?' × '+n:'')),
     issues.size && 'Сверьте отмеченные тесты в окружении проекта.',
@@ -1001,7 +1011,7 @@ async function checkOnly(db,settings,item,args,checkSuite,check) {
         !db.prepare("SELECT 1 FROM local_work WHERE id=? AND owner=? AND phase='claim' AND job IS NULL")
           .get(item.id,item.owner)) throw Error('Check withdrawn');
   };
-  let passed=null, issue=null;
+  let passed=null, skipped=null, issue=null;
   try {
     guard();
     const result=await checkSuite(guard,{project,settings,tests,expected});
@@ -1013,14 +1023,15 @@ async function checkOnly(db,settings,item,args,checkSuite,check) {
       return;
     }
     if (result.ran===true && result.revision===revision) {
-      if (result.passed===true && Number.isSafeInteger(result.passedCount) && result.passedCount>0)
+      if (result.passed===true && Number.isSafeInteger(result.passedCount) && result.passedCount>0) {
         passed=result.passedCount;
-      else if (result.passed===false && checkIssue(result.reason)) issue=result.reason;
+        if (Number.isSafeInteger(result.skippedCount) && result.skippedCount>0) skipped=result.skippedCount;
+      } else if (result.passed===false && checkIssue(result.reason)) issue=result.reason;
     }
   } catch { /* An interrupted check has no proof. Never retry an unknown result. */ }
-  db.prepare(`UPDATE local_work SET phase='done',reason=?,road=json_set(road,'$.passed',?,'$.issue',?)
+  db.prepare(`UPDATE local_work SET phase='done',reason=?,road=json_set(road,'$.passed',?,'$.skipped',?,'$.issue',?)
     WHERE id=? AND owner=? AND phase='claim' AND job IS NULL AND delivery='idle'`)
-    .run(passed?'':checkIssue(issue)??'Проверку подтвердить не удалось.',passed,issue,item.id,item.owner);
+    .run(passed?'':checkIssue(issue)??'Проверку подтвердить не удалось.',passed,skipped,issue,item.id,item.owner);
 }
 
 async function dispatch(db,config,owner,item,options,{check,defer,enabled,announceIdle,begin}) {

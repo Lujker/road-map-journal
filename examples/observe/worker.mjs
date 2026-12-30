@@ -136,9 +136,9 @@ async function verifySkip(db,job,project,files,current,progress) {
   check();
   if (proof.revision!==job.revision) throw Error();
   if (proof.passed && Number.isSafeInteger(proof.passedCount) && proof.passedCount>0) {
-    if (!db.prepare(`UPDATE local_work SET road=json_set(road,'$.passed',?)
+    if (!db.prepare(`UPDATE local_work SET road=json_set(road,'$.passed',?,'$.skipped',?)
         WHERE job=? AND phase='bound' AND owner=? AND away=? AND road=?`)
-        .run(proof.passedCount,job.id,job.owner,row.away,row.road).changes) throw Error();
+        .run(proof.passedCount,proof.skippedCount??null,job.id,job.owner,row.away,row.road).changes) throw Error();
   } else if (['assertion','syntax'].includes(proof.reason)) {
     // The follow-up must reproduce this independently before any proposal.
     progress('FIX: Исходный тест не прошёл в изоляции. Найди причину, сохрани требования и проверь исправление.');
@@ -288,6 +288,7 @@ export async function work(db, id, projects, ask = invoke, budget = quota, curre
       return;
     }
     const { summary, changes } = parseEdits(answer.text, base.originals);
+    if (initiative) edit.skippedCount=answer.skippedCount || undefined;
     if (initiative && !Object.keys(changes).length && answer.noChange) {
       edit.noChange=answer.noChange;
       edit.passedCount=answer.passedCount;

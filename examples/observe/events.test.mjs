@@ -1302,13 +1302,14 @@ test('cards report confirmed case totals separately from launches, even on an up
   const {d}=fixture(t);
   const id=beginProgress(d,'me',JSON.stringify(['me','chat','run']),'private',undefined,true,{criteria:['secret']});
   d.exec("UPDATE assignment_progress SET created=0;UPDATE assignment_checklist SET outcome='done'");
-  const add=d.prepare("INSERT INTO assignment_test_receipts VALUES(?,?,'hostTests','demo','private-file','rev',?,?)");
+  const add=d.prepare("INSERT INTO assignment_test_receipts(id,assignment,kind,project,inputs,revision,passed,passed_count) VALUES(?,?,'hostTests','demo','private-file','rev',?,?)");
   add.run('first',id,1,19);
   assert.match(sessionProgress(d,'me','chat'),/✓ 19 тестов за 1 запуск(?![а-я])/);
   add.run('second',id,1,5);
   assert.match(sessionProgress(d,'me','chat'),/✓ 24 теста за 2 запуска/);
   add.run('failed',id,0,42);
   add.run('foreign','another',1,101);
+  d.exec("UPDATE assignment_test_receipts SET skipped_count=CASE id WHEN 'first' THEN 1 WHEN 'second' THEN 2 ELSE 33 END");
   const current=()=>sessionProgress(d,'me','chat');
   assert.match(current(),/впереди итоговая сверка[\s\S]*успешно 2 · с ошибкой 1[\s\S]*Пройдено тестов в успешных запусках · 24/);
   assert.doesNotMatch(current(),/private|secret/);
@@ -1316,6 +1317,13 @@ test('cards report confirmed case totals separately from launches, even on an up
   await progressCard(d,'me',async msg=>{vk.push(msg);return '345';},()=>true,'vk');
   assert.equal(vk.length,1);
   assert.match(vk[0],/в успешных запусках · 24/);
+  for(const text of [current(),vk[0]]) {
+    assert.match(text,/Не засчитано · 3\b/);
+    assert.doesNotMatch(text,/private|secret|33/);
+  }
+  d.exec('ALTER TABLE assignment_test_receipts DROP COLUMN skipped_count');
+  assert.match(current(),/в успешных запусках · 24/);
+  assert.doesNotMatch(current(),/Не засчитано/);
   add.run('missing',id,1,null);
   assert.doesNotMatch(current(),/Пройдено тестов/);
   d.exec('ALTER TABLE assignment_test_receipts DROP COLUMN passed_count');
@@ -1457,7 +1465,7 @@ test('reading activity belongs to a single binding; a running isolated check is 
   assert.match(out[0],/Открыто файлов · 2/);
   assert.match(out[0],/Изучаю материалы/);
   assert.doesNotMatch(out[0],/Код поручения|фрагментов|private/);
-  d.prepare("INSERT INTO assignment_test_receipts VALUES('x',?,'hostTests','demo','private file','private revision',NULL,NULL)").run(id);
+  d.prepare("INSERT INTO assignment_test_receipts(id,assignment,kind,project,inputs,revision) VALUES('x',?,'hostTests','demo','private file','private revision')").run(id);
   d.exec("INSERT INTO host_operation VALUES(1,'other','x','hostTests',1,'0','old')");
   assert.match(status(),/без итога 1/);
   d.exec("UPDATE host_operation SET owner='me'");

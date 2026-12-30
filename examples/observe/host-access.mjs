@@ -11,7 +11,7 @@ import { discoverProjects, sourceProject } from './projects.mjs';
 import { adapterDoctor, adapterStatus, installedIsolation } from './host-adapters.mjs';
 import { readBase, sensitive } from './checkout.mjs';
 import { developInWorktree } from './worktree.mjs';
-import { countChecks, validTest, dependencyWarnings } from './checks.mjs';
+import { checkResults, validTest, dependencyWarnings } from './checks.mjs';
 import { openJobs } from './jobs.mjs';
 import { ownerKey } from './rmj.mjs';
 
@@ -304,11 +304,11 @@ export async function projectTests(check,signal,id,{settings,tests,expected,onSt
     const result={revision:base.revision,warnings};
     onStart?.(base.revision);
     try {
-      const passedCount=await countChecks(cwd,tests,settings.testProfile==='rmj'?60000:15000,signal,settings.testProfile);
-      return {...result,passed:true,passedCount};
+      const {passedCount,skippedCount}=await checkResults(cwd,tests,settings.testProfile==='rmj'?60000:15000,signal,settings.testProfile);
+      return {...result,passed:true,passedCount,...(skippedCount && {skippedCount})};
     } catch (e) {
       if (!e.reason) throw e;
-      return {...result,passed:false,reason:e.reason,line:e.line};
+      return {...result,passed:false,reason:e.reason==='empty' && e.skippedCount?'omitted':e.reason,line:e.line};
     }
   });
 }

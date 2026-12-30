@@ -1,5 +1,5 @@
 import { developInWorktree } from './worktree.mjs';
-import { checkIssue, countChecks, unchangedText, validTest } from './checks.mjs';
+import { checkIssue, checkResults, countChecks, unchangedText, validTest } from './checks.mjs';
 import { editPrompt, parseEdits } from './edits.mjs';
 
 // Both durable coverage and a disposable reproduction must keep every old line.
@@ -180,14 +180,20 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
   process.on('SIGTERM', stop);
   try {
     return await developInWorktree(edit.root, job.id, base, async (cwd, candidate) => {
-      let retry = '', target, baseline, initial, initialFailure, probe, frozenTests;
+      let retry = '', target, baseline, initial, initialFailure, initialSkipped, probe, frozenTests;
+      let originalCases, probeCases;
       if (initiative && edit.tests.length===1) {
         // Run the pinned suite once before paying for a proposal. An existing
         // assertion failure may be exactly what the source change must fix.
         progress('Проверяю исходные тесты в изоляции.');
-        try { initial=await countChecks(cwd,edit.tests,undefined,undefined,testProfile); }
-        catch (error) {
+        try {
+          ({passedCount:initial,skippedCount:initialSkipped,cases:originalCases}=await checkResults(cwd,edit.tests,undefined,undefined,testProfile));
+        } catch (error) {
           initialFailure=failureKind(error);
+          if (initialFailure==='assertion') {
+            originalCases=error.cases;
+            if (!originalCases) initialFailure='empty';
+          }
           if (!['syntax','assertion'].includes(initialFailure)) {
             progress(checkIssue(initialFailure)+' Правка не начата.');
             return {state:'failed',checkFailure:initialFailure};
@@ -196,7 +202,7 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
         }
       }
       const unchanged=noChange=>{
-        const facts={noChange,passedCount:initial};
+        const facts={noChange,passedCount:initial,skippedCount:initialSkipped};
         return {state:'completed',...facts,text:JSON.stringify({summary:unchangedText(facts),edits:[]})};
       };
       // Only a source-only, idle FIX has a separate, immutable test. If it
@@ -231,6 +237,7 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
         } catch (error) {
           const reason=failureKind(error);
           if (reason==='assertion' && assertionCase(error,initial,added)!=='detected') return unchanged('noExample');
+          probeCases=error.cases;
           if (reason!=='assertion') {
             progress(checkIssue(reason)+' Ошибка не подтверждена.');
             return {state:'failed',checkFailure:reason};
@@ -323,25 +330,31 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
           return {state:'failed',checkFailure:'combined'};
         saveCandidate(answer.text);
         const counts=[];
-        let failed, failure, detail, images, passed, detection;
+        let failed, failure, detail, images, passed, skippedCount, detection, failedCases;
         progress('Проверка в отдельном worktree · ' + edit.tests.join(', '));
         const tree = await candidate(changes, async dir => {
           for (const test of edit.tests) {
             if (stopped) return false;
             try {
-              passed=await countChecks(dir,[test],undefined,undefined,testProfile);
+              const result=await checkResults(dir,[test],undefined,undefined,testProfile,{scripts:!initiative && !group});
+              ({passedCount:passed,skippedCount}=result);
+              // A source-only proposal must not pass by hiding the failing
+              // case or by switching to a different suite of the same size.
+              if (originalCases && !Object.hasOwn(changes,test) && result.cases!==originalCases)
+                throw Object.assign(Error('Changed tests'),{reason:'lostCases'});
               counts.push(passed);
               if (initial && (passed<initial || (baseline!==undefined && passed===baseline)))
                 throw Object.assign(Error('Missing test'),{reason:'empty'});
               if (probe) {
                 if (stopped) return false;
-                const checked=await countChecks(dir,[test],undefined,undefined,testProfile,probe);
-                if (checked!==passed+1) throw Object.assign(Error('Missing reproduction'),{reason:'empty'});
+                const checked=await checkResults(dir,[test],undefined,undefined,testProfile,{probe});
+                if (checked.passedCount!==passed+1 || !probeCases || checked.cases!==probeCases)
+                  throw Object.assign(Error('Missing reproduction'),{reason:'lostCases'});
               }
             }
             catch (error) {
               failed = test;
-              if (added) detection=assertionCase(error,baseline,added);
+              if (added) {detection=assertionCase(error,baseline,added);failedCases=error.cases;}
               detail = [Number.isSafeInteger(error?.line) && error.line > 0 ? 'line ' + error.line : '',
                 error?.actual && error?.expected ? 'actual=' + error.actual + ' expected=' + error.expected : ''].filter(Boolean).join(' · ');
               failure = failureKind(error);
@@ -396,7 +409,7 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
         }
         if (tree) return { ...answer, tree, evidence, images, combined, counts,
           ...(probe || initialFailure==='assertion' ? {reproduced:true,temporaryProbe:!!probe} : {}),
-          ...(initiative && edit.tests.length===1 ? {passedCount:passed} : {}),
+          ...(initiative && edit.tests.length===1 ? {passedCount:passed,skippedCount} : {}),
           ...(baseline===undefined?{}:{addedTests:{before:baseline,after:passed}}) };
         // An IDEA may reveal a defect instead of a missing passing test. Only
         // use the ordinary correction turn, only within the original pair.
@@ -411,6 +424,7 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
             if (stopped) return {state:'stopped'};
             if (repeated!=='detected') return {state:'failed',checkFailure:failure};
             probe=changes[testFile];
+            probeCases=failedCases;
             baseline=undefined;
             target=source;
             unresolved=failure;
@@ -424,7 +438,7 @@ export async function develop(job, edit, base, prompt, ask, budget, progress, sa
           }
         }
         const diagnosis = failure === 'timeout' ? 'Истекло время проверки ' : failure === 'interrupted' ? 'Проверка прервана ' : 'Не прошла проверка ';
-        const final = retry || edit.recheck || ['dependency','empty','timeout','interrupted'].includes(failure);
+        const final = retry || edit.recheck || ['dependency','empty','lostCases','timeout','interrupted'].includes(failure);
         progress(diagnosis + failed + ' · ' + failure + (detail ? ' · ' + detail : '') + (final ? '. Слияние заблокировано.' : '. Исполнитель исправляет правки.'));
         if (final) return {state:'failed',checkFailure:failure};
         unresolved=failure??'failed';

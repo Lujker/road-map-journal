@@ -1101,7 +1101,7 @@ test('a standalone assertion or a skipped suite is recorded without fabricated s
   const data=cards().map(c=>c.sections.Evidence).join(' ');
   assert(cards().every(c=>c.criteria[0].mark===' '));
   assert.match(data,/не совпал/);
-  assert.match(data,/ни одного пройденного теста/);
+  assert.match(data,/пропуски.*ни одного пройденного теста/);
   assert.doesNotMatch(data+JSON.stringify(reports),/RAW-SUITE-MESSAGE|Error: |\/work\/|assert\.equal/);
   assert.match(f.control('away').text,/Без подтверждённого результата · 2/);
   assert.equal(f.git('status','--porcelain'),'');
@@ -1674,4 +1674,91 @@ test('short direct requests can propose work or read it without granting permiss
   assert.equal(existsSync(f.board),false);
   assert.equal(awayPhrase('Начать'),undefined);
   assert.equal(awayPhrase('Да!'),undefined);
+});
+
+for (const channel of ['telegram','vk']) test(channel+' · count actual cases and disclose gaps across restarts',sandboxed,async t=>{
+  const {f,put,js,py,next,cards,items,reports,limits,attempts}=standalone(t,channel);
+  put('gate.test.mjs',js().replace("test('combined","if(process.env.WITH_SERVICE){\ntest('combined")+'}\n');
+  put('exit.test.mjs',js().replace("test('combined","process.exit(0);\ntest('combined"));
+  put('tasks.test.mjs',js()+"test.skip('RAW-SUITE-MESSAGE',()=>{});\ntest.todo('RAW-SUITE-MESSAGE');\n");
+  put('test_mixed.py',py+'    @unittest.skip("RAW-SUITE-MESSAGE")\n    def test_later(self): self.fail()\n');
+  put('good.test.mjs',js());
+  f.commit(); f.start();
+  for(let i=0;i<15 && f.active().reason!=='empty';i++) {
+    await next();
+    f.restart();
+  }
+  assert.equal(attempts.length,5);
+  assert.deepEqual(limits,[]);
+  assert.equal(cards().length,5);
+  assert.equal(cards().filter(c=>c.criteria[0].mark==='x').length,3);
+  assert.equal(cards().filter(c=>c.sections.Evidence.includes('Не засчитано')).length,2);
+  assert.equal(reports.length,1);
+  assert.match(reports[0].text,/Тестов пройдено · 3/);
+  assert.match(reports[0].text,/Не засчитано · 3/);
+  assert.match(reports[0].text,/Всего задач · 5/);
+  assert.match(reports[0].text,/Без пропусков · 1/);
+  assert.match(reports[0].text,/С пропусками · 2/);
+  assert.match(reports[0].text,/Нужна сверка · 2/);
+  const history=()=>f.control('away log','owner',channel).text;
+  assert.match(history(),/Не засчитано · 1/);
+  assert.match(history(),/Не засчитано · 2/);
+  assert.match(f.control('away','owner',channel).text,/С пропусками · 2/);
+  assert.doesNotMatch(history()+reports[0].text+JSON.stringify(cards()),/RAW-SUITE-MESSAGE/);
+  assert.ok(items().every(r=>r.phase==='done' && r.road==='closed' && r.receipt===channel+':1'));
+  const before=history();
+  f.restart();await next();
+  assert.equal(history(),before);
+  assert.equal(reports.length,1);
+});
+
+for(const scenario of ['gone','different','skipped','python']) test('a change that hides the failing case cannot earn a verified fix · '+scenario,sandboxed,async t=>{
+  const {f,started,reports,tick,run,cards}=harness(t,1);
+  const python=scenario==='python';
+  if (python) {
+    f.git('rm','-q','sum0.mjs','sum0.test.mjs');
+    writeFileSync(join(f.root,'amount.py'),'def value(x): return x\n');
+    writeFileSync(join(f.root,'test_amount.py'),"import unittest\nfrom amount import value\nclass Flow(unittest.TestCase):\n"+
+      "    def test_zero(self): self.assertEqual(value(0),0)\n    if value(1)>0:\n        def test_limit(self): self.assertEqual(value(-1),0)\n"+
+      "    else:\n        def test_limit(self): self.assertEqual(value(0),0)\n");
+  } else {
+    const other=scenario==='different'?"else test('negative',()=>assert.equal(value(0),0));\n":
+      scenario==='skipped'?"else test.skip('negative',()=>{});\n":'';
+    writeFileSync(join(f.root,'sum0.mjs'),'export const value=x=>x;\n');
+    writeFileSync(join(f.root,'sum0.test.mjs'),"import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport {value} from './sum0.mjs';\n"+
+      "test('zero',()=>assert.equal(value(0),0));\nif(value(1)>0) test('negative',()=>assert.equal(value(-1),0));\n"+other);
+  }
+  f.commit(); f.start(); await tick();
+  let reviews=0;
+  const job=await run(async agent=>{
+    if(agent!==started[0].agent)reviews++;
+    return {state:'completed',text:JSON.stringify(agent===started[0].agent?
+      {summary:'Нижняя граница.',edits:[python?{file:'amount.py',before:'return x',after:'return 0'}:
+        {file:'sum0.mjs',before:'x=>x',after:'x=>0'}]}:
+      {approve:true,reason:'Проверено.'})};
+  });
+  assert.equal(job.state,'failed');
+  assert.equal(JSON.parse(job.edit).checkFailure,'lostCases');
+  assert.equal(reviews,0);
+  await tick();
+  assert.equal(cards()[0].criteria[0].mark,' ');
+  assert.doesNotMatch(reports.map(r=>r.text).join('\n'),/Исправление проверено/);
+});
+
+test('the initial and reviewed suite retain their skipped cases in the journal',sandboxed,async t=>{
+  const {f,started,reports,tick,run,cards}=harness(t,1);
+  writeFileSync(join(f.root,'sum0.mjs'),'export const value=x=>x;\n');
+  writeFileSync(join(f.root,'sum0.test.mjs'),"import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport {value} from './sum0.mjs';\n"+
+    "test.skip('RAW-SUITE-MESSAGE',()=>{});\ntest('regression',()=>assert.equal(value(-1),0));\n");
+  f.commit(); f.start(); await tick();
+  const job=await run(async agent=>({state:'completed',text:JSON.stringify(agent===started[0].agent?
+    {summary:'Проверена нижняя граница.',edits:[{file:'sum0.mjs',before:'x=>x',after:'x=>Math.max(0,x)'}]}:
+    {approve:true,reason:'Проверено.'})}));
+  assert.equal(job.state,'review');
+  assert.equal(JSON.parse(job.edit).skippedCount,1);
+  f.restart();await tick();
+  for(const text of [cards()[0].sections.Evidence,reports[0].text,f.control('away log').text,f.control('away').text]){
+    assert.match(text,/Не засчитано · 1/);
+    assert.doesNotMatch(text,/RAW-SUITE-MESSAGE/);
+  }
 });
