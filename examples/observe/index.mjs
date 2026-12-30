@@ -1,15 +1,15 @@
 import { gatewayIsolation, watchGateway, workerPolicy } from './host-adapters.mjs';
 import { idleStatus, weekSummary, initiativeResult, checkInitiativeResult } from './idle-initiative.mjs';
-import { replyToReport, localState } from './local-lease.mjs';
+import { awayRun, replyToReport, localState } from './local-lease.mjs';
 import { validTest } from './checks.mjs';
-import { checkpointTest, inspectionCheckpoint, localControl, localSchema, plans } from './local-run.mjs';
+import { awayControl, awayCommand, awayPhrase, checkpointTest, inspectionCheckpoint, localControl, localSchema, plans } from './local-run.mjs';
 const localActions=['persistentPlan','localGoal','localResume','localPlan','localPreference','localPause','localAck','localStatus'];
 import { changeCheckpoint, ownerMessage, steeringNote, replyCandidate, replyGoal, chatAction, goalLimits, gateway, amendGoal, amendedText, referencedGoal, beginProgress, ensureProgress, startFileCheck, discoverProgress, trackLaunch, checklist, finishGoal, goalSchema, goalHelp } from './assignment.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { channelStatus, recordTurn, metricsText } from './events.mjs';
 import { attentionCommand, attentionText, commandControls, isButton, notify, telegramPlanMs, sessionProgress, openGoalsText, resultText } from './notify.mjs';
 import { runLabels, quickTopic, initialMode, advanceMode, modeForTurn, modePolicy, registerConsent, binding, approved, current, recordWait, recoveryStatus } from './assignment.mjs';
-import { previewLog, recordLog } from './journal.mjs';
+import { awayBoard, previewLog, recordLog } from './journal.mjs';
 import { publish, requestRollback, updateStatus } from './release.mjs';
 import { createHash } from 'node:crypto';
 import { browserContent, browserHelp, browserSchema } from './browser.mjs';
@@ -396,7 +396,7 @@ export default {
         return changed;
       } finally {db.close();}
     }
-    // Exact read-only questions only. Mixed instructions, quotes and other chats go to the agent.
+    // Exact status and series controls only. Mixed instructions and quotes go to the agent.
     api.on?.('before_dispatch',async (event,ctx)=>{
       if (!['telegram','vk'].includes(ctx.channelId) || ctx.conversationId==null || !directChat(ctx,ctx.channelId) || event.isGroup ||
           (event.channel && event.channel!==ctx.channelId) || (event.senderId && event.senderId!==ctx.senderId) ||
@@ -407,6 +407,21 @@ export default {
       const topic=quickTopic(event.content);
       if (!directChat({...event,senderId:ctx.senderId},ctx.channelId) ||
           ctx.isForum || ctx.threadId!=null || event.isForum || event.threadId!=null) return;
+      // Only a live, unquoted owner message can ask for a preview or stop.
+      // Starting always requires the single-use command shown by the preview.
+      const away=awayPhrase(event.content);
+      if (away && !event.forwardedFrom && !event.isForwarded && !ctx.isForwarded && !ctx.forwardedFrom) {
+        const db=openJobs();
+        try {
+          if (away!=='away stop' || awayRun(db,owner)) {
+            const reply=controlAway(db,owner,away,ctx.channelId,()=>{
+              if (ownerKey(api.runtime.config.current(),ctx.channelId,ctx.senderId)!==owner) throw Error();
+            },ctx.messageId);
+            return {handled:true,...copyHints(reply,ctx.channelId)};
+          }
+        } catch { return {handled:true,text:refusal}; }
+        finally { db.close(); }
+      }
       if (!topic) {
         clearIncoming(owner);
         const text=ownerMessage(event.content);
@@ -568,6 +583,22 @@ export default {
         return {handled:true};
       }
     });
+    function controlAway(db,owner,control,channel,assertCurrent,messageId) {
+      const stop=control.startsWith('away stop');
+      const guard=()=>{
+        assertCurrent();
+        if (!stop && (stopped(db) || restricted(db,owner) || !globalAccess(db,owner))) throw Error();
+      };
+      guard();
+      // A late duplicate of a text stop must not end a newer series.
+      if (stop && messageId) {
+        const now=Date.now();
+        if (!recordTurn(db,owner,JSON.stringify([owner,channel,'away stop',messageId]),
+            {initial:'quick',mode:'quick',started:now,finished:now,calls:0})) return {};
+      }
+      const result=awayControl(db,stop?null:ownerConfig(db,local(),owner),owner,control,channel,awayBoard,guard);
+      return {text:result.text,...commandControls(channel,result.actions)};
+    }
     async function handle(ctx,button=false) {
         const channel = ctx.channelId || ctx.channel;
         const owner = ownerKey(ctx.config, channel, ctx.senderId);
@@ -584,6 +615,12 @@ export default {
           db = openJobs();
           if (inspect) guard();
           const control = (ctx.args ?? '').trim();
+          if (awayCommand.test(control)) {
+            if (!directChat(ctx,channel) || ctx.isForum || ctx.threadId!=null || ctx.isForwarded || ctx.forwardedFrom ||
+                ctx.replyToId || ctx.replyToIdFull || ctx.replyToIsQuote ||
+                (!button && control.startsWith('away start') && typeof ctx.assertOwnerCurrent!=='function')) throw Error();
+            return controlAway(db,owner,control,channel,guard,button?undefined:ctx.messageId);
+          }
           const attention=attentionCommand.exec(control);
           const page=/^open(?: ([1-9]\d{0,3}))?$/.exec(control);
           const report=/^result\s+([0-9a-f]{16})$/.exec(control);

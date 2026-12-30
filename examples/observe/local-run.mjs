@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { localState, resumeLocal, pauseLocal, acknowledgeLocal, recordReport } from './local-lease.mjs';
+import { awaySchema, awayRun, awayGrant, stopAway, localState, resumeLocal, pauseLocal, acknowledgeLocal, recordReport } from './local-lease.mjs';
 import { confirmedReceipt } from './events.mjs';
 import { launch, preflight } from './jobs.mjs';
 import { quotaCause, quotaMessages } from './limits.mjs';
@@ -17,7 +17,7 @@ export function localSchema(db) {
   db.exec(`CREATE TABLE IF NOT EXISTS local_work(
     id TEXT PRIMARY KEY, owner TEXT NOT NULL, scope TEXT NOT NULL, args TEXT NOT NULL,
     phase TEXT DEFAULT 'ready', job TEXT UNIQUE, next INTEGER DEFAULT 0, tries INTEGER DEFAULT 0,
-    reason TEXT DEFAULT '', delivery TEXT, receipt TEXT, analysis_id TEXT, UNIQUE(owner,scope,args));
+    reason TEXT DEFAULT '', delivery TEXT, receipt TEXT, analysis_id TEXT, away TEXT, road TEXT, UNIQUE(owner,scope,args));
     CREATE TABLE IF NOT EXISTS local_plans(id TEXT PRIMARY KEY,owner TEXT NOT NULL,goal TEXT NOT NULL,
       project TEXT NOT NULL,revision TEXT NOT NULL,initiative INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS local_steps(plan TEXT,position INTEGER,work TEXT UNIQUE,prerequisites TEXT,
@@ -30,6 +30,7 @@ export function localSchema(db) {
       BEGIN UPDATE events SET announced=1 WHERE id=new.id; END;`);
   if (!db.prepare("SELECT 1 FROM pragma_table_info('local_work') WHERE name='receipt'").get())
     db.exec('ALTER TABLE local_work ADD COLUMN receipt TEXT');
+  awaySchema(db);
 }
 
 // Fixed scope from the owner, not instructions from repository text.
@@ -270,6 +271,116 @@ export function localControl(db,config,owner,args,key) {
   const changes=db.prepare(`INSERT OR IGNORE INTO local_work(id,owner,scope,args) VALUES(?,?,?,?)`)
     .run(randomUUID(),owner,scope(config,project),JSON.stringify(spec)).changes;
   return {queued:!!changes,localOnly:true};
+}
+
+
+// Only an exact, personal control can propose a series. A proposal is not
+// permission. The model's tool schema deliberately has no "away" action.
+export function awayPhrase(text) {
+  if (typeof text!=='string' || /[\r\n]/.test(text)) return;
+  const value=text.trim().replace(/[.!]$/,'').replace(/ +/g,' ');
+  if (/^(?:статус работы без меня|что сделано без меня|как идёт работа без меня)\??$/iu.test(value)) return 'away';
+  if (/^(?:стоп|останови(?:сь| работу без меня| режим без меня)|хватит работать без меня)$/iu.test(value)) return 'away stop';
+  const ask=/^поработай без меня(?: (?:над |по )?(?:проект(?:ом|у)? )?([a-z0-9][a-z0-9_.-]{0,62}))?$/iu.exec(value);
+  if (ask) return ask[1]?'away plan '+ask[1]:'away';
+}
+export const awayCommand=/^away(?: (?:plan ([a-zA-Z0-9][\w.-]{0,62})|(start|stop)(?: ([a-f0-9]{16}))?))?$/;
+
+export const boardCard=id=>'AW.'+id.replaceAll('-','').slice(0,16);
+const awayLabels={
+  owner:'Остановлено по вашей команде.',pause:'Локальная работа приостановлена.',access:'Доступ изменился. Для нового старта потребуется подтверждение.',
+  board:'Сначала сверю запись в дорожной карте.',empty:'Новых оснований пока нет. Продолжу поиск автоматически.',
+  quota:'Жду доступного лимита.',project:'Сверю проект перед повтором.',hours:'Жду разрешённого времени работы.',
+  foreground:'Сначала завершу ваше поручение.',waiting:'Жду свободного исполнителя.'
+};
+function awayStatus(db,run,channel) {
+  const title=text=>channel==='telegram'?'**'+text+'**':text;
+  const rows=db.prepare(`SELECT w.id,w.phase,w.road,w.next,w.reason,w.args,h.kind,j.state
+    FROM local_work w LEFT JOIN idle_history h ON h.id=w.id AND h.owner=w.owner
+    LEFT JOIN jobs j ON j.id=w.job AND j.owner=w.owner
+    WHERE w.owner=? AND w.away=? ORDER BY w.rowid`).all(run.owner,run.id);
+  const items=rows.filter(r=>r.road!=null);
+  const open=items.filter(r=>r.road!=='closed');
+  const current=open[0];
+  const checked=rows.filter(r=>r.kind==='REVIEW').length;
+  const waiting=rows.find(r=>r.phase==='ready' && r.next>Date.now());
+  const due=waiting?.next || run.due;
+  const running=rows.find(r=>r.phase==='bound'||r.phase==='claim');
+  const active=run.state==='active';
+  const phase=running ? (JSON.parse(running.args).mode==='develop'?'Проверяю изменение':'Изучаю задачу') :
+    (waiting ? 'Проверка отложена.' : awayLabels[run.reason] || (open.length?'Продолжаю по списку.':'Подбираю следующую задачу.'));
+  const text=[(active?'🟢 ':'⏹ ')+title('Работа без меня')+' · '+run.project,
+    active ? phase : awayLabels[run.reason]||'Остановлено.',
+    active && current && 'Сейчас · '+boardCard(current.id),
+    'Карточек '+items.length+' · на проверку '+checked+' · в очереди '+(active?open.length:0),
+    active && !running && due>Date.now() && 'Следующая сверка через '+Math.ceil((due-Date.now())/60000)+' мин.',
+    active?'Стоп · /atlas away stop':'Новая серия · /atlas away plan '+run.project].filter(Boolean).join('\n');
+  return {text,actions:active?[['Обновить','away','primary'],['Остановить','away stop '+run.id,'danger']]:undefined};
+}
+
+export function awayControl(db,config,owner,command,channel,board,guard) {
+  const parsed=awayCommand.exec(command);
+  if (!parsed) return;
+  localSchema(db);
+  const [,project,action,id]=parsed;
+  const now=Date.now();
+  guard();
+  let run=awayRun(db,owner);
+  if (action==='stop') {
+    if (!run || id && run.id!==id) return {text:'Эта серия уже не активна. Статус · /atlas away'};
+    stopAway(db,owner,'owner',run.id);
+    return {text:'⏹ Работа без меня остановлена · '+run.project+'\nНовых запусков не будет. Сохранил уже полученные результаты.\nСтатус · /atlas away'};
+  }
+  const grant=awayGrant(db,owner);
+  if (!grant || !config.fullAccess || !config.directLaunch) throw Error();
+  const suitable=p=>trusted(config,p) && idleAllowed(db,owner,{project:p,mode:'develop'}) &&
+    p.length<=63 && !sensitive.test(p);
+  if (run && (run.grant_hash!==grant || !suitable(run.project) || run.scope!==scope(config,run.project))) {
+    stopAway(db,owner,'access',run.id);
+    run=undefined;
+  }
+  if (run?.state==='active') return awayStatus(db,run,channel);
+  const ttl=10*60000;
+  if (run && (run.created+ttl<=now || run.created>now)) { stopAway(db,owner,'expired',run.id);run=undefined; }
+  if (action==='start') {
+    const stale={text:'Подтверждение устарело. Запросите новый план · /atlas away'};
+    if (!id || run?.id!==id || run.state!=='pending') return stale;
+    if (board(config,run.project)!==run.board) return stale;
+    guard();
+    if (grant!==awayGrant(db,owner)) throw Error();
+    const started=db.prepare(`UPDATE OR IGNORE away_runs SET state='active',started=?
+      WHERE owner=? AND id=? AND state='pending' AND created>? AND created<=?`)
+      .run(now,owner,id,now-ttl,now).changes;
+    return started ? awayStatus(db,{...run,state:'active'},channel)
+      : {text:'Запуск не состоялся. Проверьте текущую серию · /atlas away'};
+  }
+  if (!project) {
+    const latest=db.prepare('SELECT * FROM away_runs WHERE owner=? AND started IS NOT NULL ORDER BY rowid DESC LIMIT 1').get(owner);
+    const projects=Object.keys(config.projects).filter(suitable).sort();
+    const list=projects.slice(0,6).map(p=>'/atlas away plan '+p).join('\n');
+    return {text:[latest && latest.grant_hash===grant && suitable(latest.project) && latest.scope===scope(config,latest.project)
+        ? awayStatus(db,latest,channel).text : 'Работа без меня · выключена',
+      list?'Выберите проект. Сначала покажу условия.':'Нужен разрешённый локальный проект с тестами. Проверьте доступ и настройки инициатив.',list].filter(Boolean).join('\n\n')};
+  }
+  if (!suitable(project)) return {text:'Проект недоступен для этой работы. Список · /atlas away'};
+  const target=board(config,project);
+  if (!target) return {text:'Дорожная карта недоступна для записи. Без карточки работа не начнётся.'};
+  guard();
+  if (grant!==awayGrant(db,owner)) throw Error();
+  if (!run || run.project!==project || run.board!==target) {
+    if (run) stopAway(db,owner,'changed',run.id);
+    const token=randomUUID().replaceAll('-','').slice(0,16);
+    db.prepare(`INSERT INTO away_runs(id,owner,project,scope,grant_hash,board,state,created)
+      VALUES(?,?,?,?,?,?,'pending',?)`).run(token,owner,project,scope(config,project),grant,target,now);
+    run={id:token};
+  }
+  const start='away start '+run.id;
+  return {text:['🌙 Поработай без меня · '+project,
+    'Подберу до трёх задач, буду проверять по одной и пополнять список до остановки.',
+    (target==='new'?'Создам личную доску RMJ и карточки':'Добавлю карточки в RMJ')+' · projects/'+project+'/board',
+    'Локальные проверки и предложения с ревью. Без слияния и отправки кода. Лимиты и тихие часы сохраняются.',
+    'Разрешить серию · /atlas '+start,'Остановить · /atlas away stop'].join('\n\n'),
+    actions:[['Начать',start,'success'],['Отмена','away stop '+run.id,'danger']]};
 }
 
 export function stopText(s) {

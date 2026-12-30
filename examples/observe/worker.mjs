@@ -1,3 +1,4 @@
+import { localPermission } from './local-lease.mjs';
 import { analyze } from './analysis-session.mjs';
 import { quotaCause, quotaMessages } from './limits.mjs';
 import { spawn } from 'node:child_process';
@@ -164,9 +165,11 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
     if (revision) goal.push('Atlas read the supplied file data from Git commit '+revision+
       '. Treat it as the source for that revision only. Excerpts are marked. Distinguish the controller read from any checks you performed.');
     if (edit?.feedback) goal.push('Correction requested within this same scope: '+JSON.stringify(edit.feedback));
-    const current=()=>!!db.prepare(`SELECT 1 FROM jobs j JOIN local_work w ON w.job=j.id AND w.owner=j.owner
-      JOIN local_leases l ON l.owner=j.owner WHERE j.id=? AND j.state='running' AND w.delivery='idle'
-      AND l.state='active' AND l.expires>? AND NOT EXISTS(SELECT 1 FROM atlas_stop)`).get(id,Date.now());
+    const current=()=>{
+      const row=db.prepare(`SELECT w.* FROM jobs j JOIN local_work w ON w.job=j.id AND w.owner=j.owner
+        WHERE j.id=? AND j.state='running' AND w.delivery='idle' AND NOT EXISTS(SELECT 1 FROM atlas_stop)`).get(id);
+      return !!row && localPermission(db,job.owner,row);
+    };
     let reserveReason;
     if (initiative && budget===quota) budget=async agent=>{
       const status=await initiativeReserve(agent,current);
@@ -351,10 +354,9 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
 
 // The scheduler itself may be disabled or unreachable after revocation.
 export function localWorkerAllowed(db,job,config,now=Date.now(),starting=false) {
-  if (job.id && db.prepare("SELECT 1 FROM local_work WHERE job=? AND phase='done'").get(job.id)) return false;
-  const grant=db.prepare('SELECT state,expires FROM local_leases WHERE owner=?').get(job.owner);
+  const row=job.id && db.prepare('SELECT * FROM local_work WHERE job=?').get(job.id);
   return !!(config.fullAccess && config.directLaunch && config.reviewedProjects.has(job.project) &&
-    grant?.state==='active' && grant.expires>now+(starting?1795000:0) &&
+    localPermission(db,job.owner,row,now+(starting?1795000:0)) &&
     !db.prepare('SELECT 1 FROM atlas_stop').get());
 }
 

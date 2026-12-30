@@ -15,12 +15,15 @@ import { sensitive } from './checkout.mjs';
 import { readAnalysis } from './review.mjs';
 import { openJobs, status, resumeQueued, subscriptionStatus } from './jobs.mjs';
 
+import { hasAway, stopAway, localPermission } from './local-lease.mjs';
+
 export function stopped(db) {
   return !!db.prepare('SELECT 1 FROM atlas_stop').get();
 }
 
 export function revoke(db) {
   revokeAll(db);
+  if (hasAway(db)) for (const {owner} of db.prepare("SELECT owner FROM away_runs WHERE state IN ('active','pending')").all()) stopAway(db,owner,'access');
   if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='local_leases'").get())
     db.exec("UPDATE local_leases SET state='paused',reason='paused' WHERE state='active'");
   db.exec(`BEGIN IMMEDIATE;
@@ -116,9 +119,9 @@ export async function stopRevokedLocal(db,config,manage=unit) {
   const jobs=db.prepare(`SELECT j.id,j.owner,j.project FROM jobs j JOIN direct_jobs d USING(id)
     WHERE d.local_only=1 AND j.state IN ('starting','running')`).all();
   for (const job of jobs) {
-    const lease=db.prepare('SELECT state,expires FROM local_leases WHERE owner=?').get(job.owner);
-    if (db.prepare("SELECT 1 FROM local_work WHERE job=? AND phase='done'").get(job.id) || !config.directLaunch || stopped(db) || restricted(db,job.owner) || lease?.state!=='active' ||
-        Date.now()>=lease.expires || !globalAccess(db,job.owner) ||
+    const row=db.prepare('SELECT * FROM local_work WHERE job=?').get(job.id);
+    if (!config.directLaunch || stopped(db) || restricted(db,job.owner) || !localPermission(db,job.owner,row) ||
+        !globalAccess(db,job.owner) ||
         !ownerConfig(db,config,job.owner).reviewedProjects.has(job.project)) {
       const result=await manage('stop',job.id);
       if (result.state==='ended') db.prepare("UPDATE jobs SET state='stopped',updated=? WHERE id=? AND state IN ('starting','running')").run(Date.now(),job.id);

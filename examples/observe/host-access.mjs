@@ -1,3 +1,4 @@
+import { stopAway } from './local-lease.mjs';
 import {approved,revokeOwner,digest,testSnapshot,startHostTest,startBrowserCheck,startFileCheck} from './assignment.mjs';
 import { execFile, fork } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -98,6 +99,7 @@ function cancelPendingMerges(db,owner) {
   db.prepare('UPDATE direct_jobs SET merge_allowed=0 WHERE id IN (SELECT id FROM jobs WHERE owner=?)').run(owner);
 }
 export function useTrusted(db,owner,restrict=false) {
+  stopAway(db,owner,'access');
   revokeOwner(db,owner);
   cancelPendingMerges(db,owner);
   db.prepare("DELETE FROM owner_access WHERE owner=? AND mode='full'").run(owner);
@@ -126,6 +128,7 @@ function grantProjects(db,owner,config,pending,global=false) {
   if (!global && !projects.length) throw Error();
   db.exec('BEGIN IMMEDIATE');
   try {
+    stopAway(db,owner,'access');
     if (global && !pending) db.prepare('DELETE FROM restricted_owners WHERE owner=?').run(owner);
     if (global) {
       db.prepare("DELETE FROM owner_access WHERE owner=? AND mode='full'").run(owner);
@@ -151,6 +154,7 @@ export function grantPilot(db,owner,minutes,request,capability='pilot') {
 }
 
 export function revokePilot(db,owner) {
+  stopAway(db,owner,'access');
   revokeOwner(db,owner);
   if (globalAccess(db,owner)) cancelPendingMerges(db,owner);
   db.prepare('DELETE FROM host_pilot WHERE owner=?').run(owner);

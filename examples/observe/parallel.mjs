@@ -73,6 +73,7 @@ export function capacityReason(db, job, projects, localOnly = false) {
   return busy ? 'busy' : null;
 }
 
+import { localPermission } from './local-lease.mjs';
 import { idleAllowed, idleBusy } from './idle-initiative.mjs';
 
 function claim(db, job, nonce, now, ttl, projects, allowQueue) {
@@ -90,9 +91,9 @@ function claim(db, job, nonce, now, ttl, projects, allowQueue) {
         db.prepare("UPDATE jobs SET state='revising',nonce=NULL WHERE id=?").run(source.id);
       const localOnly = db.prepare('SELECT local_only FROM direct_jobs WHERE id=?').get(current.id)?.local_only === 1;
       const idle=localOnly && db.prepare("SELECT 1 FROM sqlite_master WHERE name='local_work'").get()
-        && db.prepare("SELECT id,args FROM local_work WHERE job=? AND delivery='idle' AND owner=?").get(current.id,current.owner);
+        && db.prepare("SELECT * FROM local_work WHERE job=? AND delivery='idle' AND owner=?").get(current.id,current.owner);
       // A foreground request can arrive during the last quota or Git read. No worker has started.
-      const busy=idle && idleBusy(db,current.owner,idle.id,!current.edit,now);
+      const busy=idle && idleBusy(db,current.owner,idle.id,!current.edit && !idle.away,now);
       if (busy && !source && current.state==='draft') {
         db.prepare("UPDATE jobs SET state='blocked',nonce=NULL,result='Фоновый запуск отложен.',updated=? WHERE id=?").run(now,current.id);
         db.prepare("INSERT INTO local_refusals(job,reason) VALUES(?,'deferred')").run(current.id);
@@ -102,7 +103,7 @@ function claim(db, job, nonce, now, ttl, projects, allowQueue) {
       }
       const denied=idle && (busy ||
         !idleAllowed(db,current.owner,JSON.parse(idle.args)) ||
-        !db.prepare("SELECT 1 FROM local_leases WHERE owner=? AND state='active' AND expires>?").get(current.owner,now+1800000));
+        !localPermission(db,current.owner,idle,now+1800000));
       const reason = denied ? 'conflict' : capacityReason(db, current, projects, localOnly);
       state = !reason ? 'starting' : !idle && allowQueue && !current.edit && reason === 'busy' ? 'queued' : 'conflict';
       if (state==='conflict' && source?.state==='review') {

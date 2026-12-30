@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 const WEEK = 7 * 24 * 60 * 60 * 1000;
 
 function run(db, owner, now, action, generation, reportId) {
@@ -20,6 +22,7 @@ function run(db, owner, now, action, generation, reportId) {
       row.state = 'paused';
       row.reason = 'expired';
     }
+    if (action==='pause') stopAway(db,owner,'pause');
     if (action === 'resume' || ((action === 'ack' || (action === 'reply' && row.generation===generation)) && row.state === 'active' && row.count>0)) {
       row = { state: 'active', reason: '', count: 0, expires: now + WEEK, generation: row.generation + 1 };
     } else if (action === 'pause' && row.state === 'active') {
@@ -65,4 +68,71 @@ export function replyToReport(db,owner,event,ctx) {
       !db.prepare('SELECT 1 FROM local_lease_reports WHERE owner=? AND generation=? AND report_id=?')
         .get(owner,s.generation,'telegram:'+event.replyToId)) return false;
   return run(db,owner,Date.now(),'reply',s.generation).generation===s.generation+1;
+}
+
+// One explicit owner instruction scopes an open-ended series. Never renew the
+// general seven-day grant: only rows belonging to this series may use it.
+export function awaySchema(db) {
+  const columns=new Set(db.prepare("PRAGMA table_info(local_work)").all().map(row=>row.name));
+  for (const name of ['analysis_id','away','road'])
+    if (!columns.has(name))
+      db.exec('ALTER TABLE local_work ADD COLUMN '+name+' TEXT');
+  db.exec(`CREATE TABLE IF NOT EXISTS away_runs(
+    id TEXT PRIMARY KEY, owner TEXT NOT NULL, project TEXT NOT NULL, scope TEXT NOT NULL,
+    grant_hash TEXT NOT NULL, board TEXT NOT NULL, state TEXT NOT NULL,
+    created INTEGER NOT NULL, started INTEGER, ended INTEGER,
+    due INTEGER NOT NULL DEFAULT 0, misses INTEGER NOT NULL DEFAULT 0, reason TEXT NOT NULL DEFAULT '');
+    CREATE UNIQUE INDEX IF NOT EXISTS away_owner ON away_runs(owner) WHERE state IN ('pending','active');
+    CREATE UNIQUE INDEX IF NOT EXISTS away_project ON away_runs(project) WHERE state='active';
+    CREATE INDEX IF NOT EXISTS away_work ON local_work(away,owner) WHERE away IS NOT NULL;`);
+}
+export const hasAway=db=>!!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='away_runs'").get();
+export function awayRun(db,owner) {
+  return hasAway(db) ? db.prepare("SELECT * FROM away_runs WHERE owner=? AND state IN ('pending','active')").get(owner) : undefined;
+}
+
+// The opaque grant is never copied into the work queue or into the roadmap.
+export function awayGrant(db,owner) {
+  const grant=db.prepare(`SELECT instance,boot,issued,token,scope FROM host_pilot WHERE owner=?
+      AND NOT EXISTS(SELECT 1 FROM atlas_stop)
+      AND NOT EXISTS(SELECT 1 FROM restricted_owners WHERE owner=?)`).get(owner,owner);
+  if (!grant?.token || !grant.scope?.startsWith('owner-v1:')) return;
+  return createHash('sha256').update(JSON.stringify(grant)).digest('hex');
+}
+export function awayAllowed(db,owner,row) {
+  if (!row?.away || !hasAway(db)) return false;
+  const run=awayRun(db,owner);
+  return run?.state==='active' && run.id===row.away && run.scope===row.scope &&
+    run.project===JSON.parse(row.args).project && run.grant_hash===awayGrant(db,owner);
+}
+
+// Used at reservation, process startup, calls inside a worker and revocation.
+// A cancelled series may never fall back to the ordinary local permission.
+export function localPermission(db,owner,row,until=Date.now()) {
+  if (row?.phase==='done') return false;
+  if (row?.away) return awayAllowed(db,owner,row);
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='local_leases'").get()) return false;
+  return !!db.prepare("SELECT 1 FROM local_leases WHERE owner=? AND state='active' AND expires>?").get(owner,until);
+}
+
+export function stopAway(db,owner,reason='owner',id) {
+  if (!hasAway(db)) return false;
+  db.exec('SAVEPOINT stop_away');
+  try {
+    const stopped=db.prepare(`UPDATE away_runs SET state='stopped',ended=?,reason=?,due=0
+      WHERE owner=? AND state IN ('pending','active') AND (? IS NULL OR id=?) RETURNING id`)
+      .get(Date.now(),reason,owner,id??null,id??null);
+    if (stopped) {
+      // The watchdog sees phase=done even if the gateway goes away after commit.
+      db.prepare(`UPDATE local_work SET phase='done',delivery='internal',reason='Серия остановлена.'
+        WHERE owner=? AND away=? AND phase<>'done'`).run(owner,stopped.id);
+      db.prepare(`UPDATE jobs SET state='stopped',nonce=NULL,updated=? WHERE owner=? AND state IN ('draft','queued')
+          AND id IN (SELECT job FROM local_work WHERE owner=? AND away=?)`).run(Date.now(),owner,owner,stopped.id);
+    }
+    db.exec('RELEASE stop_away');
+    return !!stopped;
+  } catch (e) {
+    db.exec('ROLLBACK TO stop_away; RELEASE stop_away');
+    throw e;
+  }
 }

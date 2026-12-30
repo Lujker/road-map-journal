@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFileSync, readdirSync, realpathSync } from 'node:fs';
+import { lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { sensitive } from './checkout.mjs';
 import { isAbsolute, join, resolve, dirname, relative } from 'node:path';
@@ -72,4 +72,38 @@ export async function recordLog(config, proposal) {
     });
     return result.state ? result : { state:'conflict' };
   } catch { return { state: wrote ? 'local' : 'conflict' }; }
+}
+
+// Resolve the roadmap separately from the source checkout. A directory is
+// never created by a preview, a model call or a read-only status request.
+function directory(path) {
+  const stat=lstatSync(path,{throwIfNoEntry:false});
+  if (!stat) return false;
+  if (!stat.isDirectory() || stat.uid!==process.getuid() || realpathSync(path)!==path) throw Error('Invalid board path');
+  return true;
+}
+function regular(path,limit=1024*1024) {
+  const stat=lstatSync(path,{throwIfNoEntry:false});
+  if (!stat) return;
+  if (!stat.isFile() || stat.nlink!==1 || stat.uid!==process.getuid() || stat.size>limit || realpathSync(path)!==path)
+    throw Error('Invalid roadmap file');
+  return new TextDecoder('utf-8',{fatal:true}).decode(readFileSync(path));
+}
+export function awayBoard(config,project) {
+  try {
+    const {workspace}=config;
+    if (!isAbsolute(workspace) || !directory(workspace) || !/^[a-z0-9][\w.-]{0,62}$/i.test(project) ||
+        !Object.hasOwn(config.projects,project) || project==='agent-workspace') return;
+    const root=realpathSync(config.projects[project].root);
+    const dir=join(workspace,'projects',project,'board');
+    if (root===dir || root.startsWith(dir+'/') || dir.startsWith(root+'/')) return;
+    for (const p of [join(workspace,'projects'),dirname(dir),dir]) if (!directory(p)) return 'new';
+    if (!directory(join(dir,'cards'))) return;
+    const raw=regular(join(dir,'config.json'),65536), settings=JSON.parse(raw);
+    // Managed or custom roadmaps have their own admission path.
+    if (settings.board_version!==1 || settings.roadmap_link?.rule || settings.course || settings.mandate ||
+        Object.keys(settings.status_map??{}).length || settings.autonomy?.enabled===true ||
+        ['course.json','mandate.json','plan.json'].some(file=>lstatSync(join(dir,file),{throwIfNoEntry:false}))) return;
+    return hash(dir,raw);
+  } catch { return; }
 }

@@ -12,7 +12,7 @@ import { restricted, globalAccess } from './host-access.mjs';
 
 // OpenClaw's Telegram command action only routes built-in commands reliably.
 // An Atlas callback has a narrow grammar and an authenticated plugin handler.
-export const isButton=value=>typeof value==='string' && (listCommand.test(value) || attentionCommand.test(value) || /^(?:open [1-9]\d{0,3}|now|mode|(?:diff|discard|status) [a-f0-9]{10}|(?:result|more|merge|apply) [a-f0-9]{16}|(?:hold|continue) [a-f0-9]{16}-[a-f0-9]{12})$/.test(value));
+export const isButton=value=>typeof value==='string' && (listCommand.test(value) || attentionCommand.test(value) || /^(?:open [1-9]\d{0,3}|now|mode|away(?: (?:start|stop) [a-f0-9]{16})?|(?:diff|discard|status) [a-f0-9]{10}|(?:result|more|merge|apply) [a-f0-9]{16}|(?:hold|continue) [a-f0-9]{16}-[a-f0-9]{12})$/.test(value));
 
 export function commandControls(channel,actions) {
   if (!actions?.length || !['telegram','vk'].includes(channel)) return {};
