@@ -1274,7 +1274,7 @@ test('a late progress query can name only the last confirmed result of this owne
   const recent=get();
   assert.match(recent,/Последнее поручение[\s\S]*Итог готов/);
   assert.ok(recent.includes('/atlas result '+id));
-  assert.doesNotMatch(recent,/private|disclose|123$/);
+  assert.doesNotMatch(recent,/private|disclose|\b123\b/);
   assert.equal(sessionProgress(d,'me','chat',now),'');
   assert.equal(sessionProgress(d,'me','elsewhere',now,true),'');
   assert.equal(sessionProgress(d,'other','chat',now,true),'');
@@ -1309,7 +1309,7 @@ test('cards report confirmed case totals separately from launches, even on an up
   assert.match(sessionProgress(d,'me','chat'),/✓ 24 теста за 2 запуска/);
   add.run('failed',id,0,42);
   add.run('foreign','another',1,101);
-  d.exec("UPDATE assignment_test_receipts SET skipped_count=CASE id WHEN 'first' THEN 1 WHEN 'second' THEN 2 ELSE 33 END");
+  d.exec("UPDATE assignment_test_receipts SET skipped_count=CASE id WHEN 'first' THEN 1 WHEN 'second' THEN 2 ELSE 33001 END");
   const current=()=>sessionProgress(d,'me','chat');
   assert.match(current(),/впереди итоговая сверка[\s\S]*успешно 2 · с ошибкой 1[\s\S]*Пройдено тестов в успешных запусках · 24/);
   assert.doesNotMatch(current(),/private|secret/);
@@ -1319,7 +1319,8 @@ test('cards report confirmed case totals separately from launches, even on an up
   assert.match(vk[0],/в успешных запусках · 24/);
   for(const text of [current(),vk[0]]) {
     assert.match(text,/Не засчитано · 3\b/);
-    assert.doesNotMatch(text,/private|secret|33/);
+    // A task ID or local timestamp can contain two adjacent digits.
+    assert.doesNotMatch(text,/private|secret|\b33001\b/);
   }
   d.exec('ALTER TABLE assignment_test_receipts DROP COLUMN skipped_count');
   assert.match(current(),/в успешных запусках · 24/);
@@ -1346,7 +1347,7 @@ test('the current chat keeps its next action after a question, pause or lost del
   state('sent','Какой private вариант выбрать?','telegram:325');
   assert.match(progress(),/Нужен ответ/);
   assert.ok(progress().includes('/atlas result '+id));
-  assert.doesNotMatch(progress(),/private|325|готово к проверке/i);
+  assert.doesNotMatch(progress(),/private|\b325\b|готово к проверке/i);
   assert.equal(progress(d,'elsewhere'),'');
   assert.equal(progress(d,'chat','other'),'');
   state('sent','private ошибка','telegram:326');
