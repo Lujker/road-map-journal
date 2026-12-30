@@ -1566,6 +1566,39 @@ test('legacy standalone checks require proof of a changed local input, including
   }
 });
 
+test('long journal · page by card and only claim results linked to that owner',async t=>{
+  const {f,tick,reports}=harness(t);
+  f.start();
+  const run=f.active(), ids=[];
+  const row=f.db.prepare("INSERT INTO local_work(id,owner,scope,args,away,road,delivery,phase,analysis_id,passed) VALUES(?,?,?,?,?,?,?,'done',?,?)");
+  const history=f.db.prepare("INSERT INTO idle_history(id,owner,project,kind,text,at,announced) VALUES(?,'owner','demo','NO_CHANGE','done',?,?)");
+  const add=(i,step,owner='owner')=>{
+    const id=crypto.randomUUID();
+    const args=mode=>JSON.stringify({project:'demo',mode,files:['case-'+i+'.test.mjs']});
+    row.run(id,owner,run.scope,args(step?'analysis':'diagnostic'),run.id,'closed',step?'internal':'recorded',null,i);
+    const work=step?crypto.randomUUID():id;
+    if (step) row.run(work,'owner',run.scope,args('develop'),run.id,null,'recorded',id,null);
+    history.run(work,Date.now(),i>1 && i<11?1:0);
+    if (owner==='owner') ids.unshift(boardCard(id));
+    return work;
+  };
+  for (let i=1;i<=11;i++) add(i,i%2===1 && i<11);
+  // A stale link must not claim a receipt for somebody else's card.
+  const stale=add(12,true,'other');
+  f.db.prepare("UPDATE away_runs SET reason='empty',due=?").run(Date.now()+3600000);
+  f.restart();
+  for (let i=0;i<3;i++) {
+    const page=f.control('away log '+(i+1));
+    assert.deepEqual(page.text.match(/AW\.[0-9a-f]{16}/g),ids.slice(i*5,i*5+5));
+    assert.equal(f.control('away log '+ids[i*5]).text.match(/Тестов пройдено/g).length,Math.min(5,11-i*5));
+  }
+  await tick();await tick();
+  assert.equal(reports.length,1);
+  assert.match(reports[0].text,/Тестов пройдено · 12\b/);
+  assert.equal(f.db.prepare('SELECT announced FROM idle_history WHERE id=?').get(stale).announced,0);
+  assert.equal(f.db.prepare('SELECT count(*) n FROM local_work WHERE receipt IS NOT NULL').get().n,2);
+});
+
 for (const channel of ['telegram','vk']) test(channel+' · journal buttons follow the card across arrivals, restarts and a new series',async t=>{
   const {f,put,js,next,cards,reports}=standalone(t,channel);
   for (let i=0;i<8;i++) put('workflow-'+i+'.test.mjs',js(i+1));

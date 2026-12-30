@@ -19,6 +19,7 @@ export function localSchema(db) {
     id TEXT PRIMARY KEY, owner TEXT NOT NULL, scope TEXT NOT NULL, args TEXT NOT NULL,
     phase TEXT DEFAULT 'ready', job TEXT UNIQUE, next INTEGER DEFAULT 0, tries INTEGER DEFAULT 0,
     reason TEXT DEFAULT '', delivery TEXT, receipt TEXT, analysis_id TEXT, away TEXT, road TEXT, UNIQUE(owner,scope,args));
+    CREATE INDEX IF NOT EXISTS local_queue ON local_work(owner,phase,delivery,next);
     CREATE TABLE IF NOT EXISTS local_plans(id TEXT PRIMARY KEY,owner TEXT NOT NULL,goal TEXT NOT NULL,
       project TEXT NOT NULL,revision TEXT NOT NULL,initiative INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS local_steps(plan TEXT,position INTEGER,work TEXT UNIQUE,prerequisites TEXT,
@@ -632,14 +633,20 @@ function openCards(db,run) {
 }
 function seriesCards(db,run,skip) {
   const history=skip!==undefined;
-  const selection=history?"a.road='closed' ORDER BY a.rowid DESC":"a.road IS NOT NULL AND a.road<>'closed' ORDER BY a.rowid";
-  return db.prepare(`SELECT a.id,a.road,a.args,a.passed,a.skipped,coalesce(d.id,a.id) work,coalesce(d.phase,a.phase) phase,
+  // Page the roadmap entries first. Looking for a linked implementation
+  // on every skipped row makes older pages quadratic in the series length.
+  const filter=history?"road='closed'":"road IS NOT NULL AND road<>'closed'";
+  const order=history?'DESC':'ASC';
+  return db.prepare(`WITH page AS (
+    SELECT rowid AS position,* FROM local_work WHERE owner=? AND away=? AND ${filter}
+    ORDER BY rowid ${order} LIMIT ? OFFSET ?)
+    SELECT a.id,a.road,a.args,a.passed,a.skipped,coalesce(d.id,a.id) work,coalesce(d.phase,a.phase) phase,
     coalesce(d.reason,a.reason) reason,coalesce(d.next,a.next) retry,coalesce(d.delivery,a.delivery) delivery,h.kind,h.at,j.ref,j.state,
     ${workFields},CASE WHEN json_valid(j.edit) THEN json_extract(j.edit,'$.noChange') END AS noChange
-    FROM local_work a LEFT JOIN local_work d ON d.analysis_id=a.id AND d.owner=a.owner AND d.away=a.away
+    FROM page a LEFT JOIN local_work d ON d.analysis_id=a.id AND d.owner=a.owner AND d.away=a.away
     LEFT JOIN jobs j ON j.owner=a.owner AND j.id=CASE WHEN d.id IS NULL THEN a.job ELSE d.job END
     LEFT JOIN idle_history h ON h.owner=a.owner AND h.id=coalesce(d.id,a.id)
-    WHERE a.owner=? AND a.away=? AND ${selection} LIMIT ? OFFSET ?`)
+    ORDER BY a.position ${order}`)
     .all(run.owner,run.id,history?historySize+1:3,skip??0);
 }
 
@@ -668,11 +675,12 @@ function roadItem(row,run,start=false) {
 async function reportChecks(db,run,channel,deliver,check) {
   check();
   const ids=db.prepare(`UPDATE idle_history SET announced=-1 WHERE owner=? AND announced=0
-    AND id IN (SELECT w.id FROM local_work w JOIN local_work a ON a.id=coalesce(w.analysis_id,w.id)
-      JOIN idle_history h ON h.id=w.id AND h.owner=w.owner
-      WHERE w.owner=? AND w.away=? AND w.delivery='recorded' AND a.road='closed' AND a.away=w.away
-      AND (h.kind='NO_CHANGE' OR h.kind='BLOCKED' AND json_extract(w.args,'$.mode')='diagnostic'))
-      RETURNING id`).all(run.owner,run.owner,run.id).map(r=>r.id);
+    AND EXISTS (SELECT 1 FROM local_work w JOIN local_work a
+      ON a.id=coalesce(w.analysis_id,w.id) AND a.owner=w.owner AND a.away=w.away
+      WHERE w.id=idle_history.id AND w.owner=idle_history.owner AND w.away=? AND w.delivery='recorded'
+        AND a.road='closed' AND (idle_history.kind='NO_CHANGE' OR
+          idle_history.kind='BLOCKED' AND json_extract(w.args,'$.mode')='diagnostic'))
+      RETURNING id`).all(run.owner,run.id).map(r=>r.id);
   if (!ids.length) return;
   const batch=JSON.stringify(ids);
   const rows=db.prepare(`SELECT a.passed,a.skipped,w.reason,h.kind FROM local_work w
