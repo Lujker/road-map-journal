@@ -81,6 +81,30 @@ test('plugin discovers and reauthorizes progress after a lost run', () => {
       const nextRunId='after-blocker';
       const note='Уточнение. Второй источник уже доступен.\\n\\nB1, 500\\n  B2,\\t250';
       const prompt=id=>({...turn(id),trigger:'user',senderId:'7',channel:'telegram'});
+      const restricted=prompt('chat-only');
+      const guide=hooks.before_prompt_build({currentUserMessage:'Используй только текст диалога. Сверь суммы и дождись моего ответа.'},restricted);
+      assert.match(guide.prependContext,/Use only this chat/);
+      const before=(toolName,params={},ctx=restricted)=>hooks.before_tool_call({toolName,params},ctx);
+      for (const tool of ['read','browser','exec','atlas_owner','web_search','write'])
+        assert.equal(before(tool)?.block,true,tool);
+      assert.equal(before('dispatch_action',{id:'x:atlas_owner'})?.block,true);
+      assert.equal(before('dispatch_action',{id:'x:atlas_task',args:{action:'checklist'}}),undefined);
+      assert.equal(before('atlas_task',{action:'hostExec'})?.block,true);
+      assert.equal(before('atlas_task',{action:'checklist'}),undefined);
+      assert.equal(before('read',{},prompt('other')),undefined);
+      assert.equal(before('read',{},{...restricted,sessionKey:'other'}),undefined);
+      const consent=ask(restricted.runId,begin).requireApproval;
+      assert.match(consent.description,/только (?:этот чат|переписка)/i);
+      assert.doesNotMatch(consent.description,/push/);
+      consent.onResolution('deny');
+      assert.equal(hooks.before_agent_finalize({},restricted),undefined);
+      const handoff=prompt('needs-approval');
+      hooks.before_prompt_build({currentUserMessage:'Дождись моего ответа. Используй только этот чат.'},handoff);
+      assert.equal(hooks.before_agent_finalize({},{...handoff,isGroup:true}),undefined);
+      assert.equal(hooks.before_agent_finalize({sessionKey:'other'},handoff),undefined);
+      assert.equal(hooks.before_agent_finalize({},handoff)?.retry.idempotencyKey,'atlas-start');
+      assert.equal(hooks.before_agent_finalize({},handoff),undefined);
+      assert.equal((await call(handoff.runId,begin)).isError,true);
       // With two open goals Atlas must not guess. The explicit ref still
       // needs fresh approval for the entire amended text.
       const denied='declined';

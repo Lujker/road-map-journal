@@ -244,6 +244,8 @@ function exampleOnly(text) {
     !/[.!?;]\s+\S/u.test(requestText(text));
 }
 
+const hypothetical=/(?:завтра|позже|потом) попрошу|когда-нибудь|когда я решу,? (?:я )?попрошу|только (?:обсудим|обсуждаем|обсуждение|в теории)|(?:пока|сейчас) обсуждаем(?!\p{L})|^(?:хочу обсудить|переведи (?:на|фразу)|идея на будущее)|(?:если|когда) я (?:попрошу|скажу|разрешу|подтвержу)|only discuss/u;
+
 // Scope negation and discussion to their own clauses. A question can precede
 // a real assignment, and a negative constraint can limit one without cancelling it.
 export function initialMode(input) {
@@ -251,7 +253,7 @@ export function initialMode(input) {
   if (exactTopic(input,normalized)) return 'quick';
   if (exampleOnly(normalized) || /^(?:(?:пока |сейчас )?без действий(?!\p{L})|(?:я )?(?:пока )?только (?:спрашиваю|уточняю):|не (?:делай|выполняй|(?:нужно|надо) выполнять)(?: следующее)? ?:)/u.test(normalized)) return 'chat';
   const intent=requestText(normalized);
-  if (/(?:завтра|позже|потом) попрошу|когда-нибудь|когда я решу,? (?:я )?попрошу|только (?:обсудим|обсуждаем|обсуждение|в теории)|(?:пока|сейчас) обсуждаем(?!\p{L})|^(?:хочу обсудить|переведи (?:на|фразу)|идея на будущее)|(?:если|когда) я (?:попрошу|скажу|разрешу|подтвержу)|only discuss/u.test(intent)) return 'chat';
+  if (hypothetical.test(intent)) return 'chat';
   const brief=(text=intent)=>!webCapability(text) && asksForFacts(text)?'quick':'chat';
   if (/(?:не сейчас|не (?:начинай|приступай)(?: сейчас| пока| ничего| к работе)?(?=$|[,;.!?])|не выполняй (?:эту работу|ничего)|ничего (?:пока )?не делай|не (?:надо|нужно) ничего делать|not now)(?!\p{L})/u.test(intent)) return brief();
   const record=filingMode(intent);
@@ -261,6 +263,7 @@ export function initialMode(input) {
   const web=browserRequest(input);
   if (web?.pages>1 || web?.cite) return 'persistent';
   const clauses=activeClauses(intent);
+  if (inputRequest(intent,false,clauses).waiting) return 'persistent';
   let reading=false, controlled=false, webRead=false;
   for (const clause of clauses) {
     const line=clause.trim().replace(/^,+\s*|,$/gu,'').replace(/^(?:(?:терра|terra|атлас|atlas|привет|пожалуйста|please|хорошо|ладно|спасибо|понятно|ок(?:ей)?|пока что|и|а|но|теперь|затем|потом|после этого|сначала|еще|заодно|также|сам|сама|самостоятельно)[\s,!]+)+/u,'');
@@ -536,33 +539,55 @@ function steeringParts(text) {
 // A request to wait for the owner differs from monitoring a build or a date.
 // Keep this tied to the saved owner turns. Tool output and quoted examples
 // cannot supply the missing part or lift "only this chat".
+// An explicit wait is a requirement on the task regardless of the model's
+// choice of mode. Bare ordinals can also refer to builds, pages or events.
+function inputRequest(text,chatOnly=false,clauses) {
+  if (!/(?:чат|диалог|переписк|this chat|wait for|(?:до|подо)?жди|пока (?:я )?не )/u.test(text) || exampleOnly(text) || hypothetical.test(text))
+    return {chatOnly,waiting:false};
+  const lines=(clauses??activeClauses(text)).map(part=>part.trim()).filter(line=>!exampleOnly(line) && !discussion(line));
+  chatOnly ||= lines.some(line=>/(?:^|[\s,])(?:(?:только|исключительно) (?:(?:(?:с|по) )?(?:текст(?:ом)?|данны(?:е|ми)|сообщени(?:я|ям|ями)) )?(?:(?:из|по|в) )?(?:(?:этот|этого|этой|этому|эту|этом) )?(?:чат[ауе]?|диалог[ауе]?|переписк[еиу])(?!-)|use only (?:the text (?:of|in) )?this chat)(?!\p{L})/u.test(line));
+  const waiting=lines.some(line=>/(?:^|[\s,])(?:(?:дождись|жди|подожди),? (?:моего (?:следующего )?(?:сообщения|ответа)|следующего сообщения|(?:ответа|сообщения) от меня|(?:его |ее )?в моем (?:следующем )?сообщении|пока я (?:пришлю|отправлю|дам|передам))|wait for my (?:next )?(?:message|reply|input))(?!\p{L})/u.test(line) ||
+    (chatOnly && /(?:^|[\s,])(?:дождись|жди|подожди) (?:втор(?:ой|ого|ую)|следующ(?:ей|его|ую))(?: (?:част[ьи]|сообщения|набора|фрагмента|блока|списка|таблиц[ыу]|порци[ию]|письма|ведомост[ьи]))?(?= и |[,.!?]|$)/u.test(line))) ||
+    /(?:^|[.!?;] )не (?:подводи итог|завершай|заканчивай|отвечай|начинай)[^.!?;]{0,80} пока (?:я )?не (?:пришлю|отправлю|отвечу|передам)(?!\p{L})/u.test(text);
+  return {chatOnly,waiting};
+}
+
 function inputScope(messages,parts) {
   let chatOnly=false, waiting=false;
   for (const [i,text] of parts.entries()) {
-    if (!waiting && !/(?:чат|диалог|this chat|wait for|(?:до|подо)?жди)/u.test(text)) continue;
-    if (replyLiteral(messages[i]) || exampleOnly(text)) continue;
-    const clauses=activeClauses(text);
-    chatOnly ||= clauses.some(line=>/(?:^|[\s,])(?:используй только (?:текст|данные|сообщения) (?:из )?(?:этого )?(?:чата|диалога)|работай только с (?:текстом|данными) (?:этого )?(?:чата|диалога)|use only (?:the text (?:of|in) )?this chat)(?!\p{L})/u.test(line));
-    const requested=clauses.some(line=>/(?:^|[\s,])(?:(?:дождись|жди|подожди),? (?:моего (?:следующего )?(?:сообщения|ответа)|пока я (?:пришлю|отправлю|дам|передам))|wait for my (?:next )?(?:message|reply|input))(?!\p{L})/u.test(line) ||
-      (chatOnly && /(?:^|[\s,])(?:дождись|жди) (?:второй|второго|следующей|следующего)(?: (?:части|сообщения|набора|фрагмента|блока|списка|таблицы|порции|письма))?(?= и |[,.!?]|$)/u.test(line)));
-    if (requested) waiting=true;
-    else if (waiting && suppliedInput(messages[i])) waiting=false;
+    if (replyLiteral(messages[i])) continue;
+    const request=inputRequest(text,chatOnly);
+    chatOnly=request.chatOnly;
+    waiting=request.waiting || (waiting && !replyCandidate(messages[i]));
   }
   return {chatOnly,waiting};
 }
 
-// An amendment about formatting, limits or a status is not the missing
-// input. Require a handoff, an explicit cancellation of the wait or rows.
-function suppliedInput(note) {
-  const body=note.trim().replace(correction,'');
-  return /(?:^|[.!?]\s+)(?:(?:вот |присылаю |передаю |here (?:is|are) )[^.!?\n]{1,90}[:\n]\s*\S|(?:ответ|данные|значение|результат) *[:=] *\S|(?:больше )?не (?:жди|дожидайся)|my answer is )/iu.test(body) ||
-    /\n\s*[\p{L}\d_-]+[,;\t]\s*\S/u.test(body);
-}
+const differentTask=/(?:^|[\s,])(?:друг(?:ой|ому|ом|ого)|нов(?:ый|ому|ом|ого)) (?:проект|репозитори)|(?:нов|друг)(?:ая задача|ой задачи|ую задачу)|(?:new|another) task\b/u;
+const handoff=/^(?:(?:вот |присылаю |передаю |here (?:is|are) (?:the )?)?(?:(?:втор|остальн|недостающ|следующ|последн)\p{L}* )?(?:ответ|данные|продолжение|значени[ея]|результат|часть|список|таблиц[ау]|ведомость|числа|part|data|answer|list|table))(?!\p{L})/iu;
 
-// Only check the saved question for an explicit correction or data handoff.
+// A change of constraints, sample, bare heading or promise to send data
+// is not evidence that the missing part has arrived.
 export function replyCandidate(note) {
-  return typeof note==='string' && (correction.test(note) || /^(?:(?:вот|присылаю|передаю|here) |(?:ответ|данные|значение|результат) *[:=])/iu.test(note)) &&
-    suppliedInput(note);
+  if (typeof note!=='string') return false;
+  const body=note.trim().replace(correction,'');
+  const cancel=/^(?:(?:больше )?не (?:жди|дожидайся)|(?:do not|don't) wait)(?!\p{L})/iu;
+  if (body===note.trim() && !handoff.test(body) && !cancel.test(body)) return false;
+  const text=requestText(normalizeRequest(body));
+  if (differentTask.test(text) || exampleOnly(text) || inputRequest(text).waiting) return false;
+  if (cancel.test(text)) return true;
+  if (/(?:^|[\s,])(?:пример|например|шаблон|образец|example|sample|template)(?!\p{L})/u.test(text)) return false;
+  const line=body.split(/(?:[.!?]\s+|\n+)/u).find(part=>handoff.test(part));
+  if (!line || /формат/iu.test(line)) return false;
+  const source=body.slice(body.indexOf(line));
+  const data=source.replace(handoff,'').match(/^[^.:=?!\n]{0,65}(?:[:=\n]|[.!]\s)\s*([\s\S]+)$/u)?.[1]?.trim();
+  if (!data || !/[\p{L}\d]/u.test(data) || data.endsWith('?')) return false;
+  const value=normalizeRequest(source);
+  if (/(?:^|[\s,])(?:позже|потом|скоро|еще не|пока (?:не|нет|неизвестно)|буд(?:ут|ет)|не (?:готов|отправ|присла)\p{L}*|(?:пришлю|отправлю|передам)|later|not yet|will send)(?!\p{L})/u.test(value)) return false;
+  // A single table-like row without a value may be just the header.
+  if (!/[\d\r\n]/u.test(data) && /[,;\t|]/u.test(data) &&
+      (source.slice(0,-data.length).includes('\n') || /^(?:id|№|код|номер|name|date|type)\s*[,;\t|]/iu.test(data))) return false;
+  return true;
 }
 
 export function goalLimits(goal='') {
@@ -582,7 +607,7 @@ export function steeringNote(input) {
   if (typeof input!=='string' || !input.trim()) return false;
   const text=normalizeRequest(input);
   if (exactTopic(input,text) || exampleOnly(text) || progressRead.test(text) || /^["«“\x60]/u.test(text)) return false;
-  if (/(?:^|[\s,])(?:друг(?:ой|ому|ом|ого)|нов(?:ый|ому|ом|ого)) (?:проект|репозитори)|(?:новая|другая) задача/u.test(text)) return false;
+  if (differentTask.test(text)) return false;
   if (correction.test(input)) return true;
   const {status,tail}=steeringParts(text);
   if (/^(?:с?можешь )?не (?:забыть|забывай|забудь) (?!не )/u.test(tail)) return true;
@@ -641,7 +666,7 @@ function storeAmendment(db,item,updated,note) {
 }
 
 export function amendGoal(db,owner,key,note) {
-  if (!steeringNote(note)) return;
+  if (!steeringNote(note) && !replyCandidate(note)) return;
   const limits=goalLimits(note);
   return atomic(db,()=>{
     prepareProgress(db);
@@ -676,11 +701,27 @@ export function amendGoal(db,owner,key,note) {
   });
 }
 
+// OpenClaw also dispatches tools outside Atlas. Scope this fence to the
+// current turn and apply it again inside atlas_task for nested invocations.
+export function chatAction(args) {
+  return ['begin','end','checklist','halt','localPause'].includes(args?.action) &&
+    !args.resumeAnalysis && !args.testRequired && !args.archive;
+}
+
 export function registerConsent(api,openJobs,identify,isFull,blocked,onEnd,onStop,turnFor) {
   const withDb=fn=>{const db=openJobs();try{return fn(db)}finally{db.close()}};
   const switches=new Set();
   api.on?.('before_tool_call',(event,ctx)=>{
-    if (event.toolName!=='atlas_task' || !['begin','setMode'].includes(event.params.action)) return;
+    const input=turnFor?.(ctx);
+    if (input?.chatOnly) {
+      // Tool discovery exposes the schema. Dispatch itself must be Atlas.
+      if (event.toolName==='tool_search') return;
+      if (event.toolName==='dispatch_action' && /(?:^|:)atlas_task$/u.test(event.params?.id) &&
+          chatAction(event.params?.args)) return;
+      if (event.toolName!=='atlas_task' || !chatAction(event.params))
+        return {block:true,blockReason:'Владелец ограничил задачу этой перепиской.'};
+    }
+    if (event.toolName!=='atlas_task' || !['begin','setMode'].includes(event.params?.action)) return;
     const mode=event.params.action==='setMode';
     const call=event.toolCallId??ctx.toolCallId;
     const r=ctx.requester, ref=event.params.ref, task=typeof event.params.task==='string'?event.params.task.trim():'';
@@ -711,7 +752,6 @@ export function registerConsent(api,openJobs,identify,isFull,blocked,onEnd,onSto
           }
         }};
       }
-      const input=turnFor?.(ctx);
       const original=input?.key===key && input.goal;
       if (input?.resume && input.resume!==ref) return deny;
       const saved=ref===undefined?task:referencedGoal(db,owner,ref);
@@ -725,14 +765,15 @@ export function registerConsent(api,openJobs,identify,isFull,blocked,onEnd,onSto
       const quote=text=>text.replaceAll('\n','\n│ ');
       return {requireApproval:{
         title:'Atlas · Разрешить поручение?',
-        description:(ref===undefined && original && original!==goal ? quote(original)+'\nПлан исполнителя · ':'')+quote(goal)+'\nНа этот запуск — команды от вашего имени, файлы, сеть и Git, включая push. Без sudo.',
+        description:(ref===undefined && original && original!==goal ? quote(original)+'\nПлан исполнителя · ':'')+quote(goal)+
+            (input?.chatOnly || goalLimits(goal).chatOnly?'\nНа этот запуск разрешена только переписка.':'\nНа этот запуск — команды от вашего имени, файлы, сеть и Git, включая push. Без sudo.'),
         allowedDecisions:['allow-once','deny'], timeoutMs:120000,
         onResolution(decision) {
           withDb(db=>decide(db,key,item.id,decision==='allow-once' && Date.now()<until && !ctx.abortSignal?.aborted && !blocked(db,owner)));
         }
       }};
     });
-  },{matcher:['atlas_task']});
+  });
   api.on?.('before_agent_finalize',(event,ctx)=>{
     const turn=turnFor?.(ctx);
     if (turn) turn.finalDigest=undefined;
@@ -767,12 +808,22 @@ export function registerConsent(api,openJobs,identify,isFull,blocked,onEnd,onSto
       });
       if (!matches.length && candidates.size===1 && (r?.senderIsOwner===true || direct)) {
         const [owner]=candidates;
-        if (turn?.key!==binding(owner,ctx) || !isFull(db,owner) || blocked(db,owner)) return;
+        if (turn?.key!==binding(owner,ctx) || blocked(db,owner) || turn.stopped) return;
+        const full=isFull(db,owner);
+        const here=direct && !ctx.isGroup && ctx.senderIsOwner!==false &&
+          (ctx.accountId??'default')==='default' && (!event.runId || event.runId===ctx.runId) &&
+          (!event.sessionKey || event.sessionKey===ctx.sessionKey);
+        if (!full) {
+          // A first turn may skip begin even for an explicit handoff. Offer
+          // the normal consent path once. Never prompt again after a decision.
+          if (!here || !turn.personal || !(turn.resume || turn.waiting) || turn.registered ||
+              turn.initial!=='persistent' || turn.askedToBegin) return;
+          prepare(db);
+          if (db.prepare('SELECT 1 FROM assignments WHERE owner=?').get(turn.key)) return;
+        }
         // The provider may stream its entire last reply as a block. Keep only
         // this candidate's digest on the existing turn. This is not a handoff.
-        if (turn.registered && direct && !ctx.isGroup && ctx.senderIsOwner!==false &&
-            (ctx.accountId??'default')==='default' && (!event.runId || event.runId===ctx.runId) &&
-            (!event.sessionKey || event.sessionKey===ctx.sessionKey) && typeof event.lastAssistantMessage==='string')
+        if (turn.registered && here && typeof event.lastAssistantMessage==='string')
           turn.finalDigest=digest(event.lastAssistantMessage);
         if (turn.initial==='persistent' && !turn.registered && !turn.askedToBegin && turn.goal) {
           turn.askedToBegin=true;
@@ -780,10 +831,11 @@ export function registerConsent(api,openJobs,identify,isFull,blocked,onEnd,onSto
           if (turn.resume)
             return {action:'revise',reason:'Ответ относится к сохранённому поручению.',retry:{idempotencyKey:'atlas-start',maxAttempts:1,
               instruction:'Use begin with ref '+turn.resume+' only. Review the saved and new requirements. Never duplicate previous work.'}};
-          const waiting=goalLimits(turn.goal).waiting;
+          if (!full) return {action:'revise',reason:'Для сверки нужны данные владельца.',retry:{idempotencyKey:'atlas-start',maxAttempts:1,
+            instruction:'Use begin and the normal approval process. Do not invent missing input. After approval, ask one question via blocked and end. Stop if declined.'}};
+          const waiting=turn.waiting;
           const web=!turn.chatOnly && browserRequest(turn.goal);
-          if (direct && !ctx.isGroup && ctx.senderIsOwner!==false && (waiting || web || (!turn.chatOnly && fileRequest(turn.goal))) &&
-              (!event.runId || event.runId===ctx.runId) && (!event.sessionKey || event.sessionKey===ctx.sessionKey)) {
+          if (here && (waiting || web || (!turn.chatOnly && fileRequest(turn.goal)))) {
             ensureProgress(db,owner,turn.key,turn.goal);
             turn.registered=true;
             turn.mode='persistent';

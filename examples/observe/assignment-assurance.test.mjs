@@ -1305,6 +1305,11 @@ test('only a delivered question with one open goal can guide a reply after resta
   assert.equal(find('Уточнение. Вот только не забудь про сумму.'),undefined);
   assert.equal(find('Уточнение. Не публикуй результат.'),undefined);
   assert.equal(find('Новая задача. Вот данные.\nA2, 20'),undefined);
+  for (const other of ['Уточнение. Вот пример:\nID, Sum\nABC, 170','Вот данные: я пришлю их завтра.',
+    'Вторая часть:\nID, тип, цена','Уточнение. Новая задача. Вот данные:\nX, 100',
+    'Уточнение. Данные: будут позже.','Статус? Вот вторая часть:\nC1, 17','Пример: «Данные: 100»'])
+    assert.equal(find(other),undefined,other);
+  assert.equal(find('Вторая часть:\nA1, 15'),id);
   assert.equal(find(note,'elsewhere'),undefined);
   assert.equal(replyGoal(db,'someone','session',note),undefined);
   const second=JSON.stringify([owner,'session','other']);
@@ -1327,4 +1332,68 @@ test('restart before a requested message asks for data once without consulting a
   assert.equal(receipts.length,1);
   assert.match(receipts[0],/данные.+\?$/);
   assert.equal(replyGoal(db,owner,'session','Уточнение. Данные: два заказа')?.id,id);
+});
+
+test('waits survive a heading, template or format change, while real data can arrive during the run',async t=>{
+  const {initialMode,goalLimits}=await import('./assignment.mjs');
+  for (const goal of [
+    'Проверь первый список. Не подводи итог, пока не пришлю вторую часть. Только по этому чату.',
+    'Проверь и жди следующую таблицу. Работай только с данными из этой переписки.',
+    'Use only this chat. Read part one, wait for my next message, then verify both totals.'
+  ]) {
+    assert.equal(initialMode(goal),'persistent',goal);
+    assert.equal(goalLimits(goal).chatOnly,true,goal);
+    const {db,key,owner,id}=setup(t,goal);
+    const saved=()=>db.prepare('SELECT goal FROM assignment_progress WHERE id=?').get(id).goal;
+    checklist(db,owner,key,{criteria:['Проверка'],item:1,outcome:'done',evidence:'Первая часть готова'});
+    for (const other of ['Уточнение. Вот шаблон:\nID, тип, цена\nA2, test, 10',
+      'Уточнение. Данные: ещё не готовы.','Вот продолжение: когда ты закончишь?',
+      'Уточнение. Вторая часть:\nID, Count','Уточнение. Новая задача. Вот данные:\nA2, 20']) {
+      amendGoal(db,owner,key,other);
+      assert.equal(finishGoal(db,owner,key).reason,'input',other);
+    }
+    assert(!saved().includes('Новая задача'));
+    const note='Вторая часть:\nA1, 200';
+    assert.equal(amendGoal(db,owner,key,note),true);
+    assert.equal(amendGoal(db,owner,key,note),undefined);
+    assert.equal(saved().split(note).length,2);
+    assert.equal(goalLimits(saved()).waiting,false);
+    assert.equal(goalLimits(saved()).chatOnly,true);
+    review(db,owner,key);
+    assert.equal(finishGoal(db,owner,key,undefined,false,'Проверено.').closed,true);
+  }
+  const {db,key,owner}=setup(t,'Выполни вычисление.');
+  assert.equal(amendGoal(db,owner,key,'Вторая часть:\nA1, 200'),undefined);
+});
+
+test('a later wait needs fresh input, and a large amendment is never saved in part',async t=>{
+  const {goalLimits,ownerMessage,amendedText}=await import('./assignment.mjs');
+  const initial='Проверь данные и дождись моего ответа. Используй только этот чат.';
+  const second=ownerMessage('Вторая часть:\nX, 15\n'+'Б'.repeat(7800));
+  const current=amendedText(initial,second);
+  assert.equal(goalLimits(current).waiting,false);
+  const next=amendedText(current,'Уточнение. Дождись моего следующего сообщения.');
+  assert.equal(goalLimits(next).waiting,true);
+  assert.equal(amendedText(next,second),next);
+  assert.equal(goalLimits(amendedText(next,'Ответ: освобождаю от ожидания.')).waiting,false);
+  assert.equal(ownerMessage('X'.repeat(8193)),undefined);
+  const {db,key,owner,id}=setup(t,next);
+  assert.equal(amendGoal(db,owner,key,'Вторая часть:\nA1, 200\n'+'Z'.repeat(4200)),false);
+  const saved=db.prepare('SELECT binding,goal FROM assignment_progress WHERE id=?').get(id);
+  assert.equal(saved.binding,null);
+  assert.equal(saved.goal,next);
+  assert.equal(db.prepare('SELECT state FROM assignment_runs WHERE assignment=?').get(id).state,'stopped');
+});
+
+test('server acknowledgements and examples do not require a message from the owner',async()=>{
+  const {goalLimits,replyCandidate}=await import('./assignment.mjs');
+  for (const text of ['Проверь API и дождись ответа сервера.','Дождись следующего ответа модели.',
+    'Дождись сообщения от CI.','Когда я попрошу, дождись моего сообщения.','Например, дождись моего сообщения.'])
+    assert.equal(goalLimits(text).waiting,false,text);
+  for (const note of ['Вторая часть:\nГород, адрес, индекс','Вторая часть:\n№; имя; дата',
+    'Уточнение. Для другой задачи. Вот данные: 25.','Данные: будут доступны через час.'])
+    assert(!replyCandidate(note),note);
+  assert(replyCandidate('Ответ: перенеси срок на завтра.'));
+  assert(replyCandidate('Уточнение.\nВот второй список: чай, кофе, вода.'));
+  assert.equal(goalLimits('Проверь только чат-бота.').chatOnly,false);
 });

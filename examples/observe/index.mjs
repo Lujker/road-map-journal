@@ -4,7 +4,7 @@ import { replyToReport, localState } from './local-lease.mjs';
 import { validTest } from './checks.mjs';
 import { checkpointTest, inspectionCheckpoint, localControl, localSchema, plans } from './local-run.mjs';
 const localActions=['persistentPlan','localGoal','localResume','localPlan','localPreference','localPause','localAck','localStatus'];
-import { changeCheckpoint, ownerMessage, steeringNote, replyCandidate, replyGoal, goalLimits, gateway, amendGoal, amendedText, referencedGoal, beginProgress, ensureProgress, startFileCheck, discoverProgress, trackLaunch, checklist, finishGoal, goalSchema, goalHelp } from './assignment.mjs';
+import { changeCheckpoint, ownerMessage, steeringNote, replyCandidate, replyGoal, chatAction, goalLimits, gateway, amendGoal, amendedText, referencedGoal, beginProgress, ensureProgress, startFileCheck, discoverProgress, trackLaunch, checklist, finishGoal, goalSchema, goalHelp } from './assignment.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { channelStatus, recordTurn, metricsText } from './events.mjs';
 import { attentionCommand, attentionText, commandControls, isButton, notify, telegramPlanMs, sessionProgress, openGoalsText, resultText } from './notify.mjs';
@@ -315,7 +315,7 @@ export default {
         const initial=initialMode(goal??currentUserMessage.slice(0,4000).trim());
         const timer=setTimeout(()=>{ void turns.get(id)?.browser?.close();turns.delete(id); },86400000);
         timer.unref();
-        const turn={key,owner,session:ctx.sessionKey,goal,initial,mode:'chat',since:performance.now(),ids:new Set(),timer};
+        const turn={key,owner,session:ctx.sessionKey,goal,initial,personal,mode:'chat',since:performance.now(),ids:new Set(),timer};
         applyLimits(turn,goal);
         if (personal && replyCandidate(goal)) {
           let db;
@@ -368,7 +368,7 @@ export default {
     // Resolve the same single owner binding for both hooks, including a wait
     // left by a previous process. Never choose between two possible goals.
     function recordAmendment(owner,session,text,expected) {
-      if (!steeringNote(text)) return;
+      if (!steeringNote(text) && !replyCandidate(text)) return;
       const active=[...turns.values()].filter(t=>t.owner===owner && t.session===session && t.mode==='persistent' && t.registered);
       if (active.length>1 || (expected && active[0]!==expected)) return;
       const [turn]=active;
@@ -897,8 +897,7 @@ export default {
             turn=observed?.key===key ? observed : null;
             if (turn && _id) turn.ids.add(_id);
             if (turn?.resume && args?.action==='begin' && args.ref!==turn.resume) throw Error('Use original assignment');
-            if (turn?.chatOnly && (!['begin','end','checklist','discoverAssignments','halt','localPause'].includes(args?.action) ||
-                args.resumeAnalysis || args.testRequired || args.archive)) throw Error('Chat only');
+            if (turn?.chatOnly && !chatAction(args)) throw Error('Chat only');
             // Nested calls in one Code Mode script can bypass the host
             // repeat guard. Keep only a digest of the last refused input.
             if (turn && args?.action!=='halt') {
