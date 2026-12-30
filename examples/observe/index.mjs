@@ -168,7 +168,11 @@ function fastStatus(db,owner,channel,topic,controls) {
   const heading='🧭 Atlas Control '+version+(controller.revision?' · '+controller.revision.slice(0,7):'');
   if (topic==='version') return heading;
   localSchema(db);
-  const i=idleStatus(db,owner,ownerConfig(db,config,owner),{sample:topic==='outcomes'});
+  const scoped=ownerConfig(db,config,owner);
+  const i=idleStatus(db,owner,scoped,{sample:topic==='outcomes'});
+  const series=awayRun(db,owner);
+  const away=series?.state==='active' && scoped.reviewedProjects.has(series.project) &&
+    '🌙 Работа без меня · '+showProject(series.project,channel)+' · /atlas away';
   const s=localState(db,owner), enabled=s.state==='active';
   if (topic==='projects') return projectStatus(i,channel,s.state);
   const recent=i.history[0];
@@ -210,17 +214,18 @@ function fastStatus(db,owner,channel,topic,controls) {
   async function overview() {
     const {work,notice,plan}=await workPolicy(config);
     const schedule=scheduleText(i,s,work);
-    if (topic==='schedule') return schedule;
+    if (topic==='schedule') return away ? away+'\nОбычные инициативы ждут окончания серии.' : schedule;
     const routines=await routineStatus(config);
     return [
       heading,
-      'Автономность '+(enabled?'активна до '+date(s.expires)+' МСК':s.state==='paused'?'приостановлена':'выключена'),
+      away,
+      (away?'Обычная автономность ':'Автономность ')+(enabled?'активна до '+date(s.expires)+' МСК':s.state==='paused'?'приостановлена':'выключена'),
       enabled && work && i.retry && [
         i.retry.retryAt+1800000>=s.expires ? 'Для следующей проверки нужен новый допуск.'
           : i.retry.retryAt>Date.now() ? '⏳ Повторная проверка не раньше '+date(i.retry.retryAt)+' МСК.' : '⏳ Повторная проверка ожидает свободного окна.',
         i.retry.reason
       ].filter(Boolean).join(' '),
-      '\n'+schedule,
+      !away && '\n'+schedule,
       w && 'За 7 дней · проверенных правок '+changes+(w.open?' · ждут решения за всё время '+w.open.total:'')+' · «Итоги инициатив»',
       attempt && '\n'+attempt,
       latest && '\n'+result(latest,attempt?'Предыдущий результат':'Последний результат'),

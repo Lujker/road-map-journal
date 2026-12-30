@@ -1,4 +1,6 @@
-import { localPermission } from './local-lease.mjs';
+import { awayRun, hasAway, localPermission } from './local-lease.mjs';
+import { roadCurrent } from './journal.mjs';
+import { idleAllowed } from './idle-initiative.mjs';
 import { analyze } from './analysis-session.mjs';
 import { quotaCause, quotaMessages } from './limits.mjs';
 import { spawn } from 'node:child_process';
@@ -154,6 +156,21 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
   let state = 'failed';
   let dshSaved = false;
   try {
+    const assignment=hasAway(db) && db.prepare('SELECT * FROM local_work WHERE job=? AND owner=? AND away IS NOT NULL').get(id,job.owner);
+    const checkSeries=()=>{
+      if (!assignment) return;
+      try {
+        const run=awayRun(db,job.owner);
+        const [workspace,project]=JSON.parse(assignment.scope);
+        if (run?.project===job.project && localPermission(db,job.owner,assignment) &&
+            JSON.stringify(project)===JSON.stringify(projects[job.project]) && idleAllowed(db,job.owner,JSON.parse(assignment.args)) &&
+            db.prepare("SELECT 1 FROM jobs WHERE id=? AND state='running'").get(id) &&
+            roadCurrent(db,{workspace,projects},run,assignment.analysis_id??assignment.id)) return;
+      } catch { /* A missing or unreadable roadmap cannot authorize work. */ }
+      db.prepare("UPDATE jobs SET state='stopped',updated=? WHERE id=? AND state='running'").run(Date.now(),id);
+      throw Error('Series no longer current');
+    };
+    checkSeries();
     const originalAsk = ask;
     ask = meter(db, job, reviewModels, async (agent, ...args) => {
       const answer = await originalAsk(agent, ...args);
@@ -174,6 +191,16 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
       }
       return answer;
     });
+    if (assignment) {
+      // Meter the actual response even when the owner cancels mid-call.
+      const metered=ask;
+      ask=async(...args)=>{
+        checkSeries();
+        const result=await metered(...args);
+        checkSeries();
+        return result;
+      };
+    }
     const project = projects[job.project];
     const local=edit?.tests && db.prepare('SELECT 1 FROM direct_jobs WHERE id=? AND local_only=1 AND merge_allowed=0').get(id);
     const initiative=local && db.prepare("SELECT 1 FROM local_work WHERE job=? AND owner=? AND delivery='idle'").get(id,job.owner);
@@ -197,6 +224,7 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
       '. Treat it as the source for that revision only. Excerpts are marked. Distinguish the controller read from any checks you performed.');
     if (edit?.feedback) goal.push('Correction requested within this same scope: '+JSON.stringify(edit.feedback));
     const current=()=>{
+      checkSeries();
       const row=db.prepare(`SELECT w.* FROM jobs j JOIN local_work w ON w.job=j.id AND w.owner=j.owner
         WHERE j.id=? AND j.state='running' AND w.delivery='idle' AND NOT EXISTS(SELECT 1 FROM atlas_stop)`).get(id);
       return !!row && localPermission(db,job.owner,row);
@@ -241,6 +269,7 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
     const prompt = [...developer, 'Previous partial answer: ' + job.checkpoint, text].join('\n');
     const answer = edit?.tests ? await develop(job, edit, base, prompt, ask, budget, progress, saveCandidate, project.testProfile, !!initiative, group)
       : edit ? await ask(job.agent,prompt) : await analyze(job,project.root,files,prompt,ask,budget,progress);
+    checkSeries();
     if (!edit || answer.state !== 'completed') {
       state = answer.state;
       if (!edit && state==='completed' && /^SKIP(?:: (?:known|no_signal))?$/.test(answer.text?.trim()) &&
@@ -371,6 +400,7 @@ export async function work(db, id, projects, ask = invoke, budget = quota) {
         catch { /* A missing checkpoint must not cancel an otherwise valid review. */ }
       }
     }
+    checkSeries();
     delete edit.candidate;
     delete edit.resume;
     if (Object.keys(changes).length) edit.answer = answer.text;

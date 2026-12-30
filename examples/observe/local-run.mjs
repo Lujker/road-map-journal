@@ -248,11 +248,16 @@ function planGoal(db,config,owner,{project,task,files},key) {
 export function localControl(db,config,owner,args,key) {
   localSchema(db);
   const s=localState(db,owner);
-  if (args.action==='localStatus') return {...s,
+  if (args.action==='localStatus') {
+    const run=awayRun(db,owner);
+    const series=run?.state==='active' && config.fullAccess && run.grant_hash===awayGrant(db,owner) &&
+      trusted(config,run.project) && run.scope===scope(config,run.project) && idleAllowed(db,owner,{project:run.project,mode:'develop'});
+    return {...s,...(series?{away:{project:run.project,reason:run.reason,due:run.due,command:'/atlas away'}}:{}),
     stopDelivery:db.prepare(`SELECT coalesce(d.state,'uncertain') state,d.receipt FROM local_stop_notice n
       LEFT JOIN local_stop_delivery d USING(owner,generation) WHERE n.owner=? AND n.generation=?`).get(owner,s.generation),initiative:idleStatus(db,owner,config),lastConfirmedAt:s.expires == null ? null : s.expires-7*24*60*60*1000,plans:plans(db,owner,args.ref),
     notice:['reports','expired'].includes(s.reason) ? stopText(s) : undefined,items:db.prepare(
     'SELECT w.phase,w.reason,w.delivery,j.ref,j.state FROM local_work w LEFT JOIN jobs j ON w.job=j.id AND j.owner=w.owner WHERE w.owner=? ORDER BY w.rowid DESC LIMIT 20').all(owner)};
+  }
   if (args.action==='localPause') return pauseLocal(db,owner);
   if (!config.fullAccess || !config.directLaunch || db.prepare('SELECT 1 FROM atlas_stop').get()) throw Error();
   if (args.action==='localPreference') return preference(db,owner,args,config);
@@ -283,9 +288,9 @@ export function awayPhrase(text) {
   if (/^(?:статус работы без меня|что сделано без меня|как идёт работа без меня)\??$/iu.test(value)) return 'away';
   if (/^(?:стоп|останови(?:сь| работу без меня| режим без меня)|хватит работать без меня)$/iu.test(value)) return 'away stop';
   const ask=/^поработай без меня(?: (?:над |по )?(?:проект(?:ом|у)? )?([a-z0-9][a-z0-9_.-]{0,62}))?$/iu.exec(value);
-  if (ask) return ask[1]?'away plan '+ask[1]:'away';
+  if (ask) return ask[1]?'away plan '+ask[1]:'away choose';
 }
-export const awayCommand=/^away(?: (?:plan ([a-zA-Z0-9][\w.-]{0,62})|(start|stop)(?: ([a-f0-9]{16}))?))?$/;
+export const awayCommand=/^away(?: (?:choose|plan ([a-zA-Z0-9][\w.-]{0,62})|(start|stop)(?: ([a-f0-9]{16}))?))?$/;
 
 
 const awayLabels={
@@ -296,26 +301,36 @@ const awayLabels={
 };
 function awayStatus(db,run,channel) {
   const title=text=>channel==='telegram'?'**'+text+'**':text;
-  const rows=db.prepare(`SELECT w.id,w.phase,w.road,w.next,w.reason,w.args,h.kind,j.state
+  // Bound memory use even for a series left running for months.
+  const totals=db.prepare(`SELECT count(w.road) tasks,
+      count(*) FILTER(WHERE h.kind='REVIEW' AND j.state='review') review,
+      count(*) FILTER(WHERE h.kind='NO_CHANGE') clean,
+      count(*) FILTER(WHERE h.announced=-1) lost,
+      count(*) FILTER(WHERE h.kind='BLOCKED') blocked
     FROM local_work w LEFT JOIN idle_history h ON h.id=w.id AND h.owner=w.owner
-    LEFT JOIN jobs j ON j.id=w.job AND j.owner=w.owner
-    WHERE w.owner=? AND w.away=? ORDER BY w.rowid`).all(run.owner,run.id);
-  const items=rows.filter(r=>r.road!=null);
-  const open=items.filter(r=>r.road!=='closed');
-  const current=open[0];
-  const checked=rows.filter(r=>r.kind==='REVIEW').length;
-  const waiting=rows.find(r=>r.phase==='ready' && r.next>Date.now());
-  const due=waiting?.next || run.due;
-  const running=rows.find(r=>r.phase==='bound'||r.phase==='claim');
+    LEFT JOIN jobs j ON j.id=w.job AND j.owner=w.owner WHERE w.owner=? AND w.away=?`).get(run.owner,run.id);
   const active=run.state==='active';
-  const phase=running ? (JSON.parse(running.args).mode==='develop'?'Проверяю изменение':'Изучаю задачу') :
-    (waiting ? 'Проверка отложена.' : awayLabels[run.reason] || (open.length?'Продолжаю по списку.':'Подбираю следующую задачу.'));
-  const text=[(active?'🟢 ':'⏹ ')+title('Работа без меня')+' · '+run.project,
+  const open=active?openCards(db,run):[];
+  const item=open[0];
+  const waiting=item?.phase==='ready' && item.retry>Date.now();
+  const due=waiting ? item.retry : run.due;
+  const running=['claim','bound'].includes(item?.phase);
+  const wait=waiting && (Object.values(quotaMessages).includes(item.reason) ? item.reason :
+    item.reason===refusalReasons.quota ? awayLabels.quota : 'Проверка отложена.');
+  const phase=running ? (item.work!==item.id?'Проверяю изменение':'Изучаю задачу') :
+    (awayLabels[run.reason] || wait || (open.length?'Продолжаю по списку.':'Подбираю следующую задачу.'));
+  const text=[(active?'🌙 ':'⏹ ')+title('Работа без меня')+' · '+run.project,
     active ? phase : awayLabels[run.reason]||'Остановлено.',
-    active && current && 'Сейчас · '+boardCard(current.id),
-    'Карточек '+items.length+' · на проверку '+checked+' · в очереди '+(active?open.length:0),
     active && !running && due>Date.now() && 'Следующая сверка через '+Math.ceil((due-Date.now())/60000)+' мин.',
-    active?'Стоп · /atlas away stop':'Новая серия · /atlas away plan '+run.project].filter(Boolean).join('\n');
+    open.length && '\n'+open.map((r,i)=>{
+      const source=JSON.parse(r.args).files[0].split('/').pop().split('.')[0].replace(/[^\p{L}\d-]/gu,' ').trim().slice(0,30);
+      return (i===0?'Сейчас':'Далее')+' · '+(source?source+' · ':'')+boardCard(r.id);
+    }).join('\n'),
+    '\n'+title('Карточек · '+totals.tasks),
+    'На проверку '+totals.review+' · без правок '+totals.clean+' · отложено '+totals.blocked,
+    totals.lost && 'Есть отчёт без квитанции. Проверьте чат перед повтором.',
+    totals.review && '/atlas list review',
+    active?'\nСтоп · /atlas away stop':'\nНовая серия · /atlas away plan '+run.project].filter(Boolean).join('\n');
   return {text,actions:active?[['Обновить','away','primary'],['Остановить','away stop '+run.id,'danger']]:undefined};
 }
 
@@ -334,7 +349,9 @@ export function awayControl(db,config,owner,command,channel,board,guard) {
   }
   const grant=awayGrant(db,owner);
   if (!grant || !config.fullAccess || !config.directLaunch) throw Error();
-  const suitable=p=>trusted(config,p) && idleAllowed(db,owner,{project:p,mode:'develop'}) &&
+  const allowedRole=!Object.hasOwn(config,'behavior') ||
+    config.behavior?.level==='authorized' && config.behavior.role==='coordinator';
+  const suitable=p=>allowedRole && trusted(config,p) && idleAllowed(db,owner,{project:p,mode:'develop'}) &&
     p.length<=63 && !sensitive.test(p);
   if (run && (run.grant_hash!==grant || !suitable(run.project) || run.scope!==scope(config,run.project))) {
     stopAway(db,owner,'access',run.id);
@@ -357,11 +374,20 @@ export function awayControl(db,config,owner,command,channel,board,guard) {
   }
   if (!project) {
     const latest=db.prepare('SELECT * FROM away_runs WHERE owner=? AND started IS NOT NULL ORDER BY rowid DESC LIMIT 1').get(owner);
-    const projects=Object.keys(config.projects).filter(suitable).sort();
+    const recent=new Map(db.prepare('SELECT project,max(updated) at FROM jobs WHERE owner=? GROUP BY project')
+      .all(owner).map(row=>[row.project,row.at]));
+    const projects=Object.keys(config.projects).filter(suitable)
+      .sort((a,b)=>(recent.get(b)??0)-(recent.get(a)??0)||a.localeCompare(b));
+    if (command==='away choose') {
+      const picked=projects.slice(0,24).find(p=>board(config,p));
+      if (picked) return awayControl(db,config,owner,'away plan '+picked,channel,board,guard);
+    }
     const list=projects.slice(0,6).map(p=>'/atlas away plan '+p).join('\n');
+    const more=projects.slice(6,24).join(', ');
     return {text:[latest && latest.grant_hash===grant && suitable(latest.project) && latest.scope===scope(config,latest.project)
         ? awayStatus(db,latest,channel).text : 'Работа без меня · выключена',
-      list?'Выберите проект. Сначала покажу условия.':'Нужен разрешённый локальный проект с тестами. Проверьте доступ и настройки инициатив.',list].filter(Boolean).join('\n\n')};
+      list?'Выберите проект. Сначала покажу условия.':!allowedRole?'Профиль не разрешает инициативы координатора. Настройки не изменены.':
+        'Нужен разрешённый локальный проект с тестами. Проверьте доступ и настройки инициатив.',list,more && 'Другие проекты · '+more].filter(Boolean).join('\n\n')};
   }
   if (!suitable(project)) return {text:'Проект недоступен для этой работы. Список · /atlas away'};
   const target=board(config,project);
@@ -380,7 +406,7 @@ export function awayControl(db,config,owner,command,channel,board,guard) {
     'Подберу до трёх задач, буду проверять по одной и пополнять список до остановки.',
     (target==='new'?'Создам личную доску RMJ и карточки':'Добавлю карточки в RMJ')+' · projects/'+project+'/board',
     'Локальные проверки и предложения с ревью. Без слияния и отправки кода. Лимиты и тихие часы сохраняются.',
-    'Разрешить серию · /atlas '+start,'Остановить · /atlas away stop'].join('\n\n'),
+    'Подтверждение на 10 минут · /atlas '+start,'Другой проект · /atlas away\nОстановить · /atlas away stop'].join('\n\n'),
     actions:[['Начать',start,'success'],['Отмена','away stop '+run.id,'danger']]};
 }
 
@@ -431,7 +457,7 @@ export function expiryWarning(expires,now=Date.now()) {
 
 function openCards(db,run) {
   return db.prepare(`SELECT a.id,a.road,a.args,coalesce(d.id,a.id) work,coalesce(d.phase,a.phase) phase,
-    coalesce(d.next,a.next) retry,coalesce(d.delivery,a.delivery) delivery,h.kind,h.at,j.ref,j.state,
+    coalesce(d.reason,a.reason) reason,coalesce(d.next,a.next) retry,coalesce(d.delivery,a.delivery) delivery,h.kind,h.at,j.ref,j.state,
     CASE WHEN json_valid(j.edit) THEN json_extract(j.edit,'$.passedCount') END AS passedCount,
     CASE WHEN json_valid(j.edit) THEN json_extract(j.edit,'$.noChange') END AS noChange,
     CASE WHEN json_valid(j.edit) THEN json_extract(j.edit,'$.addedTests.before') END AS prior,
@@ -458,6 +484,27 @@ function roadItem(row,run,start=false) {
     ['NO_CHANGE','SKIP'].includes(row.kind)?row.kind:'BLOCKED';
   return {id:row.id,road:row.road,source,test,revision,failed,started:started || (start?Date.now():undefined),
     outcome,verified,ref:row.ref,tests,finished:outcome?(row.at??run.ended??Date.now()):undefined};
+}
+
+// On an exhausted queue, verified suites without changes share one receipt.
+// Reserve before handing off: a lost response must not resend a summary.
+async function reportChecks(db,run,channel,deliver,check) {
+  check();
+  const ids=db.prepare(`UPDATE idle_history SET announced=-1 WHERE owner=? AND kind='NO_CHANGE' AND announced=0
+    AND id IN (SELECT w.id FROM local_work w JOIN local_work a ON a.id=coalesce(w.analysis_id,w.id)
+      WHERE w.owner=? AND w.away=? AND w.delivery='recorded' AND a.road='closed' AND a.away=w.away)
+      RETURNING id`).all(run.owner,run.owner,run.id).map(r=>r.id);
+  if (!ids.length) return;
+  const heading='Проверки · '+run.project;
+  const text=['🧪 '+(channel==='telegram'?'**'+heading+'**':heading),
+    'Задач с пройденными тестами без правок · '+ids.length,
+    'Записал результаты в RMJ. Продолжу поиск автоматически.',
+    'Ход работы · '+(channel==='telegram'?'\x60/atlas away\x60':'/atlas away')].join('\n');
+  try {
+    check();
+    const receipt=confirmedReceipt(await deliver(text,[['Статус','away','primary'],['Остановить','away stop '+run.id,'danger']]));
+    confirmLocalDelivery(db,run.owner,JSON.stringify(ids),receipt);
+  } catch { /* The unconfirmed receipt remains visible in status. */ }
 }
 
 // The board is a projection of durable work, never an input to the worker.
@@ -504,8 +551,9 @@ async function seriesTurn(db,config,run,guard,deliver,options,execute) {
       WHERE w.owner=? AND w.away=? AND a.road='closed' AND h.announced=0 AND w.delivery='recorded'
         AND (h.kind='BLOCKED' OR h.kind='REVIEW' AND EXISTS (SELECT 1 FROM jobs j WHERE j.id=w.job AND j.state='review'))
         ORDER BY h.at LIMIT 1`).all(owner,run.id).map(r=>r.id);
-    await notifyIdleResults(db,config,owner,ids,check,scope,options.channel,deliver);
+    await notifyIdleResults(db,config,owner,ids,check,scope,options.channel,deliver,run);
     check();
+    if (!ids.length && run.reason==='empty') await reportChecks(db,run,options.channel,deliver,check);
   }
   if (run.due>Date.now()) return;
   if (idleBusy(db,owner,'',false,Date.now())) {
@@ -514,8 +562,13 @@ async function seriesTurn(db,config,run,guard,deliver,options,execute) {
   }
   if ((options.memory??process.availableMemory())<1024**3) {delay('waiting',60000);return;}
   if (!openCards(db,run).length) {
-    try { if (!await refillAway(db,config,run,check)) return; }
+    let selected;
+    try { selected=await refillAway(db,config,run,check); }
     catch { delay('project',300000);return; }
+    if (!selected) {
+      if (selected===0 && deliver) await reportChecks(db,run,options.channel,deliver,check);
+      return;
+    }
     check();
     if (!await save(openCards(db,run).map(row=>roadItem(row,run)))) return;
   }

@@ -11,6 +11,7 @@ import * as roadctl from '../../scripts/roadctl.mjs';
 import { awayBoard, boardCard, syncRoad } from './journal.mjs';
 import { copyHints } from './rmj.mjs';
 import { commandControls, isButton } from './notify.mjs';
+import { idleStatus } from './idle-initiative.mjs';
 import { beginProgress } from './assignment.mjs';
 import { work, localWorkerAllowed } from './worker.mjs';
 
@@ -46,11 +47,11 @@ test('only an exact owner request opens a preview and both channels retain a usa
   for (const text of ['Что такое поработай без меня?', 'добавь режим «поработай без меня»', 'поработай без меня\nнад demo', 'не поработай без меня', 'Поработай без меня и отправь всё', 'Поработай без меня над ../host', 'стоп?'])
     assert.equal(awayPhrase(text),undefined,text);
   assert.equal(awayPhrase('Поработай без меня над проектом demo!'),'away plan demo');
-  assert.equal(awayPhrase('Поработай без меня'),'away');
+  assert.equal(awayPhrase('Поработай без меня'),'away choose');
   assert.equal(awayPhrase('Статус работы без меня?'),'away');
   assert.equal(awayPhrase('Остановись'),'away stop');
   const f=fixture(t);
-  const preview=f.control('away plan demo');
+  const preview=f.control(awayPhrase('Поработай без меня'));
   assert.equal(f.active().state,'pending');
   assert.equal(existsSync(f.board),false);
   assert.equal(localState(f.db,'owner').state,'off');
@@ -75,6 +76,7 @@ test('only an exact owner request opens a preview and both channels retain a usa
   assert.equal(f.active().state,'active');
   assert.equal(localState(f.db,'owner').state,'off');
   assert.equal(f.control(start).actions[1][1],preview.actions[1][1]);
+  assert.equal(localControl(f.db,f.config,'owner',{action:'localStatus'}).away.project,'demo');
   f.control(preview.actions[1][1]);
   assert.equal(f.active(),undefined);
   assert.match(f.control(start).text,/устарело/);
@@ -372,7 +374,9 @@ test('drains multiple batches, stays armed on empty inputs and wakes on new evid
   for (let i=0;i<3;i++) await tick();
   assert.equal(started.length,7);
   assert.equal(localState(f.db,'owner').state,'off');
-  assert.equal(reports.length,0);
+  assert.equal(reports.length,1);
+  assert.match(reports[0].text,/без правок · 7/);
+  assert.ok(items().every(r=>r.receipt==='telegram:1'));
   assert.equal(f.db.prepare('SELECT count(*) n FROM idle_attempts').get().n,0);
   writeFileSync(join(f.root,'sum0.mjs'),'export const sum = (x,y=0) => x + y;\n');
   f.commit();
@@ -469,6 +473,13 @@ for (const channel of ['telegram','vk']) test(channel+' · real isolated test an
   await tick();
   assert.equal(reports.length,1);
   assert.ok(reports[0].text.includes(checked.ref));
+  assert.ok(reports[0].text.includes(review));
+  const summary=f.control('away','owner',channel);
+  assert.match(summary.text,/На проверку 1/);
+  if (channel==='vk') assert.doesNotMatch(summary.text+reports[0].text,/[\x60*]/);
+  const ordinary=idleStatus(f.db,'owner',f.config,{sample:true});
+  assert.equal(ordinary.history.length,0);
+  assert.equal(ordinary.week.ready,0);
   const [card]=cards();
   assert.equal(card.header.id,review);
   assert.equal(card.header.status,'review');
@@ -577,4 +588,43 @@ test('owner session always uses the same limits with an ordinary active lease',a
   f.control('away stop');
   assert.equal(localWorkerAllowed(f.db,started[0],f.config),false);
   assert.deepEqual(localState(f.db,'owner'),old);
+});
+
+test('stop inside the provider call prevents follow-up work, review and delivery even with an ordinary lease',async t=>{
+  const {f,started,tick,run,cards,items,reports}=harness(t,1);
+  localControl(f.db,f.config,'owner',{action:'localResume'});
+  f.start();
+  await tick();
+  const actual=await run(async()=>{
+    f.control('away stop');
+    return {state:'completed',text:'IDEA: Добавить тест на границу.'};
+  });
+  assert.equal(actual.state,'stopped');
+  await tick();
+  assert.equal(cards()[0].header.status,'parked');
+  assert.equal(items().length,1);
+  assert.equal(started.length,1);
+  assert.equal(reports.length,0);
+});
+
+test('owner changes the task after dispatch but before the worker opens the project',async t=>{
+  const {f,tick,run,cards}=harness(t,1);
+  f.start();
+  await tick();
+  const [card]=cards();
+  const content=readFileSync(card.file,'utf8')+'\nМоя запись\n';
+  writeFileSync(card.file,content);
+  let asked=false;
+  const actual=await run(async()=>{asked=true;return {state:'completed',text:'SKIP: known'};});
+  assert.equal(actual.state,'stopped');
+  assert.equal(asked,false);
+  assert.equal(readFileSync(card.file,'utf8'),content);
+});
+
+test('a manual behavior preset cannot propose an owner series',t=>{
+  const f=fixture(t);
+  f.config.behavior={level:'manual',role:'coordinator'};
+  assert.match(f.control('away choose').text,/не разрешает/);
+  assert.equal(f.control('away plan demo').actions,undefined);
+  assert.equal(f.active(),undefined);
 });

@@ -1,6 +1,7 @@
 import { confirmedReceipt, needsReview } from './events.mjs';
 import { createHash, randomUUID } from 'node:crypto';
-import { awayAllowed, localPermission } from './local-lease.mjs';
+import { boardCard } from './journal.mjs';
+import { hasAway, awayAllowed, localPermission } from './local-lease.mjs';
 import { quotaMessages } from './limits.mjs';
 import { recordedUsage } from './accounting.mjs';
 import { gitFor, readBase, sensitive, validPath } from './checkout.mjs';
@@ -86,6 +87,9 @@ const reviewFields=Object.entries({
   testsBefore:'addedTests.before',testsAfter:'addedTests.after',detected:'addedTests.detected'
 }).map(([name,path])=>
   `CASE WHEN j.state='review' AND json_valid(j.edit) THEN json_extract(j.edit,'$.${path}') END AS ${name}`).join(', ');
+// Explicit owner series have their own counters. Legacy databases can be
+// inspected read-only before the first local queue migration.
+const ordinary=db=>hasAway(db)?' AND w.away IS NULL':'';
 export const localScope=(config,project)=>JSON.stringify([config.workspace,config.projects[project]]);
 
 // A status request may race the first analysis or a review. Report the
@@ -95,7 +99,7 @@ function currentInitiative(db,owner,config,status) {
       json_extract(w.args,'$.project') AS project,json_extract(w.args,'$.mode') AS mode,
       (SELECT role FROM calls WHERE owner=w.owner AND job=j.id AND duration IS NULL ORDER BY id DESC LIMIT 1) AS role
     FROM local_work w LEFT JOIN jobs j ON w.job=j.id AND j.owner=w.owner
-    WHERE w.owner=? AND w.delivery='idle' AND w.phase IN ('ready','claim','bound') AND json_valid(w.args)
+    WHERE w.owner=? AND w.delivery='idle'${ordinary(db)} AND w.phase IN ('ready','claim','bound') AND json_valid(w.args)
     ORDER BY CASE w.phase WHEN 'bound' THEN 0 WHEN 'claim' THEN 1 ELSE 2 END,w.next,w.rowid`).iterate(owner);
   for (const {project,mode,scope,phase,tries,next,reason,state,bound,role} of rows) {
     if (!status.projects.sources.includes(project) || scope!==localScope(config,project) ||
@@ -212,7 +216,7 @@ function* selectedOutcomes(db,owner,config,selection,now,since,sample=false,forw
     FROM idle_history h JOIN local_work w ON w.id=h.id AND w.owner=h.owner
     LEFT JOIN jobs j ON j.id=w.job AND j.owner=w.owner AND j.project=h.project
     LEFT JOIN local_refusals r ON r.job=j.id
-    WHERE h.owner=:owner AND h.at<=:now AND w.phase='done'
+    WHERE h.owner=:owner AND h.at<=:now AND w.phase='done'${ordinary(db)}
       AND h.kind IN ('REVIEW','NO_CHANGE','SKIP','BLOCKED','RESEARCH')
       AND (h.at>:since OR (:sample=0 AND h.kind='REVIEW' AND (j.state='review' OR
         (j.state IN ('merged','discarded') AND j.updated>:since AND j.updated<=:now))))
@@ -398,7 +402,7 @@ export function idleStatus(db, owner, config, {sample=false,after}={}) {
     FROM idle_history h JOIN local_work w ON w.id=h.id AND w.owner=h.owner
     LEFT JOIN jobs j ON j.id=w.job AND j.owner=w.owner AND j.project=h.project
     LEFT JOIN local_refusals r ON r.job=j.id AND j.state='blocked' AND h.kind='BLOCKED'
-    WHERE h.owner=? AND h.at<=? ORDER BY h.at DESC,h.rowid DESC`).iterate(refusalReasons.quota,refusalReasons.conflict,owner,now);
+    WHERE h.owner=? AND h.at<=?${ordinary(db)} ORDER BY h.at DESC,h.rowid DESC`).iterate(refusalReasons.quota,refusalReasons.conflict,owner,now);
   for (const {scope,...item} of rows) {
     if (config && (!readable || !(item.project
       ? inSelection(config,readable,item.project,scope)
@@ -921,6 +925,11 @@ export function collectIdle(db, config, owner, check, scope,only) {
         kind=skip?'SKIP':reviewed?'REVIEW':row.state==='completed' && args.mode==='develop'?'NO_CHANGE':'BLOCKED';
         detail={SKIP:skips.get(analysis)??'Причина не установлена.',REVIEW:proof+(summary || 'Подготовлено локальное изменение.'),NO_CHANGE:unchangedText(pinned && row.job_project===args.project && edit ? edit : undefined),BLOCKED:'Нет проверенного результата.'}[kind];
       }
+      if (row.away && kind==='NO_CHANGE') {
+        let facts;
+        try {facts=JSON.parse(row.edit);} catch {}
+        if (!pinned || !facts || !confirmedNoChange(facts)) {kind='BLOCKED';detail='Не удалось подтвердить результат тестов.';}
+      }
       if (row.away && kind==='SKIP' && pinned && row.road && row.road!=='closed') {
         const {passed}=JSON.parse(row.road);
         if (Number.isSafeInteger(passed) && passed>0) {
@@ -954,7 +963,7 @@ export function collectIdle(db, config, owner, check, scope,only) {
         }
       }
       // Keep findings and empty proposals in history without sending a separate notification.
-      if (!series || permit || !reportable(kind,args.mode,current.task==='ideas')) {
+      if (!series || permit || !(row.away && kind==='NO_CHANGE') && !reportable(kind,args.mode,current.task==='ideas')) {
         db.prepare("UPDATE local_work SET delivery='internal' WHERE id=? AND owner=?").run(row.id,owner);
         return false;
       }
@@ -978,7 +987,7 @@ export function confirmLocalDelivery(db,owner,batch,receipt,summary=false) {
   });
 }
 
-export async function notifyIdleResults(db,config,owner,ids,check,scope,channel,deliver) {
+export async function notifyIdleResults(db,config,owner,ids,check,scope,channel,deliver,run) {
   if (!['telegram','vk'].includes(channel) || typeof deliver!=='function') return;
   idleSchema(db);
   for (const id of ids) {
@@ -1000,10 +1009,15 @@ export async function notifyIdleResults(db,config,owner,ids,check,scope,channel,
         check(row.project);
       }
     } catch { continue; }
+    const ticket=run && db.prepare('SELECT coalesce(analysis_id,id) AS ticket FROM local_work WHERE owner=? AND away=? AND id=?')
+      .get(owner,run.id,id)?.ticket;
+    if (run && !ticket) continue;
     if (!db.prepare("UPDATE idle_history SET announced=-1 WHERE id=? AND owner=? AND announced=0 AND EXISTS (SELECT 1 FROM local_work w WHERE w.id=idle_history.id AND w.owner=? AND w.delivery='recorded')").run(id,owner,owner).changes) continue;
     try {
       const actions=row.kind==='REVIEW' && row.ref ? reviewActions(row.ref) : undefined;
-      const receipt=confirmedReceipt(await deliver(formatLocal([row],{summary:false,telegram:channel==='telegram'}),actions));
+      const message=formatLocal([row],{summary:false,telegram:channel==='telegram'});
+      const footer=ticket?'\n\n🌙 '+boardCard(ticket)+' · '+(channel==='telegram'?'`/atlas away`':'/atlas away'):'';
+      const receipt=confirmedReceipt(await deliver(message+footer,actions));
       confirmLocalDelivery(db,owner,JSON.stringify([id]),receipt);
     } catch { /* A lost receipt must not cause another send. */ }
   }
@@ -1157,7 +1171,7 @@ export function digest(db,owner,withReport,allow=()=>true) {
     CASE WHEN json_valid(w.args) THEN json_extract(w.args,'$.mode') END AS mode,
     ${reviewFields}
     FROM idle_history h JOIN local_work w ON w.id=h.id
-    LEFT JOIN jobs j ON j.id=w.job AND j.owner=w.owner WHERE h.owner=? AND w.owner=h.owner AND w.delivery='recorded' AND h.kind NOT IN ('SKIP','NO_CHANGE') AND h.announced=0 AND (h.kind!='REVIEW' OR j.state='review')
+    LEFT JOIN jobs j ON j.id=w.job AND j.owner=w.owner WHERE h.owner=? AND w.owner=h.owner AND w.delivery='recorded'${ordinary(db)} AND h.kind NOT IN ('SKIP','NO_CHANGE') AND h.announced=0 AND (h.kind!='REVIEW' OR j.state='review')
     ORDER BY h.at DESC,h.id LIMIT 40`).all(owner).reverse().filter(row=>reportable(row.kind,row.mode,ideasOnly) && allow(row.project,row.scope)).slice(0,4);
   if (!rows.length || (!withReport && Date.now()-rows[0].at<6*3600000)) return null;
   return {text:formatLocal(rows),items:rows.map(({scope,...item})=>item),ids:rows.map(r=>r.id)};
