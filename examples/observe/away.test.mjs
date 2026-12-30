@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1051,7 +1051,12 @@ function standalone(t,channel='telegram') {
   const js=(n=1)=>"import test from 'node:test';\nimport assert from 'node:assert/strict';\n"+
     "test('combined behavior',()=>assert.equal(1,"+n+",'RAW-SUITE-MESSAGE'));\n";
   const py="import unittest\nclass TestFlow(unittest.TestCase):\n    def test_limit(self): self.assertTrue(True)\n";
-  const put=(name,body)=>writeFileSync(join(f.root,name),body);
+  // Give equal-length fixtures a distinct inode even on coarse test clocks.
+  const put=(name,body)=>{
+    const temp=join(f.dir,'incoming');
+    writeFileSync(temp,body,{flag:'wx'});
+    renameSync(temp,join(f.root,name));
+  };
   const attempts=[],limits=[];
   const suite=async (check,request)=>{
     check();
@@ -1507,7 +1512,9 @@ for(const runtime of ['node','python']) test(runtime+' · standalone checks foll
   put(test,py ? 'import unittest\nfrom pricing import fee\nfrom limits import cap\nclass Invoice(unittest.TestCase):\n    def test_limit(self): self.assertEqual(fee,cap)\n' :
     "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport {cap} from './limits.mjs';\nimport {fee} from './pricing.mjs';\ntest('discount',()=>assert.equal(fee,cap));\n");
   const check=async()=>{
-    f.commit();f.restart();f.db.exec('UPDATE away_runs SET due=0');
+    f.commit();
+    assert.equal(f.git('show','HEAD:'+module),readFileSync(join(f.root,module),'utf8').trim());
+    f.restart();f.db.exec('UPDATE away_runs SET due=0');
     for(let i=0;i<4;i++)await next();
     assert.equal(f.active().reason,'empty');
   };
