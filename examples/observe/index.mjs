@@ -2,7 +2,7 @@ import { gatewayIsolation, watchGateway, workerPolicy } from './host-adapters.mj
 import { idleStatus, weekSummary, initiativeResult, checkInitiativeResult } from './idle-initiative.mjs';
 import { awayRun, replyToReport, localState } from './local-lease.mjs';
 import { validTest } from './checks.mjs';
-import { awayControl, awayCommand, awayPhrase, checkpointTest, inspectionCheckpoint, localControl, localSchema, plans } from './local-run.mjs';
+import { awayControl, awayCommand, awayPhrase, localTime as date, checkpointTest, inspectionCheckpoint, localControl, localSchema, plans } from './local-run.mjs';
 const localActions=['persistentPlan','localGoal','localResume','localPlan','localPreference','localPause','localAck','localStatus'];
 import { changeCheckpoint, ownerMessage, steeringNote, replyCandidate, replyGoal, chatAction, goalLimits, gateway, amendGoal, amendedText, referencedGoal, beginProgress, ensureProgress, startFileCheck, discoverProgress, trackLaunch, checklist, finishGoal, goalSchema, goalHelp } from './assignment.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -178,7 +178,6 @@ function fastStatus(db,owner,channel,topic,controls) {
   const recent=i.history[0];
   const quiet=['NO_CHANGE','SKIP'].includes(recent?.kind);
   const latest=i.history.find(h=>!['NO_CHANGE','SKIP'].includes(h.kind) && h.delivery!=='internal');
-  const date=ms=>new Date(ms).toLocaleString('ru-RU',{timeZone:'Europe/Moscow',day:'numeric',month:'long',hour:'2-digit',minute:'2-digit'});
   const result=(item,label)=>initiativeResult(item,label,channel==='telegram');
   // Keep internal hypotheses out of owner reports, even while a check is running.
   const stages={queued:'В очереди',starting:'Подготовка запуска',analysis:'Исследую проект',checking:'Проверяю изменение',

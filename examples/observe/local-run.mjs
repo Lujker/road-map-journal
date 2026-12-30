@@ -252,7 +252,7 @@ export function localControl(db,config,owner,args,key) {
     const run=awayRun(db,owner);
     const series=run?.state==='active' && config.fullAccess && run.grant_hash===awayGrant(db,owner) &&
       trusted(config,run.project) && run.scope===scope(config,run.project) && idleAllowed(db,owner,{project:run.project,mode:'develop'});
-    return {...s,...(series?{away:{project:run.project,reason:run.reason,due:run.due,command:'/atlas away'}}:{}),
+    return {...s,...(series?{away:awayTiming(run,openCards(db,run)[0])}:{}),
     stopDelivery:db.prepare(`SELECT coalesce(d.state,'uncertain') state,d.receipt FROM local_stop_notice n
       LEFT JOIN local_stop_delivery d USING(owner,generation) WHERE n.owner=? AND n.generation=?`).get(owner,s.generation),initiative:idleStatus(db,owner,config),lastConfirmedAt:s.expires == null ? null : s.expires-7*24*60*60*1000,plans:plans(db,owner,args.ref),
     notice:['reports','expired'].includes(s.reason) ? stopText(s) : undefined,items:db.prepare(
@@ -299,6 +299,16 @@ const awayLabels={
   quota:'Жду доступного лимита.',project:'Сверю проект перед повтором.',hours:'Жду разрешённого времени работы.',
   foreground:'Сначала завершу ваше поручение.',waiting:'Жду свободного исполнителя.'
 };
+export const localTime=ms=>new Date(ms).toLocaleString('ru-RU',{timeZone:'Europe/Moscow',day:'numeric',month:'long',hour:'2-digit',minute:'2-digit'});
+
+function awayTiming(run,item,now=Date.now()) {
+  const waiting=item?.phase==='ready' && item.retry>now;
+  const refusal=waiting && Object.keys(refusalReasons).find(key=>refusalReasons[key]===item.reason);
+  const reason=run.reason || (waiting ? refusal || 'deferred' : '');
+  const due=waiting ? Math.max(item.retry,run.due) : run.due;
+  return {project:run.project,reason,due,waiting,command:'/atlas away'};
+}
+
 function awayStatus(db,run,channel) {
   const title=text=>channel==='telegram'?'**'+text+'**':text;
   // Bound memory use even for a series left running for months.
@@ -312,22 +322,25 @@ function awayStatus(db,run,channel) {
   const active=run.state==='active';
   const open=active?openCards(db,run):[];
   const item=open[0];
-  const waiting=item?.phase==='ready' && item.retry>Date.now();
-  const due=waiting ? item.retry : run.due;
+  const now=Date.now();
+  const {waiting,due,reason}=awayTiming(run,item,now);
   const running=['claim','bound'].includes(item?.phase);
-  const wait=waiting && (Object.values(quotaMessages).includes(item.reason) ? item.reason :
-    item.reason===refusalReasons.quota ? awayLabels.quota : 'Проверка отложена.');
+  const delay=due-now;
+  const when=Math.ceil(delay/60000)<60 ? 'через '+Math.ceil(delay/60000)+' мин.' :
+    '· '+localTime(Math.ceil(due/60000)*60000)+' МСК.';
   const phase=running ? (item.work!==item.id?'Проверяю изменение':'Изучаю задачу') :
-    (awayLabels[run.reason] || wait || (open.length?'Продолжаю по списку.':'Подбираю следующую задачу.'));
+    (awayLabels[reason] || refusalReasons[reason] || (waiting?'Проверка отложена.':
+      open.length?'Продолжаю по списку.':'Подбираю следующую задачу.'));
   const text=[(active?'🌙 ':'⏹ ')+title('Работа без меня')+' · '+run.project,
     active ? phase : awayLabels[run.reason]||'Остановлено.',
-    active && !running && due>Date.now() && 'Следующая сверка через '+Math.ceil((due-Date.now())/60000)+' мин.',
+    active && !running && delay>0 && 'Следующая сверка '+when,
     open.length && '\n'+open.map((r,i)=>{
       const source=JSON.parse(r.args).files[0].split('/').pop().split('.')[0].replace(/[^\p{L}\d-]/gu,' ').trim().slice(0,30);
-      return (i===0?'Сейчас':'Далее')+' · '+(source?source+' · ':'')+boardCard(r.id);
+      return (i===0?(running?'Сейчас':'В очереди'):'Далее')+' · '+(source?source+' · ':'')+boardCard(r.id);
     }).join('\n'),
     '\n'+title('Карточек · '+totals.tasks),
-    'На проверку '+totals.review+' · без правок '+totals.clean+' · отложено '+totals.blocked,
+    'На проверку '+totals.review+' · без правок '+totals.clean+' · отложено '+Number(waiting),
+    totals.blocked && 'Без подтверждённого результата · '+totals.blocked,
     totals.lost && 'Есть отчёт без квитанции. Проверьте чат перед повтором.',
     totals.review && '/atlas list review',
     active?'\nСтоп · /atlas away stop':'\nНовая серия · /atlas away plan '+run.project].filter(Boolean).join('\n');
@@ -576,13 +589,20 @@ async function seriesTurn(db,config,run,guard,deliver,options,execute) {
   if (!first || first.phase!=='ready' || first.retry>Date.now()) return;
   const item=db.prepare("SELECT * FROM local_work WHERE id=? AND away=? AND owner=? AND phase='ready' AND delivery='idle'")
     .get(first.work,run.id,owner);
-  if (!item || !await save([roadItem(first,run,true)])) return;
+  if (!item) return;
+  let requireStart=false;
+  const begin=async()=>{
+    if (!await save([roadItem(first,run,true)])) return false;
+    requireStart=true;
+    return true;
+  };
   delay('');
   const current=()=>{
     check();
-    if (!roadCurrent(db,config,run,first.id)) throw Error('Roadmap changed');
+    if (!roadCurrent(db,config,run,first.id,requireStart)) throw Error('Roadmap changed');
   };
-  await execute(item,current);
+  try { current(); } catch { delay('board',300000);return; }
+  await execute(item,current,begin);
 }
 
 export async function localTick(db,config,owner,guard,deliver,options={}) {
@@ -632,15 +652,19 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
     if (!run) return;
   }
   if (!config.fullAccess) { s=pauseLocal(db,owner); return stop(); }
-  const defer=(item,reason,retry=false,delay=3600000)=>{
+  const defer=(item,reason,retry=false,delay=3600000,retryAt)=>{
     const idle=item.delivery==='idle';
-    const tries=idle && item.tries>=6 ? 0 : item.tries;
+    const tries=item.away ? Math.min(5,item.tries) : idle && item.tries>=6 ? 0 : item.tries;
     const wait=retry && (idle || tries<2);
-    // Six idle checks at most before a week-long pause. Keep one queue entry.
-    const interval=idle && tries>=5 ? 7*86400000 : idle && tries>=2 ? Math.max(delay,86400000) : delay;
+    // An explicit series has no weekly lease. Recheck a measured low window
+    // near reset, with a bounded delay if a provider is unavailable.
+    const now=Date.now();
+    const interval=item.away
+      ? Math.min(4*3600000,retryAt>now ? Math.max(60000,retryAt-now+1000) : tries>=2 ? 4*3600000 : delay)
+      : idle && tries>=5 ? 7*86400000 : idle && tries>=2 ? Math.max(delay,86400000) : delay;
     db.prepare(`UPDATE local_work SET phase=?,job=?,tries=?,next=?,reason=?
       WHERE owner=? AND id=? AND phase=? AND job IS ? AND tries=? AND next=?`)
-      .run(wait?'ready':'done',wait?null:item.job,tries+1,Date.now()+interval,reason,
+      .run(wait?'ready':'done',wait?null:item.job,tries+1,now+interval,reason,
         owner,item.id,item.phase,item.job,item.tries,item.next);
   };
   // Existing work is reconciled, never dispatched twice after a lost response.
@@ -709,7 +733,7 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
       try { await deliver(options.channel ? `🔄 ${options.channel==='telegram'?`**${title}**`:title}\nРаботаю локально. Отвечать не нужно.` : `🌙 ${job.project} · ${message}`); } catch {}
     }
   };
-  const execute=(item,permit)=>dispatch(db,config,owner,item,options,{check:permit,defer,enabled,announceIdle});
+  const execute=(item,permit,begin)=>dispatch(db,config,owner,item,options,{check:permit,defer,enabled,announceIdle,begin});
   const series=()=>seriesTurn(db,config,run,guard,deliver,options,execute);
   if (s.state!=='active') return series();
   await announceIdle();
@@ -797,7 +821,7 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
   return execute(item,check);
 }
 
-async function dispatch(db,config,owner,item,options,{check,defer,enabled,announceIdle}) {
+async function dispatch(db,config,owner,item,options,{check,defer,enabled,announceIdle,begin}) {
   const {snapshot,card,cardTitle,ideasOnly,...args}=JSON.parse(item.args);
   const recent=args.mode==='analysis' && !item.away;
   const p=args.project;
@@ -879,7 +903,7 @@ async function dispatch(db,config,owner,item,options,{check,defer,enabled,announ
     if (transientConflict) return defer(item,item.tries<2
       ? 'Шаг отложен из-за временного конфликта. Повторная проверка через минуту.'
       : 'Шаг отложен: временный конфликт сохраняется после повторных проверок.',true,60000);
-    return defer(item,refusalReasons[reason]??'Предварительная проверка отклонила запуск.', ['quota','busy'].includes(probe.reason) || idle && probe.reason==='conflict');
+    return defer(item,refusalReasons[reason]??'Предварительная проверка отклонила запуск.', ['quota','busy'].includes(probe.reason) || idle && probe.reason==='conflict',3600000,reason==='quota_reserve'?probe.retryAt:undefined);
   }
   if (expectedRevision && probe.revision!==expectedRevision) {
     if (!item.away) return defer(item,'Ветка изменилась. Нужен свежий план.');
@@ -892,8 +916,19 @@ async function dispatch(db,config,owner,item,options,{check,defer,enabled,announ
     return;
   }
   if (probe.warnings?.length) return defer(item,'Нужна сверка зависимостей тестов.');
+  // Claim the exact preflight snapshot before advancing its roadmap card.
+  // A concurrent deferral must win over an older successful probe.
   if (!db.prepare("UPDATE local_work SET phase='claim',next=?,reason='' WHERE id=? AND phase='ready' AND tries=? AND next=?").run(Date.now()+120000,item.id,item.tries,item.next).changes) return;
   try {
+    if (item.away) {
+      if (!await begin()) {
+        // Only this boundary proves that launch has not been called.
+        db.prepare("UPDATE local_work SET phase='ready',next=?,reason=? WHERE id=? AND phase='claim' AND job IS NULL")
+          .run(item.next,item.reason,item.id);
+        return;
+      }
+      valid();
+    }
     await launch(db,config,owner,args,valid,options.manage??((op,id,guard)=>unit(op,id,guard,true)),options.budget,undefined,item.id,expectedRevision,{agent:probe.agent,reviewer:idle?probe.reviewer:undefined});
     if (!item.away && (idle || options.channel)) await announceIdle();
   } finally {

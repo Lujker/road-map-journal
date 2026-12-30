@@ -275,9 +275,9 @@ export async function syncRoad(db,config,run,items,guard,api) {
   if (result!==true) changed();
 }
 
-export function roadCurrent(db,config,run,id) {
+export function roadCurrent(db,config,run,id,requireStart=true) {
   const {road}=db.prepare('SELECT road FROM local_work WHERE owner=? AND away=? AND id=?').get(run.owner,run.id,id)??{};
   if (!road || road==='closed' || awayBoard(config,run.project)!==run.board) return false;
   const stamp=JSON.parse(road);
-  return !!stamp.started && !stamp.next && stamp.hash===hash(regular(join(roadDir(config,run),'cards',boardCard(id)+'-atlas.md')));
+  return (!requireStart || !!stamp.started) && !stamp.next && stamp.hash===hash(regular(join(roadDir(config,run),'cards',boardCard(id)+'-atlas.md')));
 }

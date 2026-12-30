@@ -134,8 +134,12 @@ async function channelProbe() {
   const {readFileSync}=await import('node:fs');
   const {openJobs}=await import('./jobs.mjs');
   const {awayRun}=await import('./local-lease.mjs');
+  const {maintain}=await import('./autonomy.mjs');
+  const {discoverProjects}=await import('./projects.mjs');
   const {ownerKey}=await import('./rmj.mjs');
   const config=JSON.parse(readFileSync('.openclaw/openclaw.json'));
+  const load=()=>discoverProjects(JSON.parse(readFileSync('local.json')));
+  const cycle=()=>maintain(load,()=>config,new AbortController().signal);
   let command,buttons;
   const hooks={};
   plugin.register({registerTool(){},on(name,cb){hooks[name]=cb;},
@@ -181,8 +185,22 @@ async function channelProbe() {
       }
       assert.equal(run().state,'active');
       assert.match((await ask('Статус работы без меня?',{messageId:'102'})).text,/Работа без меня/);
+      // Exercise the scheduled owner path with a known exhausted window,
+      // including roadctl's normal per-installation import, without a model.
+      await cycle();
+      const scheduled=await cmd('away');
+      assert.match(scheduled.text,/отложено 1/);
+      assert.match(scheduled.text,/30%/);
+      assert.match(scheduled.text,/МСК/);
+      assert.equal(db.prepare('SELECT count(*) n FROM jobs').get().n,0);
+      assert.equal(db.prepare("SELECT count(*) n FROM local_work WHERE away=? AND phase='ready'").get(run().id).n,1);
+      const board=()=>readFileSync('workspace/projects/demo/board/BOARD.md','utf8');
+      assert.match(board(),/AW\.[a-f0-9]+.* — ready/);
+      assert.doesNotMatch(board(),/ — doing/);
       const stop=()=>ask('Остановись',{messageId:'103'});
       assert.match((await stop()).text,/остановлена/);
+      await cycle();
+      assert.doesNotMatch(board(),/ — (ready|doing)/);
       assert.equal(run(),undefined);
       assert.match((await cmd(start)).text,/устарело/);
       await cmd('away plan demo');
@@ -207,6 +225,12 @@ test('direct Telegram and VK previews, callback, replay, stop and downgrade use 
     commands:{ownerAllowFrom:['telegram:7','vk:7']},tools:{elevated:{enabled:false}}}));
   writeFileSync(join(dir,'local.json'),JSON.stringify({workspace:config.workspace,directLaunch:true,
     projects:{demo:{root,allowEdits:true,allowDevelop:true}}}));
+  const store=join(dir,'.local/share/road-map-journal');
+  mkdirSync(store,{recursive:true});
+  writeFileSync(join(store,'roadctl.mjs'),
+    'export * from '+JSON.stringify(import.meta.resolve('../../scripts/roadctl.mjs'))+';\n'+
+    "export async function probeProvider(){return {provider:'codex',state:'known',measured_at:new Date().toISOString(),"+
+    "windows:[{name:'seven_day',used_percent:95,resets_at:new Date(Date.now()+36*3600000).toISOString()}]}}");
   const node=(...args)=>execFileSync(process.execPath,args,{cwd:dir,env:{HOME:dir,PATH:'/usr/bin:/bin'},stdio:'pipe',timeout:15000});
   for (const channel of ['telegram','vk']) node('host-access.mjs','full-access',channel);
   try { node('--input-type=module','-e','await ('+channelProbe.toString()+')()'); }
@@ -627,4 +651,89 @@ test('a manual behavior preset cannot propose an owner series',t=>{
   assert.match(f.control('away choose').text,/не разрешает/);
   assert.equal(f.control('away plan demo').actions,undefined);
   assert.equal(f.active(),undefined);
+});
+
+test('a series waits for quota before marking a card started and wakes from a fresh reading',async t=>{
+  const {f,started,tick,cards,items}=harness(t,1);
+  const {preflight}=await import('./jobs.mjs');
+  let now=Date.now();
+  t.mock.method(Date,'now',()=>now);
+  let low=true,probes=0;
+  const observe=async ([provider])=>[{
+    source:provider==='codex'?'codex':'glm-agent',state:'observed',
+    windows:[
+      {remainingPercent:80,resetsAt:new Date(now+60000).toISOString()},
+      {remainingPercent:low?30:82,resetsAt:new Date(now+17*60000).toISOString()}
+    ]
+  }];
+  const probe=(db,config,args,guard,_,snapshot,owner,id)=>{
+    probes++;
+    return preflight(db,config,args,guard,undefined,snapshot,owner,id,observe);
+  };
+  f.start();
+  await tick({probe});
+  const first=items()[0];
+  assert.equal(cards()[0].header.status,'ready');
+  assert.equal(first.phase,'ready');
+  assert.ok(first.next>=now+17*60000 && first.next<=now+18*60000);
+  assert.equal(started.length,0);
+  f.restart();
+  await tick({probe});
+  assert.equal(probes,1);
+  for (const channel of ['telegram','vk']) {
+    const {text}=f.control('away','owner',channel);
+    assert.match(text,/30%/);
+    assert.match(text,/отложено 1/);
+    assert.match(text,/В очереди/);
+    assert.doesNotMatch(text,/Сейчас ·/);
+  }
+  const status=localControl(f.db,f.config,'owner',{action:'localStatus'}).away;
+  assert.equal(status.due,first.next);
+  assert.equal(status.reason,'quota_reserve');
+  low=false;
+  now=first.next;
+  await tick({probe});
+  assert.equal(probes,2);
+  assert.equal(started.length,1);
+  assert.equal(cards()[0].header.status,'doing');
+  assert.equal(items()[0].id,first.id);
+});
+
+test('missing quota never strands an explicit series for a week or implies that a worker started',async t=>{
+  const {f,tick,cards,items,started}=harness(t,3);
+  let now=Date.now();
+  t.mock.method(Date,'now',()=>now);
+  f.start();
+  for(let n=0;n<8;n++){
+    await tick({probe:async()=>({ready:false,reason:'quota',unavailable:[{reason:'stale'}]})});
+    const {next}=items()[0];
+    assert(next>=now+300000 && next<=now+4*3600000);
+    if(n===0) assert.equal(next-now,300000);
+    else assert.match(f.control('away').text,/МСК/);
+    assert.ok(cards().every(c=>c.header.status==='ready'));
+    assert.equal(started.length,0);
+    now=next+1;
+    f.restart();
+  }
+  f.control('away stop');
+  await tick();
+  assert.equal(started.length,0);
+  assert.ok(cards().every(c=>c.header.status==='parked' && !c.sections.Log.includes('Начата локальная проверка')));
+});
+
+test('a late successful quota probe cannot move a deferred card into doing',async t=>{
+  const {f,tick,cards,items,started}=harness(t,1);
+  f.start();
+  let resolve, entered;
+  const waiting=new Promise(r=>{entered=r;});
+  const ready=new Promise(r=>{resolve=r;});
+  const first=tick({budget:async()=>{entered();return ready;}});
+  await waiting;
+  await tick({budget:async()=>false});
+  assert.equal(items()[0].tries,1);
+  resolve(true);
+  await first;
+  assert.equal(items()[0].phase,'ready');
+  assert.equal(cards()[0].header.status,'ready');
+  assert.equal(started.length,0);
 });

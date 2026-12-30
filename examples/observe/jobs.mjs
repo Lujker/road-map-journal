@@ -111,12 +111,20 @@ export async function preflight(db,config,args,guard,budget=quota,localSnapshot=
   if (args.mode && args.mode!=='analysis' && config.projects[args.project]?.rmjProfile)
     return {ready:false,reason:'rmj_assignment_required'};
   const available = new Map(), reasons=new Map();
+  let retryAt;
   const check = async agent => {
     if (!available.has(agent)) {
       if (budget===quota) {
         const status=await subscriptionStatus(agent,observe);
         available.set(agent,status.ready);
         if (!status.ready) reasons.set(agent,status.reason);
+        // A reset is a hint for the next probe, never permission to launch.
+        if (idleId && status.reason==='quota_reserve') {
+          for (const w of status.windows) {
+            const at=Date.parse(w.resetsAt);
+            if (w.remainingPercent<=workerReserve && at>Date.now() && (!retryAt || at<retryAt)) retryAt=at;
+          }
+        }
       } else available.set(agent,await budget(agent));
     }
     guard();
@@ -142,7 +150,7 @@ export async function preflight(db,config,args,guard,budget=quota,localSnapshot=
   const enough=unavailable.length===0;
   const reason = enough ? capacityReason(db,{project,task,files:JSON.stringify(files),edit,revision,...(localSnapshot===revision ? {owner:localOwner} : {})},config.projects,Boolean(revision && localSnapshot===revision)) : 'quota';
   const warnings = args.tests ? dependencyWarnings(config.projects[project].root,revision,args.tests) : [];
-  return {ready:!reason,reason,warnings,unavailable,canQueue:reason==='busy' && !edit,agent,model:models[agent],reviewer:fallback?'astra':reviewer,revision,truncated};
+  return {ready:!reason,reason,warnings,unavailable,...(!enough && retryAt?{retryAt}:{}),canQueue:reason==='busy' && !edit,agent,model:models[agent],reviewer:fallback?'astra':reviewer,revision,truncated};
 }
 
 export async function draft(db, config, owner, args, parent = null, guard = () => {}) {
