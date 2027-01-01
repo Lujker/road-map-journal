@@ -48,6 +48,20 @@ test('unique reports, generations, acknowledgement and explicit pause', () => {
   assert.equal(acknowledgeLocal(db, 'a', 6).state, 'paused');
   db.close();
 });
+test('reply with the report ID does not renew the lease', async () => {
+  const { replyToReport } = await import('./local-lease.mjs');
+  const db = new DatabaseSync(':memory:');
+  try {
+    const lease = resumeLocal(db, 'a');
+    recordReport(db, 'a', lease.generation, 'telegram:42');
+    const before = localState(db, 'a');
+    const ctx = { channelId: 'telegram', conversationId: '7', accountId: 'default' };
+    const event = { senderId: '7', from: 'telegram:7', messageId: '42', replyToId: '42' };
+    assert.equal(replyToReport(db, 'a', event, ctx), false);
+    assert.deepEqual(localState(db, 'a'), before);
+    assert.equal(replyToReport(db, 'a', { ...event, messageId: '43' }, ctx), true);
+  } finally { db.close(); }
+});
 test('legacy reports pause stays paused until explicit resume', () => {
   const db = new DatabaseSync(':memory:');
   const gen = resumeLocal(db, 'a', 0).generation;
