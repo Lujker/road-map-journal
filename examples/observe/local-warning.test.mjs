@@ -415,3 +415,31 @@ test('old review overlap is rechecked without consuming or launching the pending
   assert.deepEqual(feedHealth(f.db,'owner',f.config).active,[]);
   assert.equal(f.db.prepare('SELECT phase FROM local_work').get().phase,'ready');
 });
+
+test('topic settings filter only matching findings and expire without touching review or lease',async t=>{
+  const f=feedFixture(t);
+  let now=f.at;
+  t.mock.method(Date,'now',()=>now);
+  f.record('one');f.record('two','REVIEW');f.record('three','NO_CHANGE');
+  const lease=()=>f.db.prepare('SELECT * FROM local_leases').all();
+  const before=lease();
+  const score=()=>previewIdeas(f.db,'owner',f.config,now)[0].score;
+  const orig=score();
+  f.control('feedback useful atlas:ideas');assert.equal(score(),orig+1);
+  f.control('feedback less atlas:ideas');assert.equal(score(),orig-1);
+  f.control('feedback mute atlas:ideas');
+  f.control('feedback later atlas:checks 1');
+  assert.match(f.control('feedback'),/atlas:ideas/);
+  assert.throws(()=>f.control('feedback mute atlas:review'));
+  assert.throws(()=>f.control('feedback mute atlas:ideas:extra'));
+  assert.throws(()=>f.control('feedback priority atlas:ideas 2'));
+  assert.throws(()=>f.control('feedback mute unknown:checks'));
+  await f.publish();assert.equal(f.messages.length,1);
+  assert.equal(f.db.prepare("SELECT announced FROM idle_history WHERE kind='REVIEW'").get().announced,1);
+  now+=86400000;
+  await f.publish();assert.equal(f.messages.length,2);
+  assert.equal(f.db.prepare("SELECT announced FROM idle_history WHERE kind='IDEA'").get().announced,0);
+  f.control('feedback forget atlas:ideas',now);
+  assert.doesNotMatch(f.control('feedback',now),/atlas:ideas/);
+  assert.deepEqual(lease(),before);
+});

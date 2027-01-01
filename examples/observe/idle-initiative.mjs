@@ -1328,7 +1328,10 @@ export async function notifyIdleResults(db,config,owner,ids,check,scope,channel,
     if (feed) {
       if (row.kind==='REVIEW' && db.prepare('SELECT 1 FROM atlas_later WHERE owner=? AND ref=?').get(owner,row.ref??null)) continue;
       const mode=reportMode(db,owner);
-      if (mode==='decisions' && row.kind!=='REVIEW') {
+      const topic=topicFor(row.kind);
+      const rule=topic && feedRules(db,owner,now).find(r=>r.project===row.project+':'+topic);
+      if (rule?.choice==='later') continue;
+      if (rule?.choice==='mute' || (mode==='decisions' && row.kind!=='REVIEW')) {
         db.prepare('INSERT OR IGNORE INTO atlas_hidden VALUES(?,?)').run(owner,id);
         continue;
       }
@@ -1610,6 +1613,12 @@ function feedRules(db,owner,at=Date.now()) {
 function reportMode(db,owner) {
   return db.prepare("SELECT choice FROM atlas_feed WHERE owner=? AND project=''").get(owner)?.choice??'all';
 }
+// Topic keys cannot collide with valid project names. Review decisions,
+// safety notices and grant reminders are never filtered by a topic.
+const feedTopics={ideas:['IDEA','FIX'],checks:['NO_CHANGE','SKIP'],research:['RESEARCH']};
+function topicFor(kind) {
+  return Object.keys(feedTopics).find(k=>feedTopics[k].includes(kind));
+}
 const reportNames={all:'все итоги',decisions:'только решения',daily:'дневная сводка'};
 const feedbackNames={useful:'полезно',less:'неинтересно',mute:'не предлагать',later:'отложено',priority:'временный приоритет'};
 function visibleHistory(db,owner,config,since,now) {
@@ -1648,14 +1657,17 @@ export function previewIdeas(db,owner,config,now=Date.now()) {
   return projects.map((project,index)=>{
     const history=recent.filter(h=>h.project===project);
     const choice=prefs.find(p=>p.project===project)?.choice;
+    const topics=prefs.filter(p=>p.project.startsWith(project+':') &&
+      history.some(h=>topicFor(h.kind)===p.project.slice(project.length+1)));
+    const interest=topics.reduce((n,r)=>n+(r.choice==='useful'?1:r.choice==='less'?-1:0),0);
     const waiting=open.find(r=>r.project===project)?.n??0;
     const rejected=history.some(h=>h.state==='discarded');
     const issue=history.some(h=>h.kind==='FIX' || h.kind==='BLOCKED');
     const recentChange=history[0]?.at ? 'последний итог '+new Date(history[0].at).toLocaleDateString('ru-RU',{timeZone:'Europe/Moscow'}) : 'за неделю нет итогов';
     const held=['mute','later'].includes(choice);
-    const score=(choice==='priority'?8:choice==='useful'?2:choice==='less'?-2:0)+(issue?2:0)-(rejected?3:0)-Math.min(waiting,3);
+    const score=interest+(choice==='priority'?8:choice==='useful'?2:choice==='less'?-2:0)+(issue?2:0)-(rejected?3:0)-Math.min(waiting,3);
     return {project,index,score,held,waiting,rejected,choice,
-      reason:[recentChange,feedbackNames[choice],waiting && 'ожидают решения '+waiting,rejected && 'был отказ',issue && 'есть сигнал проверки'].filter(Boolean).join(', ')||'обычная очередь',
+      reason:[recentChange,feedbackNames[choice],...topics.map(t=>t.project.split(':')[1]+' · '+feedbackNames[t.choice]),waiting && 'ожидают решения '+waiting,rejected && 'был отказ',issue && 'есть сигнал проверки'].filter(Boolean).join(', ')||'обычная очередь',
       benefit:waiting?'проверить пересечения с открытым ревью':issue?'локализовать причину по тесту':'проверить пробел в тестах',
       cost:'одно чтение проекта и теста, цена не измерена'};
   }).sort((a,b)=>Number(a.held)-Number(b.held)||b.score-a.score||a.index-b.index);
@@ -1683,15 +1695,18 @@ export function feedControl(db,owner,config,command,now=Date.now()) {
     return 'Инициативы · '+reportNames[reportMode(db,owner)]+'\n/atlas feed all | decisions | daily\n/atlas history 7 · /atlas history ГГГГ-ММ-ДД\n/atlas later номер_работы дней · /atlas receipt номер_сообщения\n/atlas ideas · /atlas feedback · /atlas resources · /atlas week';
   }
   if (cmd==='feedback' && parts.length===1)
-    return [...feedRules(db,owner,now).filter(r=>r.project && readable(r.project)).map(r=>r.project+' · '+feedbackNames[r.choice]+
+    return [...feedRules(db,owner,now).filter(r=>r.project && readable(r.project.split(':')[0])).map(r=>r.project+' · '+feedbackNames[r.choice]+
       (r.until_ms?' до '+new Date(r.until_ms).toLocaleString('ru-RU',{timeZone:'Europe/Moscow'})+' МСК':'')),
-      '/atlas feedback useful|less|mute|forget проект','/atlas feedback priority|later проект дней (1–30)'].join('\n');
-  if (cmd==='feedback' && (arg==='forget'||Object.hasOwn(feedbackNames,arg)) && valid(project) && permitted(config,project)) {
+      '/atlas feedback useful|less|mute|forget проект','/atlas feedback priority|later проект дней (1–30)',
+      'Для темы добавьте к проекту :ideas, :checks или :research. Приоритет задаётся для проекта.'].join('\n');
+  const [target,topic,...extra]=(project??'').split(':');
+  if (cmd==='feedback' && (arg==='forget'||Object.hasOwn(feedbackNames,arg)) && permitted(config,target)) {
+    if (extra.length || (topic!==undefined && (!Object.hasOwn(feedTopics,topic) || arg==='priority'))) throw Error();
     const timed=['later','priority'].includes(arg);
     if (parts.length!==(timed?4:3) || timed && !/^(?:[1-9]|[12]\d|30)$/.test(duration)) throw Error();
     if (arg==='forget') db.prepare('DELETE FROM atlas_feed WHERE owner=? AND project=?').run(owner,project);
     else {
-      if (!readable(project)) throw Error();
+      if (!readable(target)) throw Error();
       if (arg==='priority') db.prepare("DELETE FROM atlas_feed WHERE owner=? AND choice='priority'").run(owner);
       db.prepare('INSERT OR REPLACE INTO atlas_feed VALUES(?,?,?,?)').run(owner,project,arg,timed?now+Number(duration)*dayMs:0);
     }
