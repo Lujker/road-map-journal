@@ -635,6 +635,15 @@ export function replyCandidate(note) {
   return true;
 }
 
+export function readOnlyGoal(goal='') {
+  return goal.split(amendment).some(part=>/(?:^|[\s,])(?:только (?:на )?чтение|без (?:изменения|изменений|правок)(?: файлов| кода| в проекте)?|не меняй (?:файлы|код)|не изменяй файлы|ничего не (?:меняй|изменяй)|read.only|no file changes)(?!\p{L})/u.test(requestText(normalizeRequest(part))));
+}
+
+export function inspectionAction(args) {
+  return ['begin','checklist','end','halt','localPause','discoverAssignments','source','controller','paths','workingDiff',
+    'policy','localStatus','hostStatus','agents','hostTests','status','list','board','overview','wait'].includes(args?.action) && !args.archive;
+}
+
 export function goalLimits(goal='') {
   // A stray opening quote in one message must not hide a later restriction.
   const messages=goal.split(amendment);
@@ -758,6 +767,11 @@ export function registerConsent(api,openJobs,identify,isFull,blocked,onEnd,onSto
   const switches=new Set();
   api.on?.('before_tool_call',(event,ctx)=>{
     const input=turnFor?.(ctx);
+    if (input?.inspectionOnly && event.toolName!=='tool_search') {
+      const args=event.toolName==='atlas_task'?event.params:
+        event.toolName==='dispatch_action' && /(?:^|:)atlas_task$/u.test(event.params?.id)?event.params.args:null;
+      if (!inspectionAction(args)) return {block:true,blockReason:'Разрешена только проверка без изменения файлов.'};
+    }
     if (input?.chatOnly) {
       // Tool discovery exposes the schema. Dispatch itself must be Atlas.
       if (event.toolName==='tool_search') return;

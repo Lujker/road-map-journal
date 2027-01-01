@@ -259,3 +259,145 @@ test('Telegram · короткое ревью сохраняет провере�
   assert.deepEqual(sent[0].actions.map(a=>a[1]),['activity','diff a123456789','discard a123456789']);
   assert.match(activityDetails(f.db,'owner',f.config,98),/Пройдено тестов · 8/);
 });
+
+import {feedControl,notifyIdleResults,resourcePlan,notifyHealth,previewIdeas,feedHealth} from './idle-initiative.mjs';
+
+function feedFixture(t) {
+  const f=fixture(t,'telegram',true), {db,config}=f;
+  db.exec("CREATE TABLE activity_start(owner TEXT PRIMARY KEY,at INTEGER); INSERT INTO activity_start VALUES('owner',0)");
+  const at=Date.UTC(2027,0,3,11);
+  const control=(text,time=at)=>feedControl(db,'owner',config,text,time);
+  const record=(id,kind='IDEA',when=at-86400000)=>{
+    f.add(id);
+    f.complete(id);
+    db.prepare("UPDATE local_work SET delivery='recorded',phase='done' WHERE id=?").run(id);
+    db.prepare('INSERT INTO idle_history VALUES(?,?,?,?,?,0,?)').run(id,'owner','atlas',kind,'Проверено '+id,when);
+    if (kind==='REVIEW') db.prepare("UPDATE jobs SET state='review',ref='123456789a' WHERE id=?").run('job-'+id);
+  };
+  const publish=async(deliver=f.send)=>notifyIdleResults(db,config,'owner',[],()=>{},()=>f.scope,'telegram',deliver,null,true);
+  return {...f,at,record,publish,control};
+}
+
+test('daily combines outcomes once, receipt survives, consent loss blocks history',async t=>{
+  const f=feedFixture(t);
+  t.mock.method(Date,'now',()=>f.at);
+  f.record('one');f.record('two','REVIEW');
+  assert.match(f.control('feed'),/все итоги/);
+  f.control('feed daily');
+  const sent=[];
+  const deliver=async text=>{sent.push(text);return 'telegram:87'};
+  await f.publish(deliver);await f.publish(deliver);
+  assert.equal(sent.length,1);
+  assert.match(sent[0],/итогов 2 · решений 1/);
+  assert.match(f.control('history 2 atlas'),/receipt 87/);
+  assert.match(f.control('history 2027-01-02 atlas'),/receipt 87/);
+  assert.doesNotMatch(f.control('history 2027-01-03'),/receipt 87/);
+  assert.throws(()=>f.control('history 2026-02-31'));
+  assert.match(activityDetails(f.db,'owner',f.config,87),/Проверено one/);
+  assert.match(f.control('week'),/7 дней/);
+  f.config.reviewedProjects.clear();
+  assert.doesNotMatch(f.control('history 2'),/Проверено/);
+  assert.throws(()=>f.control('history 2 atlas'));
+});
+
+test('daily waits until the next morning and never replays an uncertain delivery',async t=>{
+  const f=feedFixture(t);
+  let now=f.at-6*3600000;
+  t.mock.method(Date,'now',()=>now);
+  f.record('day');f.control('feed daily');
+  let calls=0;
+  const lost=async()=>{calls++;throw Error('lost')};
+  await f.publish(lost);assert.equal(calls,0);
+  now=f.at;
+  await f.publish(lost);await f.publish(lost);assert.equal(calls,1);
+  assert.deepEqual(feedHealth(f.db,'owner',f.config,now).active,['delivery']);
+});
+
+test('decision mode never floods old notices after switching back',async t=>{
+  const f=feedFixture(t);
+  f.record('quiet');f.record('pending','REVIEW');
+  f.control('feed decisions');
+  await f.publish();f.control('feed all');await f.publish();
+  assert.equal(f.messages.length,1);
+  assert.match(f.control('history 7'),/quiet/);
+  assert.equal(f.db.prepare("SELECT announced FROM idle_history WHERE id='quiet'").get().announced,0);
+});
+
+test('feedback is scoped, expires and cannot approve a proposal',async t=>{
+  const f=feedFixture(t);
+  f.record('pending','REVIEW');
+  f.control('feedback later atlas 1');
+  const preview=now=>previewIdeas(f.db,'owner',f.config,now)[0];
+  assert.ok(preview(f.at).held);
+  assert.ok(!preview(f.at+86400000).held);
+  for(const k of ['useful','less','mute','priority']) {
+    f.control('feedback '+k+' atlas'+(k==='priority'?' 2':''));
+    assert.equal(preview(f.at).choice,k);
+  }
+  assert.match(f.control('ideas'),/ожидают решения/);
+  f.control('feedback forget atlas');
+  assert.equal(preview(f.at).choice,undefined);
+  for(const bad of ['feedback priority atlas 0','feedback mute other','feedback apply atlas','feed push','history 31']) assert.throws(()=>f.control(bad));
+  f.control('later 123456789a 2');
+  const deliver=now=>notifyHealth(f.db,'owner',f.config,()=>{},f.send,now);
+  await deliver(f.at);assert.equal(f.messages.length,0);
+  await deliver(f.at+2*86400000);await deliver(f.at+3*86400000);
+  assert.equal(f.messages.length,1);
+  assert.equal(f.db.prepare("SELECT state FROM jobs WHERE ref='123456789a'").get().state,'review');
+});
+
+test('diagnostic transitions send one warning and one recovery',async t=>{
+  const f=feedFixture(t);
+  f.add('slow');
+  f.db.prepare('UPDATE jobs SET updated=?').run(f.at-7200001);
+  const tick=n=>notifyHealth(f.db,'owner',f.config,()=>{},f.send,f.at+n);
+  await tick(0);await tick(1);
+  f.complete('slow');
+  await tick(2);await tick(3);
+  assert.equal(f.messages.length,2);
+  assert.match(f.messages[0],/двух часов/);
+  assert.match(f.messages[1],/Сигнал снят/);
+});
+
+test('resource preview distinguishes unknown quota from a backup role',()=>{
+  const text=resourcePlan([{agent:'terra',ready:false},{agent:'glm',ready:true,windows:[{remainingPercent:54}]}]);
+  assert.match(text,/остаток неизвестен/);
+  assert.match(text,/Анализ · glm/);
+  assert.match(text,/независимое ревью/);
+});
+
+test('muted project retains queued work and does not displace independent projects',async t=>{
+  const f=feedFixture(t);
+  f.add('queued');
+  f.db.exec("UPDATE local_work SET phase='ready',job=NULL; UPDATE jobs SET state='completed'");
+  f.control('feedback mute atlas');
+  await localTick(f.db,f.config,'owner',()=>{},null,{allowWork:true,memory:2**31,selectCard:async()=>null,probe:assert.fail});
+  assert.equal(f.db.prepare("SELECT phase FROM local_work WHERE id='queued'").get().phase,'ready');
+  f.config.projects.other={...f.config.projects.atlas};
+  f.config.reviewedProjects.add('other');
+  const list=previewIdeas(f.db,'owner',f.config,f.at);
+  assert.equal(list[0].project,'other');
+  assert.equal(list[1].held,true);
+  f.control('feedback forget atlas');
+  assert.ok(previewIdeas(f.db,'owner',f.config,f.at).every(r=>!r.held));
+});
+
+test('persistent capacity and refusal signals survive a restart and stop after clearance',async t=>{
+  const f=feedFixture(t);
+  const {quotaMessages}=await import('./limits.mjs');
+  f.add('retry');
+  f.db.prepare("UPDATE local_work SET phase='ready',job=NULL,tries=3,next=?,reason=?").run(f.at+30000,Object.values(quotaMessages)[0]);
+  const tick=(db,at)=>notifyHealth(db,'owner',f.config,()=>{},f.send,at);
+  await tick(f.db,f.at);
+  const again=openJobs(join(f.config.workspace,'state'));
+  try {
+    await tick(again,f.at+1);
+    assert.equal(f.messages.length,1);
+    assert.match(f.messages[0],/отказы запуска/);
+    assert.match(f.messages[0],/лимита/);
+    assert.match(f.messages[0],/МСК/);
+    again.exec("UPDATE local_work SET phase='done'");
+    await tick(again,f.at+2);await tick(again,f.at+3);
+    assert.equal(f.messages.length,2);
+  } finally {again.close();}
+});

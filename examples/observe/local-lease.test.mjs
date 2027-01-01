@@ -91,6 +91,9 @@ test('Telegram direct reply must match this owner, channel and lease; duplicate 
   assert.equal(reply({}, {accountId:'other'}),false);
   assert.equal(reply({}, {conversationId:'-7'}),false);
   assert.equal(replyToReport(db,'b',event,ctx),false);
+  for (const content of ['Подробнее','/atlas feedback useful atlas','/atlas later 123456789a 2','/atlas receipt 42'])
+    assert.equal(reply({content}),false);
+  assert.equal(reply({isForwarded:true}),false);
   assert.equal(reply(),true);
   const fresh=localState(db,'a');
   assert.equal(fresh.count,0);

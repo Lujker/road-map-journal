@@ -62,6 +62,9 @@ export const recordReport = (db, owner, generation, reportId, now = Date.now()) 
 
 // Only direct, non-replayed replies to a report from this lease renew it.
 export function replyToReport(db,owner,event,ctx) {
+  // A preference, decision reminder or detail shortcut is not a lease response.
+  if (/^(?:\/atlas(?:@\w+)?\s+(?:feedback|later|feed|receipt|history|week|ideas|resources)\b|(?:подробнее|детали|покажи подробности)[.!?]?$)/iu.test(String(event.content??event.text??'').trim()) ||
+      event.isForwarded || ctx.isForwarded || event.isGroup || ctx.isGroup || event.forwardedFrom || ctx.forwardedFrom) return false;
   const id=String(event.senderId??'').replace(/^telegram:/,'');
   const sameChat=v=>String(v??'').replace(/^telegram:/,'')===id;
   if (!owner || ctx.channelId!=='telegram' || (ctx.accountId??'default')!=='default' ||

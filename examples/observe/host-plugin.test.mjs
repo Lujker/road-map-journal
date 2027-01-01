@@ -440,6 +440,13 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       const readStatus=async args=>JSON.parse((await statusTool.execute(args.action,args)).content[0].text);
       const incoming={channelId:'telegram',conversationId:'7',senderId:'7',sessionKey:turn.sessionKey,messageId:'101'};
       const dispatch=(content,more={})=>hooks.before_dispatch({content,isGroup:false},{...incoming,...more});
+      const feedCommand=(args,messageId,extra={})=>cmd.handler({channel:'telegram',config,senderId:'7',
+        sessionKey:'agent:main:telegram:direct:7',isAuthorizedSender:true,assertOwnerCurrent(){},messageId,args,...extra});
+      assert.match((await feedCommand('feed daily','790')).text,/дневная/);
+      assert.deepEqual(await feedCommand('feed daily','790'),{});
+      await feedCommand('feed all','791',{isGroup:true});
+      assert.match((await feedCommand('feed','792')).text,/дневная/);
+      assert.match((await feedCommand('feed all','793')).text,/все итоги/);
       const query='На какой ты сейчас версии? Включена ли автономность и инициативность? Когда будут  запуски и отчёты самостоятельные?';
       assert.ok((await dispatch(query)).text.includes(JSON.parse(readFileSync('openclaw.plugin.json')).version));
       assert.match((await dispatch('Когда следующий самостоятельный запуск?')).text,/Ресурсы Gateway[\\s\\S]*Инициатива/);

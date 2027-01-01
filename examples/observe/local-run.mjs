@@ -11,7 +11,7 @@ import { boardCard, roadCurrent, syncRoad } from './journal.mjs';
 import { unit } from './units.mjs';
 import { digest as scopeDigest, linkLocalPlan, stepStatus } from './assignment.mjs';
 
-import { localScope as scope, refusalReasons, awaitingReview, idleSchema, idleStatus, preference, trusted, seriesProject, idleAllowed, discover, collectIdle, notifyIdleResults, confirmLocalDelivery, digest, idleBusy, formatLocal, refillAway, nextSearch, sourcePairs, workFields, reviewFacts } from './idle-initiative.mjs';
+import { notifyHealth, localScope as scope, refusalReasons, awaitingReview, idleSchema, idleStatus, preference, trusted, seriesProject, idleAllowed, discover, collectIdle, notifyIdleResults, confirmLocalDelivery, digest, idleBusy, formatLocal, refillAway, nextSearch, sourcePairs, workFields, reviewFacts } from './idle-initiative.mjs';
 
 export function localSchema(db) {
   idleSchema(db);
@@ -999,6 +999,8 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
     const ids=enabled ? collectIdle(db,config,owner,check,scope,null,activity) : [];
     await notifyIdleResults(db,config,owner,ids,check,scope,options.channel,initiativeDelivery,undefined,activity);
   }
+  if (activity && deliver && !run && state().state==='active')
+    await notifyHealth(db,owner,config,check,deliver);
   const final=advancePlans(db,owner);
   const rows=final?.rows ?? db.prepare(`SELECT w.*,j.ref,j.state,j.result,j.edit FROM local_work w LEFT JOIN jobs j ON w.job=j.id AND j.owner=w.owner
     WHERE w.owner=? AND phase='done' AND delivery IS NULL AND NOT EXISTS(SELECT 1 FROM local_steps WHERE work=w.id) ORDER BY w.rowid LIMIT 4`).all(owner);
@@ -1068,9 +1070,15 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
   if (run && !db.prepare("SELECT 1 FROM local_work WHERE owner=? AND phase<>'done' AND delivery IS NOT 'idle'").get(owner))
     return series();
   if (!canStart) return;
-  const item=db.prepare("SELECT * FROM local_work WHERE owner=? AND phase='ready' AND away IS NULL AND next<=? ORDER BY CASE WHEN delivery='idle' THEN 1 ELSE 0 END,rowid LIMIT 1").get(owner,Date.now());
+  // Deferred projects keep their queue records. Never let them block unrelated grants.
+  const due=`NOT EXISTS (SELECT 1 FROM atlas_feed f WHERE f.owner=w.owner AND w.delivery='idle'
+    AND f.project=CASE WHEN json_valid(w.args) THEN json_extract(w.args,'$.project') END
+    AND (f.choice='mute' OR (f.choice='later' AND f.until_ms>?)))`;
+  const at=Date.now();
+  const item=db.prepare(`SELECT * FROM local_work w WHERE owner=? AND phase='ready' AND away IS NULL AND next<=? AND ${due}
+    ORDER BY CASE WHEN delivery='idle' THEN 1 ELSE 0 END,rowid LIMIT 1`).get(owner,at,at);
   if (!item) {
-    if (!run && enabled && !db.prepare("SELECT 1 FROM local_work WHERE owner=? AND phase!='done' AND NOT (delivery IS 'idle' AND phase='ready' AND next>?)").get(owner,Date.now())) {
+    if (!run && enabled && !db.prepare(`SELECT 1 FROM local_work w WHERE owner=? AND phase!='done' AND NOT (delivery IS 'idle' AND phase='ready' AND (next>? OR NOT ${due}))`).get(owner,at,at)) {
       const id=await discover(db,config,owner,check,scope,options);
       if (id) await notifyIdleResults(db,config,owner,[id],check,scope,options.channel,initiativeDelivery,undefined,activity);
     }

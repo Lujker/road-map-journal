@@ -19,7 +19,11 @@ const transaction = (db, fn) => {
 };
 
 export function idleSchema(db) {
-  db.exec(`CREATE TABLE IF NOT EXISTS idle_preferences(owner TEXT PRIMARY KEY, task TEXT NOT NULL DEFAULT 'all', focus TEXT, ignore TEXT);
+  db.exec(`CREATE TABLE IF NOT EXISTS atlas_feed(owner TEXT,project TEXT,choice TEXT NOT NULL,until_ms INTEGER NOT NULL,PRIMARY KEY(owner,project));
+    CREATE TABLE IF NOT EXISTS atlas_notices(owner TEXT,kind TEXT,active INTEGER,at INTEGER,receipt TEXT,PRIMARY KEY(owner,kind));
+    CREATE TABLE IF NOT EXISTS atlas_later(owner TEXT,ref TEXT,until_ms INTEGER,PRIMARY KEY(owner,ref));
+    CREATE TABLE IF NOT EXISTS atlas_hidden(owner TEXT,id TEXT,PRIMARY KEY(owner,id));
+    CREATE TABLE IF NOT EXISTS idle_preferences(owner TEXT PRIMARY KEY, task TEXT NOT NULL DEFAULT 'all', focus TEXT, ignore TEXT);
     CREATE TABLE IF NOT EXISTS idle_timing(owner TEXT PRIMARY KEY, first INTEGER NOT NULL, attempt INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE IF NOT EXISTS idle_attempts(owner TEXT NOT NULL, at INTEGER NOT NULL, scanned INTEGER);
     CREATE TABLE IF NOT EXISTS idle_pairs(owner TEXT NOT NULL, hash TEXT NOT NULL, PRIMARY KEY(owner,hash));
@@ -858,7 +862,8 @@ export async function discover(db, config, owner, check, scope, options={}) {
   });
   if (turn===undefined) return;
   // Re-read preferences at every async boundary without repeating schema setup.
-  const allowed=(project,mode)=>selectedProject(settings(db,owner),project,mode);
+  const allowed=(project,mode)=>selectedProject(settings(db,owner),project,mode) &&
+    !feedRules(db,owner).some(r=>r.project===project && ['mute','later'].includes(r.choice));
   if (!settings(db,owner).focus && options.runtime) {
     check();
     for (const {key,text} of environmentFindings(db,options.runtime,owner)) {
@@ -906,13 +911,15 @@ export async function discover(db, config, owner, check, scope, options={}) {
       return id;
     }
   }
-  const {sources:projects}=initiativeProjects(config,settings(db,owner));
+  const projects=initiativeProjects(config,settings(db,owner)).sources.filter(p=>allowed(p));
   if (!projects.length) return;
   const seen=new Set(db.prepare('SELECT hash FROM idle_pairs WHERE owner=?').all(owner).map(r=>r.hash));
   const order=[...projects.slice(turn%projects.length),...projects.slice(0,turn%projects.length)];
   // A priority card can be outside this window. Only consume the contiguous
   // prefix actually visited in normal order, even when no pair was eligible.
-  const batch=card && projects.includes(card.project) ? [card.project,...order.filter(p=>p!==card.project)] : order;
+  const priority=feedRules(db,owner).find(r=>r.choice==='priority' && projects.includes(r.project))?.project;
+  const lead=card && projects.includes(card.project)?card.project:priority;
+  const batch=lead ? [lead,...order.filter(p=>p!==lead)] : order;
   const visited=new Set();
   let consumed=0,empty=0;
   const advance=()=>db.prepare('UPDATE idle_timing SET cursor=? WHERE owner=? AND attempt=? AND cursor=?')
@@ -1279,8 +1286,11 @@ export async function notifyIdleResults(db,config,owner,ids,check,scope,channel,
     ids=db.prepare(`SELECT h.id FROM idle_history h JOIN local_work w ON w.id=h.id AND w.owner=h.owner
       WHERE h.owner=? AND w.away IS NULL AND w.delivery='recorded' AND w.receipt IS NULL
         AND h.at>=(SELECT at FROM activity_start WHERE owner=h.owner)
+        AND NOT EXISTS(SELECT 1 FROM atlas_hidden x WHERE x.owner=h.owner AND x.id=h.id)
         AND h.announced=0 ORDER BY h.at,h.rowid`).all(owner).map(r=>r.id);
   }
+  const daily=[];
+  const now=Date.now();
   const linked=feed && hasAnalysisLink(db);
   let sent=0;
   for (const id of ids) {
@@ -1306,6 +1316,22 @@ export async function notifyIdleResults(db,config,owner,ids,check,scope,channel,
         check(row.project);
       }
     } catch { continue; }
+    if (feed) {
+      if (row.kind==='REVIEW' && db.prepare('SELECT 1 FROM atlas_later WHERE owner=? AND ref=?').get(owner,row.ref??null)) continue;
+      const mode=reportMode(db,owner);
+      if (mode==='decisions' && row.kind!=='REVIEW') {
+        db.prepare('INSERT OR IGNORE INTO atlas_hidden VALUES(?,?)').run(owner,id);
+        continue;
+      }
+      if (mode==='daily') {
+        if (moscowDay(row.at)<moscowDay(now) && (now+10800000)%dayMs>=9*3600000) {
+          if (daily.length && moscowDay(daily[0].at)!==moscowDay(row.at)) break;
+          daily.push(row);
+          if (daily.length===8) break;
+        }
+        continue;
+      }
+    }
     const ticket=run && db.prepare('SELECT coalesce(analysis_id,id) AS ticket FROM local_work WHERE owner=? AND away=? AND id=?')
       .get(owner,run.id,id)?.ticket;
     if (run && !ticket) continue;
@@ -1319,6 +1345,22 @@ export async function notifyIdleResults(db,config,owner,ids,check,scope,channel,
       const receipt=confirmedReceipt(await deliver(message+footer,actions));
       confirmLocalDelivery(db,owner,JSON.stringify([id]),receipt);
     } catch { /* A lost receipt must not cause another send. */ }
+  }
+  if (daily.length && reportMode(db,owner)==='daily') {
+    const batch=JSON.stringify(daily.map(r=>r.id));
+    const date=new Date(daily[0].at).toLocaleDateString('ru-RU',{timeZone:'Europe/Moscow'});
+    const message=['Итоги за '+date+' · МСК',...dailyLines(daily)].join('\n\n');
+    try {
+      for (const row of daily) check(row.project||undefined);
+      transaction(db,()=>{
+        const claim=db.prepare(`UPDATE idle_history SET announced=-1 WHERE owner=? AND announced=0
+          AND id IN (SELECT value FROM json_each(?)) AND EXISTS (SELECT 1 FROM local_work w
+          WHERE w.id=idle_history.id AND w.owner=idle_history.owner AND w.delivery='recorded' AND w.receipt IS NULL)`).run(owner,batch);
+        if (claim.changes!==daily.length) throw Error('Stale digest');
+      });
+      const receipt=confirmedReceipt(await deliver(message,[['Подробнее','activity','primary']]));
+      confirmLocalDelivery(db,owner,batch,receipt);
+    } catch { /* An uncertain handoff must not cause another send. */ }
   }
 }
 const localLabels={FIX:'Гипотеза',IDEA:'Идея',RESEARCH:'Исследование',NO_CHANGE:'Проверка',BLOCKED:'Отложено',REVIEW:'На проверке',SKIP:'Без предложения'};
@@ -1548,4 +1590,198 @@ export function idleBusy(db,owner,id,analysis,now) {
     !!db.prepare(`SELECT 1 FROM jobs WHERE id IS NOT ? AND (state IN ('starting','running','queued','applying','revising')
       OR (? AND owner=? AND updated>? AND NOT EXISTS
         (SELECT 1 FROM local_refusals WHERE job=jobs.id AND reason='deferred')))`).get(job,Number(analysis),owner,now-1800000);
+}
+
+// Owner-local presentation rules. They cannot approve work or change a grant.
+const dayMs=86400000;
+const moscowDay=at=>Math.floor((at+10800000)/dayMs);
+function feedRules(db,owner,at=Date.now()) {
+  return db.prepare('SELECT project,choice,until_ms FROM atlas_feed WHERE owner=? AND (until_ms=0 OR until_ms>?) ORDER BY project').all(owner,at);
+}
+function reportMode(db,owner) {
+  return db.prepare("SELECT choice FROM atlas_feed WHERE owner=? AND project=''").get(owner)?.choice??'all';
+}
+const reportNames={all:'все итоги',decisions:'только решения',daily:'дневная сводка'};
+const feedbackNames={useful:'полезно',less:'неинтересно',mute:'не предлагать',later:'отложено',priority:'временный приоритет'};
+function visibleHistory(db,owner,config,since,now) {
+  const projects=initiativeProjects(config,settings(db,owner));
+  return db.prepare(`SELECT h.project,h.at,h.kind,h.text,h.announced,w.scope,w.receipt,w.delivery,j.state,j.ref,r.reason AS refusal
+    FROM idle_history h JOIN local_work w ON h.id=w.id AND w.owner=h.owner
+    LEFT JOIN jobs j ON j.id=w.job AND j.owner=w.owner AND j.project=h.project
+    LEFT JOIN local_refusals r ON r.job=j.id
+    WHERE h.owner=? AND h.at BETWEEN ? AND ?${ordinary(db)} ORDER BY h.at DESC,h.rowid DESC`).all(owner,since,now)
+    .filter(r=>inSelection(config,projects,r.project,r.scope));
+}
+function dailyLines(rows) {
+  const grouped=new Map();
+  for (const r of rows) {
+    const g=grouped.get(r.project)??[];
+    g.push(r); grouped.set(r.project,g);
+  }
+  return [...grouped].map(([project,items])=>{
+    const decisions=items.filter(r=>r.kind==='REVIEW').length;
+    const blocked=items.some(r=>r.kind==='BLOCKED');
+    const finding=items.find(r=>['FIX','IDEA','REVIEW','RESEARCH'].includes(r.kind))??items[0];
+    return (localSafe(project,50)||'Окружение')+' · итогов '+items.length+' · решений '+decisions+'\n'+
+      localSafe(finding.text,150)+'\nСледующий шаг · '+(decisions?'разобрать предложения':blocked?'уточнить причину остановки':'сверить новые задачи при доступном лимите');
+  });
+}
+
+export function previewIdeas(db,owner,config,now=Date.now()) {
+  const eligible=initiativeProjects(config,settings(db,owner)).sources;
+  const cursor=db.prepare("SELECT 1 FROM pragma_table_info('idle_timing') WHERE name='cursor'").get()
+    ? db.prepare('SELECT cursor FROM idle_timing WHERE owner=?').get(owner)?.cursor??0 : 0;
+  const start=cursor%(eligible.length||1);
+  const projects=eligible.slice(start).concat(eligible.slice(0,start));
+  const recent=visibleHistory(db,owner,config,now-7*dayMs,now);
+  const prefs=feedRules(db,owner,now);
+  const open=db.prepare("SELECT project,count(*) n FROM jobs WHERE owner=? AND state='review' GROUP BY project").all(owner);
+  return projects.map((project,index)=>{
+    const history=recent.filter(h=>h.project===project);
+    const choice=prefs.find(p=>p.project===project)?.choice;
+    const waiting=open.find(r=>r.project===project)?.n??0;
+    const rejected=history.some(h=>h.state==='discarded');
+    const issue=history.some(h=>h.kind==='FIX' || h.kind==='BLOCKED');
+    const recentChange=history[0]?.at ? 'последний итог '+new Date(history[0].at).toLocaleDateString('ru-RU',{timeZone:'Europe/Moscow'}) : 'за неделю нет итогов';
+    const held=['mute','later'].includes(choice);
+    const score=(choice==='priority'?8:choice==='useful'?2:choice==='less'?-2:0)+(issue?2:0)-(rejected?3:0)-Math.min(waiting,3);
+    return {project,index,score,held,waiting,rejected,choice,
+      reason:[recentChange,feedbackNames[choice],waiting && 'ожидают решения '+waiting,rejected && 'был отказ',issue && 'есть сигнал проверки'].filter(Boolean).join(', ')||'обычная очередь',
+      benefit:waiting?'проверить пересечения с открытым ревью':issue?'локализовать причину по тесту':'проверить пробел в тестах',
+      cost:'одно чтение проекта и теста, цена не измерена'};
+  }).sort((a,b)=>Number(a.held)-Number(b.held)||b.score-a.score||a.index-b.index);
+}
+
+export function feedControl(db,owner,config,command,now=Date.now()) {
+  if (!config.fullAccess || !config.directLaunch) throw Error();
+  idleSchema(db);
+  const parts=command.trim().split(/\s+/u);
+  const [cmd,arg,project,duration]=parts;
+  const selected=initiativeProjects(config,settings(db,owner));
+  const readable=p=>selected.sources.includes(p)||selected.managed.includes(p);
+  if (cmd==='later' && parts.length===3 && /^[a-f0-9]{10}$/.test(arg) && /^(?:[0-9]|[12]\d|30)$/.test(project)) {
+    const row=db.prepare(`SELECT j.id,j.project,w.id AS work,w.scope FROM jobs j JOIN local_work w ON w.job=j.id AND w.owner=j.owner
+      WHERE j.owner=? AND j.ref=? AND j.state='review' AND w.away IS NULL`).get(owner,arg);
+    if (!row || !inSelection(config,selected,row.project,row.scope)) throw Error();
+    db.prepare('INSERT OR REPLACE INTO atlas_later VALUES(?,?,?)').run(owner,arg,now+Number(project)*dayMs);
+    return 'Напоминание о решении '+arg+(project==='0'?' при следующей проверке.':' отложено на '+project+' дн.')+' Код не изменён.';
+  }
+  if (cmd==='feed' && parts.length<=2) {
+    if (arg) {
+      if (!Object.hasOwn(reportNames,arg)) throw Error();
+      db.prepare("INSERT OR REPLACE INTO atlas_feed VALUES(?,'',?,0)").run(owner,arg);
+    }
+    return 'Инициативы · '+reportNames[reportMode(db,owner)]+'\n/atlas feed all | decisions | daily\n/atlas history 7 · /atlas history ГГГГ-ММ-ДД\n/atlas later номер_работы дней · /atlas receipt номер_сообщения\n/atlas ideas · /atlas feedback · /atlas resources · /atlas week';
+  }
+  if (cmd==='feedback' && parts.length===1)
+    return [...feedRules(db,owner,now).filter(r=>r.project && readable(r.project)).map(r=>r.project+' · '+feedbackNames[r.choice]+
+      (r.until_ms?' до '+new Date(r.until_ms).toLocaleString('ru-RU',{timeZone:'Europe/Moscow'})+' МСК':'')),
+      '/atlas feedback useful|less|mute|forget проект','/atlas feedback priority|later проект дней (1–30)'].join('\n');
+  if (cmd==='feedback' && (arg==='forget'||Object.hasOwn(feedbackNames,arg)) && valid(project) && permitted(config,project)) {
+    const timed=['later','priority'].includes(arg);
+    if (parts.length!==(timed?4:3) || timed && !/^(?:[1-9]|[12]\d|30)$/.test(duration)) throw Error();
+    if (arg==='forget') db.prepare('DELETE FROM atlas_feed WHERE owner=? AND project=?').run(owner,project);
+    else {
+      if (!readable(project)) throw Error();
+      if (arg==='priority') db.prepare("DELETE FROM atlas_feed WHERE owner=? AND choice='priority'").run(owner);
+      db.prepare('INSERT OR REPLACE INTO atlas_feed VALUES(?,?,?,?)').run(owner,project,arg,timed?now+Number(duration)*dayMs:0);
+    }
+    return project+' · '+(feedbackNames[arg]??'настройка удалена')+'. Решения по коду не изменены.';
+  }
+  if (cmd==='ideas' && parts.length===1) {
+    const items=previewIdeas(db,owner,config,now);
+    return ['Предварительная оценка без запуска',...items.slice(0,6).map(r=>r.project+' · '+(r.held?'отложено':'исходное место '+(r.index+1))+' · '+r.reason+'\n'+r.benefit+' · '+r.cost)].join('\n');
+  }
+  if (cmd==='history' && parts.length<=3 && (/^(?:[1-9]|[12]\d|30)$/.test(arg) || /^\d{4}-\d{2}-\d{2}$/.test(arg)) && (!project||readable(project))) {
+    const dated=arg.includes('-');
+    const since=dated ? Date.parse(arg+'T00:00:00+03:00') : now-Number(arg)*dayMs;
+    if (!Number.isFinite(since) || since>now || (dated && new Date(since+10800000).toISOString().slice(0,10)!==arg)) throw Error('Invalid date');
+    const rows=visibleHistory(db,owner,config,since,dated?Math.min(now,since+dayMs-1):now).filter(r=>!project||r.project===project);
+    return ['За '+arg+(dated?' МСК':' дн.')+' · '+rows.length+' итогов',...rows.slice(0,10).map(r=>
+      new Date(r.at).toLocaleDateString('ru-RU',{timeZone:'Europe/Moscow'})+' · '+localSafe(r.project,50)+' · '+localSafe(r.text,145)+
+      (/^telegram:[1-9]\d{0,18}$/.test(r.receipt)?' · /atlas receipt '+r.receipt.slice(9):'')+
+      (/^[a-f0-9]{10}$/.test(r.ref)?' · /atlas status '+r.ref:''))].join('\n');
+  }
+  if (cmd==='week' && parts.length===1) return weekSummary(idleStatus(db,owner,config).week,{telegram:true});
+  throw Error('Invalid feed request');
+}
+
+const incidentLabels={
+  stuck:'нет обновлений у фоновой задачи более двух часов',
+  refused:'повторные отказы запуска',
+  delivery:'нет подтверждения доставки отчёта',
+  capacity:'нет подтверждённого лимита для фоновой работы'
+};
+export function feedHealth(db,owner,config,now=Date.now()) {
+  const active=new Set();
+  const selected=initiativeProjects(config,settings(db,owner));
+  const pending=db.prepare(`SELECT w.scope,w.phase,w.tries,w.reason,w.next,j.updated,j.state,
+      json_extract(w.args,'$.project') project FROM local_work w
+      LEFT JOIN jobs j ON w.job=j.id AND w.owner=j.owner
+      WHERE w.owner=? AND w.delivery='idle' AND w.phase IN ('ready','bound','claim') AND json_valid(w.args)${ordinary(db)}`).all(owner);
+  let next;
+  for (const r of pending) {
+    if (!inSelection(config,selected,r.project,r.scope)) continue;
+    if (r.phase==='bound' && ['starting','running','revising','applying'].includes(r.state) &&
+        r.updated>0 && now-r.updated>7200000) active.add('stuck');
+    if (r.phase==='ready' && r.tries>=3) active.add('refused');
+    if (r.phase==='ready' && (Object.values(quotaMessages).includes(r.reason)||r.reason===refusalReasons.quota)) active.add('capacity');
+    if (r.phase==='ready' && r.next>now && (!next||next>r.next)) next=r.next;
+  }
+  // Do not infer recovery just because an unconfirmed notice aged out of a weekly report.
+  const unknown=db.prepare(`SELECT h.project,w.scope FROM idle_history h JOIN local_work w ON h.id=w.id AND w.owner=h.owner
+    WHERE h.owner=? AND h.at<=? AND (h.announced=-1 OR w.delivery='uncertain') AND w.receipt IS NULL${ordinary(db)}`).iterate(owner,now-300000);
+  for (const r of unknown) if (inSelection(config,selected,r.project,r.scope)) {active.add('delivery');break;}
+  return {active:[...active],next};
+}
+
+export async function notifyHealth(db,owner,config,check,deliver,now=Date.now()) {
+  if (!deliver || !config.fullAccess || !config.directLaunch) return;
+  check();
+  const due=db.prepare(`SELECT d.ref,j.project,w.scope FROM atlas_later d JOIN jobs j ON j.owner=d.owner AND j.ref=d.ref
+    JOIN local_work w ON w.owner=j.owner AND w.job=j.id WHERE d.owner=? AND d.until_ms<=? AND j.state='review'`).all(owner,now);
+  const selected=initiativeProjects(config,settings(db,owner));
+  for (const r of due) {
+    if (!inSelection(config,selected,r.project,r.scope)) continue;
+    check(r.project);
+    if (!db.prepare('DELETE FROM atlas_later WHERE owner=? AND ref=? AND until_ms<=?').run(owner,r.ref,now).changes) continue;
+    db.prepare(`INSERT OR IGNORE INTO atlas_hidden SELECT w.owner,w.id FROM local_work w
+      JOIN jobs j ON j.owner=w.owner AND j.id=w.job WHERE w.owner=? AND j.ref=? AND w.receipt IS NULL`).run(owner,r.ref);
+    try { await deliver('Отложенное решение · '+r.project+' · /atlas status '+r.ref); } catch { /* no retry */ }
+  }
+  check();
+  const {active,next}=feedHealth(db,owner,config,now);
+  const changes=[];
+  transaction(db,()=>{
+    for (const [kind,label] of Object.entries(incidentLabels)) {
+      const row=db.prepare('SELECT active,at FROM atlas_notices WHERE owner=? AND kind=?').get(owner,kind);
+      const value=Number(active.includes(kind));
+      if ((row?.active??0)===value || row?.at>=now) continue;
+      db.prepare('INSERT OR REPLACE INTO atlas_notices VALUES(?,?,?,?,NULL)').run(owner,kind,value,now);
+      changes.push({kind,text:(value?'⚠️ Обнаружено · ':'Сигнал снят · ')+label});
+    }
+  });
+  if (!changes.length) return;
+  try {
+    check();
+    const text=changes.map(r=>r.text).join('\n')+(next?'\nБлижайшая повторная проверка не раньше '+new Date(next).toLocaleString('ru-RU',{timeZone:'Europe/Moscow'})+' МСК.':'');
+    const receipt=confirmedReceipt(await deliver(text));
+    for (const {kind} of changes) db.prepare('UPDATE atlas_notices SET receipt=? WHERE owner=? AND kind=? AND at=?').run(receipt,owner,kind,now);
+  } catch { /* Do not repeat an uncertain notification. */ }
+}
+
+export function resourcePlan(statuses,now=Date.now()) {
+  const rows=['terra','glm'].map(name=>{
+    const row=statuses.find(s=>s.agent===name);
+    const windows=(row?.windows??[]).filter(w=>Number.isFinite(w.remainingPercent));
+    const remaining=windows.length?Math.min(...windows.map(w=>w.remainingPercent)):undefined;
+    const retry=windows.map(w=>Date.parse(w.resetsAt)).filter(t=>t>now).sort((a,b)=>a-b)[0];
+    return {name,ready:row?.ready===true,remaining,retry};
+  });
+  const ready=rows.filter(r=>r.ready);
+  return [...rows.map(r=>r.name+' · '+(r.ready?'доступен':'доступность не подтверждена')+' · остаток '+
+    (r.remaining==null?'неизвестен':r.remaining+'%')+(!r.ready && r.retry?' · обновление окна '+new Date(r.retry).toLocaleString('ru-RU',{timeZone:'Europe/Moscow'})+' МСК':'')),
+    ready.length?'Анализ · '+ready.map(r=>r.name).join(' → '):'Анализ отложен до сверки лимитов.',
+    ready.length===2?'Разработка · terra, отдельное ревью glm.':'Для разработки отдельно проверить исполнителя и независимое ревью.',
+    'Цена нового запуска неизвестна. Фактический расход · /atlas week.'].join('\n');
 }

@@ -95,3 +95,17 @@ test('read guard compares fresh results within one turn, resets on changes and n
   for(let i=0;i<5;i++) assert.equal(check(16001+i,'x',{action:'hostExec'}),false);
   assert.equal(check(16010),false);
 });
+
+import {readOnlyGoal,inspectionAction,registerConsent} from './assignment.mjs';
+test('read-only report follow-ups fence direct and nested tool calls',()=>{
+  assert.equal(readOnlyGoal('Проверь другим способом, без изменения файлов.'),true);
+  assert.equal(readOnlyGoal('Он сказал «только чтение».'),false);
+  assert.ok(inspectionAction({action:'hostTests'}));
+  const hooks={};
+  registerConsent({on:(k,f)=>hooks[k]=f},assert.fail,assert.fail,assert.fail,assert.fail,()=>{},()=>{},()=>({inspectionOnly:true}));
+  for(const action of ['hostExec','push','merge','launch','localGoal','fileCreate','setMode']) {
+    assert.equal(hooks.before_tool_call({toolName:'atlas_task',params:{action}},{}).block,true);
+    assert.equal(hooks.before_tool_call({toolName:'dispatch_action',params:{id:'x:atlas_task',args:{action}}},{}).block,true);
+  }
+  assert.equal(hooks.before_tool_call({toolName:'atlas_task',params:{action:'source'}},{}),undefined);
+});

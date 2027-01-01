@@ -2209,3 +2209,57 @@ test('restart respects the remaining authority and the original verification lim
     } else assert.deepEqual(sent,[]);
   }
 });
+
+test('older report, amended read-only test and restart preserve adjacent work and deliver once',pinnedTest,async t=>{
+  const {assignmentReply,readOnlyGoal}=await import('./assignment.mjs');
+  for(const revoke of [false,true]) {
+    const {db,key,config,git,receipts}=interruptedTest(t,{goal:'Проверь другим способом, без изменения файлов. Отчёт №41.'});
+    const old=discoverProgress(db,'owner')[0].id;
+    const report=(n,name)=>{
+      const binding=JSON.stringify(['owner','s',name]);
+      const id=beginProgress(db,'owner',binding,name,undefined,true);
+      db.prepare("UPDATE assignment_runs SET state='sent',receipt=? WHERE assignment=?").run('telegram:'+n,id);
+      return id;
+    };
+    const a=report(41,'A'),b=report(42,'B');
+    const neighbour=()=>db.prepare('SELECT * FROM assignment_runs WHERE assignment=?').get(b);
+    const before=neighbour(),head=git('rev-parse','HEAD');
+    assert.ok(assignmentReply(db,'owner','s',41).includes(a));
+    const reopened=openJobs(config.workspace+'/state');
+    try {
+      assert.equal(amendGoal(reopened,'owner',key,'Только второй случай.'),true);
+      const current=discoverProgress(reopened,'owner',old)[0];
+      assert.ok(readOnlyGoal(current.goal));
+      assert.match(current.goal,/второй случай/);
+      const tests=['one.test.mjs'],project='demo';
+      const resume=`
+        import {openJobs} from './jobs.mjs';
+        import {beginProgress,checklist} from './assignment.mjs';
+        import {checkpointTest} from './local-run.mjs';
+        const {config,old,goal,project,tests}=JSON.parse(process.argv[1]);
+        config.reviewedProjects=new Set([project]);
+        const db=openJobs(config.workspace+'/state');
+        const binding=JSON.stringify(['owner','s','second']);
+        beginProgress(db,'owner',binding,goal,old,true);
+        const pin=checkpointTest(db,config,'owner',{project,tests});
+        checklist(db,'owner',binding,{item:1,outcome:'pending',testRequired:true,project,tests},undefined,undefined,pin);
+        db.close();`;
+      execFileSync(process.execPath,['--input-type=module','-e',resume,JSON.stringify({config,old,goal:current.goal,project,tests})],
+        {cwd:new URL('.',import.meta.url)});
+      const sent=[];
+      const wake=deliver=>resumeGoals(reopened,'owner',p=>!revoke||!p,deliver,new AbortController().signal,
+        {config,allowPlan:true,budget:async()=>({ready:true}),ask:async()=>({state:'completed',text:JSON.stringify({approve:true,proof:[],reason:'Второй случай проверен. Тест one.test.mjs пройден в изоляции.'})})});
+      await wake(null);await wake(null);
+      assert.equal(receipts().length,revoke?0:1);
+      if (!revoke) {
+        const deliver=async text=>{sent.push(text);return 'telegram:43'};
+        await wake(deliver);await wake(deliver);
+        assert.equal(sent.length,1);
+        assert.match(sent[0],/one.test.mjs/);
+      }
+      assert.equal(git('rev-parse','HEAD'),head);
+      assert.equal(git('status','--porcelain','--untracked-files=no'),'');
+      assert.deepEqual(neighbour(),before);
+    } finally {reopened.close();}
+  }
+});
