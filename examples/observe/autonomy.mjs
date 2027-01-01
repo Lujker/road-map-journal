@@ -171,7 +171,7 @@ export async function maintain(load, current, signal, dir, subagent) {
           guard(p);
           if (!globalAccess(db,owner)) throw Error();
         },deliver,{eligibleIds,checkSuite:(check,request)=>pilotAction(db,owner,'hostTests',check,signal,request),
-          runCard:(card,check)=>runCard(db,config,owner,card,check),runtime:current(),allowWork:policy.work,allowPlan:policy.plan,channel:match[1]});
+          runCard:(card,check)=>runCard(db,config,owner,card,check),runtime:current(),allowWork:policy.work,allowPlan:policy.plan,channel:match[1],activity:match[1]==='telegram'});
       }
       if ((deliver || policy.plan) && globalAccess(db,owner)) await resumeGoals(db,owner,project=>{
         guard(project);

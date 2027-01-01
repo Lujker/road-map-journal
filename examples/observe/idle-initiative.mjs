@@ -1145,7 +1145,7 @@ function reportable(kind,mode,ideasOnly) {
     (ideasOnly && ['IDEA','FIX','RESEARCH'].includes(kind));
 }
 
-export function collectIdle(db, config, owner, check, scope,only) {
+export function collectIdle(db, config, owner, check, scope,only,activity=false) {
   idleSchema(db);
   const rows=db.prepare("SELECT w.*,j.state,j.result,j.ref,j.edit,j.agent,j.revision,j.files,j.updated AS job_updated,j.project AS job_project FROM local_work w LEFT JOIN jobs j ON j.id=w.job AND j.owner=w.owner WHERE w.owner=? AND w.phase='done' AND w.delivery='idle'").all(owner);
   const ids=[], now=Date.now();
@@ -1242,7 +1242,9 @@ export function collectIdle(db, config, owner, check, scope,only) {
           db.prepare('UPDATE local_work SET reason=? WHERE id=? AND owner=?').run('Гипотеза не помещается целиком. Правка не начата.',row.id,owner);
         }
       }
-      // Keep findings and empty proposals in history without sending a separate notification.
+      // Queue the analysis and its eventual verification separately. Only the
+      // personal activity feed opts in. Never replay older internal history.
+      if (activity && !row.away && row.job && row.job_project===args.project) return inserted;
       if (!series || permit || !(row.away && kind==='NO_CHANGE') && !reportable(kind,args.mode,current.task==='ideas')) {
         db.prepare("UPDATE local_work SET delivery='internal' WHERE id=? AND owner=?").run(row.id,owner);
         return false;
@@ -1267,18 +1269,33 @@ export function confirmLocalDelivery(db,owner,batch,receipt,summary=false) {
   });
 }
 
-export async function notifyIdleResults(db,config,owner,ids,check,scope,channel,deliver,run) {
+export async function notifyIdleResults(db,config,owner,ids,check,scope,channel,deliver,run,activity=false) {
   if (!['telegram','vk'].includes(channel) || typeof deliver!=='function') return;
   idleSchema(db);
+  const feed=activity && channel==='telegram' && !run;
+  if (feed) {
+    // A result can be collected in quiet hours or after a gateway restart.
+    // Recheck scope below, and leave uncertain sends alone.
+    ids=db.prepare(`SELECT h.id FROM idle_history h JOIN local_work w ON w.id=h.id AND w.owner=h.owner
+      WHERE h.owner=? AND w.away IS NULL AND w.delivery='recorded' AND w.receipt IS NULL
+        AND h.at>=(SELECT at FROM activity_start WHERE owner=h.owner)
+        AND h.announced=0 ORDER BY h.at,h.rowid`).all(owner).map(r=>r.id);
+  }
+  const linked=feed && hasAnalysisLink(db);
+  let sent=0;
   for (const id of ids) {
+    if (feed && sent>=3) break;
     const row=db.prepare(`SELECT h.*,${stopReason} AS reason,w.args,w.scope,j.ref,
+      (SELECT a.text FROM idle_history a JOIN local_work parent ON parent.id=a.id AND parent.owner=a.owner
+        WHERE a.id=${linked?'w.analysis_id':'NULL'} AND a.owner=h.owner AND a.project=h.project AND parent.scope=w.scope
+          AND a.kind IN ('IDEA','FIX')) AS hypothesis,
       ${reviewFields} FROM idle_history h
       JOIN local_work w ON w.id=h.id LEFT JOIN jobs j ON j.id=w.job AND j.owner=w.owner WHERE h.id=? AND h.owner=? AND w.owner=? AND w.delivery='recorded' AND h.announced=0 AND (h.kind!='REVIEW' OR j.state='review')`).get(id,owner,owner);
     if (!row) continue;
     try {
       const args=JSON.parse(row.args);
       const current=settings(db,owner);
-      if (args?.project!==row.project || !reportable(row.kind,args.mode,current.task==='ideas')) continue;
+      if (args?.project!==row.project || !feed && !reportable(row.kind,args.mode,current.task==='ideas')) continue;
       if (args.mode==='diagnostic' && !row.project && row.scope==='environment') {
         if (current.focus) continue;
         check();
@@ -1294,8 +1311,10 @@ export async function notifyIdleResults(db,config,owner,ids,check,scope,channel,
     if (run && !ticket) continue;
     if (!db.prepare("UPDATE idle_history SET announced=-1 WHERE id=? AND owner=? AND announced=0 AND EXISTS (SELECT 1 FROM local_work w WHERE w.id=idle_history.id AND w.owner=? AND w.delivery='recorded')").run(id,owner,owner).changes) continue;
     try {
-      const actions=row.kind==='REVIEW' && row.ref ? reviewActions(row.ref) : undefined;
-      const message=formatLocal([row],{summary:false,telegram:channel==='telegram'});
+      sent++;
+      let actions=row.kind==='REVIEW' && row.ref ? reviewActions(row.ref) : undefined;
+      if (feed) actions=[['Подробнее','activity','primary'],...(actions??[])];
+      const message=feed ? activityBrief(row) : formatLocal([row],{summary:false,telegram:channel==='telegram'});
       const footer=ticket?'\n\n🌙 '+boardCard(ticket)+' · '+(channel==='telegram'?'`/atlas away`':'/atlas away'):'';
       const receipt=confirmedReceipt(await deliver(message+footer,actions));
       confirmLocalDelivery(db,owner,JSON.stringify([id]),receipt);
@@ -1347,6 +1366,63 @@ export function reviewFacts(item) {
   const tests=Number.isSafeInteger(passed) && passed>0 ? counts('Пройдено тестов · '+passed) : '';
   return {title:reproduced?'Исправление проверено':tests?'Правка проверена':'Проверено локально',tests,reproduced};
 }
+// Only present filtered history fields. Drafts, worker output, paths and
+// assignment instructions are never copied into Telegram or the next prompt.
+function activityBrief(row) {
+  const titles={IDEA:'Идея для проверки',FIX:'Возможная ошибка',NO_CHANGE:'Без правок',
+    SKIP:'Анализ без предложения',RESEARCH:'Результат анализа',BLOCKED:'Проверка остановлена'};
+  const project=localSafe(row.project,40) || 'Окружение';
+  if (row.kind==='REVIEW') {
+    const facts=reviewFacts(row);
+    const summary=localSafe(row.text,112).replace(/^Тесты \d+ → \d+\. /u,'');
+    return ['✅ **'+project+' · '+facts.title+'**',summary,
+      [facts.tests,'Правка локальная, ждёт решения.'].filter(Boolean).join(' · ')].filter(Boolean).join('\n');
+  }
+  const topic=localSafe(row.hypothesis,82);
+  const outcome=localSafe(row.kind==='BLOCKED' ? row.reason || row.text : row.text,topic?106:145);
+  const body=[topic && 'Проверка гипотезы · '+topic,outcome].filter(Boolean).join('\n');
+  return localIcons[row.kind]+' **'+project+' · '+titles[row.kind]+'**\n'+(body || 'Итог не подтверждён.');
+}
+
+export function activityDetails(db,owner,config,messageId) {
+  if (!config.fullAccess || !config.directLaunch || !/^[1-9]\d{0,18}$/.test(messageId)) return;
+  const rows=db.prepare(`SELECT h.kind,h.text,h.at,w.scope,w.reason,w.projectName,j.ref,j.state,j.updated,${reviewFields},
+      a.text AS hypothesis,a.kind AS sourceKind,j.project AS bound,w.job,
+      follow.phase AS followPhase,outcome.kind AS followKind,outcome.text AS followText
+    FROM (SELECT rowid AS sequence,*,json_extract(args,'$.project') AS projectName FROM local_work WHERE json_valid(args)) w
+    LEFT JOIN idle_history h ON h.id=w.id AND h.owner=w.owner AND h.project=w.projectName
+    LEFT JOIN jobs j ON j.id=w.job AND j.owner=w.owner
+    LEFT JOIN local_work parent ON parent.id=w.analysis_id AND parent.owner=w.owner AND parent.scope=w.scope
+    LEFT JOIN idle_history a ON a.id=parent.id AND a.owner=w.owner AND a.project=w.projectName
+    LEFT JOIN local_work follow ON follow.analysis_id=w.id AND follow.owner=w.owner AND follow.scope=w.scope
+    LEFT JOIN idle_history outcome ON outcome.id=follow.id AND outcome.owner=w.owner AND outcome.project=w.projectName
+    WHERE w.owner=? AND w.receipt=? AND w.delivery IN ('recorded','sent')
+      AND (h.announced=1 OR w.delivery='sent') ORDER BY w.sequence LIMIT 16`).all(owner,'telegram:'+messageId);
+  const projects=initiativeProjects(config,{});
+  const results=[];
+  for (const r of rows) {
+    const project=r.projectName;
+    if (r.job && r.bound!==project) continue;
+    if (project ? !inSelection(config,projects,project,r.scope) :
+      r.scope!=='environment' || r.kind!=='RESEARCH') continue;
+    const when=r.at??r.updated;
+    const title=localSafe(project,40)||'Окружение';
+    const state={review:'Ожидает решения',merged:'Применено локально',discarded:'Отклонено',
+      completed:'Завершено',blocked:'Заблокировано',failed:'Ошибка',stopped:'Остановлено'}[r.state];
+    const facts=r.state==='review' ? reviewFacts(r) : null;
+    const finding=localSafe(r.kind==='BLOCKED' ? r.reason||r.text : r.text,420);
+    results.push([title+(when?' · '+new Date(when).toLocaleString('ru-RU',{timeZone:'Europe/Moscow'})+' МСК':''),
+      ['IDEA','FIX'].includes(r.sourceKind) && 'Гипотеза · '+localSafe(r.hypothesis,240),
+      r.kind && localLabels[r.kind]+' · '+finding,
+      facts?.tests && !finding.startsWith(facts.tests) && facts.tests,
+      facts?.detected || facts?.reproduced,state,
+      r.followKind ? 'Итог проверки · '+localLabels[r.followKind]+'. '+localSafe(r.followText,240) :
+        r.followPhase==='ready' ? 'Проверка в очереди.' : r.followPhase && r.followPhase!=='done' && 'Проверка начата.',
+      /^[a-f0-9]{10}$/.test(r.ref) && '/atlas status '+r.ref].filter(Boolean).join('\n'));
+  }
+  return results.length ? shorten(results.join('\n\n'),3400) : undefined;
+}
+
 export function formatLocal(items,{title,telegram=true,summary=true,planSize=0}={}) {
   const safe=(Array.isArray(items)?items:[]).slice(0,16).map(item=>({
     kind:Object.hasOwn(localLabels,item?.kind)?item.kind:'BLOCKED',

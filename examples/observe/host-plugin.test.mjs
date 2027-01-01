@@ -1087,6 +1087,30 @@ test('new private installation defaults to TRUSTED, respects live identity and l
           {channelId:'telegram',conversationId:'7',senderId:'7',sessionKey:turn.sessionKey,messageId:'9101'})).text;
         assert.match(delay,/Проверка отложена[\\s\\S]*Резерв подписки/);
         assert.doesNotMatch(delay,/Hidden|hypothesis/);
+        leaseDb.exec("UPDATE local_work SET phase='done',delivery='recorded',receipt='telegram:301' WHERE id='observed'");
+        leaseDb.prepare("INSERT INTO idle_history VALUES('observed',?,'next','SKIP','Проверены границы.',1,?)").run(owner,Date.now());
+        const reply={channelId:'telegram',conversationId:'7',senderId:'7',sessionKey:turn.sessionKey,messageId:'302',replyToId:'301'};
+        const ask=change=>hooks.before_dispatch({content:'Подробнее'}, {...reply,...change});
+        assert.equal(await ask({senderId:'8'}),undefined);
+        assert.equal(await ask({replyToId:'300'}),undefined);
+        assert.equal(await ask({isGroup:true}),undefined);
+        assert.match((await ask({})).text,/Проверены границы/);
+        const answers=[];
+        await interactive.handler({channel:'telegram',accountId:'default',callbackId:'info',conversationId:'7',senderId:'7',
+          auth:{isAuthorizedSender:true},callback:{payload:'activity',namespace:'atlas',chatId:'7',messageId:301},
+          respond:{reply:async r=>answers.push(r.text),clearButtons:async()=>answers.push('cleared')}});
+        assert.equal(answers.length,1);
+        assert.match(answers[0],/Проверены границы/);
+        const question='Что именно проверили?';
+        assert.equal(await hooks.before_dispatch({content:question},reply),undefined);
+        const context={...turn,trigger:'user',senderId:'7',channel:'telegram',runId:'followup'};
+        const hint=hooks.before_prompt_build({currentUserMessage:question},context).prependContext;
+        assert.match(hint,/Проверены границы/);
+        assert.doesNotMatch(hint,/Hidden/);
+        hooks.agent_end({},context);
+        leaseDb.exec("UPDATE local_work SET scope='revoked' WHERE id='observed'");
+        assert.equal(await ask({}),undefined);
+        leaseDb.exec("DELETE FROM idle_history WHERE id='observed'");
         leaseDb.exec("DELETE FROM local_work WHERE id='observed'");
       }
       assert.doesNotMatch(await mode('now'),/Повторная проверка не раньше/);

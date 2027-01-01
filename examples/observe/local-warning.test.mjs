@@ -18,7 +18,7 @@ test('пауза reports описана как прежнее правило', (
   assert.match(stopText({reason:'reports'}),/прежнему правилу: 10 отчётов без ответа/);
 });
 
-function fixture(t,channel='telegram') {
+function fixture(t,channel='telegram',activity=false) {
   const root=mkdtempSync(join(tmpdir(),'atlas-warning-'));
   const db=openJobs(join(root,'state'));
   t.after(()=>{db.close();rmSync(root,{recursive:true,force:true});});
@@ -28,7 +28,7 @@ function fixture(t,channel='telegram') {
   const scope=JSON.stringify([config.workspace,config.projects.atlas]);
   const messages=[];
   const send=async text=>{messages.push(text);return 'receipt';};
-  const tick=deliver=>localTick(db,config,'owner',()=>{},deliver,{allowWork:true,memory:0,channel});
+  const tick=deliver=>localTick(db,config,'owner',()=>{},deliver,{allowWork:true,memory:0,channel,activity});
   const add=(id,delivery='idle',mode='analysis')=>{
     db.prepare('INSERT INTO jobs(id,owner,project,state,updated) VALUES(?,?,?,?,?)').run('job-'+id,'owner','atlas','running',Date.now());
     db.prepare("INSERT INTO local_work(id,owner,scope,args,phase,delivery,job) VALUES(?,?,?,?,'bound',?,?)")
@@ -36,7 +36,7 @@ function fixture(t,channel='telegram') {
   };
   const complete=id=>db.prepare("UPDATE jobs SET state='completed',result='IDEA: полезная идея',updated=? WHERE id=?").run(Date.now(),'job-'+id);
   const ideas=()=>localControl(db,config,'owner',{action:'localPreference',task:'ideas'});
-  return {db,scope,messages,send,tick,add,complete,ideas};
+  return {db,config,scope,messages,send,tick,add,complete,ideas};
 }
 
 test('в режиме идей фоновый анализ сообщает только итог без повторов',async t=>{
@@ -169,4 +169,93 @@ test('неподтверждённая отправка не продлевае�
   assert.equal(calls,1);
   assert.deepEqual(localState(f.db,'owner'),before);
   assert.match(leaseDecision(f.db,'owner','lease renew 1',51),/недействительно/);
+});
+
+import { activityDetails } from './idle-initiative.mjs';
+
+for (const [result,mode,label] of [
+  ['SKIP: no_signal','analysis','Анализ без предложения'],
+  ['IDEA: Проверить границу диапазона.','analysis','Идея для проверки'],
+  ['FIX: Возможна потеря строки.','analysis','Возможная ошибка'],
+  ['RESEARCH: Проверены условия.','analysis','Результат анализа'],
+  ['secret raw draft','develop','Без правок']
+]) test('Telegram · краткий итог и уточнение после тишины · '+label,async t=>{
+  const f=fixture(t,'telegram',true);
+  f.add('quiet','idle',mode);
+  f.complete('quiet');
+  f.db.prepare("UPDATE jobs SET result=? WHERE id='job-quiet'").run(result);
+  await f.tick(null);
+  f.db.exec("UPDATE activity_start SET at=at-86400000");
+  const sent=[];
+  const send=async(text,actions)=>{sent.push({text,actions});return 'telegram:42'};
+  await f.tick(send);
+  await f.tick(send);
+  assert.equal(sent.length,1);
+  assert.ok(sent[0].text.includes(label),sent[0].text);
+  assert.ok(sent[0].text.length<320);
+  assert.equal(sent[0].actions[0][1],'activity');
+  assert.doesNotMatch(sent[0].text,/secret raw draft/);
+  assert.equal(localState(f.db,'owner').count,1);
+  const details=activityDetails(f.db,'owner',f.config,42);
+  assert.match(details,/atlas/);
+  assert.doesNotMatch(details,/secret raw draft/);
+  assert.equal(activityDetails(f.db,'other',f.config,42),undefined);
+  assert.equal(activityDetails(f.db,'owner',f.config,43),undefined);
+  f.config.reviewedProjects.clear();
+  assert.equal(activityDetails(f.db,'owner',f.config,42),undefined);
+});
+
+test('Telegram · старые записи не рассылаются, ответ на идею видит её итог',async t=>{
+  const f=fixture(t,'telegram',true);
+  f.add('old');
+  f.complete('old');
+  f.ideas();
+  const run=deliver=>localTick(f.db,f.config,'owner',()=>{},deliver,{allowWork:true,memory:0,channel:'telegram'});
+  await run(null);
+  f.db.exec("UPDATE idle_history SET at=at-86400000");
+  const sent=[];
+  const send=async text=>{sent.push(text);return 'telegram:'+sent.length};
+  await f.tick(send);
+  assert.equal(sent.length,0);
+  f.db.exec("DELETE FROM idle_preferences");
+  f.add('new');
+  f.complete('new');
+  await f.tick(send);
+  f.add('check','idle','develop');
+  f.db.exec("UPDATE local_work SET analysis_id='new' WHERE id='check'");
+  assert.match(activityDetails(f.db,'owner',f.config,1),/Проверка в очереди|Проверка начата/);
+  f.complete('check');
+  f.db.exec("UPDATE jobs SET result='secret raw draft' WHERE id='job-check'");
+  await f.tick(send);
+  assert.equal(sent.length,2);
+  assert.match(sent[1],/полезная идея/);
+  assert.match(activityDetails(f.db,'owner',f.config,1),/Итог проверки/);
+  assert.match(activityDetails(f.db,'owner',f.config,2),/Гипотеза · полезная идея/);
+});
+
+test('Telegram · потерянная квитанция не вызывает повтор уведомления',async t=>{
+  const f=fixture(t,'telegram',true);
+  f.add('lost');
+  f.complete('lost');
+  let calls=0;
+  const fail=async()=>{calls++;throw Error('unknown')};
+  await f.tick(fail);
+  await f.tick(fail);
+  assert.equal(calls,1);
+  assert.equal(localState(f.db,'owner').count,0);
+});
+
+test('Telegram · короткое ревью сохраняет проверенные числа и кнопки решения',async t=>{
+  const f=fixture(t,'telegram',true);
+  await f.tick(null);
+  f.add('review','idle','develop');
+  f.db.exec(`UPDATE jobs SET state='review',ref='a123456789',edit='{"passedCount":8,"detected":true}' WHERE id='job-review';
+    UPDATE local_work SET phase='done',delivery='recorded' WHERE id='review'`);
+  f.db.prepare("INSERT INTO idle_history VALUES('review','owner','atlas','REVIEW','Проверено округление.',0,?)").run(Date.now());
+  const sent=[];
+  await f.tick(async(text,actions)=>{sent.push({text,actions});return 'telegram:98'});
+  assert.equal(sent.length,1);
+  assert.match(sent[0].text,/Пройдено тестов · 8/);
+  assert.deepEqual(sent[0].actions.map(a=>a[1]),['activity','diff a123456789','discard a123456789']);
+  assert.match(activityDetails(f.db,'owner',f.config,98),/Пройдено тестов · 8/);
 });

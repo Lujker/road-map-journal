@@ -893,12 +893,18 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
     }
   }
   // Only ordinary initiatives participate in this grant. Away runs are separate.
+  const activity=options.activity===true && options.channel==='telegram';
+  if (activity) {
+    db.exec('CREATE TABLE IF NOT EXISTS activity_start(owner TEXT PRIMARY KEY, at INTEGER NOT NULL)');
+    db.prepare('INSERT OR IGNORE INTO activity_start VALUES(?,?)').run(owner,Date.now());
+  }
   const initiativeDelivery=deliver && options.channel==='telegram' ? async (text,actions)=>{
     const current=state();
     if (current.state!=='active') throw Error();
     const deadline=new Date(current.expires).toLocaleString('ru-RU',{timeZone:'Europe/Moscow',
       day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}).replace(',','');
     const notice=text.replace('\nПодробнее · `/atlas status ','\n`/atlas status ')+
+      (activity?'\nСпросить по работе можно в ответе.':'')+
       '\nОтвет до '+deadline+' МСК → +7 д.';
     const receipt=confirmedReceipt(await deliver(notice,actions));
     recordReport(db,owner,current.generation,receipt);
@@ -989,9 +995,9 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
   const series=()=>seriesTurn(db,config,run,guard,deliver,options,execute);
   if (s.state!=='active') return series();
   await announceIdle();
-  if (enabled) {
-    const ids=collectIdle(db,config,owner,check,scope,null);
-    await notifyIdleResults(db,config,owner,ids,check,scope,options.channel,initiativeDelivery);
+  if (enabled || activity && deliver) {
+    const ids=enabled ? collectIdle(db,config,owner,check,scope,null,activity) : [];
+    await notifyIdleResults(db,config,owner,ids,check,scope,options.channel,initiativeDelivery,undefined,activity);
   }
   const final=advancePlans(db,owner);
   const rows=final?.rows ?? db.prepare(`SELECT w.*,j.ref,j.state,j.result,j.edit FROM local_work w LEFT JOIN jobs j ON w.job=j.id AND j.owner=w.owner
@@ -1002,7 +1008,7 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
   const ready=db.prepare("SELECT 1 FROM local_work WHERE owner=? AND phase='ready' AND away IS NULL AND next<=?").get(owner,Date.now());
   const canGroup=!final && canStart && (options.allowPlan ?? options.allowWork)!==false && rows.length<4 && ready &&
     rows.every(row=>JSON.parse(row.args).snapshot && ['review','completed'].includes(row.state));
-  const note=enabled && deliver && !ready ? digest(db,owner,false,(project,original)=>{
+  const note=!activity && enabled && deliver && !ready ? digest(db,owner,false,(project,original)=>{
     if (!project) return !db.prepare('SELECT focus FROM idle_preferences WHERE owner=?').get(owner)?.focus;
     if (!idleAllowed(db,owner,{project,mode:'analysis'}) || (!trusted(config,project) && !config.projects[project]?.rmjProfile) ||
         scope(config,project)!==original) return false;
@@ -1066,7 +1072,7 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
   if (!item) {
     if (!run && enabled && !db.prepare("SELECT 1 FROM local_work WHERE owner=? AND phase!='done' AND NOT (delivery IS 'idle' AND phase='ready' AND next>?)").get(owner,Date.now())) {
       const id=await discover(db,config,owner,check,scope,options);
-      if (id) await notifyIdleResults(db,config,owner,[id],check,scope,options.channel,initiativeDelivery);
+      if (id) await notifyIdleResults(db,config,owner,[id],check,scope,options.channel,initiativeDelivery,undefined,activity);
     }
     return;
   }
