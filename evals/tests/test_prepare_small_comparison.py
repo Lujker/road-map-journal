@@ -32,6 +32,26 @@ class PrepareComparisonTests(unittest.TestCase):
                     if mode == 'with':
                         self.assertEqual((root / 'work' / rel).read_bytes(), (root / 'before' / rel).read_bytes())
 
+    def test_refuses_destination_inside_project_without_creating_it(self):
+        import shutil
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / 'checkout'
+            (root / 'evals').mkdir(parents=True)
+            (root / 'skills').mkdir()
+            source_root = PREPARER.parent.parent
+            shutil.copy2(PREPARER, root / 'evals' / PREPARER.name)
+            shutil.copytree(source_root / 'evals/fixtures', root / 'evals/fixtures')
+            shutil.copytree(source_root / 'skills/road-map-journal', root / 'skills/road-map-journal')
+            dest = root / 'prepared'
+            result = subprocess.run(
+                [sys.executable, str(root / 'evals' / PREPARER.name), str(dest)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 2, result.stderr + result.stdout)
+            self.assertIn('destination must be outside the project checkout', result.stderr)
+            self.assertFalse(dest.exists())
+
     def test_refuses_existing_destination_without_modifying_it(self):
         with tempfile.TemporaryDirectory() as temp:
             dest = Path(temp) / 'occupied'

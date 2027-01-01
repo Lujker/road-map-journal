@@ -25,6 +25,20 @@ class DispatchTest(unittest.TestCase):
             for name, expected in [('/who', 'effort'), ('/usage', 'пока нет'), ('/help', '/activity'), ('/typo', '/help')]:
                 self.assertIn(expected, dispatch(engine, 'tui', 'owner', '1', name, 'source'))
 
+    def test_confirmation_enables_commands_and_preserves_text(self):
+        class RecordingEngine(Engine):
+            def handle(self, *args, **kwargs):
+                self.calls.append((args, kwargs))
+                return 'handled'
+
+        engine = RecordingEngine('unused')
+        text = '  CONFIRM Ab12Cd34  '
+        self.assertEqual('handled', dispatch(engine, 'tui', 'owner', '1', text, 'source'))
+        self.assertEqual(
+            [(('tui', 'owner', '1', text, 'source'), {'commands': True})],
+            engine.calls,
+        )
+
     def test_removed_commands_are_not_dispatched(self):
         with tempfile.TemporaryDirectory() as directory:
             engine = Engine(str(Path(directory) / 'chat.db'))
