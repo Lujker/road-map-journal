@@ -448,6 +448,23 @@ test('new private installation defaults to TRUSTED, respects live identity and l
         const db=(await import('./jobs.mjs')).openJobs();
         const owner=(await import('./rmj.mjs')).ownerKey(config,'telegram','7');
         {
+          const {beginProgress}=await import('./assignment.mjs');
+          const key=JSON.stringify([owner,turn.sessionKey,'report-run']);
+          const report=beginProgress(db,owner,key,'PRIVATE REPORT',undefined,true);
+          db.prepare("UPDATE assignment_runs SET state='sent',receipt='telegram:83' WHERE assignment=?").run(report);
+          const details=await dispatch('Подробнее',{replyToId:'83'});
+          assert.ok(details?.text.includes(report));
+          assert.doesNotMatch(details.text,/PRIVATE/);
+          assert.equal(await dispatch('Подробнее',{replyToId:'83',sessionKey:'other'}),undefined);
+          await dispatch('Почему остановлено?',{replyToId:'83'});
+          db.prepare("UPDATE assignment_runs SET state='uncertain' WHERE assignment=?").run(report);
+          const lost=hooks.before_prompt_build({currentUserMessage:'Почему остановлено?',currentUserMessageId:'101'},
+            {...prompt,runId:'lost-report',replyToId:'83'});
+          assert.match(lost.prependContext,/Report unavailable/);
+          db.prepare('DELETE FROM assignment_runs WHERE assignment=?').run(report);
+          db.prepare('DELETE FROM assignment_progress WHERE id=?').run(report);
+        }
+        {
           const attention='Что требует моего внимания?';
           const once=async (more={})=>dispatch(attention,{messageId:'view-1',...more});
           const held=[];
@@ -825,6 +842,16 @@ test('new private installation defaults to TRUSTED, respects live identity and l
       assert.equal(readFileSync('ran-once','utf8').trim(),'marker');
       const [progress]=await call({action:'discoverAssignments'});
       assert.equal(progress.goal,original);
+      const short={action:'discoverAssignments',page:'summary',ref:progress.id};
+      const [summary]=await call(short);
+      assert.equal(summary.id,progress.id);
+      assert.equal(summary.total,1);
+      assert.equal(summary.unknown,0);
+      assert.ok(!('goal' in summary));
+      assert.deepEqual(await call(short),[summary]);
+      assert.match((await api.execute('loop',short)).content[0].text,/Три одинаковых/);
+      assert.equal((await api.execute('invalid',{...short,ref:'bad'})).isError,true);
+      assert.deepEqual(await call({action:'discoverAssignments',ref:progress.id}),[progress]);
       assert.deepEqual(progress.items.map(i=>[i.title,i.outcome]),[['журнал','pending']]);
       assert.match(hooks.before_prompt_build({currentUserMessage:'Статус?'},prompt).prependContext,/Persistent/);
       const brief=await dispatch('Какой статус?',{messageId:'102'});

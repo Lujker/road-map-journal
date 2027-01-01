@@ -2532,3 +2532,50 @@ export function detachAll(db) {
   stopSuspended(db);
   detach(db,'1');
 }
+
+// A status question does not need command bodies, goals, evidence or test logs.
+// Keep the full discovery contract for recovery and explicit inspection.
+export function progressSummary(db,owner,id=null) {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='assignment_progress'").get()) return [];
+  return db.prepare(`SELECT a.id,a.state,
+    (SELECT count(*) FROM assignment_checklist WHERE assignment=a.id) AS total,
+    (SELECT count(*) FROM assignment_checklist WHERE assignment=a.id AND outcome='done') AS done,
+    (SELECT count(*) FROM assignment_checklist WHERE assignment=a.id AND outcome='blocked') AS blocked,
+    (SELECT count(*) FROM assignment_commands WHERE assignment=a.id) AS commands,
+    (SELECT count(*) FROM assignment_commands WHERE assignment=a.id AND exit_code IS NULL) AS unknown
+    FROM assignment_progress a WHERE a.owner=? AND
+    ((? IS NULL AND a.state='open') OR a.id=?) ORDER BY a.created DESC,a.id`).all(owner,id,id).map(r=>({...r}));
+}
+
+export function assignmentReply(db,owner,session,messageId) {
+  if (!owner || !session || !/^[1-9]\d{0,18}$/.test(messageId)) return;
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='assignment_runs'").get()) return;
+  const rows=db.prepare(`SELECT a.id,r.binding,r.state FROM assignment_runs r
+    JOIN assignment_progress a ON r.assignment=a.id
+    WHERE a.owner=? AND r.receipt=? LIMIT 2`).all(owner,'telegram:'+messageId);
+  if (rows.length!==1 || rows[0].state!=='sent' || !/^[a-f0-9]{16}$/.test(rows[0].id)) return;
+  let key;
+  try { key=JSON.parse(rows[0].binding); } catch { return; }
+  if (!Array.isArray(key) || key.length!==3 || key[0]!==owner || key[1]!==session || !key[2]) return;
+  const [r]=progressSummary(db,owner,rows[0].id);
+  if (!r) return;
+  return ['Поручение '+r.id+' · '+(r.state==='closed'?'закрыто':'открыто'),
+    r.total && 'Выполнено пунктов '+r.done+' из '+r.total+'. Заблокировано '+r.blocked+'.',
+    r.unknown && 'Без подтверждения завершения '+r.unknown+' из '+r.commands+' команд. Не повторять. Сверить результат отдельно.',
+    'Доставка сообщения подтверждена. Подробности — /atlas result '+r.id].filter(Boolean).join('\n');
+}
+
+// Compare freshly authorised reads, never serve old data. Bound memory per turn.
+export function repeatedRead(turn,args,text,now=performance.now()) {
+  if (!turn) return false;
+  const kind=args.action;
+  if (!['discoverAssignments','controller','source'].includes(kind)) {
+    turn.lastRead=undefined;
+    return false;
+  }
+  const key=digest(JSON.stringify(args,Object.keys(args).sort())+'\n'+text);
+  const old=turn.lastRead;
+  const count=old?.key===key && now-old.at<15000 ? old.count+1 : 1;
+  turn.lastRead={key,count,at:now};
+  return count>=3;
+}
