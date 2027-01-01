@@ -1812,3 +1812,22 @@ against both the RMJ revision pinned by Atlas packaging and the current RMJ comm
 The command prints both revisions. It uses temporary profiles and does not install a package.
 Add `--stack` to also run the isolated Atlas integration harness with each RMJ and Hub pair.
 It needs OpenClaw, bubblewrap and the Hub virtual environment. Set `ATLAS_HUB` to override its location.
+
+### Поиск по установленному Control
+
+Для точного имени функции укажи в `atlas_task` действие `controller`, модуль и `match`.
+Например, `{"action":"controller","module":"assignment.mjs","match":"export function trackLaunch("}`.
+Поиск чувствителен к регистру и не использует регулярные выражения. Один ответ
+содержит до восьми непересекающихся совпадений с контекстом. Поле `at` указывает
+начало совпадения, а `offset` — начало фрагмента в кодовых единицах UTF-16.
+Для продолжения поиска передай тот же модуль, строку и `offset` равный
+`nextOffset`. Значение `null` означает конец выдачи. Для чтения страницы с контекстом
+используй `offset` из подходящего фрагмента без `match`. Сверяй ревизию между
+чтениями. Если нужна проверка всего файла, используй обычное постраничное чтение.
+
+Для автономной проверки из корня репозитория запусти
+`node scripts/testkit/atlas-dialog.mjs` на Linux с Node 24. Скрипт создаёт временный
+профиль с искусственными данными и выводит JSON. Для сравнения версий запускай
+один и тот же скрипт в двух копиях. Сравнивай маршруты, размеры подсказок,
+число обращений и размеры JSON в строке 20. Время локального построения подсказки
+не измеряет задержку ответа в Telegram. Проверка не подключает модель.

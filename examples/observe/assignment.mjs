@@ -271,6 +271,23 @@ function taskIntent(normalized) {
 
 // Scope negation and discussion to their own clauses. A question can precede
 // a real assignment, and a negative constraint can limit one without cancelling it.
+// Model guidance only. The runtime still checks identity, target and grant.
+const recurringReminder=/^напоминай(?:те)? (?:мне )?(?:по (?:понедельникам|вторникам|средам|четвергам|пятницам|субботам|воскресеньям)|кажд(?:ый|ую|ое|ые) \p{L}+|ежедневно|еженедельно)(?!\p{L})/u;
+const needsTarget=/^(?:доработай|исправь|переделай) (?:это|его|ее)[.!]?$/u;
+export function dialogRoute(input,hasReport=false) {
+  const request=normalizeRequest(input);
+  if (!hasReport && needsTarget.test(request)) return {
+    initial:'chat',route:'Resolve the target from this conversation. If missing or ambiguous, ask which one before acting.'
+  };
+  const initial=initialMode(input);
+  if (recurringReminder.test(request)) return {
+    initial,route:'For an RMJ reminder use atlas_employee. Ask for missing subject or time. Never run the scheduled task now.'
+  };
+  const route=/(?:\b(?:desktop|rmj|atlas host)\b|десктоп|доск[аеу]|поручени|карточк)/u.test(request)
+    ? 'atlas_task executes now, atlas_employee stores RMJ drafts or schedules, atlas_owner handles Desktop or Host tasks and receipts. Check destination, avoid rerouting or resubmission. Report location, verified status and ID without tool names.' : '';
+  return {initial,route};
+}
+
 export function initialMode(input) {
   const normalized=normalizeRequest(input);
   if (exactTopic(input,normalized)) return 'quick';
@@ -399,9 +416,9 @@ export function advanceMode(mode,action) {
 }
 
 export const goalHelp = [
-  'For multi-step work or hostExec call begin(task,criteria) once. Keep task to one line in owner language, <=400 chars, project, result and limits. TRUSTED requires approval per run. Stop on denial.',
-  'After interruption check discoverAssignments. For resume=owner wait for /atlas now, else begin(ref) only. With FULL_ACCESS lease pin 1-4 committed files via begin(project,files,resumeAnalysis=true). Refresh via checklist.',
-  'Update checklist(item,outcome,evidence). Keep unfinished items pending. Pin each required test before running with testRequired=true, project and tests:[file], even alongside reads. resumeTest allows isolated recovery. Link a passed testReceipt (operation) or testJob (ref) from discoverAssignments. Never infer success.',
+  'Multi-step or hostExec: begin(task,criteria) once. One line in owner language, <=400 chars: project, result, limits. TRUSTED needs approval per run. Stop on denial.',
+  'On interruption: discoverAssignments. If resume=owner await /atlas now, else begin(ref) only. FULL_ACCESS lease: pin 1-4 committed files via begin(project,files,resumeAnalysis=true). Refresh via checklist.',
+  'checklist(item,outcome,evidence): unfinished stays pending. Before each required test pin testRequired=true, project, tests:[file] even alongside reads. resumeTest: isolated recovery. Link passing testReceipt (operation) or testJob (ref) from discoverAssignments. Never infer success.',
   'ALWAYS verify against the amended goal. Follow plan, continue, inspect or wait. Use current ref or omit. Include literal includeInReply in plain end.content. On closed:true reply verbatim once unless withheld. Never ask to continue. Only when stuck use blocked evidence "Пробовал: <попытка>; Нужен владелец: <вопрос>?".'
 ].join(' ');
 

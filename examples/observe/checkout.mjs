@@ -51,11 +51,35 @@ export function readBase(root, files, create = [], expected) {
   return checkedBase(root, files, create, expected, 49152);
 }
 
-export function sourcePage(text,offset=0,limit=6000) {
+function checkSourceOffset(text,offset) {
   if (sensitive.test(text) || !Number.isSafeInteger(offset) || offset<0 || offset>text.length || /[\uDC00-\uDFFF]/u.test(text[offset])) throw Error();
+}
+export function sourcePage(text,offset=0,limit=6000) {
+  checkSourceOffset(text,offset);
   let end = Math.min(text.length,offset+limit);
   if (end<text.length && /[\uD800-\uDBFF]/.test(text[end-1])) end--;
   return {offset,text:text.slice(offset,end),nextOffset:end<text.length ? end:null};
+}
+
+// Offsets use the same UTF-16 units as sourcePage. Search one already
+// authorized, verified module. Never interpret a pattern or read another file.
+export function sourceMatches(text,match,offset=0) {
+  if (typeof match!=='string' || !match.trim() || match.length>140 ||
+      /[\p{Cc}\p{Cf}\p{Cs}]/u.test(match)) throw Error('Invalid literal');
+  checkSourceOffset(text,offset);
+  const matches=[];
+  let cursor=offset;
+  while (matches.length<8) {
+    const at=text.indexOf(match,cursor);
+    if (at<0) break;
+    let start=Math.max(0,at-100),end=Math.min(text.length,at+match.length+160);
+    if (/[\uDC00-\uDFFF]/u.test(text[start])) start--;
+    if (/[\uD800-\uDBFF]/u.test(text[end-1])) end--;
+    matches.push({at,offset:start,text:text.slice(start,end)});
+    cursor=at+match.length;
+  }
+  const next=matches.length===8 ? text.indexOf(match,cursor) : -1;
+  return {matches,nextOffset:next<0?null:next};
 }
 
 // Only a single page can leave the read worker. Edits retain their own bound.
