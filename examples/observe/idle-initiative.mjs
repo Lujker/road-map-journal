@@ -103,19 +103,28 @@ export const localScope=(config,project)=>JSON.stringify([config.workspace,confi
 
 // A status request may race the first analysis or a review. Report the
 // observable stage, never the hypothesis, task, paths or raw model output.
+function clearedReview(db,owner,raw,reason) {
+  if (reason!==refusalReasons.pending) return false;
+  const args=JSON.parse(raw);
+  return !!args?.project && Array.isArray(args.files) && args.files.length>0 &&
+    !awaitingReview(db,owner,args,args.snapshot);
+}
+
 function currentInitiative(db,owner,config,status) {
-  const rows=db.prepare(`SELECT w.scope,w.phase,w.tries,w.next,w.reason,j.state,j.project AS bound,
+  const rows=db.prepare(`SELECT w.args,w.scope,w.phase,w.tries,w.next,w.reason,j.state,j.project AS bound,
       json_extract(w.args,'$.project') AS project,json_extract(w.args,'$.mode') AS mode,
       (SELECT role FROM calls WHERE owner=w.owner AND job=j.id AND duration IS NULL ORDER BY id DESC LIMIT 1) AS role
     FROM local_work w LEFT JOIN jobs j ON w.job=j.id AND j.owner=w.owner
     WHERE w.owner=? AND w.delivery='idle'${ordinary(db)} AND w.phase IN ('ready','claim','bound') AND json_valid(w.args)
     ORDER BY CASE w.phase WHEN 'bound' THEN 0 WHEN 'claim' THEN 1 ELSE 2 END,w.next,w.rowid`).iterate(owner);
-  for (const {project,mode,scope,phase,tries,next,reason,state,bound,role} of rows) {
+  for (const {args,project,mode,scope,phase,tries,next,reason,state,bound,role} of rows) {
     if (!status.projects.sources.includes(project) || scope!==localScope(config,project) ||
         (mode!=='analysis' && (mode!=='develop' || status.task==='ideas'))) continue;
     if (phase==='ready') {
       if (!tries) return {project,stage:'queued'};
       const retry={retryAt:next,...(Object.values(refusalReasons).includes(reason)?{reason}:{})};
+      if (clearedReview(db,owner,args,reason))
+        retry.reason='Пересечение с ревью снято. Перед запуском нужна сверка текущей версии.';
       status.retry={...retry,retries:tries};
       return {project,stage:'deferred',...retry};
     }
@@ -1715,7 +1724,7 @@ const incidentLabels={
 export function feedHealth(db,owner,config,now=Date.now()) {
   const active=new Set();
   const selected=initiativeProjects(config,settings(db,owner));
-  const pending=db.prepare(`SELECT w.scope,w.phase,w.tries,w.reason,w.next,j.updated,j.state,
+  const pending=db.prepare(`SELECT w.args,w.scope,w.phase,w.tries,w.reason,w.next,j.updated,j.state,
       json_extract(w.args,'$.project') project FROM local_work w
       LEFT JOIN jobs j ON w.job=j.id AND w.owner=j.owner
       WHERE w.owner=? AND w.delivery='idle' AND w.phase IN ('ready','bound','claim') AND json_valid(w.args)${ordinary(db)}`).all(owner);
@@ -1724,7 +1733,7 @@ export function feedHealth(db,owner,config,now=Date.now()) {
     if (!inSelection(config,selected,r.project,r.scope)) continue;
     if (r.phase==='bound' && ['starting','running','revising','applying'].includes(r.state) &&
         r.updated>0 && now-r.updated>7200000) active.add('stuck');
-    if (r.phase==='ready' && r.tries>=3) active.add('refused');
+    if (r.phase==='ready' && r.tries>=3 && !clearedReview(db,owner,r.args,r.reason)) active.add('refused');
     if (r.phase==='ready' && (Object.values(quotaMessages).includes(r.reason)||r.reason===refusalReasons.quota)) active.add('capacity');
     if (r.phase==='ready' && r.next>now && (!next||next>r.next)) next=r.next;
   }

@@ -401,3 +401,17 @@ test('persistent capacity and refusal signals survive a restart and stop after c
     assert.equal(f.messages.length,2);
   } finally {again.close();}
 });
+
+test('old review overlap is rechecked without consuming or launching the pending job',async t=>{
+  const {idleStatus,refusalReasons}=await import('./idle-initiative.mjs');
+  const f=feedFixture(t);
+  f.add('queued');
+  f.db.prepare("UPDATE local_work SET phase='ready',job=NULL,tries=5,reason=?,args=json_set(args,'$.files',json(?))")
+    .run(refusalReasons.pending,'["one.mjs","two.test.mjs"]');
+  f.db.exec(`UPDATE jobs SET state='review',files='["two.test.mjs"]'`);
+  assert.ok(feedHealth(f.db,'owner',f.config).active.includes('refused'));
+  f.db.exec("UPDATE jobs SET state='discarded'");
+  assert.match(idleStatus(f.db,'owner',f.config).current.reason,/снято/);
+  assert.deepEqual(feedHealth(f.db,'owner',f.config).active,[]);
+  assert.equal(f.db.prepare('SELECT phase FROM local_work').get().phase,'ready');
+});
