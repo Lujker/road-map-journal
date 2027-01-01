@@ -443,3 +443,17 @@ test('topic settings filter only matching findings and expire without touching r
   assert.doesNotMatch(f.control('feedback',now),/atlas:ideas/);
   assert.deepEqual(lease(),before);
 });
+
+for(const failure of ['empty','reject']) test('uncertain reminder warns once, never replays · '+failure,async t=>{
+  const f=feedFixture(t);
+  f.record('pending','REVIEW');
+  f.control('later 123456789a 0');
+  let attempts=0;
+  await notifyHealth(f.db,'owner',f.config,()=>{},async()=>{attempts++;if(failure==='reject')throw Error();return '';},f.at);
+  assert.equal(attempts,1);
+  assert.deepEqual(feedHealth(f.db,'owner',f.config,f.at+300001).active,['delivery']);
+  for(const n of [300001,600001])await notifyHealth(f.db,'owner',f.config,()=>{},f.send,f.at+n);
+  assert.equal(f.messages.length,1);
+  assert.match(f.messages[0],/Обнаружено/);
+  assert.match(f.control('history 7'),/pending/);
+});

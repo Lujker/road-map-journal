@@ -624,6 +624,14 @@ test('RMJ selection precedes rotation, rechecks permission before dispatch and d
     selectCard:async()=>selected,probe:async()=>{launches++;return {ready:false}}});
   await tick(); f.advance(); await tick();
   assert.equal(JSON.parse(f.rows()[0].args).card,'P3');
+  const before=f.rows()[0];
+  await localTick(f.db,f.config,'owner',()=>{},null,{allowWork:true,memory:2**31,
+    selectCard:async()=>{
+      f.db.prepare("INSERT INTO atlas_feed VALUES('owner','beta','mute',0)").run();
+      return selected;
+    },probe:assert.fail});
+  assert.deepEqual(f.rows()[0],before);
+  f.db.prepare("DELETE FROM atlas_feed WHERE project='beta'").run();
   selected=null;
   await tick();
   assert.equal(launches,0);

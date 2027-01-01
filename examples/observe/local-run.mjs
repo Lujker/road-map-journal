@@ -1128,6 +1128,8 @@ async function dispatch(db,config,owner,item,options,{check,defer,enabled,announ
   const idle=item.delivery==='idle';
   if (!idle && (options.allowPlan ?? options.allowWork)===false) return;
   const occupied=()=>db.prepare("SELECT 1 FROM local_work WHERE owner=? AND phase!='done' AND id<>? AND (delivery IS NOT 'idle' OR phase IN ('bound','claim'))").get(owner,item.id);
+  const held=()=>idle && !item.away && !!db.prepare(`SELECT 1 FROM atlas_feed WHERE owner=? AND project=?
+    AND (choice='mute' OR (choice='later' AND until_ms>?))`).get(owner,p,Date.now());
   const allowed=()=>enabled && idleAllowed(db,owner,args) && trusted(config,p) && scope(config,p)===item.scope;
   if (idle && (!enabled || idleBusy(db,owner,item.id,recent,Date.now()))) return;
   if (idle && !allowed()) {
@@ -1144,7 +1146,7 @@ async function dispatch(db,config,owner,item,options,{check,defer,enabled,announ
   valid();
   if (idle && card) {
     const selected=await (options.selectCard??initiativeCard)(config);
-    if (idleBusy(db,owner,item.id,recent,Date.now())) return;
+    if (held() || idleBusy(db,owner,item.id,recent,Date.now())) return;
     if (selected?.project!==p || selected.id!==card || selected.title!==cardTitle ||
         (selected.paths?.length && ![...args.files,...args.tests??[]].some(f=>selected.paths.includes(f))))
       return defer(item,'RMJ больше не подтверждает выбор карточки.');
@@ -1167,7 +1169,7 @@ async function dispatch(db,config,owner,item,options,{check,defer,enabled,announ
     } else probe=await (options.probe??preflight)(db,config,args,valid,options.budget,snapshot,owner,idle?item.id:undefined);
   }
   catch { return defer(item,'Не удалось проверить материалы проекта.',idle); }
-  if (idle && (idleBusy(db,owner,item.id,recent,Date.now()) || !allowed() ||
+  if (idle && (held() || idleBusy(db,owner,item.id,recent,Date.now()) || !allowed() ||
       (item.away ? !awayAllowed(db,owner,item) : localState(db,owner).state!=='active'))) return;
   valid();
   if (!idle && !probe.ready && probe.reason==='conflict' && item.job==null && item.tries===0 &&

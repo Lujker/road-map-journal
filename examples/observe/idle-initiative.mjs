@@ -21,6 +21,7 @@ const transaction = (db, fn) => {
 export function idleSchema(db) {
   db.exec(`CREATE TABLE IF NOT EXISTS atlas_feed(owner TEXT,project TEXT,choice TEXT NOT NULL,until_ms INTEGER NOT NULL,PRIMARY KEY(owner,project));
     CREATE TABLE IF NOT EXISTS atlas_notices(owner TEXT,kind TEXT,active INTEGER,at INTEGER,receipt TEXT,PRIMARY KEY(owner,kind));
+    CREATE TABLE IF NOT EXISTS atlas_reminders(owner TEXT,ref TEXT,at INTEGER,receipt TEXT,PRIMARY KEY(owner,ref));
     CREATE TABLE IF NOT EXISTS atlas_later(owner TEXT,ref TEXT,until_ms INTEGER,PRIMARY KEY(owner,ref));
     CREATE TABLE IF NOT EXISTS atlas_hidden(owner TEXT,id TEXT,PRIMARY KEY(owner,id));
     CREATE TABLE IF NOT EXISTS idle_preferences(owner TEXT PRIMARY KEY, task TEXT NOT NULL DEFAULT 'all', focus TEXT, ignore TEXT);
@@ -1756,6 +1757,9 @@ export function feedHealth(db,owner,config,now=Date.now()) {
   const unknown=db.prepare(`SELECT h.project,w.scope FROM idle_history h JOIN local_work w ON h.id=w.id AND w.owner=h.owner
     WHERE h.owner=? AND h.at<=? AND (h.announced=-1 OR w.delivery='uncertain') AND w.receipt IS NULL${ordinary(db)}`).iterate(owner,now-300000);
   for (const r of unknown) if (inSelection(config,selected,r.project,r.scope)) {active.add('delivery');break;}
+  const reminders=db.prepare(`SELECT j.project,w.scope FROM atlas_reminders d JOIN jobs j ON j.owner=d.owner AND j.ref=d.ref
+    JOIN local_work w ON w.owner=j.owner AND w.job=j.id WHERE d.owner=? AND d.at<=? AND d.receipt IS NULL AND j.state='review'`).iterate(owner,now-300000);
+  for (const r of reminders) if (inSelection(config,selected,r.project,r.scope)) {active.add('delivery');break;}
   return {active:[...active],next};
 }
 
@@ -1768,10 +1772,19 @@ export async function notifyHealth(db,owner,config,check,deliver,now=Date.now())
   for (const r of due) {
     if (!inSelection(config,selected,r.project,r.scope)) continue;
     check(r.project);
-    if (!db.prepare('DELETE FROM atlas_later WHERE owner=? AND ref=? AND until_ms<=?').run(owner,r.ref,now).changes) continue;
-    db.prepare(`INSERT OR IGNORE INTO atlas_hidden SELECT w.owner,w.id FROM local_work w
-      JOIN jobs j ON j.owner=w.owner AND j.id=w.job WHERE w.owner=? AND j.ref=? AND w.receipt IS NULL`).run(owner,r.ref);
-    try { await deliver('Отложенное решение · '+r.project+' · /atlas status '+r.ref); } catch { /* no retry */ }
+    const claimed=transaction(db,()=>{
+      if (!db.prepare(`DELETE FROM atlas_later WHERE owner=? AND ref=? AND until_ms<=?
+        AND EXISTS(SELECT 1 FROM jobs WHERE owner=? AND ref=? AND state='review')`).run(owner,r.ref,now,owner,r.ref).changes) return false;
+      db.prepare(`INSERT OR IGNORE INTO atlas_hidden SELECT w.owner,w.id FROM local_work w
+        JOIN jobs j ON j.owner=w.owner AND j.id=w.job WHERE w.owner=? AND j.ref=? AND w.receipt IS NULL`).run(owner,r.ref);
+      db.prepare('INSERT OR REPLACE INTO atlas_reminders VALUES(?,?,?,NULL)').run(owner,r.ref,now);
+      return true;
+    });
+    if (!claimed) continue;
+    try {
+      const receipt=confirmedReceipt(await deliver('Отложенное решение · '+r.project+' · /atlas status '+r.ref));
+      db.prepare('UPDATE atlas_reminders SET receipt=? WHERE owner=? AND ref=? AND at=?').run(receipt,owner,r.ref,now);
+    } catch { /* Leave unconfirmed for feedHealth, never auto-replay. */ }
   }
   check();
   const {active,next}=feedHealth(db,owner,config,now);

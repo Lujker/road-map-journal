@@ -636,7 +636,7 @@ export function replyCandidate(note) {
 }
 
 export function readOnlyGoal(goal='') {
-  return goal.split(amendment).some(part=>/(?:^|[\s,])(?:только (?:на )?чтение|без (?:изменения|изменений|правок)(?: файлов| кода| в проекте)?|не меняй (?:файлы|код)|не изменяй файлы|ничего не (?:меняй|изменяй)|read.only|no file changes)(?!\p{L})/u.test(requestText(normalizeRequest(part))));
+  return goal.split(amendment).some(part=>/(?:^|[\s,])(?:только (?:для чтения|(?:на )?чтение)|(?:файлы|код) не (?:меняй|изменяй|трогай)|без (?:изменения|изменений|правок)(?: файлов| кода| в проекте)?|не (?:меняй|изменяй|трогай) (?:файлы|код)|ничего не (?:меняй|изменяй)|read.only|no file changes)(?!\p{L})/u.test(requestText(normalizeRequest(part))));
 }
 
 export function inspectionAction(args) {

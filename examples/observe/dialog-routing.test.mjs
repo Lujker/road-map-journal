@@ -99,6 +99,7 @@ test('read guard compares fresh results within one turn, resets on changes and n
 import {readOnlyGoal,inspectionAction,registerConsent} from './assignment.mjs';
 test('read-only report follow-ups fence direct and nested tool calls',()=>{
   assert.equal(readOnlyGoal('Проверь другим способом, без изменения файлов.'),true);
+  for(const text of ['Только для чтения','Проверь, файлы не меняй','Код не трогай']) assert.ok(readOnlyGoal(text),text);
   assert.equal(readOnlyGoal('Он сказал «только чтение».'),false);
   assert.ok(inspectionAction({action:'hostTests'}));
   const hooks={};
