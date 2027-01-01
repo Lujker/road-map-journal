@@ -1096,6 +1096,25 @@ test('new private installation defaults to TRUSTED, respects live identity and l
         {channelId:'telegram',conversationId:'7',accountId:'default'});
       answer();answer();
       assert.equal((await call({action:'localStatus'})).generation,generation+1);
+      {
+        const db=(await import('./jobs.mjs')).openJobs();
+        db.prepare('INSERT INTO local_reminders VALUES(?,?,?)').run(owner,generation+1,'telegram:59');
+        db.close();
+        const responses=[];
+        const tap=(messageId,authorized=true)=>interactive.handler({channel:'telegram',accountId:'default',
+          callbackId:'lease',conversationId:'7',senderId:'7',auth:{isAuthorizedSender:authorized},
+          callback:{payload:'lease renew '+(generation+1),namespace:'atlas',chatId:'7',messageId},
+          respond:{reply:async r=>responses.push(r.text),clearButtons:async()=>{}}});
+        await tap(59,false);
+        assert.equal(responses.length,0);
+        await tap(60);
+        assert.match(responses[0],/недействительно/);
+        await tap(59);
+        assert.match(responses[1],/продлена.*МСК/);
+        await tap(59);
+        assert.match(responses[2],/недействительно/);
+        assert.equal((await call({action:'localStatus'})).generation,generation+2);
+      }
       const pauseTurn={...turn,trigger:'user',senderId:'7',channel:'telegram',runId:'action'};
       assert.match(hooks.before_prompt_build({currentUserMessage:'Поставь очередь на паузу'},pauseTurn).prependContext,/Action/);
       const pauseTool=tool.create({...pauseTurn,config,messageChannel:'telegram',requesterSenderId:'7',senderIsOwner:true,assertInvocationCurrent(){}});

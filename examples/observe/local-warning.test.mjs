@@ -95,3 +95,78 @@ test('обычный localPlan без шагов сообщает о запус�
   await f.tick(f.send); await f.tick(f.send);
   assert.deepEqual(f.messages,['🔄 Atlas · Идёт разработка\nРаботаю локально. Отвечать не нужно.']);
 });
+
+import { leaseDecision } from './local-run.mjs';
+import { localState, replyToReport } from './local-lease.mjs';
+import { commandControls } from './notify.mjs';
+
+test('прямой ответ на отдельную инициативу продлевает срок один раз',async t=>{
+  const f=fixture(t);
+  f.ideas();
+  f.add('direct');
+  f.complete('direct');
+  await f.tick(async text=>{
+    assert.match(text,/Ответ до .*МСК → \+7/);
+    return 'telegram:42';
+  });
+  const reply=()=>replyToReport(f.db,'owner',{senderId:'7',from:'7',messageId:'43',replyToId:'42'},
+    {channelId:'telegram',conversationId:'7'});
+  assert.equal(reply(),true);
+  assert.equal(reply(),false);
+  assert.equal(localState(f.db,'owner').generation,2);
+});
+
+for (const choice of ['renew','pause','expired']) test('отдельное напоминание без работ и отчётов · '+choice,async t=>{
+  const f=fixture(t);
+  const set=ms=>f.db.prepare('UPDATE local_leases SET expires=?').run(Date.now()+ms);
+  const sent=[];
+  const send=async (text,actions)=>{
+    sent.push({text,controls:commandControls('telegram',actions)});
+    return 'telegram:51';
+  };
+  set(25*3600000);
+  await f.tick(send);
+  assert.equal(sent.length,0);
+  set(23*3600000);
+  await f.tick(null);
+  await f.tick(send);
+  await f.tick(send);
+  assert.equal(sent.length,1);
+  assert.match(sent[0].text,/истекает .*МСК/);
+  assert.deepEqual(sent[0].controls.channelData.telegram.buttons[0].map(b=>b.callback_data),
+    ['atlas:lease renew 1','atlas:lease pause 1']);
+  const click=(key,id=51)=>leaseDecision(f.db,'owner','lease '+key+' 1',id);
+  assert.match(click('renew',52),/недействительно/);
+  if (choice==='expired') {
+    set(-1);
+    await f.tick(send);
+    assert.equal(localState(f.db,'owner').reason,'expired');
+    assert.match(click('renew'),/недействительно/);
+    assert.match(sent[1].text,/ОСТАНОВЛЕНА/);
+  } else {
+    const now=Date.now();
+    const reply=click(choice);
+    const state=localState(f.db,'owner');
+    if (choice==='renew') {
+      assert.match(reply,/продлена.*МСК/);
+      assert.ok(state.expires>=now+7*86400000);
+      assert.equal(state.generation,2);
+    } else assert.equal(state.state,'paused');
+    assert.match(click('pause'),/недействительно/);
+    assert.match(click('renew'),/недействительно/);
+    assert.deepEqual(localState(f.db,'owner'),state);
+  }
+});
+
+test('неподтверждённая отправка не продлевает срок и не дублируется',async t=>{
+  const f=fixture(t);
+  f.db.prepare('UPDATE local_leases SET expires=?').run(Date.now()+3600000);
+  const before=localState(f.db,'owner');
+  let calls=0;
+  const fail=async()=>{calls++;throw Error()};
+  await f.tick(fail);
+  await f.tick(fail);
+  assert.equal(calls,1);
+  assert.deepEqual(localState(f.db,'owner'),before);
+  assert.match(leaseDecision(f.db,'owner','lease renew 1',51),/недействительно/);
+});

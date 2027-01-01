@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { releaseUnstarted, awayAllowed, awaySchema, awayRun, awayGrant, stopAway, localState, resumeLocal, pauseLocal, acknowledgeLocal, recordReport } from './local-lease.mjs';
+import { decideReminder, releaseUnstarted, awayAllowed, awaySchema, awayRun, awayGrant, stopAway, localState, resumeLocal, pauseLocal, acknowledgeLocal, recordReport } from './local-lease.mjs';
 import { confirmedReceipt } from './events.mjs';
 import { launch, preflight } from './jobs.mjs';
 import { quotaCause, quotaMessages } from './limits.mjs';
@@ -24,6 +24,7 @@ export function localSchema(db) {
       project TEXT NOT NULL,revision TEXT NOT NULL,initiative INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS local_steps(plan TEXT,position INTEGER,work TEXT UNIQUE,prerequisites TEXT,
       PRIMARY KEY(plan,position));
+    CREATE TABLE IF NOT EXISTS local_reminders(owner TEXT,generation INTEGER,receipt TEXT,PRIMARY KEY(owner,generation));
     CREATE TABLE IF NOT EXISTS local_stop_notice(owner TEXT,generation INTEGER,PRIMARY KEY(owner,generation));
     CREATE TABLE IF NOT EXISTS local_stop_delivery(owner TEXT,generation INTEGER,state TEXT,receipt TEXT,PRIMARY KEY(owner,generation));
     CREATE TABLE IF NOT EXISTS local_idle_start_notice(job TEXT PRIMARY KEY);
@@ -612,6 +613,21 @@ function localEvents(rows,plan) {
   });
 }
 
+export function leaseDecision(db,owner,control,messageId) {
+  const match=/^lease (renew|pause) ([1-9]\d{0,14})$/.exec(control);
+  if (!match) throw Error();
+  const generation=Number(match[2]);
+  const s=localState(db,owner);
+  if (s.generation!==generation || s.state!=='active' ||
+      !db.prepare("SELECT 1 FROM local_reminders WHERE owner=? AND generation=? AND receipt=?")
+        .get(owner,generation,'telegram:'+messageId)) return 'Это напоминание уже недействительно.';
+  const next=decideReminder(db,owner,generation,match[1]);
+  if (next.state==='paused' && next.reason==='paused') return 'Автономная работа приостановлена.';
+  return next.state==='active' && next.generation===generation+1
+    ? 'Автономная работа продлена. Следующее подтверждение до '+localTime(next.expires)+' МСК.'
+    : 'Это напоминание уже недействительно.';
+}
+
 export function expiryWarning(expires,now=Date.now()) {
   if (expires == null || expires<=now || expires-now>24*60*60*1000) return '';
   const time=new Intl.DateTimeFormat('ru-RU',{timeZone:'Europe/Moscow',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'}).format(new Date(expires));
@@ -859,6 +875,35 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
     if (!run) return;
   }
   if (!config.fullAccess) { s=pauseLocal(db,owner); return stop(); }
+  // The reminder is independent of work, reports and scheduling windows.
+  // Claim before the network call. Never resend an uncertain handoff.
+  if (s.state==='active' && config.directLaunch && deliver && options.channel==='telegram' && expiryWarning(s.expires)) {
+    check();
+    const gen=s.generation;
+    if (db.prepare("INSERT OR IGNORE INTO local_reminders(owner,generation) VALUES(?,?)").run(owner,gen).changes) {
+      try {
+        const receipt=confirmedReceipt(await deliver(expiryWarning(s.expires)+
+          '\nБез подтверждения автономная работа и инициативы остановятся. Продолжить?',
+          [['Продолжить на 7 дней','lease renew '+gen,'success'],['Приостановить','lease pause '+gen,'danger']]));
+        db.prepare('UPDATE local_reminders SET receipt=? WHERE owner=? AND generation=?').run(receipt,owner,gen);
+        recordReport(db,owner,gen,receipt);
+      } catch { /* The deadline still applies without a confirmed delivery. */ }
+      s=state();
+      if (s.state!=='active') return stop();
+    }
+  }
+  // Only ordinary initiatives participate in this grant. Away runs are separate.
+  const initiativeDelivery=deliver && options.channel==='telegram' ? async (text,actions)=>{
+    const current=state();
+    if (current.state!=='active') throw Error();
+    const deadline=new Date(current.expires).toLocaleString('ru-RU',{timeZone:'Europe/Moscow',
+      day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}).replace(',','');
+    const notice=text.replace('\nПодробнее · `/atlas status ','\n`/atlas status ')+
+      '\nОтвет до '+deadline+' МСК → +7 д.';
+    const receipt=confirmedReceipt(await deliver(notice,actions));
+    recordReport(db,owner,current.generation,receipt);
+    return receipt;
+  } : deliver;
   const defer=(item,reason,retry=false,delay=3600000,retryAt)=>{
     const idle=item.delivery==='idle';
     const tries=item.away ? Math.min(5,item.tries) : idle && item.tries>=6 ? 0 : item.tries;
@@ -946,7 +991,7 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
   await announceIdle();
   if (enabled) {
     const ids=collectIdle(db,config,owner,check,scope,null);
-    await notifyIdleResults(db,config,owner,ids,check,scope,options.channel,deliver);
+    await notifyIdleResults(db,config,owner,ids,check,scope,options.channel,initiativeDelivery);
   }
   const final=advancePlans(db,owner);
   const rows=final?.rows ?? db.prepare(`SELECT w.*,j.ref,j.state,j.result,j.edit FROM local_work w LEFT JOIN jobs j ON w.job=j.id AND j.owner=w.owner
@@ -974,7 +1019,7 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
       const report=['🌙 Атлас · локальный отчёт',...rows.map(summary),'Без слияния и публикации.'].join('\n\n');
       body=[rows.length ? report : '',note?.text].filter(Boolean).join('\n\n');
     }
-    const message=[body,expiryWarning(state().expires)].filter(Boolean).join('\n\n');
+    const message=[body,expiryWarning(state().expires) || (options.channel==='telegram' && 'Следующее подтверждение до '+localTime(state().expires)+' МСК.')].filter(Boolean).join('\n\n');
     const batch=JSON.stringify([...rows.map(r=>r.id),...note?.ids??[]]);
     db.exec('BEGIN IMMEDIATE');
     try {
@@ -1021,7 +1066,7 @@ export async function localTick(db,config,owner,guard,deliver,options={}) {
   if (!item) {
     if (!run && enabled && !db.prepare("SELECT 1 FROM local_work WHERE owner=? AND phase!='done' AND NOT (delivery IS 'idle' AND phase='ready' AND next>?)").get(owner,Date.now())) {
       const id=await discover(db,config,owner,check,scope,options);
-      if (id) await notifyIdleResults(db,config,owner,[id],check,scope,options.channel,deliver);
+      if (id) await notifyIdleResults(db,config,owner,[id],check,scope,options.channel,initiativeDelivery);
     }
     return;
   }

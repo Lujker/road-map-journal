@@ -22,10 +22,14 @@ function run(db, owner, now, action, generation, reportId) {
       row.state = 'paused';
       row.reason = 'expired';
     }
+    if (action==='renewReminder' || action==='pauseReminder') {
+      action=row.state==='active' && row.generation===generation
+        ? (action==='renewReminder'?'extend':'pauseGrant') : 'state';
+    }
     if (action==='pause') stopAway(db,owner,'pause');
-    if (action === 'resume' || ((action === 'ack' || (action === 'reply' && row.generation===generation)) && row.state === 'active' && row.count>0)) {
+    if (action === 'resume' || action === 'extend' || ((action === 'ack' || (action === 'reply' && row.generation===generation)) && row.state === 'active' && row.count>0)) {
       row = { state: 'active', reason: '', count: 0, expires: now + WEEK, generation: row.generation + 1 };
-    } else if (action === 'pause' && row.state === 'active') {
+    } else if ((action === 'pause' || action === 'pauseGrant') && row.state === 'active') {
       row.state = 'paused';
       row.reason = 'paused';
     } else if (action === 'report' && row.state === 'active' && row.generation === generation) {
@@ -48,6 +52,8 @@ function run(db, owner, now, action, generation, reportId) {
   }
 }
 
+export const decideReminder = (db,owner,generation,choice) =>
+  run(db,owner,Date.now(),choice==='renew'?'renewReminder':'pauseReminder',generation);
 export const resumeLocal = (db, owner, now = Date.now()) => run(db, owner, now, 'resume');
 export const localState = (db, owner, now = Date.now()) => run(db, owner, now, 'state');
 export const pauseLocal = (db, owner, now = Date.now()) => run(db, owner, now, 'pause');

@@ -2,7 +2,7 @@ import { gatewayIsolation, watchGateway, workerPolicy } from './host-adapters.mj
 import { idleStatus, weekSummary, initiativeResult, checkInitiativeResult } from './idle-initiative.mjs';
 import { awayRun, replyToReport, localState } from './local-lease.mjs';
 import { validTest } from './checks.mjs';
-import { awayControl, awayCommand, awayPhrase, localTime as date, checkpointTest, inspectionCheckpoint, localControl, localSchema, plans } from './local-run.mjs';
+import { leaseDecision, awayControl, awayCommand, awayPhrase, localTime as date, checkpointTest, inspectionCheckpoint, localControl, localSchema, plans } from './local-run.mjs';
 const localActions=['persistentPlan','localGoal','localResume','localPlan','localPreference','localPause','localAck','localStatus'];
 import { changeCheckpoint, ownerMessage, steeringNote, replyCandidate, replyGoal, chatAction, goalLimits, gateway, amendGoal, amendedText, referencedGoal, beginProgress, ensureProgress, startFileCheck, discoverProgress, trackLaunch, checklist, finishGoal, goalSchema, goalHelp } from './assignment.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -619,6 +619,13 @@ export default {
           db = openJobs();
           if (inspect) guard();
           const control = (ctx.args ?? '').trim();
+          if (button && control.startsWith('lease ')) {
+            if (channel!=='telegram' || stopped(db) || restricted(db,owner) || !globalAccess(db,owner)) throw Error();
+            const settings=ownerConfig(db,local(),owner);
+            if (!settings.fullAccess || !settings.directLaunch) throw Error();
+            guard();
+            return {text:leaseDecision(db,owner,control,ctx.callback.messageId)};
+          }
           if (awayCommand.test(control)) {
             if (!directChat(ctx,channel) || ctx.isForum || ctx.threadId!=null || ctx.isForwarded || ctx.forwardedFrom ||
                 ctx.replyToId || ctx.replyToIdFull || ctx.replyToIsQuote ||
