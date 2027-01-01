@@ -25,7 +25,10 @@ if (process.argv[1]===import.meta.filename && process.argv[2]==='--assignment') 
     ON a.id=c.assignment AND a.binding=c.binding WHERE c.id=? AND length(a.goal)=?`).get(id,Number(version));
   if (!call) process.exit(125);
   const observe=startFileCheck(db,call.owner,call.binding,'hostExec',{project:project||undefined,settings:{root:process.cwd()}});
-  const {status}=spawnSync('/bin/bash',['--login','-s'],{input,stdio:['pipe','inherit','inherit']});
+  // Reserve time for the receipt before the 90 s dynamic tool deadline.
+  // Only bound recognised standalone tests. Never shorten arbitrary shell operations.
+  const test=db.prepare("SELECT 1 FROM assignment_test_receipts WHERE id=? AND kind='hostExec' AND passed IS NULL").get(id);
+  const {status}=runAssignmentShell(input,test?'70s':null);
   if (status!==null) {
     db.exec('BEGIN IMMEDIATE');
     db.prepare('UPDATE assignment_commands SET exit_code=? WHERE id=?').run(status,id);
@@ -34,6 +37,12 @@ if (process.argv[1]===import.meta.filename && process.argv[2]==='--assignment') 
   }
   db.close();
   process.exit(status??125);
+}
+
+export function runAssignmentShell(input,limit) {
+  const shell=['/bin/bash','--login','-s'];
+  const [file,...args]=limit?['/usr/bin/timeout','--kill-after=4s',limit,...shell]:shell;
+  return spawnSync(file,args,{input,stdio:['pipe','inherit','inherit']});
 }
 
 // An exit code alone is not a collected test. Read the bounded summary

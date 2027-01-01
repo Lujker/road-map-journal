@@ -436,10 +436,14 @@ export async function resumeGoals(db,owner,guard,deliver,signal,{ask,budget=subs
     const facts=snapshot();
     if (facts===undefined) continue;
     const input=JSON.stringify(facts);
-    const unknown=facts?.commands.find(c=>c.exitCode===null);
+    const unresolved=facts?.commands.filter(c=>c.exitCode===null)??[];
+    const unknown=unresolved[0];
+    const progress=unknown && facts.items.length
+      ? ' По списку выполнено '+facts.items.filter(i=>i.outcome==='done').length+' из '+facts.items.length+'.' : '';
+    const extra=unresolved.length>1 ? ' (всего без подтверждения '+unresolved.length+', ещё '+unresolved.slice(1,5).map(c=>c.id).join(', ')+(unresolved.length>5?'…':'')+')' : '';
     const checkGit=facts?.jobs.find(j=>j.state==='verify');
     let problem=checkGit ? 'необходимо сверить Git для '+checkGit.ref+'. Запись не повторялась'
-      : unknown ? 'неизвестен исход команды '+unknown.id+'. Повторный запуск исключён'
+      : unknown ? 'неизвестен исход команды '+unknown.id+extra+'. Повторный запуск исключён.'+progress+' Нужна отдельная проверка результата'
       : facts?.uncertain && (missingTestReceipt(db,id) || db.prepare("SELECT 1 FROM assignment_test_receipts WHERE assignment=? AND kind='hostTests' AND passed IS NULL").get(id))
         ? 'неизвестен исход теста. Повторный запуск исключён'
       : facts?.browser?.state==='pending' ? facts.browser.detail+'. Сеанс браузера завершён. Действие не повторялось'

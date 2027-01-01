@@ -86,3 +86,10 @@ test('the supervisor retains a checked file after losing the foreground connecti
   assert.equal(db.prepare('SELECT state FROM assignment_progress').get().state,'closed');
   assert.equal(db.prepare('SELECT count(*) n FROM assignment_commands').get().n,1);
 });
+
+test('standalone test deadline returns failure before the tool loses its receipt',async()=>{
+  const {runAssignmentShell}=await import('./host-terminal.mjs');
+  assert.equal(runAssignmentShell('sleep 5\n','0.3s').status,124);
+  assert.equal(runAssignmentShell('exit 7\n',null).status,7);
+  assert.equal(runAssignmentShell('exit 0\n','3s').status,0);
+});

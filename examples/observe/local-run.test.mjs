@@ -1787,13 +1787,17 @@ test('a stale Host slot with no exit receipt cannot certify a command or silentl
   const {db,messages}=fixture(t), key=JSON.stringify(['owner','s','lost']);
   const id=beginProgress(db,'owner',key,'one task',undefined,true);
   db.prepare("INSERT INTO assignment_commands VALUES('cmd1',?,?,'call','hash',NULL)").run(id,key);
+  db.prepare("INSERT INTO assignment_commands VALUES('cmd2',?,?,'call2','hash2',NULL)").run(id,key);
+  db.prepare("INSERT INTO assignment_checklist(assignment,item,title,outcome) VALUES(?,1,'Test','pending')").run(id);
   db.exec("INSERT INTO host_operation VALUES(1,'owner','cmd1','hostExec',123,'gone','previous'); UPDATE assignment_runs SET gateway='previous'");
   const tick=()=>resumeGoals(db,'owner',()=>{},async text=>{messages.push(text);return 'telegram:7'},
     new AbortController().signal,{budget:async()=>{throw Error('must not need a model')}});
   await tick();await tick();
   assert.equal(messages.length,1);
   assert.match(messages[0],/неизвестен исход команды cmd1/);
-  assert.equal(discoverProgress(db,'owner',id)[0].uncertain,1);
+  assert.equal(discoverProgress(db,'owner',id)[0].uncertain,2);
+  assert.match(messages[0],/всего без подтверждения 2, ещё cmd2/);
+  assert.match(messages[0],/выполнено 0 из 1/);
   assert.equal(db.prepare('SELECT count(*) n FROM host_operation').get().n,0);
 });
 

@@ -455,6 +455,7 @@ export async function pilotAction(db,owner,action,guard,signal,request) {
       const passed=!!consistent && result.exitCode===0 && result.testsPassed===true;
       db.prepare('UPDATE assignment_test_receipts SET passed=? WHERE id=?').run(Number(passed),id);
       result.testsPassed=passed;
+      if (result.exitCode===124) result.hint='Код 124. Возможен таймаут тестов (70 с). Проверь состояние и раздели набор на короткие группы.';
     }
     finishTest?.(result);
     files?.({...result,ran:true});
