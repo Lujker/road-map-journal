@@ -52,6 +52,12 @@ for (const target of ['agent','main']) test('trusted merge consumes one authoriz
     assert.equal(await resume(),null);
     cfg.fullAccess=true;
     cfg.reviewedProjects=new Set(['demo']);
+    db.exec('UPDATE direct_jobs SET local_only=1');
+    assert.equal(await resume(),null);
+    assert.equal(getJob(db,'owner',ref).state,'review');
+    assert.equal(db.prepare('SELECT merge_allowed FROM direct_jobs').get().merge_allowed,0);
+    assert.equal(git('rev-parse','HEAD'),initial);
+    db.exec('UPDATE direct_jobs SET local_only=0');
     assert.match(await resume(),/Локальный коммит/);
     assert.equal(db.prepare('SELECT merge_allowed FROM direct_jobs').get().merge_allowed,1);
     assert.equal(getJob(db,'owner',ref).state,'merged');

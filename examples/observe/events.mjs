@@ -198,8 +198,7 @@ export function metricsText(db,owner,channels,limits) {
   const uncertain=(current.uncertain??0)+(local.uncertain??0);
   const rows=turnStats(db,owner);
   const time=ms=>ms<1000?Math.round(ms)+' мс':(ms/1000).toFixed(1)+' с';
-  const labels={terra:'Terra',glm:'GLM'};
-  const quota=limits?.map(r=>labels[r.agent]+' · '+(r.ready?'лимит доступен':
+  const quota=limits?.filter(r=>r.agent==='terra').map(r=>'Terra · '+(r.ready?'лимит доступен':
     r.reason==='quota_reserve'?'сохранён резерв':r.reason==='adapter_missing'?'нет подключения':'лимит не подтверждён'));
   const last=db.prepare('SELECT result FROM calls WHERE owner=? AND started BETWEEN ? AND ? ORDER BY started DESC,id DESC LIMIT 1')
     .get(owner,Date.now()-86400000,Date.now());

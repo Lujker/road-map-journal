@@ -1,6 +1,7 @@
 import { awayRun, hasAway, localPermission } from './local-lease.mjs';
 import { roadCurrent } from './journal.mjs';
 import { idleAllowed, seriesProject } from './idle-initiative.mjs';
+import { reviewerFor } from './select-agent.mjs';
 import { analyze } from './analysis-session.mjs';
 import { quotaCause, quotaMessages } from './limits.mjs';
 import { spawn } from 'node:child_process';
@@ -21,8 +22,6 @@ import { dshInstall, deepseekKey } from './deepseek.mjs';
 import { cleanText, editPrompt, parseEdits } from './edits.mjs';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
-const glmInstall = '.t3/tools/glm-acp-agent/1.21.1/npm/lib/node_modules/glm-acp-agent';
-
 // The provider CLI sees its own login, an empty scratch directory and the approved prompt.
 // No checkout, jobs database, shell, user config, MCP servers or gateway environment.
 export function sandbox(agent, home = homedir()) {
@@ -43,12 +42,7 @@ export function sandbox(agent, home = homedir()) {
     mount(dshInstall(home), '/runtime/dsh');
     mount(join(here, 'dsh.mjs'), '/runtime/dsh.mjs');
     args.push('--setenv', 'DSH_HOME', base + '/.dsh', '--perms', '0600', '--ro-bind-data', '3', base + '/.dsh/.credentials.yaml');
-  } else {
-    mount(join(home, glmInstall), '/runtime/glm-agent');
-    args.push('--setenv', 'ACP_GLM_MODEL', models.glm, '--setenv', 'ACP_GLM_STREAM_THINKING', 'false');
-    mount(join(home, '.config/glm-acp-agent/credentials.json'), base + '/.config/glm-acp-agent/credentials.json');
-    mount(join(here, 'glm.mjs'), '/runtime/glm.mjs');
-  }
+  } else throw Error('Unsupported worker');
   return args;
 }
 
@@ -110,6 +104,7 @@ function originalLine(base,changes,proof) {
 // the same local job, never a repeated model call or a change of reviewer.
 export async function initiativeReserve(agent,current,read=subscriptionStatus) {
   const account=subscriptionAccount(agent);
+  if (account!=='terra') return {ready:false,reason:'adapter_missing'};
   if (!current()) return {ready:false,reason:'inactive'};
   let status=await read(account);
   if (!status.ready && ['stale','unverified'].includes(status.reason) && current())
@@ -156,6 +151,8 @@ export async function work(db, id, projects, ask = invoke, budget = quota, curre
   let state = 'failed';
   let dshSaved = false;
   try {
+    if (!Object.hasOwn(models,job.agent) || (edit?.tests && edit.reviewer!==reviewerFor(job.agent)))
+      throw Error('Unavailable worker or reviewer');
     const assignment=hasAway(db) && db.prepare('SELECT * FROM local_work WHERE job=? AND owner=? AND away IS NOT NULL').get(id,job.owner);
     const checkSeries=()=>{
       if (!assignment) return;
@@ -247,8 +244,6 @@ export async function work(db, id, projects, ask = invoke, budget = quota, curre
         .run(reason,id,job.owner);
     };
     if (edit?.tests) {
-      if (edit.reviewer === job.agent || !Object.hasOwn(reviewModels, edit.reviewer)) throw Error();
-      if (edit.reviewer==='astra' && (!initiative || job.agent!=='terra')) throw Error('Not an idle review');
       if (initiative) goal.push(
         'The project is read-only. Use fresh temporary directories for writes, even on failure. '+
         'For a new test insert only one contiguous block of lines, including any imports. In Python put imports inside the new method. '+
@@ -359,7 +354,7 @@ export async function work(db, id, projects, ask = invoke, budget = quota, curre
           db.prepare("UPDATE jobs SET edit=json_set(edit,'$.reviewErrors',json(?)) WHERE id=? AND state='running'")
             .run(JSON.stringify(edit.reviewErrors),id);
           progress('Ответ ревью не принят · ' + code + '. Правки сохранены.');
-          if (attempt || !direct || !['terra','glm','astra'].includes(edit.reviewer) ||
+          if (attempt || !direct || !['terra','astra'].includes(edit.reviewer) ||
               !await budget(edit.reviewer)) return;
           // A malformed first decision always requires manual merge, even if the second succeeds.
           if (!db.prepare("UPDATE direct_jobs SET merge_allowed=0 WHERE id=? AND EXISTS(SELECT 1 FROM jobs WHERE id=? AND state='running') AND NOT EXISTS(SELECT 1 FROM atlas_stop)").run(id,id).changes) return;

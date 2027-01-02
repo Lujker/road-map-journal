@@ -3,10 +3,10 @@ import { linkLaunch, linkFollowup, launchFingerprint } from './assignment.mjs';
 import { dependencyWarnings } from './checks.mjs';
 import { forgetLocal } from './worktree.mjs';
 import { awayGrant } from './local-lease.mjs';
-import { selectAgent } from './select-agent.mjs';
+import { selectAgent, subscriptions, reviewerFor, codexReview } from './select-agent.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import { homedir, uptime } from 'node:os';
 import { join } from 'node:path';
 export { context } from './analysis-context.mjs';
@@ -21,10 +21,9 @@ import { elapsed, usageSchema, formatReport, usageReport } from './accounting.mj
 import { eventSchema, eventCommand, jobLabel, jobLine, needsReview } from './events.mjs';
 import { capacityReason, reserve, reserveOrQueue } from './parallel.mjs';
 
-export const models = { terra: 'gpt-6.1-terra', glm: 'glm-5.3-flash', ...deepseekModels };
+export const models = { terra: 'gpt-6.1-terra', ...deepseekModels };
 // Review-only identities must never become launch, handoff or merge targets.
 export const reviewModels = { ...models, astra:'gpt-6.3-astra' };
-const other = agent => agent === 'terra' ? 'glm' : 'terra';
 const modeOf = edit => edit?.tests ? 'develop' : edit ? 'edit' : 'analysis';
 const ttl = 600_000;
 const scopeOf = (config, project) => createHash('sha256').update(JSON.stringify([config.workspace,project])).digest('hex');
@@ -91,7 +90,7 @@ async function inspect(config, args, parent, snapshot) {
   if (Object.hasOwn(deepseekModels, agent) && config.allowDsh !== true) throw Error();
   const settings = config.projects[project];
   const previous = parent?.edit ? { ...JSON.parse(parent.edit), revision: parent.revision } : undefined;
-  const reviewer = tests ? other(agent) : undefined;
+  const reviewer = tests ? reviewerFor(agent) : undefined;
   let base=snapshot;
   if (mode === 'analysis') base=await readAnalysis(settings.root,files,parent?.revision,task);
   else if (!base) {
@@ -106,7 +105,7 @@ async function inspect(config, args, parent, snapshot) {
 
 export async function preflight(db,config,args,guard,budget=quota,localSnapshot=undefined,localOwner=undefined,idleId=undefined,observe=observeLimits) {
   guard();
-  if (config.directLaunch!==true || !['terra','glm','auto'].includes(args.agent) || args.ref!==undefined)
+  if (config.directLaunch!==true || !['terra','auto'].includes(args.agent) || args.ref!==undefined)
     return {ready:false,reason:'subscription_required'};
   if (db.prepare('SELECT 1 FROM atlas_stop').get()) return {ready:false,reason:'stopped'};
   if (args.mode && args.mode!=='analysis' && config.projects[args.project]?.rmjProfile)
@@ -131,27 +130,19 @@ export async function preflight(db,config,args,guard,budget=quota,localSnapshot=
     guard();
     return available.get(agent)===true;
   };
-  const selected = await selectAgent(args,guard,check);
+  const selected = selectAgent(args,guard);
   const {project,agent,task,files,edit,revision,truncated,reviewer} = await inspect(config,selected);
   guard();
   const unavailable=[];
-  const names=[agent,reviewer].filter(Boolean);
+  const names=[...new Set([agent,reviewer].filter(Boolean).map(subscriptionAccount))];
   await Promise.all(names.map(check));
   for (const name of names) {
     if (!available.get(name)) unavailable.push({agent:name,model:models[name],role:name===agent?'worker':'reviewer',...(reasons.has(name)?{reason:reasons.get(name)}:{})});
   }
-  // Only scheduler-owned auto development may use a second Codex model when
-  // GLM cannot report usage. A known low reserve is not a failed probe.
-  const missing=unavailable[0];
-  const fallback=idleId && selected.mode==='develop' && args.agent==='auto' && agent==='terra' &&
-    unavailable.length===1 && missing.agent==='glm' && missing.role==='reviewer' &&
-    ['unverified','stale'].includes(missing.reason) && localSnapshot===revision &&
-    db.prepare("SELECT 1 FROM local_work WHERE id=? AND owner=? AND phase='ready' AND delivery='idle'").get(idleId,localOwner);
-  if (fallback) unavailable.pop();
   const enough=unavailable.length===0;
   const reason = enough ? capacityReason(db,{project,task,files:JSON.stringify(files),edit,revision,...(localSnapshot===revision ? {owner:localOwner} : {})},config.projects,Boolean(revision && localSnapshot===revision)) : 'quota';
   const warnings = args.tests ? dependencyWarnings(config.projects[project].root,revision,args.tests,config.projects[project].testProfile) : [];
-  return {ready:!reason,reason,warnings,unavailable,...(!enough && retryAt?{retryAt}:{}),canQueue:reason==='busy' && !edit,agent,model:models[agent],reviewer:fallback?'astra':reviewer,revision,truncated};
+  return {ready:!reason,reason,warnings,unavailable,...(!enough && retryAt?{retryAt}:{}),canQueue:reason==='busy' && !edit,agent,model:models[agent],reviewer,revision,truncated};
 }
 
 export async function draft(db, config, owner, args, parent = null, guard = () => {}) {
@@ -207,19 +198,17 @@ function insertDraft(db,owner,details,parent) {
 // Only launch work created by this invocation. Existing drafts still require their own confirmation.
 export async function launch(db, config, owner, args, guard, manage, budget, progress, localId, expectedRevision, localChoice) {
   guard();
-  if (config.directLaunch !== true || args.ref !== undefined || !['terra', 'glm', 'auto'].includes(args.agent))
+  if (config.directLaunch !== true || args.ref !== undefined || !['terra','auto'].includes(args.agent))
     throw Error();
   const project = config.projects[args.project];
   if (args.mode && args.mode !== 'analysis' && project && Object.hasOwn(project, 'rmjProfile'))
     throw Error('Use the RMJ assignment');
-  const auto=args.agent==='auto';
   const fingerprint = launchFingerprint(args);
-  // A local preflight already selected the worker. Keep the original
-  // fingerprint and recheck its subscription at the actual launch below.
-  if (localChoice!==undefined && (!localId || !localChoice || typeof localChoice!=='object')) throw Error();
-  args = auto && args.mode==='analysis' && ['terra','glm'].includes(localChoice?.agent)
-    ? {...args,agent:localChoice.agent} : await selectAgent(args, guard, budget ?? quota);
-  guard();
+  // A saved choice cannot override the current worker or reviewer policy.
+  args = selectAgent(args,guard);
+  if (localChoice!==undefined && (!localId || !localChoice || typeof localChoice!=='object' ||
+      (localChoice.agent!==undefined && localChoice.agent!==args.agent) ||
+      (localChoice.reviewer!==undefined && (args.mode!=='develop' || localChoice.reviewer!==reviewerFor(args.agent))))) throw Error();
   // A new local snapshot may legitimately select the same paths and task
   // immediately after a completed check. Active and unresolved work still wins.
   const snapshot=localId && expectedRevision || null;
@@ -241,13 +230,6 @@ export async function launch(db, config, owner, args, guard, manage, budget, pro
       return {...prior, message:'Задание уже зарегистрировано. Повторного запуска нет.'};
     }
     if (!details) throw Error('Concurrent job changed');
-    if (localChoice?.reviewer==='astra') {
-      if (!localId || !auto || !expectedRevision || progress || details.mode!=='develop' || details.agent!=='terra' ||
-          !db.prepare("SELECT 1 FROM local_work WHERE id=? AND owner=? AND phase='claim' AND delivery='idle'").get(localId,owner))
-        throw Error('Review fallback is local to an idle initiative');
-      details.reviewer='astra';
-      details.edit=JSON.stringify({...JSON.parse(details.edit),reviewer:details.reviewer});
-    }
     const job = insertDraft(db,owner,details);
     if (expectedRevision && job.revision!==expectedRevision) throw Error('Changed HEAD');
     ref = job.ref;
@@ -279,19 +261,17 @@ export async function quota(agent) {
   if (Object.hasOwn(deepseekModels, agent)) {
     try { return Boolean(deepseekKey()); } catch { return false; }
   }
-  if (!['terra','glm'].includes(agent)) return false;
+  if (!subscriptions.includes(agent)) return false;
   return (await subscriptionStatus(agent)).ready;
 }
 
 export async function subscriptionStatus(agent,observe=observeLimits) {
-  if (!['terra','glm'].includes(agent)) throw Error('Subscription required');
-  const model=models[agent], terra=agent==='terra';
-  if (!terra && !existsSync(new URL('./glm.mjs', import.meta.url)))
-    return {agent,model,ready:false,reason:'adapter_missing'};
+  if (!subscriptions.includes(agent)) throw Error('Subscription required');
+  const model=models[agent];
   let q;
-  try { [q]=await observe([terra?'codex':'z.ai'],{liveCodex:true,liveGlm:true}); }
+  try { [q]=await observe(['codex'],{liveCodex:true}); }
   catch { return {agent,model,ready:false,reason:'unverified'}; }
-  if (q?.state!=='observed' || q.source!==(terra?'codex':'glm-agent') || !Array.isArray(q.windows) ||
+  if (q?.state!=='observed' || q.source!=='codex' || !Array.isArray(q.windows) ||
       !q.windows.length || !q.windows.every(w=>Number.isFinite(w?.remainingPercent) && w.remainingPercent>=0 && w.remainingPercent<=100))
     return {agent,model,ready:false,reason:q?.state==='stale'?'stale':'unverified'};
   const ready=q.windows.every(w=>w.remainingPercent>workerReserve);
@@ -371,8 +351,8 @@ export async function status(db, job, manage = unit, fullAccess=false) {
     job = current;
   }
   const edit = job.edit && JSON.parse(job.edit);
-  return { ref: job.ref, project: job.project, model: models[job.agent], state, mode: modeOf(edit),
-    ...(edit?.tests ? { reviewer: reviewModels[edit.reviewer], tests: edit.tests, commit: edit.commit } : {}),
+  return { ref: job.ref, project: job.project, model: models[job.agent] ?? job.agent, state, mode: modeOf(edit),
+    ...(edit?.tests ? { reviewer: reviewModels[edit.reviewer] ?? edit.reviewer, tests: edit.tests, commit: edit.commit } : {}),
     ...(state==='failed' && edit?.reviewErrors?.length ? savedStatus(db,job,edit) : {}),
     ...(state === 'queued' ? {expiresAt:new Date(job.created+ttl).toISOString()} : {}),
     ...(!fullAccess && state === 'review' && edit?.screens ? { screen: '/atlas screen ' + job.ref } : {}),
@@ -431,7 +411,7 @@ export async function command(db, config, owner, args, guard, manage = unit, bud
     return [list, 'Команды для задания · вместо ID подставь его номер',
       '/atlas show ID · /atlas brief ID · /atlas usage ID · /atlas screen ID',
       '/atlas pause ID · /atlas resume ID · /atlas stop ID',
-      '/atlas handoff ID terra|glm|dsh|dsh-pro · /atlas diff ID · /atlas discard ID',
+      '/atlas handoff ID terra|dsh|dsh-pro · /atlas diff ID · /atlas discard ID',
       '/atlas events · /atlas profile'].join('\n');
   }
   if (!target && ['events','ack','watch'].includes(action)) {
@@ -476,18 +456,20 @@ export async function command(db, config, owner, args, guard, manage = unit, bud
       info && 'Основа · ' + info.branch + ' · ' + job.revision,
       info?.tests && 'Worktree · временный на время разработки, повторное применение только после проверки',
       info && 'Цели · ' + [...files, ...info.create].join(', '),
-      info?.tests && 'Критерии · ' + info.tests.join(', ') + ' · независимое ревью ' + reviewModels[info.reviewer],
+      info?.tests && 'Критерии · ' + info.tests.join(', ') + ' · независимое ревью ' + (reviewModels[info.reviewer] ?? info.reviewer),
       info?.tests && ('Риск · после изменения основы нужны повторные проверки.' + (config.fullAccess?'':' Слияние решает владелец.')),
       (info?.candidate || info?.resume) && 'Промежуточные правки сохранены для передачи, запись не разрешена.',
       !config.fullAccess && info?.page && 'Визуальная проверка владельцем · ' + info.page,
       info?.commit && 'Локальный коммит · ' + info.commit,
       current.result && 'Результат · ' + JSON.stringify(current.result.slice(-750)),
-      successor ? 'Передано · /atlas brief ' + successor.ref : current.preview || (terminal.includes(current.state) ? 'Следующий шаг · /atlas handoff ' + ref + ' ' + other(agent) :
+      successor ? 'Передано · /atlas brief ' + successor.ref : current.preview || (terminal.includes(current.state) ? 'Проверить · /atlas status ' + ref :
         ['verify','applying'].includes(current.state) ? 'Проверь Git до любых повторов.' : 'Статус · /atlas status ' + ref)
     ].filter(Boolean).join('\n');
   }
   if (action === 'refresh') {
-    if (job.state !== 'review' || !edit?.tests || !edit.answer || edit.reviewer==='astra') throw Error();
+    if (job.state !== 'review' || !edit?.tests || !edit.answer ||
+        !reviewerFor(agent) || edit.reviewer!==reviewerFor(agent) ||
+        db.prepare('SELECT local_only FROM direct_jobs WHERE id=?').get(id)?.local_only) throw Error();
     const settings = config.projects[project];
     const base = await readEditBase(settings, files, edit.create, undefined, edit.tests, edit.context);
     const paths = [...files, ...edit.create, ...edit.tests, ...(edit.context ?? [])];
@@ -511,6 +493,8 @@ export async function command(db, config, owner, args, guard, manage = unit, bud
       mode: modeOf(edit), create: edit?.create, tests: edit?.tests, context: edit?.context, page: edit?.page }, job, guard);
     return command(db, config, owner, 'show ' + next.ref, guard, manage, budget);
   }
+  if (['show','run','resume'].includes(action) && (!Object.hasOwn(models,agent) ||
+      (edit?.tests && edit.reviewer!==reviewerFor(agent)))) throw Error('Unavailable worker or reviewer');
   if (action === 'show' || action === 'run') {
     const paid = !edit?.recheck && Object.hasOwn(deepseekModels, agent);
     if (paid && config.allowDsh !== true) throw Error();
@@ -572,9 +556,7 @@ export async function command(db, config, owner, args, guard, manage = unit, bud
       } catch (error) { db.exec('ROLLBACK'); throw error; }
       if (paid) return 'DSH или подписка для ревью недоступны. Запуска не было.';
       const message=check.reason ? refusal : 'Не подтверждён остаток выше резерва '+workerReserve+'%.';
-      return message+' Запуска не было. ' + (edit?.tests
-        ? (edit.reviewer==='astra' ? 'Обе модели используют одну подписку.' : 'Для разработки нужны обе подписки.')
-        : '/atlas handoff ' + ref + ' ' + other(agent));
+      return message+' Запуска не было.' + (edit?.tests ? ' Обе модели используют одну подписку Codex.' : '');
     }
     const validate = () => edit ? readEditBase(config.projects[project], files, edit.create, { ...edit, revision: job.revision })
       : readAnalysis(config.projects[project].root, files, job.revision, task);
@@ -652,7 +634,7 @@ export async function resumeQueued(db,config,owner,guard,manage=unit,budget=quot
   const block = result => db.prepare("UPDATE jobs SET state='blocked',result=?,updated=? WHERE id=? AND state='queued'")
     .run(result,Date.now(),job.id);
   const settings = config.projects[job.project];
-  if (!settings || job.edit || !['terra','glm'].includes(job.agent) ||
+  if (!settings || job.edit || !subscriptions.includes(job.agent) ||
       scopeOf(config,settings)!==job.scope) return block('Изменились права или проект.');
   guard(job.project);
   const lifetime = () => Math.min(ttl,uptime()*1000);
@@ -684,7 +666,7 @@ function savedStatus(db,job,edit) {
   const recheck = available && !successor && !job.parent && edit.tests?.length>0 &&
     !db.prepare('SELECT 1 FROM revisions WHERE source=?').get(job.id) &&
     ['failed','blocked','limit','interrupted'].includes(job.state) && !(job.result??'').startsWith('Ревью отклонило') &&
-    ['terra','glm'].includes(job.agent) && !!db.prepare('SELECT 1 FROM direct_jobs WHERE id=?').get(job.id);
+    codexReview(job.agent,edit.reviewer) && !!db.prepare('SELECT 1 FROM direct_jobs WHERE id=? AND local_only=0').get(job.id);
   return {available,successor,recheck};
 }
 
@@ -730,13 +712,16 @@ export async function savedWork(db,config,owner,{project,ref,action,offset=0,fee
     return {ref,state:job.state,revision:job.revision,diff:diff.slice(offset,offset+5000),
       nextOffset:offset+5000<diff.length ? offset+5000 : null};
   }
+  // Local initiatives remain inspectable, never direct relaunch or promotion inputs.
+  const relaunchable=()=>db.prepare('SELECT 1 FROM direct_jobs WHERE id=? AND local_only=0').get(job.id);
+  if (!relaunchable()) throw Error();
   // The saved patch was parsed against this exact snapshot. Dispatch checks it
   // again after the quota probe, outside the write transaction.
   const details=await inspect(config,{project,task:job.task,agent:job.agent,mode:'develop',files,
     create:edit.create,tests:edit.tests,context:edit.context,page:edit.page},job,base);
   const prepareChild=()=>{
     const current=getJob(db,owner,ref);
-    if (current.state!==job.state || current.edit!==job.edit || current.revision!==job.revision) throw Error();
+    if (!relaunchable() || current.state!==job.state || current.edit!==job.edit || current.revision!==job.revision) throw Error();
     const next=insertDraft(db,owner,details,job);
     linkFollowup(db,owner,key,job.id,next.ref);
     return next;
@@ -744,8 +729,7 @@ export async function savedWork(db,config,owner,{project,ref,action,offset=0,fee
   if (action==='revise') {
     if (!clean(feedback) || !feedback.trim() || feedback.length>1000 || sensitive.test(feedback) ||
         !['failed','review','limit','blocked'].includes(job.state) || !edit.tests?.length ||
-        !['terra','glm'].includes(job.agent) || edit.reviewer!==other(job.agent) ||
-        !db.prepare('SELECT 1 FROM direct_jobs WHERE id=?').get(job.id)) throw Error();
+        !codexReview(job.agent,edit.reviewer)) throw Error();
     if (!['absent','ended'].includes((await manage('status',job.id)).state)) throw Error();
     guard();
     let next;
@@ -771,8 +755,7 @@ export async function savedWork(db,config,owner,{project,ref,action,offset=0,fee
     return startDirect(db,config,owner,next.ref,guard,manage,budget);
   }
   if (action!=='recheck' || (job.result??'').startsWith('Ревью отклонило') || job.parent || job.state==='review' || !edit.tests?.length ||
-      !['terra','glm'].includes(job.agent) || edit.reviewer!==other(job.agent) ||
-      !db.prepare('SELECT 1 FROM direct_jobs WHERE id=?').get(job.id)) throw Error();
+      !codexReview(job.agent,edit.reviewer)) throw Error();
   if (!['absent','ended'].includes((await manage('status',job.id)).state)) throw Error();
   guard();
   let next;

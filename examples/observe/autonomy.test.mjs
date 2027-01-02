@@ -61,11 +61,11 @@ test('identical overlapping natural requests only dispatch once',async t=>{
   t.after(()=>db.close());
   let starts=0;
   const run=()=>launch(db,config,'a',{agent:'auto',project:'demo',task:'check'},guard,
-    async action=>{if(action==='start') starts++; return {state:'running'};},async agent=>agent==='glm');
+    async action=>{if(action==='start') starts++; return {state:'running'};},async agent=>agent==='terra');
   const [a,b]=await Promise.all([run(),run()]);
   assert.equal(a.ref,b.ref);
   assert.equal(starts,1);
-  assert.equal(db.prepare('SELECT agent FROM jobs').get().agent,'glm');
+  assert.equal(db.prepare('SELECT agent FROM jobs').get().agent,'terra');
 });
 
 test('adaptive delay retains the full accepted queue without a task count cap',async t=>{

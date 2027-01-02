@@ -125,7 +125,7 @@ function progressText(db,owner,a,now,live=false,activity) {
       const [job]=jobs;
       busy=jobs.length;
       if (job) {
-        const labels={terra:'Terra',glm:'GLM',astra:'Astra',deepseek:'DeepSeek'};
+        const labels={terra:'Terra',astra:'Astra',deepseek:'DeepSeek'};
         if (busy===1 && Object.hasOwn(labels,job.agent)) agent=labels[job.agent];
         const jobStage = {starting:'Запуск', revising:'Исправляю замечания', queued:'В очереди', applying:'Применяю правки'}[job.state];
         if (jobStage) stage = jobStage;

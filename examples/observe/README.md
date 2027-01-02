@@ -683,12 +683,11 @@ second client reads the same assignment. Use RMJ takeover for a change of writer
 The observation tools stay read-only. A separate plugin can run up to two
 independent development jobs on Linux or WSL with a systemd user session, cgroup freezing, Git,
 Bubblewrap, Node 24, and OpenClaw (tested with 2026.12.11). It needs local
-Codex CLI with ChatGPT sign-in, the installed roadctl helper and GLM Agent
-1.21.1 with its Coding Plan login. Keep the code, config, credentials and
+Codex CLI with ChatGPT sign-in and the installed roadctl helper. Keep the code, config, credentials and
 job store outside the assistant's writable workspace.
 
 Copy `index.mjs`, `local-lease.mjs`, `local-run.mjs`, `host-access.mjs`, `host-files.mjs`, `host-services.mjs`, `host-terminal.mjs`, `host-adapters.mjs`, `board-read.mjs`, `analysis-context.mjs`, `analysis-session.mjs`, `proposal.mjs`, `projects.mjs`, `l4.mjs`, `l4-merge.mjs`, `autonomy.mjs`, `queue-control.mjs`, `trusted-merge.mjs`, `select-agent.mjs`, `rmj.mjs`, `openclaw.plugin.json`, `jobs.mjs`, `units.mjs`, `limits.mjs`,
-`worker.mjs`, `runner.mjs`, `glm.mjs`, `edits.mjs`, `review.mjs`, `checkout.mjs`,
+`worker.mjs`, `runner.mjs`, `edits.mjs`, `review.mjs`, `checkout.mjs`,
 `worktree.mjs`, `checks.mjs`, `development.mjs`, `parallel.mjs`, `explore.mjs`,
 `dsh.mjs`, `deepseek.mjs`, `accounting.mjs`, `visual.mjs`, `browser-runtime.mjs`, `browser-network.mjs`, `browser.mjs`, `events.mjs`,
 `notify.mjs`, `profile.mjs`, `journal.mjs` and `journal-gate.mjs` to their own private directory.
@@ -706,16 +705,14 @@ identities in `commands.ownerAllowFrom`. Validate the config before applying it.
 The controller requires live checks for subscription agents regardless of the
 observation server's cache settings.
 
-GLM runs the pinned ACP agent in the isolated worker. The adapter disables
-tool definitions and rejects tool calls before execution. The import path
-`./glm-agent` points to a read-only mount created by the worker. After an
-agent upgrade, recheck the version, mount and quota client together. Run
-`node --test examples/observe/glm.test.mjs` to validate the request with
-a simulated provider and no network. The test skips without the pinned
-installation or Bubblewrap.
+Atlas uses one Codex subscription. Terra develops; Astra runs only as an
+independent reviewer in a separate ephemeral Codex process. Each reservation
+checks the shared account once. Review rechecks its reserve after tests.
+Missing, stale or insufficient quota blocks work; there is no provider fallback.
+Historical jobs remain available for inspection, not automatic resubmission.
 
 Ask the assistant in a private Telegram or VK chat to prepare a task for
-`terra` or `glm`. The model tool can find tracked text file names by substring
+`terra`. The model tool can find tracked text file names by substring
 (`paths` with `match`), prepare work, list jobs and check their status.
 Analysis is the default. For changes, prepare with `mode: "edit"`, existing
 paths in `files` and new paths in `create`. The two lists share a four-file
@@ -745,8 +742,8 @@ quota and revision. Existing drafts, metered DSH and applying or merging
 changes retain manual confirmation. Managed edits still use RMJ assignments.
 Disable the setting to restore preview-only delegation.
 
-For direct assignments use `agent: "auto"` to try Terra then GLM before
-starting. An explicit choice is binding. Development needs both subscriptions.
+For direct assignments `agent: "auto"` selects Terra. An explicit choice is
+binding. Astra is not a launch or handoff target. Metered DSH remains opt-in.
 Identical requests from the same owner are deduplicated for ten minutes and
 while active. The model interprets natural language. Different wording may
 produce different jobs. Check status before retrying.
@@ -861,12 +858,12 @@ The owner can also use native chat commands.
 | `/atlas discard ID` | Reject a pending change and revoke its approval code |
 | `/atlas pause ID`, `/atlas resume ID` | Freeze or thaw this job's local unit. Resume checks quota again |
 | `/atlas stop ID` | Stop this job, keeping available progress |
-| `/atlas handoff ID glm` | Preview a new attempt with the other agent after a quota refusal, limit, failure, interruption or stop. Confirm separately. Use `terra` for the reverse direction |
+| `/atlas handoff ID terra` | Preview transfer of an eligible stopped or failed job from a different worker to Terra. Confirm separately. |
 
 Review what the provider will receive. A task may include up to four committed
 text files (40,000 characters in the initial context) and the last 1,000 characters of a prior
 answer. In analysis, larger files up to 1 MiB are scanned in full and excerpted.
-Terra and GLM can request two further reads or searches at that revision, with
+Terra can request two further reads or searches at that revision, with
 a quota check before each additional subscription call. File checks cannot detect every secret. Never approve sensitive input.
 The harness runs with a temporary filesystem and its own login mounted read-only.
 Network access is required for subscriptions. No project directory is mounted.
@@ -1220,8 +1217,8 @@ require a fresh snapshot. Managed RMJ projects keep their assignment rules.
 A restart preserves the profile. Re-enabling automation after halt does not restore grants.
 
 `hostSystem` reports user gateway state, available memory, disk space, CPU load
-and adapter diagnostics. The `agents` action checks the Terra and GLM subscriptions
-without a model call. Preflight identifies the unavailable worker or reviewer.
+and adapter diagnostics. The `agents` action checks the Codex subscription
+without a model call. Preflight reports the worker and separate reviewer.
 The terminal drops capabilities and sets no_new_privs. The project profile
 does not enable global exec, sudo, arbitrary desktop control, metered API calls,
 publishing, unattended L4 or automatic merges. `host.fullAccess` describes
@@ -1575,7 +1572,7 @@ A detached result in delivery still takes priority over a new initiative.
 `/atlas metrics` separates pending receipts from unconfirmed outcomes and
 shows local counts, median and 95th percentile latency. Checking a status
 does not retry the delivery or spend an initiative attempt.
-`/atlas metrics live` additionally checks Terra and GLM quotas. Telegram
+`/atlas metrics live` additionally checks the shared Codex quota. Telegram
 edits one progress card. If the first card becomes stale before Telegram
 receives permission to send it, the next poll can show the current state.
 An unknown send outcome still prevents another send. With native VK progress enabled, Atlas suppresses

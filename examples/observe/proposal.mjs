@@ -14,7 +14,7 @@ const fields = {
   acceptance: field(500), check: { ...field(300), description: 'Verification method and command, e.g. test: node --test x.test.mjs' },
   roadmap: { ...field(48), description: 'Existing roadmap item such as P7.4. Omission causes no-link refusal.' },
   stop_conditions: field(300), kind: choice('fix','feature','docs','tests','refactor','research'),
-  size: choice('S','M','L'), agent: choice('auto','terra','glm'),
+  size: choice('S','M','L'), agent: choice('auto','terra'),
   depends_on: { type: 'array', maxItems: 8, uniqueItems: true, items: field(48) },
 };
 const required = ['key','title','goal','effects','acceptance','check'];

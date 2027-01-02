@@ -370,7 +370,7 @@ test('real preflight and launch register only local work, independent review, no
   await tick(true);
   assert.equal(ids.length,2);
   const rows=f.db.prepare('SELECT * FROM direct_jobs JOIN jobs USING(id) ORDER BY created').all();
-  assert.ok(rows.every(r=>r.local_only===1 && r.merge_allowed===0 && ['terra','glm'].includes(r.agent)));
+  assert.ok(rows.every(r=>r.local_only===1 && r.merge_allowed===0 && r.agent==='terra'));
   assert.equal(rows[0].edit,null);
   assert.notEqual(JSON.parse(rows[1].edit).reviewer,rows[1].agent);
   assert.deepEqual(JSON.parse(rows[1].edit).tests,['src/api.test.mjs']);
@@ -1763,7 +1763,7 @@ test('a local reserve check repeats only a missing measurement and respects a st
     names.push(agent); return {ready:false,reason:'quota_reserve'};
   });
   assert.equal(glm.ready,false);
-  assert.deepEqual(names,['glm']);
+  assert.deepEqual(names,[]);
 });
 
 for (const stage of ['correction','review']) test('one useful notice after a reserve refusal during '+stage,isolated,async t=>{
@@ -1828,26 +1828,33 @@ test('an idea cannot change a different revision or file set',async t=>{
   assert.equal(f.rows().length,1);
 });
 
-test('fallback reviewer requires missing GLM measurement, available Codex and an idle auto job',async t=>{
+test('one Codex measurement gates manual and idle Terra work with mandatory Astra review',async t=>{
   const {preflight,launch,draft}=await import('./jobs.mjs');
   const f=fixture(t), row=await analysisReady(f);
   complete(f,row);await f.tick();
   const ticket=f.rows()[1];
   const {snapshot,...args}=JSON.parse(ticket.args);
-  const probe=(id,glm='unknown',codex=70,agent='auto')=>preflight(f.db,f.config,{...args,agent},()=>{},undefined,snapshot,'owner',id,
-    async ([name])=>[name==='codex'?{source:'codex',state:'observed',windows:[{remainingPercent:codex}]}:
-      {source:'glm-agent',state:typeof glm==='string'?glm:'observed',windows:[{remainingPercent:glm}]}]);
-  for(const reason of ['unknown','stale']) {
-    const fallback=await probe(ticket.id,reason);
-    assert.ok(fallback.ready);assert.equal(fallback.reviewer,'astra');
+  const probe=async(id,codex=70,agent='auto')=>{
+    const seen=[];
+    const result=await preflight(f.db,f.config,{...args,agent},()=>{},undefined,snapshot,'owner',id,
+      async (providers,options)=>{
+        seen.push([providers,options]);
+        return [{source:'codex',state:typeof codex==='string'?codex:'observed',windows:[{remainingPercent:codex}]}];
+      });
+    assert.deepEqual(seen,[[['codex'],{liveCodex:true}]]);
+    return result;
+  };
+  for (const id of [ticket.id,undefined]) for (const agent of ['terra','auto']) {
+    const ok=await probe(id,31,agent);
+    assert.ok(ok.ready); assert.equal(ok.agent,'terra'); assert.equal(ok.reviewer,'astra');
+    for (const quota of [30,'unknown','stale']) {
+      const result=await probe(id,quota,agent);
+      assert.equal(result.ready,false); assert.equal(result.reason,'quota');
+      assert.deepEqual(result.unavailable.map(u=>u.agent),['terra']);
+    }
   }
-  assert.equal((await probe(ticket.id,70)).reviewer,'glm');
-  for(const result of [await probe(undefined),await probe('wrong'),await probe(ticket.id,30),await probe(ticket.id,'unknown',30),
-    await probe(ticket.id,'unknown',70,'terra')]) {
-    assert.equal(result.ready,false); assert.equal(result.reason,'quota');assert.notEqual(result.reviewer,'astra');
-  }
-  f.db.prepare('UPDATE local_work SET delivery=NULL WHERE id=?').run(ticket.id);
-  assert.equal((await probe(ticket.id)).ready,false);
+  assert.equal((await preflight(f.db,f.config,{...args,agent:'glm'},()=>{},assert.fail)).reason,'subscription_required');
+  await assert.rejects(launch(f.db,f.config,'owner',{...args,agent:'glm'},()=>{},assert.fail,assert.fail));
   await assert.rejects(launch(f.db,f.config,'owner',args,()=>{},null,async()=>true,undefined,undefined,snapshot,'astra'));
   await assert.rejects(draft(f.db,f.config,'owner',{...args,agent:'astra'}));
   assert.equal(f.db.prepare("select count(*) n from direct_jobs").get().n,0);

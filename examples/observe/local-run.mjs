@@ -1202,7 +1202,7 @@ async function dispatch(db,config,owner,item,options,{check,defer,enabled,announ
     if (reason==='unverified') {
       if (idle) return defer(item,quotaMessages.unverified,true,item.tries?3600000:300000);
       const unknown=probe.unavailable.find(u=>['unverified','stale'].includes(u.reason));
-      const who=unknown.agent==='glm'?'GLM':unknown.agent==='terra'?'Codex':'модели';
+      const who=['terra','astra'].includes(unknown.agent)?'Codex':'модели';
       const role=unknown.role==='reviewer'?'ревьюера':'исполнителя';
       const next=item.tries>=2?'Шаг не запущен. Повторов больше нет.':
         item.tries?'Следующая проверка через час.':'Следующая проверка через 5 минут.';

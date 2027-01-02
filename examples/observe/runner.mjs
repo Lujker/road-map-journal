@@ -33,15 +33,9 @@ async function codex(prompt) {
 }
 
 const prompt = readFileSync(0, 'utf8');
-let lastUpdate = 0;
-const onProgress = text => {
-  const now = Date.now();
-  if (now - lastUpdate >= 500) {
-    send(text);
-    lastUpdate = now;
-  }
-};
-const result = (process.argv[2] === 'terra' || (process.argv[2]==='astra' && process.argv[3]==='review')) ? await codex(prompt)
-  : process.argv[2] !== 'glm' ? await (await import('./dsh.mjs')).runDsh(process.argv[2], prompt)
-  : await (await import('./glm.mjs')).runGlm({ cwd: '/work', prompt, onProgress, review:process.argv[3]==='review' });
+const agent = process.argv[2];
+const result = agent === 'terra' || (agent === 'astra' && process.argv[3] === 'review')
+  ? await codex(prompt)
+  : ['dsh','dsh-pro'].includes(agent) ? await (await import('./dsh.mjs')).runDsh(agent, prompt)
+  : { state: 'failed' };
 send(result.text, result.state, result.usage);

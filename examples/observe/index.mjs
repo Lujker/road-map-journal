@@ -21,6 +21,7 @@ import { mandate, integrate } from './l4.mjs';
 import { queueControl } from './queue-control.mjs';
 import { readFileSync } from 'node:fs';
 import { proposalSchema, propose } from './proposal.mjs';
+import { subscriptions } from './select-agent.mjs';
 import { subscriptionStatus, recoverJob, savedWork, waitForJob, command, draft, launch, preflight, getJob, models, openJobs, status, jobList, listCommand } from './jobs.mjs';
 import { trustedMerge } from './trusted-merge.mjs';
 import { allows, routineStatus, workPolicy, copyHints, ownerKey, registerTasks, registerWake } from './rmj.mjs';
@@ -62,14 +63,10 @@ const local = () => {
 const refusal = 'Действие отклонено. Проверь канал, номер, срок подтверждения и состояние через /atlas.';
 
 async function agentLimits(guard) {
-  const out=[];
-  for(const agent of ['terra','glm']) {
-    guard();
-    const status=await subscriptionStatus(agent).catch(()=>({agent,ready:false,reason:'unverified'}));
-    guard();
-    out.push(status);
-  }
-  return out;
+  guard();
+  const status=await subscriptionStatus('terra').catch(()=>({agent:'terra',ready:false,reason:'unverified'}));
+  guard();
+  return [status];
 }
 
 function resources() {
@@ -86,7 +83,7 @@ function resourceText({gateway,parallel,defer}) {
 function policy(db,config,owner,project,cfg) {
   const recovery=recoveryStatus(db,owner), limits=resources();
   return { controller, recovery, resources:limits, update:updateStatus(), pushOwner:config.pushOwner, host:hostStatus(db,owner,cfg,true,config), stopped:stopped(db), analysis:{files:4,characters:40000,maxFileBytes:1048576,extraReads:2,parallel:limits.parallel,queueMinutes:10},
-    recentFailures:db.prepare('SELECT code,at FROM launch_failures WHERE owner=? ORDER BY rowid DESC LIMIT 5').all(owner), nextBatchAfter:db.prepare('SELECT until_ms FROM atlas_break WHERE until_ms>?').get(Date.now())?.until_ms, subscriptions:['terra','glm'],
+    recentFailures:db.prepare('SELECT code,at FROM launch_failures WHERE owner=? ORDER BY rowid DESC LIMIT 5').all(owner), nextBatchAfter:db.prepare('SELECT until_ms FROM atlas_break WHERE until_ms>?').get(Date.now())?.until_ms, subscriptions,
     projects:Object.entries(config.projects).filter(([name])=>!project || project===name)
       .map(([name,p])=>({name,fullAccessSource:p.fullAccessSource===true,managed:!!p.rmjProfile, edits:!p.rmjProfile && p.allowEdits===true,
         develop:!p.rmjProfile && p.allowDevelop===true && p.allowEdits===true,

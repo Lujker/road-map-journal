@@ -85,13 +85,13 @@ test('one project check at HEAD, owner revocation while running and restart reco
   assert.equal(hostStatus(db,'owner').running,undefined);
 });
 
-test('one reservation reads one subscription once, checks other providers separately and never reuses a stale decision',async()=>{
+test('one reservation reads one subscription once, rejects removed accounts and never reuses a stale decision',async()=>{
   const {launchAvailability}=await import('./jobs.mjs');
   const seen=[];
   let percent=31;
   const observe=async ([provider])=>{
     seen.push(provider);
-    return [{state:'observed',source:provider==='codex'?'codex':'glm-agent',windows:[{remainingPercent:percent}]}];
+    return [{state:'observed',source:'codex',windows:[{remainingPercent:percent}]}];
   };
   assert.deepEqual(await launchAvailability(['terra','astra'],observe),{ready:true});
   assert.deepEqual(seen,['codex']);
@@ -99,8 +99,9 @@ test('one reservation reads one subscription once, checks other providers separa
   assert.equal((await launchAvailability(['terra','astra'],observe)).reason,'quota_reserve');
   assert.deepEqual(seen,['codex','codex']);
   percent=NaN;
-  assert.equal((await launchAvailability(['terra','glm'],observe)).reason,'unverified');
-  assert.deepEqual(seen.slice(-2).sort(),['codex','z.ai']);
+  assert.equal((await launchAvailability(['terra','astra'],observe)).reason,'unverified');
+  assert.deepEqual(seen,['codex','codex','codex']);
+  await assert.rejects(launchAvailability(['glm'],assert.fail),/Subscription required/);
   assert.equal((await launchAvailability(['astra'],async()=>[])).reason,'unverified');
   assert.equal((await launchAvailability(['terra'],async()=>{throw Error('offline');})).reason,'unverified');
 });
@@ -111,7 +112,7 @@ test('subscription status distinguishes stale data from reserve and excludes met
   assert.equal((await subscriptionStatus('terra',read('observed',31))).ready,true);
   assert.equal((await subscriptionStatus('terra',read('observed',30))).reason,'quota_reserve');
   assert.equal((await subscriptionStatus('terra',read('stale',100))).reason,'stale');
-  assert.equal((await subscriptionStatus('glm',read('observed',99))).reason,'unverified');
+  await assert.rejects(subscriptionStatus('glm',assert.fail),/Subscription required/);
   await assert.rejects(subscriptionStatus('deepseek',read('observed',100)));
 });
 

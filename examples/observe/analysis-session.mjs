@@ -1,10 +1,12 @@
+import { reviewerFor } from './select-agent.mjs';
 import { readAnalysisFile } from './analysis-context.mjs';
 import { exploreFiles } from './explore.mjs';
 import { cleanText } from './edits.mjs';
 import { sensitive } from './checkout.mjs';
 
 export async function analyze(job, root, files, prompt, ask, budget, progress) {
-  if (!files.length || !['terra','glm'].includes(job.agent)) return ask(job.agent, prompt, progress);
+  if (!reviewerFor(job.agent)) throw Error('Unsupported worker');
+  if (!files.length || job.agent!=='terra') return ask(job.agent, prompt, progress);
   const evidence = [];
   for (;;) {
     const guidance = evidence.length < 2

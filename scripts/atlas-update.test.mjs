@@ -107,9 +107,16 @@ test('review proof covers all commits, push is fast-forward only',async t=>{
   const p={root,trustedBranch:'main',trustedMerge:true};
   const proof=()=>reviewedRange(db,'o','demo',p,base,head);
   assert.equal(proof(),false);
-  const edit={tree,root,branch:'main',commit:head,reviewer:'glm',verdict:'ok',tests:['a.test.mjs']};
+  const edit={tree,root,branch:'main',commit:head,reviewer:'astra',verdict:'ok',tests:['a.test.mjs']};
   db.prepare("INSERT INTO jobs(id,owner,agent,state,project,revision,edit) VALUES('id','o','terra','merged','demo',?,?)").run(base,JSON.stringify(edit));
   db.exec("INSERT INTO direct_jobs(id,merge_allowed) VALUES('id',1)");
+  assert.equal(proof(),true);
+  const reviewer=db.prepare("UPDATE jobs SET edit=json_set(edit,'$.reviewer',?) WHERE id='id'");
+  for (const name of ['terra','glm','other']) {
+    reviewer.run(name);
+    assert.equal(proof(),false,name);
+  }
+  reviewer.run('astra');
   assert.equal(proof(),true);
   const push=sha=>pushCommit(root,remote,sha,'refs/heads/main',{cwd:'/'},()=>{});
   await push(base);await push(head);await assert.rejects(push(base));

@@ -1808,17 +1808,14 @@ export async function notifyHealth(db,owner,config,check,deliver,now=Date.now())
 }
 
 export function resourcePlan(statuses,now=Date.now()) {
-  const rows=['terra','glm'].map(name=>{
-    const row=statuses.find(s=>s.agent===name);
-    const windows=(row?.windows??[]).filter(w=>Number.isFinite(w.remainingPercent));
-    const remaining=windows.length?Math.min(...windows.map(w=>w.remainingPercent)):undefined;
-    const retry=windows.map(w=>Date.parse(w.resetsAt)).filter(t=>t>now).sort((a,b)=>a-b)[0];
-    return {name,ready:row?.ready===true,remaining,retry};
-  });
-  const ready=rows.filter(r=>r.ready);
-  return [...rows.map(r=>r.name+' · '+(r.ready?'доступен':'доступность не подтверждена')+' · остаток '+
-    (r.remaining==null?'неизвестен':r.remaining+'%')+(!r.ready && r.retry?' · обновление окна '+new Date(r.retry).toLocaleString('ru-RU',{timeZone:'Europe/Moscow'})+' МСК':'')),
-    ready.length?'Анализ · '+ready.map(r=>r.name).join(' → '):'Анализ отложен до сверки лимитов.',
-    ready.length===2?'Разработка · terra, отдельное ревью glm.':'Для разработки отдельно проверить исполнителя и независимое ревью.',
+  const row=statuses.find(s=>s.agent==='terra');
+  const windows=(row?.windows??[]).filter(w=>Number.isFinite(w.remainingPercent));
+  const remaining=windows.length?Math.min(...windows.map(w=>w.remainingPercent)):undefined;
+  const retry=windows.map(w=>Date.parse(w.resetsAt)).filter(t=>t>now).sort((a,b)=>a-b)[0];
+  const ready=row?.ready===true;
+  return ['terra · '+(ready?'доступен':'доступность не подтверждена')+' · остаток '+
+    (remaining==null?'неизвестен':remaining+'%')+(!ready && retry?' · обновление окна '+new Date(retry).toLocaleString('ru-RU',{timeZone:'Europe/Moscow'})+' МСК':''),
+    ready?'Анализ · terra':'Анализ отложен до сверки лимитов.',
+    ready?'Разработка · terra, независимое ревью astra.':'Разработка и независимое ревью отложены до сверки лимитов Codex.',
     'Цена нового запуска неизвестна. Фактический расход · /atlas week.'].join('\n');
 }

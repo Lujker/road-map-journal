@@ -55,7 +55,7 @@ test('rejects undeclared files and stale revisions before another call', async t
 test('quota denial, repeated requests and exhaustion stop exploration', async t => {
   const {run} = repo(t);
   let calls = 0;
-  assert.equal((await run(() => { calls++; return search; }, () => false, 'glm')).state, 'blocked');
+  assert.equal((await run(() => { calls++; return search; }, () => false, 'terra')).state, 'blocked');
   assert.equal(calls, 1);
   assert.equal((await run(() => { calls++; return search; })).state, 'failed');
   assert.equal(calls, 3);
@@ -66,7 +66,8 @@ test('quota denial, repeated requests and exhaustion stop exploration', async t 
 
 test('direct replies and fileless or other providers require no extra calls', async t => {
   const {run,updates} = repo(t);
-  await run(() => complete('direct'), assert.fail, 'glm');
+  await assert.rejects(run(assert.fail,assert.fail,'glm'),/Unsupported worker/);
+  await run(() => complete('direct'), assert.fail, 'terra');
   assert.deepEqual(updates, ['direct']);
   for (const [agent,files] of [['terra',[]],['dsh',['note.py']]]) {
     const reply = complete('ordinary');

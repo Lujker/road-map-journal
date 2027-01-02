@@ -16,7 +16,7 @@ function fixture(t) {
   t.after(() => d.close());
   const add = (owner, ref, state, created, updated = created) => {
     d.prepare(`INSERT INTO jobs(id,ref,owner,project,agent,task,files,revision,parent,created,updated,state,nonce,result,checkpoint,edit)
-      VALUES(?,?,?,?,'glm','secret task','[]','',NULL,?,?,?,NULL,'secret result','','')`)
+      VALUES(?,?,?,?,'terra','secret task','[]','',NULL,?,?,?,NULL,'secret result','','')`)
       .run(ref + ref + ref, ref, owner, 'atlas', created, updated, 'draft');
     d.prepare('UPDATE jobs SET state=? WHERE ref=?').run(state,ref);
   };
@@ -325,7 +325,7 @@ test('progress card uses only linked owner jobs and edits when the role changes'
   const deliver=async (text,messageId) => { log.push([text,messageId]); return '123'; };
   await progressCard(d,'me',deliver);
   assert.match(log[0][0],/Анализ/);
-  assert.match(log[0][0],/Исполнитель задания · GLM/);
+  assert.match(log[0][0],/Исполнитель задания · Terra/);
   assert.match(log[0][0],/Начало .* МСК/);
   const {sessionProgress}=await import('./notify.mjs');
   const current=sessionProgress(d,'me','s');
@@ -780,9 +780,10 @@ test('metrics keep failures, holds, slow turns and missing receipts visible with
   assert.match(summary,/ошибок 1/);
   assert.match(summary,/последний вызов не завершён успешно/);
   assert.match(summary,/Terra · лимит доступен/);
-  assert.match(summary,/GLM · сохранён резерв/);
+  assert.doesNotMatch(summary,/GLM/);
+  assert.match(read('me',[{agent:'terra',reason:'quota_reserve'}]),/Terra · сохранён резерв/);
   assert.match(summary,/Доставка без подтверждения · записей 1/);
-  assert.match(read('me',[{agent:'glm',reason:'unverified'}]),/лимит не подтверждён/);
+  assert.match(read('me',[{agent:'terra',reason:'unverified'}]),/лимит не подтверждён/);
   assert.doesNotMatch(summary,/secret|private|sensitive|undefined|NaN/);
   assert.ok(!summary.includes(id));
   assert.equal(read('other'),before);

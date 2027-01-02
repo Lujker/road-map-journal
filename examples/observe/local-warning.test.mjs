@@ -359,10 +359,12 @@ test('diagnostic transitions send one warning and one recovery',async t=>{
   assert.match(f.messages[1],/Сигнал снят/);
 });
 
-test('resource preview distinguishes unknown quota from a backup role',()=>{
+test('resource preview does not suggest a disabled fallback even if old data says ready',()=>{
   const text=resourcePlan([{agent:'terra',ready:false},{agent:'glm',ready:true,windows:[{remainingPercent:54}]}]);
   assert.match(text,/остаток неизвестен/);
-  assert.match(text,/Анализ · glm/);
+  assert.doesNotMatch(text,/glm/i);
+  assert.match(text,/Анализ отложен/);
+  assert.match(resourcePlan([{agent:'terra',ready:true}]),/terra, независимое ревью astra/);
   assert.match(text,/независимое ревью/);
 });
 

@@ -1,20 +1,20 @@
 import { runChecks } from './checks.mjs';
 import { developInWorktree } from './worktree.mjs';
 import { uptime } from 'node:os';
+import { codexReview } from './select-agent.mjs';
 import { proposal, writeReviewed } from './review.mjs';
 import { gitFor } from './checkout.mjs';
 
 export async function trustedMerge(db, config, owner, ref, guard, explicit=false) {
   const job = db.prepare(`SELECT j.* FROM jobs j JOIN direct_jobs d ON j.id=d.id
-    WHERE j.owner=? AND j.ref=? AND (j.state='review' OR (? AND j.state IN ('applying','verify')))
+    WHERE d.local_only=0 AND j.owner=? AND j.ref=? AND (j.state='review' OR (? AND j.state IN ('applying','verify')))
     AND (? OR (j.nonce IS NULL AND d.merge_allowed=1))`).get(owner, ref,Number(explicit),Number(explicit));
   if (!job || config.directLaunch !== true || !Object.hasOwn(config.projects, job.project)) return null;
   const project = config.projects[job.project];
   const edit = JSON.parse(job.edit);
   if (project.trustedMerge !== true || Object.hasOwn(project, 'rmjProfile') ||
       !edit?.tests?.length || !edit.verdict || !edit.tree || (!explicit && edit.hash) || edit.reviewErrors?.length || edit.page || edit.screens ||
-      !['terra','glm'].includes(job.agent) || !['terra','glm'].includes(edit.reviewer) ||
-      edit.reviewer === job.agent || !edit.branch || (/^main$/i.test(edit.branch) && !(edit.branch==='main' && config.reviewedMain===true && project.reviewedMain===true)) ||
+      !codexReview(job.agent,edit.reviewer) || !edit.branch || (/^main$/i.test(edit.branch) && !(edit.branch==='main' && config.reviewedMain===true && project.reviewedMain===true)) ||
       /^master$/i.test(edit.branch) ||
       project.trustedBranch !== edit.branch) return null;
   if (job.state !== 'review') {
@@ -32,9 +32,9 @@ export async function trustedMerge(db, config, owner, ref, guard, explicit=false
     guard(job.project);
     db.exec('BEGIN IMMEDIATE');
     try {
-      const changed=db.prepare("UPDATE jobs SET state='merged',edit=?,updated=? WHERE id=? AND owner=? AND state=? AND edit=?")
+      const changed=db.prepare("UPDATE jobs SET state='merged',edit=?,updated=? WHERE id=? AND owner=? AND state=? AND edit=? AND EXISTS(SELECT 1 FROM direct_jobs WHERE id=jobs.id AND local_only=0)")
         .run(JSON.stringify({...edit,commit:head}),Date.now(),job.id,owner,job.state,job.edit).changes;
-      if (changed) db.prepare('UPDATE direct_jobs SET merge_allowed=1 WHERE id=?').run(job.id);
+      if (changed) db.prepare('UPDATE direct_jobs SET merge_allowed=1 WHERE id=? AND local_only=0').run(job.id);
       db.exec('COMMIT');
       return changed ? ref+' · Подтверждён существующий локальный коммит · '+head : null;
     } catch (error) { db.exec('ROLLBACK'); throw error; }
@@ -57,9 +57,9 @@ export async function trustedMerge(db, config, owner, ref, guard, explicit=false
   const now = Date.now();
   if (!db.prepare(`UPDATE jobs SET state='applying',nonce=NULL,updated=? WHERE id=? AND owner=? AND state='review'
         AND nonce IS ? AND edit=? AND updated=? AND (? OR updated>?) AND updated<=?
-        AND EXISTS(SELECT 1 FROM direct_jobs WHERE id=jobs.id AND (? OR merge_allowed=1))`)
+        AND EXISTS(SELECT 1 FROM direct_jobs WHERE id=jobs.id AND local_only=0 AND (? OR merge_allowed=1))`)
     .run(now, job.id, owner, job.nonce, job.edit, job.updated, Number(explicit),now - 600000, now,Number(explicit)).changes) return null;
   const result=writeReviewed(db, project, job, edit, patch);
-  if (explicit && edit.commit) db.prepare('UPDATE direct_jobs SET merge_allowed=1 WHERE id=?').run(job.id);
+  if (explicit && edit.commit) db.prepare('UPDATE direct_jobs SET merge_allowed=1 WHERE id=? AND local_only=0').run(job.id);
   return result;
 }

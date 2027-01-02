@@ -21,9 +21,9 @@ test('publication reconciles origin and never repeats an uncertain push', async 
   run(root,'push','-q',remote,'HEAD:refs/heads/main');
   const head=commit('reviewed'), tree=run(root,'rev-parse','HEAD^{tree}');
   const db=new DatabaseSync(':memory:'); t.after(()=>db.close());
-  db.exec('CREATE TABLE jobs(id TEXT, revision TEXT, agent TEXT, edit TEXT, project TEXT, owner TEXT, state TEXT); CREATE TABLE direct_jobs(id TEXT, merge_allowed INTEGER)');
-  db.prepare('INSERT INTO jobs VALUES(?,?,?,?,?,?,?)').run('1',base,'terra',JSON.stringify({commit:head,root,branch:'main',tree,tests:['test'],verdict:'ok',reviewer:'glm'}),'p','owner','merged');
-  db.exec("INSERT INTO direct_jobs VALUES('1',1)");
+  db.exec('CREATE TABLE jobs(id TEXT, revision TEXT, agent TEXT, edit TEXT, project TEXT, owner TEXT, state TEXT); CREATE TABLE direct_jobs(id TEXT, merge_allowed INTEGER,local_only INTEGER NOT NULL DEFAULT 0)');
+  db.prepare('INSERT INTO jobs VALUES(?,?,?,?,?,?,?)').run('1',base,'terra',JSON.stringify({commit:head,root,branch:'main',tree,tests:['test'],verdict:'ok',reviewer:'astra'}),'p','owner','merged');
+  db.exec("INSERT INTO direct_jobs VALUES('1',1,0)");
   const options={cwd:dir,env,timeout:10000};
   const publish=()=>publishReviewed(db,'owner','p',{root,trustedMerge:true,trustedBranch:'main'},remote,head,'refs/heads/main',options,()=>{});
   const hook=join(remote,'hooks','pre-receive');
@@ -35,7 +35,9 @@ test('publication reconciles origin and never repeats an uncertain push', async 
   assert.equal(run(remote,'rev-parse','refs/heads/main'),base);
   run(root,'push','-q',remote,'HEAD:refs/heads/main');
   assert.deepEqual(await publish(),{published:true,commit:head,alreadyPublished:true});
-  db.exec("UPDATE jobs SET agent='glm'");
+  db.exec('UPDATE direct_jobs SET local_only=1');
+  assert.equal((await publish()).reason,'unreviewed_history_or_diverged');
+  db.exec("UPDATE direct_jobs SET local_only=0;UPDATE jobs SET agent='glm'");
   assert.equal((await publish()).reason,'unreviewed_history_or_diverged');
 });
 
@@ -59,15 +61,18 @@ test('interrupted reviewed merge is recovered only from the exact clean commit',
   writeFileSync(join(root,'note'),'reviewed'); git('commit','-qam','reviewed');
   const head=git('rev-parse','HEAD'), tree=git('rev-parse','HEAD^{tree}');
   const db=new DatabaseSync(':memory:'); t.after(()=>db.close());
-  db.exec('CREATE TABLE jobs(id TEXT,owner TEXT,ref TEXT,state TEXT,project TEXT,agent TEXT,revision TEXT,edit TEXT,updated INTEGER,nonce TEXT); CREATE TABLE direct_jobs(id TEXT,merge_allowed INTEGER)');
-  const edit={root,branch:'agent',tree,tests:['test'],verdict:'ok',reviewer:'glm'};
+  db.exec('CREATE TABLE jobs(id TEXT,owner TEXT,ref TEXT,state TEXT,project TEXT,agent TEXT,revision TEXT,edit TEXT,updated INTEGER,nonce TEXT); CREATE TABLE direct_jobs(id TEXT,merge_allowed INTEGER,local_only INTEGER NOT NULL DEFAULT 0)');
+  const edit={root,branch:'agent',tree,tests:['test'],verdict:'ok',reviewer:'astra'};
   db.prepare('INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?,?)').run('1','owner','1234567890','applying','p','terra',base,JSON.stringify(edit),0,null);
-  db.exec("INSERT INTO direct_jobs VALUES('1',0)");
+  db.exec("INSERT INTO direct_jobs VALUES('1',0,1)");
   const config={directLaunch:true,fullAccess:true,reviewedProjects:new Set(['p']),projects:{p:{root,trustedMerge:true,trustedBranch:'agent'}}};
   const recover=()=>trustedMerge(db,config,'owner','1234567890',()=>{},true);
   writeFileSync(join(root,'note'),'dirty');
   assert.equal(await recover(),null);
   git('restore','note');
+  assert.equal(await recover(),null,'a local-only row cannot gain publication rights');
+  assert.equal(db.prepare('SELECT merge_allowed FROM direct_jobs').get().merge_allowed,0);
+  db.exec('UPDATE direct_jobs SET local_only=0');
   assert.match(await recover(),/Подтверждён/);
   assert.equal(JSON.parse(db.prepare('SELECT edit FROM jobs').get().edit).commit,head);
   assert.equal(db.prepare('SELECT merge_allowed FROM direct_jobs').get().merge_allowed,1);

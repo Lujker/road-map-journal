@@ -4,6 +4,7 @@ import { context } from './analysis-context.mjs';
 import { uptime } from 'node:os';
 import { readBase, readSource, readSourceBase, renderDiff, applyChanges } from './checkout.mjs';
 import { cleanText, parseEdits } from './edits.mjs';
+import { codexReview, reviewerFor } from './select-agent.mjs';
 import { validTest } from './checks.mjs';
 import { forgetLocal, mergeWorktree } from './worktree.mjs';
 
@@ -82,7 +83,7 @@ export function proposal(project, job, edit) {
   const { changes } = parseEdits(edit.answer, base.originals);
   const diff = renderDiff(base.originals, changes);
   if (!diff || !Object.keys(changes).length) throw Error();
-  if (edit.tests && (!edit.tree || !edit.verdict || edit.reviewer === job.agent)) throw Error();
+  if (!reviewerFor(job.agent) || (edit.tests && (!edit.tree || !edit.verdict || edit.reviewer !== reviewerFor(job.agent)))) throw Error();
   const hash = createHash('sha256').update(JSON.stringify([job.id, project.root, base, changes, diff,
     edit.tests, edit.tree, edit.reviewer, edit.verdict, edit.page, edit.screens, ...(edit.localCommit?[edit.localCommit]:[])])).digest('hex');
   return { base, changes, diff, hash };
@@ -123,8 +124,7 @@ export function planChecks(db,job,project,edit) {
     for (const pos of after) visit(pos,n);
     if (!own && spec.mode==='analysis' && row.state==='completed' && row.answered && !row.edit) return;
     const patch=own ? edit : JSON.parse(row.edit);
-    if (spec.mode!=='develop' || !['terra','glm'].includes(row.agent) ||
-        patch.reviewer!==(row.agent==='terra'?'glm':'terra') || patch.branch!==project.trustedBranch ||
+    if (spec.mode!=='develop' || !codexReview(row.agent,patch.reviewer) || patch.branch!==project.trustedBranch ||
         !['tests','create','context'].every(key=>JSON.stringify(spec[key])===JSON.stringify(patch[key])) ||
         !Array.isArray(patch.tests) || patch.page || (!own && (row.state!=='review' || patch.reviewErrors?.length))) throw Error();
     if (own) return;
@@ -185,7 +185,7 @@ export function reviewCommand(db, project, job, action, guard, controls) {
   } catch {
     db.prepare("UPDATE jobs SET nonce=NULL WHERE id=? AND state='review' AND nonce IS ?").run(id, job.nonce);
     return ref + ' · Не удалось подтвердить исходную версию и правки. Запись заблокирована. Проверь ветку, файлы и разрешения.' +
-      (edit.tests && edit.reviewer!=='astra' ? '\nЕсли изменилась только версия ветки, повтори проверки через /atlas refresh ' + ref : '');
+      (edit.tests && !edit.localCommit && edit.reviewer===reviewerFor(job.agent) ? '\nЕсли изменилась только версия ветки, повтори проверки через /atlas refresh ' + ref : '');
   }
   guard();
   if (action === write) {

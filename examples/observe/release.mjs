@@ -4,6 +4,7 @@ import { readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { gitFor } from './checkout.mjs';
+import { codexReview } from './select-agent.mjs';
 import { globalAccess } from './host-access.mjs';
 
 const state = join(homedir(),'.local/state/rmj-atlas');
@@ -35,7 +36,7 @@ export function reviewedRange(db,owner,name,project,base,head) {
   if (git('symbolic-ref','HEAD').toString().trim()!=='refs/heads/'+project.trustedBranch ||
       git('rev-parse','HEAD').toString().trim()!==head) return false;
   const records=db.prepare(`SELECT j.revision,j.agent,j.edit FROM jobs j JOIN direct_jobs d USING(id)
-    WHERE j.project=? AND j.owner=? AND j.state='merged' AND d.merge_allowed=1
+    WHERE j.project=? AND j.owner=? AND j.state='merged' AND d.local_only=0 AND d.merge_allowed=1
     AND json_extract(j.edit,'$.commit')=?`);
   let parent=base;
   for (const line of git('log','--reverse','--format=%H %P %T',base+'..'+head).toString().trim().split('\n')) {
@@ -45,8 +46,7 @@ export function reviewedRange(db,owner,name,project,base,head) {
     if (!job || job.revision!==prev) return false;
     const e=JSON.parse(job.edit);
     if (e.root!==project.root || e.branch!==project.trustedBranch || e.tree!==tree || !e.tests?.length ||
-        !e.verdict || e.reviewErrors?.length || !['terra','glm'].includes(job.agent) ||
-        !['terra','glm'].includes(e.reviewer) || e.reviewer===job.agent) return false;
+        !e.verdict || e.reviewErrors?.length || !codexReview(job.agent,e.reviewer)) return false;
     parent=sha;
   }
   return parent===head;

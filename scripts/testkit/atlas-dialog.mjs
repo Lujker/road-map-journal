@@ -99,10 +99,10 @@ if (process.argv[2]!=='--fixture') {
   assert.ok(!actions.includes('hostBrowser'));
   rows.push({id:18,evidence:'browser absent from disabled profile'});
   const probes=[];
-  const selected=await selectAgent({agent:'auto',mode:'analysis'},()=>{},async a=>{probes.push(a);return a==='glm'?true:undefined});
+  const selected=await selectAgent({agent:'auto',mode:'analysis'},()=>{},async a=>{probes.push(a);return false});
   assert.equal(quotaCause([{reason:'unverified'}]),'unverified');
-  assert.equal(selected.agent,'glm');assert.deepEqual(probes,['terra','glm']);
-  rows.push({id:19,evidence:'unknown quota distinct, verified reserve before launch',probes});
+  assert.equal(selected.agent,'terra');assert.deepEqual(probes,[]);
+  rows.push({id:19,evidence:'unknown quota distinct, no fallback on selection',probes});
   // Compare the same task on a pre-search revision and a search-enabled one.
   // Never sum the simulated fixture cost into the cost of a real conversation.
   const scan=[];

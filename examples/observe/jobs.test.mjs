@@ -47,7 +47,7 @@ test('only one live launch, nonce rotation, channel isolation, owner revocation,
   await assert.rejects(run(code, start, async () => true, () => { throw Error(); }));
   const blocked = await prepare();
   assert.match(await run(await confirm(blocked), start, async () => false), /30%/);
-  assert.match(await run('handoff ' + blocked + ' glm', async () => ({ state: 'absent' })), /glm-5.3-flash/);
+  await assert.rejects(run('handoff ' + blocked + ' glm', assert.fail));
   assert.equal(calls, 0);
   await Promise.allSettled([run(code, start), run(code, start)]);
   assert.equal(calls, 1);
@@ -57,6 +57,18 @@ test('only one live launch, nonce rotation, channel isolation, owner revocation,
   db.exec("UPDATE jobs SET created=1 WHERE state='draft'");
   await assert.rejects(run(second, start));
   assert.equal(calls, 1);
+});
+
+test('legacy drafts cannot start a removed worker or reviewer, even with a valid nonce', async t=>{
+  const {db,run,confirm,prepare,request}=development(t);
+  for (const [agent,reviewer] of [['glm','terra'],['terra','glm'],['terra','terra']]) {
+    const ref=await prepare(request);
+    const code=await confirm(ref);
+    db.prepare("UPDATE jobs SET agent=?,edit=json_set(edit,'$.reviewer',?) WHERE ref=?").run(agent,reviewer,ref);
+    await assert.rejects(run(code,assert.fail,assert.fail),/Unavailable worker or reviewer/);
+    assert.equal(getJob(db,'owner',ref).state,'draft');
+    assert.equal((await status(db,getJob(db,'owner',ref))).state,'draft');
+  }
 });
 
 test('only committed allowlisted files at the reviewed revision', async t => {
@@ -85,9 +97,11 @@ test('stale active record reconciles without restart, handoff requires a fresh o
   await assert.rejects(run('handoff ' + ref + ' glm', absent));
   db.exec("UPDATE jobs SET state='running',updated=1,result='partial'");
   assert.match(await run('status ' + ref, absent), /interrupted/);
-  const preview = await run('handoff ' + ref + ' glm', absent);
+  await assert.rejects(run('handoff ' + ref + ' glm', absent));
+  db.prepare("UPDATE jobs SET agent='glm' WHERE ref=?").run(ref); // A historical worker, not a launch target.
+  const preview = await run('handoff ' + ref + ' terra', absent);
   assert.match(preview, /partial/);
-  assert.match(preview, /glm-5.3-flash/);
+  assert.match(preview, /gpt-6\.1-terra/);
   assert.equal(db.prepare("SELECT count(*) AS n FROM jobs WHERE state='draft'").get().n, 1);
 });
 
@@ -260,7 +274,7 @@ function development(t, script) {
   return { ...f, request: { ...request, mode: 'develop', tests: ['note.test.mjs'] } };
 }
 
-test('development needs explicit opt-in, valid tests and both quotas, including on handoff', async t => {
+test('development needs opt-in, valid tests, a separate Codex review and verified reserve', async t => {
   const { cfg, request, prepare, run, confirm } = development(t);
   const project = cfg.projects.test;
   project.allowDevelop = false;
@@ -271,11 +285,13 @@ test('development needs explicit opt-in, valid tests and both quotas, including 
   await assert.rejects(prepare({ ...request, mode: 'edit' }));
   const ref = await prepare(request);
   const seen = [];
-  assert.match(await run(await confirm(ref), () => assert.fail(), async a => { seen.push(a); return a === 'terra'; }), /обе подписки/);
-  assert.deepEqual(seen, ['terra', 'glm']);
-  const next = await run('handoff ' + ref + ' glm', async () => ({ state:'absent' }));
-  assert.match(next, /Ревью изменений выполнит gpt-6.1-terra/);
-  assert.match(next, /note\.test\.mjs/);
+  assert.match(await run('show '+ref),/Ревью изменений выполнит gpt-6\.3-astra/);
+  assert.match(await run(await confirm(ref), assert.fail, async a => { seen.push(a); return a === 'terra'; }), /одну подписку Codex/);
+  assert.deepEqual(seen, ['terra', 'astra']);
+  for (const agent of ['glm','astra']) {
+    await assert.rejects(prepare({...request,agent}));
+    await assert.rejects(run('handoff ' + ref + ' '+agent, assert.fail));
+  }
 });
 
 const skipChecks = process.platform !== 'linux' || !existsSync('/usr/bin/bwrap');
@@ -295,10 +311,10 @@ test('worktree, real test, other reviewer, owner diff, single local merge and no
       assert.match(prompt, /\+after/);
       assert.equal(readFileSync(join(root,'note.md'),'utf8'), 'before\n');
       return { state: 'completed', text: '{"approve":true,"reason":"checked"}' };
-    }, async agent => agent === 'glm');
+    }, async agent => agent === 'astra');
     return { state:'ended' };
   });
-  assert.deepEqual(seen, ['terra','glm']);
+  assert.deepEqual(seen, ['terra','astra']);
   assert.equal(git('rev-parse','HEAD').toString(), before);
   assert.equal(git('worktree','list','--porcelain').toString().match(/^worktree /gm).length, 1);
   const diff = await run('diff ' + ref);
@@ -370,7 +386,7 @@ test('sibling commit requires new owner launch, reruns tests and review only on 
   assert.match(again,/^run /);
   await assert.rejects(run(old));
   await run(again,start);
-  assert.deepEqual(seen,['terra','glm','glm']);
+  assert.deepEqual(seen,['terra','astra','astra']);
   assert.match(await run(lastCommand(await run('diff '+ref))), /Локальный коммит/);
 });
 
@@ -394,7 +410,7 @@ test('search and read authorized context, repair a failed candidate, retest and 
     }, async () => true);
     return {state:'ended'};
   });
-  assert.deepEqual(calls.map(c=>c.agent), ['terra','terra','terra','terra','glm']);
+  assert.deepEqual(calls.map(c=>c.agent), ['terra','terra','terra','terra','astra']);
   assert.doesNotMatch(calls[0].prompt,/expected: after/);
   assert.match(calls[1].prompt,/expected: after/);
   assert.match(calls[3].prompt,/Check failed.*note.test.mjs/);
@@ -447,7 +463,10 @@ test('blocked review preserves a valid proposal for one freshly authorized hando
     return {state:'ended'};
   });
   assert.match(await run('brief '+ref),/blocked.*сохранены/s);
-  const transfer = () => run('handoff '+ref+' glm', async ()=>({state:'absent'}));
+  // A candidate from an old worker can be inspected and handed to Terra, never back to GLM.
+  db.prepare("UPDATE jobs SET agent='glm',edit=json_set(edit,'$.reviewer','terra') WHERE ref=?").run(ref);
+  await assert.rejects(run('handoff '+ref+' glm', assert.fail));
+  const transfer = () => run('handoff '+ref+' terra', async ()=>({state:'absent'}));
   const preview = await transfer();
   assert.match(preview,/Передать последнюю/);
   const code = lastCommand(preview);
@@ -455,12 +474,12 @@ test('blocked review preserves a valid proposal for one freshly authorized hando
   await run(code,async (_,id) => {
     await work(db,id,cfg.projects,async (agent,prompt) => {
       seen.push([agent,prompt.includes(answer)]);
-      return {state:'completed',text:agent==='glm' ? answer : '{"approve":true,"reason":"ok"}',
+      return {state:'completed',text:agent==='terra' ? answer : '{"approve":true,"reason":"ok"}',
         usage:{inputTokens:123,outputTokens:20}};
     },async ()=>true);
     return {state:'ended'};
   });
-  assert.deepEqual(seen,[['glm',true],['terra',false]]);
+  assert.deepEqual(seen,[['terra',true],['astra',false]]);
   assert.match(await run('brief '+preview.slice(0,10)),/review.*\/atlas diff/s);
   assert.match(await run('usage '+preview.slice(0,10)),/7 дней · 2 .*123 вход/s);
   await assert.rejects(transfer());
@@ -587,6 +606,16 @@ test('owner launch starts only fresh subscription work and retains quota and liv
   let live = true;
   await assert.rejects(run(task, async () => { live = false; return true; }, () => assert.ok(live)));
   assert.deepEqual(starts, []);
+  for (const available of [true,false]) {
+    live=true;
+    const auto={...task,agent:'auto',task:'revoked during quota '+available};
+    const check=()=>{if (!live) throw Error('revoked');};
+    const probe=async agent=>{assert.equal(agent,'terra'); live=false; return available;};
+    await assert.rejects(preflight(db,cfg,auto,check,probe),/revoked/);
+    live=true;
+    await assert.rejects(run(auto,probe,check),/revoked/);
+    assert.deepEqual(starts,[]);
+  }
   const result = await run();
   assert.equal(result.state, 'starting');
   assert.deepEqual(starts, [getJob(db, 'owner', result.ref).id]);
@@ -743,17 +772,21 @@ test('stop or revoke while a queued analysis checks its budget prevents dispatch
   }
 });
 
-test('queued work skips an agent without quota', async t => {
+test('queued work blocks a removed worker and never starts another without quota', async t => {
   const {db,cfg} = fixture(t);
   cfg.directLaunch=true;
   const starts=[], guard=()=>{}, manage=async (action,id)=>{ if (action==='start') starts.push(id); return {state:'running'}; };
   const submit=(name,agent)=>launch(db,cfg,'owner',{...task,task:name,agent},guard,manage,async()=>true);
   await submit('a','terra'); await submit('b','terra');
-  const first=await submit('c','terra'), second=await submit('d','glm');
+  const first=await submit('c','terra'), second=await submit('d','terra');
+  db.prepare("UPDATE jobs SET agent='glm' WHERE ref=?").run(second.ref);
   db.exec("UPDATE jobs SET state='completed' WHERE state='starting'");
-  await resumeQueued(db,cfg,'owner',guard,manage,async agent=>agent==='glm');
+  await resumeQueued(db,cfg,'owner',guard,manage,async agent=>{assert.equal(agent,'terra');return false;});
   assert.equal(getJob(db,'owner',first.ref).state,'queued');
-  assert.equal(getJob(db,'owner',second.ref).state,'starting');
+  assert.equal(getJob(db,'owner',second.ref).state,'blocked');
+  assert.equal(starts.length,2);
+  await resumeQueued(db,cfg,'owner',guard,manage,async agent=>agent==='terra');
+  assert.equal(getJob(db,'owner',first.ref).state,'starting');
 });
 
 test('queued analysis survives reopen but a changed HEAD or revoked grant prevents dispatch', async t => {
@@ -860,12 +893,21 @@ test('owner access and saved proposal recheck stay scoped and single-use', {skip
   beginProgress(db,'owner','other-run','parallel',undefined,true);
   const initial=await launch(db,cfg,'owner',args,guard,manage,budget,trackLaunch(db,'owner',key,args));
   assert.equal(initial.state,'failed');
-  assert.deepEqual(seen,['terra','glm','glm']);
+  assert.deepEqual(seen,['terra','astra','astra']);
   const run=(action,owner='owner')=>savedWork(db,cfg,owner,{action,project:'test',ref:initial.ref},guard,manage,budget,key);
   await assert.rejects(run('candidate','other'));
   assert.match((await run('candidate')).diff,/\+after/);
   const restore=owner=>recoverJob(db,cfg,owner,{project:'test',ref:initial.ref});
   assert.throws(()=>restore('other'));
+  const local=db.prepare('UPDATE direct_jobs SET local_only=? WHERE id=?');
+  const source=getJob(db,'owner',initial.ref).id;
+  local.run(1,source);
+  assert.equal(restore('owner').recheck,false);
+  await assert.rejects(run('recheck'));
+  await assert.rejects(savedWork(db,cfg,'owner',{action:'revise',project:'test',ref:initial.ref,feedback:'retry'},guard,manage,budget,key));
+  assert.match((await run('candidate')).diff,/\+after/);
+  assert.deepEqual(seen,['terra','astra','astra']);
+  local.run(0,source);
   assert.equal(restore('owner').recheck,true);
   assert.equal(restore('owner').next,'recheck');
   assert.equal((await status(db,getJob(db,'owner',initial.ref))).recheck,true);
@@ -883,7 +925,7 @@ test('owner access and saved proposal recheck stay scoped and single-use', {skip
     guard,manage,budget,key);
   assert.equal(duplicate.duplicate,true);
   assert.equal(duplicate.ref,child.ref);
-  assert.deepEqual(seen,['terra','glm','glm','glm','glm']);
+  assert.deepEqual(seen,['terra','astra','astra','astra','astra']);
   const childJob=getJob(db,'owner',child.ref);
   assert.deepEqual(JSON.parse(childJob.edit).reviewErrors,['REVIEW_SCHEMA']);
   assert.equal(db.prepare('SELECT merge_allowed FROM direct_jobs WHERE id=?').get(childJob.id).merge_allowed,0);
@@ -1110,7 +1152,7 @@ test('Russian job and notice labels preserve state and keep notifications free o
   assert.match(detail,/test result/);
   assert.match(detail,/Обновлено .* МСК/);
   const list=await run('list');
-  assert.match(list,/🔎 Ожидает проверки · [\w.-]+ · (?:terra|glm) · \d\d\.\d\d\.\d{4}/);
+  assert.match(list,/🔎 Ожидает проверки · [\w.-]+ · terra · \d\d\.\d\d\.\d{4}/);
   assert.match(list,/На проверку · 1 · \/atlas list review/);
   assert.ok(list.includes('/atlas status '+ref));
   assert.doesNotMatch(list,/handoff ID|stop ID/);

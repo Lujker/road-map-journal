@@ -6,7 +6,7 @@ import test from 'node:test';
 import { propose } from './proposal.mjs';
 
 const task = { key: 'parse', title: 'Parse queue', goal: 'Support queue entries', roadmap: 'P7.4',
-  acceptance: 'Valid entries parse', check: 'test: node --test queue.test.mjs', effects: 'queue.mjs only', agent: 'glm' };
+  acceptance: 'Valid entries parse', check: 'test: node --test queue.test.mjs', effects: 'queue.mjs only', agent: 'auto' };
 const args = { project: 'demo', goal: 'Queue support' };
 
 function fixture(t) {
@@ -48,7 +48,7 @@ test('lookup and real plan check return dependencies and model advice without ap
   assert.equal(result.check.result, 'proposed', JSON.stringify(result.check));
   assert.equal(result.applied, false);
   assert.deepEqual(result.proposal.cards[1].depends_on, ['parse','P7.4']);
-  assert.equal(result.proposal.cards[0].agent, 'glm');
+  assert.equal(result.proposal.cards[0].agent, 'auto');
   assert.doesNotMatch(JSON.stringify(result), /Private context|plan.json/);
   unchanged();
 });

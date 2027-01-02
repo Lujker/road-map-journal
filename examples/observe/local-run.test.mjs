@@ -1974,12 +1974,12 @@ test('unavailable reviewer quota gets an earlier bounded retry without occupying
   const {db,tick,plan,steps,starts}=planFixture(t);
   plan([steps[0]]);
   const now=Date.now();
-  const blocked={probe:async()=>({ready:false,reason:'quota',unavailable:[{agent:'glm',role:'reviewer',reason:'unverified'}]})};
+  const blocked={probe:async()=>({ready:false,reason:'quota',unavailable:[{agent:'astra',role:'reviewer',reason:'unverified'}]})};
   await tick(blocked);
   const state=()=>db.prepare('SELECT phase,next,tries,reason FROM local_work').get();
   const first=state();
   assert.equal(first.phase,'ready');assert.equal(first.tries,1);
-  assert.match(first.reason,/лимиты ревьюера GLM.*через 5 минут/);
+  assert.match(first.reason,/лимиты ревьюера Codex.*через 5 минут/);
   assert.ok(first.next>=now+300000 && first.next<=Date.now()+300000);
   await tick(blocked);
   assert.deepEqual(state(),first);

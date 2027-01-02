@@ -1329,8 +1329,7 @@ export function waitHint(db,owner,id,live=true) {
         WHERE other.plan=s.plan AND busy.phase IN ('bound','claim'))
       ORDER BY w.next LIMIT 1`).get(id,owner);
     if (!work) return;
-    reason=/лимиты ревьюера GLM/u.test(work.reason)?'Проверяю лимиты ревьюера GLM':
-      /резерв|лимит|квот/iu.test(work.reason)?'Проверяю лимиты':/занят/iu.test(work.reason)?'Жду исполнителя':
+    reason=/резерв|лимит|квот/iu.test(work.reason)?'Проверяю лимиты':/занят/iu.test(work.reason)?'Жду исполнителя':
       /конфликт|пересеч/iu.test(work.reason)?'Жду завершения связанных правок':'Повторная проверка шага';
     due=work.next;
   }
